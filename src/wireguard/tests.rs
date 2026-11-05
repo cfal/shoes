@@ -1010,6 +1010,8 @@ async fn wireguard_reload_requires_matching_direct_device_and_bootstrap_policy()
         |c| c.mtu -= 1,
         |c| c.resource_limits.max_udp_sessions = Some(1),
         |c| c.bind_interface = Some("lo".into()),
+        |c| c.amnezia = Some(serde_yaml::from_str("jc: 4").unwrap()),
+        |c| c.phobos = Some(serde_yaml::from_str("key: reload-test-key").unwrap()),
         |c| {
             c.peer_client_chain = Some(
                 crate::config::test_support::from_yaml(
