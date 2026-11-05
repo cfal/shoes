@@ -547,6 +547,9 @@ impl PreparedEndpoint {
             bind_interface,
             peer_client_chain,
             mtu,
+            mtu_clamped: _,
+            amnezia,
+            phobos,
             inbound,
             resource_limits,
         } = &self.config;
@@ -566,6 +569,8 @@ impl PreparedEndpoint {
             && peers == &new.peers
             && bind_interface == &new.bind_interface
             && *mtu == new.mtu
+            && amnezia == &new.amnezia
+            && phobos == &new.phobos
             && resource_limits == &new.resource_limits
             && self.global_limits == next.global_limits
             && self
