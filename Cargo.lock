@@ -944,12 +944,13 @@ dependencies = [
 [[package]]
 name = "gotatun"
 version = "0.10.3"
-source = "git+https://github.com/cfal/gotatun?rev=9e8358258197662ff328854369b881b0dd3c35ef#9e8358258197662ff328854369b881b0dd3c35ef"
+source = "git+https://github.com/AYastrebov/gotatun?rev=f01346e9b602eae227ac650da62d8e3d7d3a33be#f01346e9b602eae227ac650da62d8e3d7d3a33be"
 dependencies = [
  "aead",
  "base64 0.22.1",
  "blake2",
  "bytes",
+ "chacha20",
  "chacha20poly1305",
  "constant_time_eq 0.4.2",
  "duplicate",
@@ -984,7 +985,7 @@ dependencies = [
 [[package]]
 name = "gotatun-crypto"
 version = "0.1.0"
-source = "git+https://github.com/cfal/gotatun?rev=9e8358258197662ff328854369b881b0dd3c35ef#9e8358258197662ff328854369b881b0dd3c35ef"
+source = "git+https://github.com/AYastrebov/gotatun?rev=f01346e9b602eae227ac650da62d8e3d7d3a33be#f01346e9b602eae227ac650da62d8e3d7d3a33be"
 dependencies = [
  "aws-lc-rs",
  "x25519-dalek",
@@ -993,7 +994,7 @@ dependencies = [
 [[package]]
 name = "gotatun-packet"
 version = "0.1.0"
-source = "git+https://github.com/cfal/gotatun?rev=9e8358258197662ff328854369b881b0dd3c35ef#9e8358258197662ff328854369b881b0dd3c35ef"
+source = "git+https://github.com/AYastrebov/gotatun?rev=f01346e9b602eae227ac650da62d8e3d7d3a33be#f01346e9b602eae227ac650da62d8e3d7d3a33be"
 dependencies = [
  "bitfield-struct",
  "bytes",
