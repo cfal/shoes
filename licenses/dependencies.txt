@@ -681,8 +681,6 @@ Package: utf_types 1.0.0
 Repository: https://github.com/hsivonen/utf_types
 Package: zeroize 1.9.2
 Repository: https://github.com/RustCrypto/utils
-Package: zeroize_derive 1.5.0
-Repository: https://github.com/RustCrypto/utils
 
 
                                  Apache License
@@ -6244,8 +6242,6 @@ Package: cipher 0.5.2
 Repository: https://github.com/RustCrypto/traits
 Package: const-oid 0.10.3
 Repository: https://github.com/RustCrypto/formats
-Package: cpufeatures 0.2.17
-Repository: https://github.com/RustCrypto/utils
 Package: cpufeatures 0.3.2
 Repository: https://github.com/RustCrypto/utils
 Package: crypto-common 0.2.2
@@ -6693,8 +6689,6 @@ limitations under the License.
 License: Apache License 2.0 (Apache-2.0)
 Package: rand_core 0.10.1
 Repository: https://github.com/rust-random/rand_core
-Package: rand_core 0.6.4
-Repository: https://github.com/rust-random/rand
 Package: rand_core 0.9.5
 Repository: https://github.com/rust-random/rand
 Package: rand_pcg 0.10.3
@@ -8291,7 +8285,7 @@ Package: dunce 1.0.5
 Repository: https://gitlab.com/kornelski/dunce
 Package: etherparse 0.21.1
 Repository: https://github.com/JulianSchmid/etherparse
-Package: fiat-crypto 0.2.9
+Package: fiat-crypto 0.3.0
 Repository: https://github.com/mit-plv/fiat-crypto
 Package: indenter 0.3.4
 Repository: https://github.com/yaahc/indenter
@@ -8794,6 +8788,75 @@ ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 License: BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
+Package: curve25519-dalek 5.1.0
+Repository: https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek
+
+# Go ed25519
+
+Portions of curve25519-dalek were originally derived from Adam Langley's
+Go ed25519 implementation, found at <https://github.com/agl/ed25519/>,
+under the following licence:
+
+```
+Copyright (c) 2012 The Go Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER
+OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+# Lizard
+
+The `src/lizard` directory was copied from [Signal's curve25519-dalek repo]( https://github.com/signalapp/curve25519-dalek/tree/7c6d34756355a3566a704da84dce7b1c039a6572). Its license is copied below
+
+```
+MIT License
+
+Copyright (c) 2019 Bas Westerbaan
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+
+License: BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
 Package: aws-lc-sys 0.48.0
 Repository: https://github.com/aws/aws-lc-rs
 
@@ -9151,11 +9214,12 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 License: BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
-Package: curve25519-dalek 4.1.3
+Package: curve25519-dalek 5.1.0
 Repository: https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek
 
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
@@ -9182,47 +9246,11 @@ TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
 PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
-
-========================================================================
-
-Portions of curve25519-dalek were originally derived from Adam Langley's
-Go ed25519 implementation, found at <https://github.com/agl/ed25519/>,
-under the following licence:
-
-========================================================================
-
-Copyright (c) 2012 The Go Authors. All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are
-met:
-
-   * Redistributions of source code must retain the above copyright
-notice, this list of conditions and the following disclaimer.
-   * Redistributions in binary form must reproduce the above
-copyright notice, this list of conditions and the following disclaimer
-in the documentation and/or other materials provided with the
-distribution.
-   * Neither the name of Google Inc. nor the names of its
-contributors may be used to endorse or promote products derived from
-this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
-IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
-TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
-PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER
-OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
-EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
-PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
-PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
-LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
-NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 License: BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
-Package: x25519-dalek 2.0.1
+Package: x25519-dalek 3.0.0
 Repository: https://github.com/dalek-cryptography/curve25519-dalek/tree/main/x25519-dalek
 
 Copyright (c) 2017-2021 isis agora lovecruft. All rights reserved.
@@ -11532,9 +11560,11 @@ SOFTWARE.
 
 
 License: Mozilla Public License 2.0 (MPL-2.0)
-Package: gotatun 0.10.3
+Package: gotatun 0.11.0
 Repository: https://github.com/mullvad/gotatun
 Package: gotatun-crypto 0.1.0
+Repository: https://github.com/mullvad/gotatun
+Package: gotatun-noise 0.1.0
 Repository: https://github.com/mullvad/gotatun
 Package: gotatun-packet 0.1.0
 Repository: https://github.com/mullvad/gotatun

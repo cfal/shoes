@@ -97,23 +97,25 @@ https://github.com/gcc-mirror/gcc/blob/b71f1de6e9cf7181a288c0f39f9b1ef6580cf5c8/
 
 ## WireGuard Source
 
-Unix builds, including Android and iOS libraries, link a patched GotaTun 0.10.3
-fork (`gotatun`, `gotatun-crypto`, and `gotatun-packet`) at commit
-`9e8358258197662ff328854369b881b0dd3c35ef` (based on upstream commit
-`3b14873e2c20ffa895312dc96b740488dd2c7950`), an implementation of the
-WireGuard protocol. GotaTun is copyright Mullvad VPN AB and incorporates work
-copyright Cloudflare, Inc. Its source files are covered by the Mozilla Public
-License 2.0 and the notices reproduced in `licenses/MPL-2.0.txt` and
-`licenses/gotatun-CLOUDFLARE.txt`.
+Unix builds, including Android and iOS libraries, link a patched GotaTun 0.11.0
+fork (`gotatun`, `gotatun-crypto`, `gotatun-noise`, and `gotatun-packet`) at
+commit `200be2481276367ce35feae175b04116e824e4bd` (based on upstream commit
+`5cd41ce414c4bfb805f58f29cebc8f2eac9e73ee`, with the patch of `cfal/gotatun`
+commit `9e8358258197662ff328854369b881b0dd3c35ef`), an implementation of the
+WireGuard protocol with AmneziaWG and Phobos obfuscation. GotaTun is copyright
+Mullvad VPN AB and incorporates work copyright Cloudflare, Inc. Its source files
+are covered by the Mozilla Public License 2.0 and the notices reproduced in
+`licenses/MPL-2.0.txt` and `licenses/gotatun-CLOUDFLARE.txt`.
 
 The corresponding modified source is available at:
 
+- https://github.com/AYastrebov/gotatun/tree/200be2481276367ce35feae175b04116e824e4bd
+- https://github.com/AYastrebov/gotatun/archive/200be2481276367ce35feae175b04116e824e4bd.tar.gz
+
+The base commit and the original patch are available at:
+
+- https://github.com/mullvad/gotatun/tree/5cd41ce414c4bfb805f58f29cebc8f2eac9e73ee
 - https://github.com/cfal/gotatun/tree/9e8358258197662ff328854369b881b0dd3c35ef
-- https://github.com/cfal/gotatun/archive/9e8358258197662ff328854369b881b0dd3c35ef.tar.gz
-
-The upstream base commit is available at:
-
-- https://github.com/mullvad/gotatun/tree/3b14873e2c20ffa895312dc96b740488dd2c7950
 
 Recipients may obtain, modify, and redistribute the covered source under the
 MPL 2.0. Shoes' own source remains under its existing MIT license. Distributors
