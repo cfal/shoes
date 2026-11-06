@@ -132,14 +132,17 @@ Shadowsocks and NaiveProxy tests. Verify the final published full SHA with
 
 ### GotaTun
 
-Shoes patches GotaTun 0.10.3 via `cfal/gotatun` branch `main` pinned at
+Shoes patches GotaTun 0.10.3 via `AYastrebov/gotatun` branch
+`feat/amnezia-phobos`, pinned at
+[`f01346e9b602eae227ac650da62d8e3d7d3a33be`](https://github.com/AYastrebov/gotatun/tree/f01346e9b602eae227ac650da62d8e3d7d3a33be),
+which adds AmneziaWG and Phobos on top of `cfal/gotatun` branch `main` at
 [`9e8358258197662ff328854369b881b0dd3c35ef`](https://github.com/cfal/gotatun/tree/9e8358258197662ff328854369b881b0dd3c35ef),
 based on upstream `main` commit
 [`3b14873e2c20ffa895312dc96b740488dd2c7950`](https://github.com/mullvad/gotatun/tree/3b14873e2c20ffa895312dc96b740488dd2c7950).
 Upstream `main` splits out workspace crates `gotatun-crypto` and
 `gotatun-packet` (re-exported through `gotatun`), hardens preshared keys via
 zeroizing `PresharedKey`, and advances `aead`/`blake2`/`chacha20poly1305`/`hmac`.
-The fork patch releases device and peer locks before async I/O in
+The `cfal/gotatun` patch releases device and peer locks before async I/O in
 `handle_incoming`, keeps `persistent_keepalive` restarting handshakes after
 expiry, tracks per-session confirmation and monotonic generation ordering while
 preserving concurrent `InitSent` retransmissions, and treats `CookieReply` send
@@ -148,6 +151,12 @@ errors as non-fatal. Both session and cookie counters retain
 portable-atomic fallback. Shoes' packet, transport and X25519 APIs, AWS-LC and
 device features, and conditional atomic imports remain compatible.
 
+AmneziaWG and Phobos are the off-by-default `amnezia` and `phobos` features.
+They add a direct `chacha20` dependency at the version `chacha20poly1305`
+already uses. When `cfal/gotatun` advances, merge it into the branch and keep
+the pin in step in `Cargo.toml` and [the notices](THIRD_PARTY_NOTICES.md).
+Packets sent on any new path there must go through the obfuscator.
+
 The TAI64N base changes from `2^62 + 37` to wireguard-go's `2^62 + 10`.
 The same-key handoff regression keeps a reference responder alive across Shoes
 and wireguard-go initiators and requires success before the old 27-second
@@ -155,9 +164,9 @@ timestamp lead could expire. Existing both-role/rekey tests alone cannot detect
 this difference. A recent old-version initiation can temporarily delay a fast
 upgrade against retained responder replay state.
 
-The published archive omits its repository-root license files. Corresponding
-source URLs use its VCS metadata; offline notice tests pin the verified upstream
-MPL and Cloudflare license hashes. Retain both bundled texts.
+Corresponding source URLs name the locked fork revision; offline notice tests
+check them, and compare the bundled MPL and Cloudflare texts with the fork's
+repository-root license files. Retain both bundled texts.
 
 ### Hickory
 
