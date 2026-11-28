@@ -11,6 +11,21 @@ use std::path::Path;
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UdpBufferSizes {
+    pub recv: usize,
+    pub send: usize,
+}
+
+impl UdpBufferSizes {
+    pub const fn symmetric(size: usize) -> Self {
+        Self {
+            recv: size,
+            send: size,
+        }
+    }
+}
+
 pub fn new_udp_socket(
     is_ipv6: bool,
     bind_interface: Option<String>,
@@ -27,20 +42,20 @@ pub fn new_udp_socket(
 pub fn new_hostname_udp_socket(
     bind_interface: Option<String>,
 ) -> std::io::Result<tokio::net::UdpSocket> {
-    new_hostname_udp_socket_with_buffer_size(bind_interface, None)
+    new_hostname_udp_socket_with_buffers(bind_interface, None)
 }
 
-pub fn new_hostname_udp_socket_with_buffer_size(
+pub fn new_hostname_udp_socket_with_buffers(
     bind_interface: Option<String>,
-    buffer_size: Option<usize>,
+    buffers: Option<UdpBufferSizes>,
 ) -> std::io::Result<tokio::net::UdpSocket> {
     let socket = prefer_ipv6_socket(|ipv6| {
-        new_socket2_udp_socket_with_buffer_size(
+        new_socket2_udp_socket_with_buffers(
             ipv6,
             None,
             Some(get_unspecified_socket_addr(ipv6)),
             false,
-            buffer_size,
+            buffers,
         )
     })?;
     crate::socket_policy::apply(socket2::SockRef::from(&socket), bind_interface.as_deref())?;
@@ -96,22 +111,17 @@ pub fn new_outbound_socket2_udp_socket(
     bind_interface: Option<String>,
     bind_address: Option<SocketAddr>,
 ) -> std::io::Result<Socket> {
-    new_outbound_socket2_udp_socket_with_buffer_size(is_ipv6, bind_interface, bind_address, None)
+    new_outbound_socket2_udp_socket_with_buffers(is_ipv6, bind_interface, bind_address, None)
 }
 
-pub fn new_outbound_socket2_udp_socket_with_buffer_size(
+pub fn new_outbound_socket2_udp_socket_with_buffers(
     is_ipv6: bool,
     bind_interface: Option<String>,
     bind_address: Option<SocketAddr>,
-    buffer_size: Option<usize>,
+    buffers: Option<UdpBufferSizes>,
 ) -> std::io::Result<Socket> {
-    let socket = new_socket2_udp_socket_with_buffer_size(
-        is_ipv6,
-        bind_interface,
-        bind_address,
-        false,
-        buffer_size,
-    )?;
+    let socket =
+        new_socket2_udp_socket_with_buffers(is_ipv6, bind_interface, bind_address, false, buffers)?;
     #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
     crate::tun::protect_socket(socket.as_raw_fd())?;
     Ok(socket)
@@ -132,6 +142,22 @@ pub fn new_socket2_udp_socket_with_buffer_size(
     reuse_port: bool,
     buffer_size: Option<usize>,
 ) -> std::io::Result<socket2::Socket> {
+    new_socket2_udp_socket_with_buffers(
+        is_ipv6,
+        bind_interface,
+        bind_address,
+        reuse_port,
+        buffer_size.map(UdpBufferSizes::symmetric),
+    )
+}
+
+fn new_socket2_udp_socket_with_buffers(
+    is_ipv6: bool,
+    bind_interface: Option<String>,
+    bind_address: Option<SocketAddr>,
+    reuse_port: bool,
+    buffers: Option<UdpBufferSizes>,
+) -> std::io::Result<socket2::Socket> {
     let domain = if is_ipv6 { Domain::IPV6 } else { Domain::IPV4 };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     crate::socket_policy::apply(socket2::SockRef::from(&socket), bind_interface.as_deref())?;
@@ -142,8 +168,8 @@ pub fn new_socket2_udp_socket_with_buffer_size(
 
     socket.set_nonblocking(true)?;
 
-    if let Some(size) = buffer_size {
-        set_udp_socket_buffers(socket2::SockRef::from(&socket), size);
+    if let Some(buffers) = buffers {
+        set_udp_socket_buffer_sizes(socket2::SockRef::from(&socket), buffers);
     }
 
     if reuse_port {
@@ -167,27 +193,43 @@ pub fn new_socket2_udp_socket_with_buffer_size(
 }
 
 pub(crate) fn set_udp_socket_buffers(socket: socket2::SockRef<'_>, size: usize) {
+    set_udp_socket_buffer_sizes(socket, UdpBufferSizes::symmetric(size));
+}
+
+fn set_udp_socket_buffer_sizes(socket: socket2::SockRef<'_>, buffers: UdpBufferSizes) {
     static RECEIVE_WARNING: AtomicBool = AtomicBool::new(false);
     static SEND_WARNING: AtomicBool = AtomicBool::new(false);
 
-    let receive_result = socket.set_recv_buffer_size(size);
+    let receive_result = socket.set_recv_buffer_size(buffers.recv);
     let receive_actual = socket.recv_buffer_size();
-    let send_result = socket.set_send_buffer_size(size);
+    let send_result = socket.set_send_buffer_size(buffers.send);
     let send_actual = socket.send_buffer_size();
 
-    for (direction, result, actual, warned) in [
-        ("receive", receive_result, receive_actual, &RECEIVE_WARNING),
-        ("send", send_result, send_actual, &SEND_WARNING),
+    for (direction, requested, result, actual, warned) in [
+        (
+            "receive",
+            buffers.recv,
+            receive_result,
+            receive_actual,
+            &RECEIVE_WARNING,
+        ),
+        (
+            "send",
+            buffers.send,
+            send_result,
+            send_actual,
+            &SEND_WARNING,
+        ),
     ] {
         // Linux reports twice the requested capacity for kernel accounting.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let actual = actual.map(|bytes| bytes / 2);
-        if result.is_ok() && actual.as_ref().is_ok_and(|bytes| *bytes >= size) {
+        if result.is_ok() && actual.as_ref().is_ok_and(|bytes| *bytes >= requested) {
             continue;
         }
         if !warned.swap(true, Ordering::Relaxed) {
             log::warn!(
-                "UDP {direction} buffer request of {size} bytes was not satisfied \
+                "UDP {direction} buffer request of {requested} bytes was not satisfied \
                  (set: {result:?}, effective bytes: {actual:?}); \
                  continuing with OS buffers (further {direction} buffer warnings suppressed)"
             );
@@ -332,31 +374,46 @@ fn new_socket2_udp_socket(
 }
 
 #[cfg(test)]
+pub(crate) fn assert_udp_buffers_match_reference(
+    socket: socket2::SockRef<'_>,
+    requested: UdpBufferSizes,
+) {
+    let reference = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+    let _ = reference.set_recv_buffer_size(requested.recv);
+    let _ = reference.set_send_buffer_size(requested.send);
+    assert_eq!(
+        socket.recv_buffer_size().unwrap(),
+        reference.recv_buffer_size().unwrap()
+    );
+    assert_eq!(
+        socket.send_buffer_size().unwrap(),
+        reference.send_buffer_size().unwrap()
+    );
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn udp_buffer_requests_match_os_supported_sizes() {
-        for size in [65536, 8 << 20] {
-            let reference = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
-            let _ = reference.set_recv_buffer_size(size);
-            let _ = reference.set_send_buffer_size(size);
-            let socket = new_socket2_udp_socket_with_buffer_size(
+        for buffers in [
+            UdpBufferSizes::symmetric(65536),
+            UdpBufferSizes::symmetric(8 << 20),
+            UdpBufferSizes {
+                recv: 4 << 20,
+                send: 65536,
+            },
+        ] {
+            let socket = new_socket2_udp_socket_with_buffers(
                 false,
                 None,
                 Some("0.0.0.0:0".parse().unwrap()),
                 false,
-                Some(size),
+                Some(buffers),
             )
             .unwrap();
-            assert_eq!(
-                socket.recv_buffer_size().unwrap(),
-                reference.recv_buffer_size().unwrap()
-            );
-            assert_eq!(
-                socket.send_buffer_size().unwrap(),
-                reference.send_buffer_size().unwrap()
-            );
+            assert_udp_buffers_match_reference(socket2::SockRef::from(&socket), buffers);
         }
     }
 
