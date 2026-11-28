@@ -536,7 +536,14 @@ fn copied_clients_share_after_defaults_and_normalization() {
     config["allowed_ips"] = json!(["::/0", "0.0.0.0/0", "::/0"]);
     config["addresses"] = json!(["fd77:0::2/128", "10.77.0.2/32"]);
     config["pre_shared_key"] = json!(key(0));
-    config["resource_limits"] = json!({"max_tcp_connections": 256, "tcp_memory_bytes": 33554432});
+    #[cfg(target_os = "ios")]
+    let expected_tcp_memory_bytes = 33_554_432;
+    #[cfg(not(target_os = "ios"))]
+    let expected_tcp_memory_bytes = 134_217_728;
+    config["resource_limits"] = json!({
+        "max_tcp_connections": 256,
+        "tcp_memory_bytes": expected_tcp_memory_bytes,
+    });
     use base64::Engine;
     let mut equivalent_key = [42; 32];
     equivalent_key[0] ^= 7;

@@ -479,7 +479,7 @@ impl PreparedEndpoint {
         let resolver = self.outer_resolver.clone();
         // Rebuilding after preflight gives each start fresh pool indices and handler lifetimes.
         let outer_chain = self.build_outer_chain()?;
-        let (udp, released, peers, mut refresh) = if let Some(chain) = &outer_chain {
+        let (udp, released, peers, mut refresh, tx_gate) = if let Some(chain) = &outer_chain {
             let peers = self.peers_for_socket(None)?;
             let (sender, receiver, released) = detour::start(
                 config.id.clone(),
@@ -489,9 +489,15 @@ impl PreparedEndpoint {
                 stack.drops.clone(),
             );
             log::info!("WireGuard endpoint {} using peer_client_chain", config.id);
-            (io::Factory::detour(sender, receiver), released, peers, None)
+            (
+                io::Factory::detour(sender, receiver),
+                released,
+                peers,
+                None,
+                None,
+            )
         } else {
-            let (udp, released, local) = io::Factory::new(
+            let (udp, released, local, gate) = io::Factory::new(
                 config.listen,
                 config.bind_interface.clone(),
                 self.global_limits.wireguard_socket_buffer,
@@ -499,7 +505,7 @@ impl PreparedEndpoint {
             let peers = self.peers_for_socket(Some(local))?;
             log::info!("WireGuard endpoint {} listening on {local}", config.id);
             let refresh = StalePeerRefresh::new(self, local);
-            (udp, released, peers, refresh)
+            (udp, released, peers, refresh, Some(gate))
         };
         let mut device = DeviceBuilder::new()
             .with_udp(udp)
@@ -512,12 +518,7 @@ impl PreparedEndpoint {
                     mtu: config.mtu,
                     drops: stack.drops.clone(),
                 },
-                io::IpSource::new(
-                    stack.output.take().unwrap(),
-                    stack.handle.wake.clone(),
-                    stack.egress_backpressured.clone(),
-                    config.mtu,
-                ),
+                io::IpSource::new(stack.output.take().unwrap(), tx_gate, config.mtu),
             )
             .build()
             .await

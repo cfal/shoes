@@ -51,8 +51,8 @@ default size, plus other connection overhead. Without admission caps, total
 buffer capacity grows with the connection count. Set `tcp_buffer_size: 32768`
 for a lower-memory 32 KiB setting, or use `tcp_memory_bytes` to bound admission.
 A memory budget admits at most `tcp_memory_bytes / (4 * tcp_buffer_size)` flows;
-it does not include other process memory. WireGuard retains its separate
-32 KiB buffer default.
+it does not include other process memory. WireGuard uses the same 128 KiB
+default outside iOS (and 32 KiB on iOS) with a bounded TCP memory budget.
 
 **Upgrade note:** If `tcp_memory_bytes` is set without `tcp_buffer_size`, the
 new default lowers the memory-derived connection limit: a 32 MiB budget permits

@@ -349,6 +349,11 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt-get install --yes --no-install-recommends wireguard-tools iproute2
+        if ! sudo modprobe sch_tbf || ! sudo modprobe sch_netem; then
+          sudo apt-get install --yes --no-install-recommends "linux-modules-extra-$(uname -r)"
+          sudo modprobe sch_tbf
+          sudo modprobe sch_netem
+        fi
         uname -r
         wg --version
 

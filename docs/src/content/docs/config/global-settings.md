@@ -172,10 +172,12 @@ Sizes below are integer bytes, not strings such as `2MiB`.
 HTTP/3 transport, not a hard buffer limit. `quic_socket_buffer` requests OS socket
 buffer sizes; the OS can grant less. See [QUIC socket buffers](/config/quic-sockets/).
 
-`wireguard_socket_buffer` requests the receive and send buffer size of each direct
-WireGuard UDP socket, in bytes per direction. Lower it on memory-constrained
-routers; the OS can grant less. Detoured endpoints open no WireGuard UDP socket.
-See [WireGuard](/protocols/wireguard/).
+`wireguard_socket_buffer` requests the receive buffer size of each direct
+WireGuard UDP socket, in bytes, and caps the requested send buffer at
+`min(wireguard_socket_buffer, 131072)` (128 KiB) to avoid large unpaced bursts
+in host link queues and let egress congestion control engage. Lower it on
+memory-constrained routers; the OS can grant less. Detoured endpoints open no
+WireGuard UDP socket. See [WireGuard](/protocols/wireguard/).
 
 Unknown fields and duplicate global-settings entries are rejected. Per-protocol
 limits, including [XHTTP](/protocols/xhttp/), [TUN](/config/tun/#resource-limits-and-device-framing), and

@@ -22,10 +22,10 @@ and derive its public key with `wg pubkey`. Never share the private key.
 | `mtu` | Inner IP MTU, default 1408; supported range 1280-1420 |
 | `resource_limits` | [Same fields as TUN](/config/tun/#resource-limits-and-device-framing), with bounded WireGuard defaults |
 
-WireGuard defaults to a 32 MiB TCP memory budget, 256 TCP connections, 1,024
-UDP sessions, 4,096 UDP destinations, 64 destinations per session, and an 8 MiB
-UDP queue. Its TCP buffer size remains 32 KiB. Explicit values override those
-defaults; the TUN limit constraints still apply.
+WireGuard defaults to a 128 MiB TCP memory budget, 128 KiB TCP buffers (32 MiB
+and 32 KiB on iOS), 256 TCP connections, 1,024 UDP sessions, 4,096 UDP
+destinations, 64 destinations per session, and an 8 MiB UDP queue. Explicit
+values override those defaults; the TUN limit constraints still apply.
 
 These fields live inside `protocol`. WireGuard implies UDP; `transport: udp`
 is optional. TCP/QUIC transports and their socket settings are rejected.
@@ -92,9 +92,10 @@ not a hostname, port range, or Unix socket path. `0.0.0.0:51820` listens only on
 `[::]:51820` uses a dual-stack socket where supported. Direct clients bind an
 ephemeral dual-stack wildcard, with IPv4 fallback when IPv6 is unavailable.
 Outer sockets retain mobile socket protection and interface binding. Each direct
-socket requests `global_settings.wireguard_socket_buffer` receive and send buffers,
-4 MiB per direction by default; lower it on memory-constrained routers. The OS
-can grant less. See [global settings](/config/global-settings/#buffers-and-reload).
+socket requests `global_settings.wireguard_socket_buffer` for its receive buffer
+(4 MiB by default) and caps its requested send buffer at `min(wireguard_socket_buffer, 128 KiB)`
+to reduce unpaced bursts into host link qdiscs; lower `wireguard_socket_buffer` on
+memory-constrained routers. The OS can grant less. See [global settings](/config/global-settings/#buffers-and-reload).
 Linux and Android send and receive outer datagrams in batches of up to 64 and
 skip empty or oversized datagrams there. Transient receive errors, such as
 `ENOBUFS`, are retried without stopping the endpoint. Optional
@@ -234,33 +235,41 @@ Packets received from a peer above the local MTU are also dropped. Configure
 matching MTUs on both sides, including peers whose default is 1420 rather than
 shoes' 1408; TCP MSS negotiation does not protect UDP traffic.
 
-Default admission limits are 256 TCP connections, 32 KiB TCP buffers, a
-32 MiB TCP buffer budget, 1024 UDP sessions, 4096 UDP destinations, 64
+Default admission limits are 256 TCP connections, 128 KiB TCP buffers, a
+128 MiB TCP buffer budget (32 KiB buffers and a 32 MiB budget on iOS),
+1024 UDP sessions, 4096 UDP destinations, 64
 destinations per inbound UDP session, and 8 MiB queued UDP payloads.
 UDP forwarding and outbound associations have separate bounded pools.
 Missing or null limit fields use WireGuard defaults rather than the unlimited
-TUN defaults. The stack output queue holds 1,024 packets; input, inbound UDP
-forwarding and reply, and command queues hold 256 each. When 64 or fewer output
-slots remain, TCP pauses transmission instead of dropping segments and resumes
-when GotaTun drains the queue. Those slots stay available to UDP datagrams and
-immediate TCP replies, which are dropped and counted only when the queue is full.
+TUN defaults. The stack output queue uses a 2,048-packet FQ-CoDel scheduler that hashes five-tuples
+into flow buckets; input, inbound UDP forwarding and reply, and command queues hold
+256 each. New and sparse flows are served ahead of backlogged bulk flows, sustained
+per-bucket queuing triggers single-packet CoDel drops on data segments (exempting
+TCP `SYN`, `FIN`, `RST`, and pure ACKs), and capacity overflow evicts from the largest
+queued bucket (preferring non-exempt data packets). On direct sockets, outer UDP write
+congestion gates transfer into GotaTun so excess packets remain in the FQ-CoDel queue
+rather than filling internal FIFOs.
 Inbound UDP session and destination upload queues are bounded at 128 and drop when full.
 Inbound UDP replies wait for bounded forwarding queue capacity; a destination
 closes if response-queue space remains unavailable for 30 seconds. These budgets
 cover modeled shoes-owned state, not total process RSS or all GotaTun state.
 
 The TCP buffers bound the advertised receive window and in-flight data across
-the tunnel. A 32 KiB window limits a single flow to roughly 5 Mbit/s at 50 ms RTT
-or 2.6 Mbit/s at 100 ms RTT, before other bottlenecks. For higher-bandwidth,
-higher-latency links, set `resource_limits.tcp_buffer_size` to, for example,
-262144 (256 KiB). Four buffers are budgeted per flow, so retaining 256 connections
-at that size also requires `tcp_memory_bytes: 268435456` (256 MiB); the default
-32 MiB budget would admit only 32 connections. Tune against measured RTT,
-throughput, and available memory rather than increasing buffers unconditionally.
+the tunnel. A 128 KiB window limits a single flow to roughly 21 Mbit/s at 50 ms RTT
+or 10.5 Mbit/s at 100 ms RTT, before other bottlenecks (a 32 KiB window on iOS
+limits a single flow to roughly 5 Mbit/s at 50 ms RTT or 2.6 Mbit/s at 100 ms RTT).
+For higher-bandwidth, higher-latency links, set `resource_limits.tcp_buffer_size`
+to, for example, 262144 (256 KiB). Four buffers are budgeted per flow, so retaining
+256 connections at that size also requires `tcp_memory_bytes: 268435456` (256 MiB);
+the default 128 MiB budget admits 128 connections at 256 KiB (32 on iOS). If you set
+`tcp_memory_bytes` without `tcp_buffer_size` on non-iOS platforms, remember that the
+128 KiB default budgets 512 KiB per flow (a 32 MiB budget admits 64 flows unless
+`tcp_buffer_size: 32768` is set explicitly). Tune against measured RTT, throughput,
+and available memory rather than increasing buffers unconditionally.
 
 Periodic logs report endpoint flow counts and each peer's public key, handshake
 age, and byte counters. Drop counts appear as total `packet_drops` plus causes:
-`output_drops` for a full stack output queue, `mtu_drops` for packets above the
+`output_drops` for stack output queue congestion or overflow drops, `mtu_drops` for packets above the
 MTU, `invalid_drops` for malformed or unsupported packets, `udp_drops` for full
 UDP queues or budgets, and `detour_drops` for peer chain losses. The shutdown log
 repeats them. Private keys and PSKs are redacted.
