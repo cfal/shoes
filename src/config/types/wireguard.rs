@@ -138,9 +138,19 @@ fn default_allowed_ips() -> Vec<String> {
     vec!["0.0.0.0/0".into(), "::/0".into()]
 }
 
+#[cfg(target_os = "ios")]
+const DEFAULT_TCP_BUFFER_SIZE: usize = 32 * 1024;
+#[cfg(not(target_os = "ios"))]
+const DEFAULT_TCP_BUFFER_SIZE: usize = 128 * 1024;
+
+#[cfg(target_os = "ios")]
+const DEFAULT_TCP_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(not(target_os = "ios"))]
+const DEFAULT_TCP_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+
 fn default_resource_limits() -> TunResourceLimits {
     TunResourceLimits {
-        tcp_buffer_size: 32 * 1024,
+        tcp_buffer_size: DEFAULT_TCP_BUFFER_SIZE,
         ..Default::default()
     }
 }
@@ -453,7 +463,9 @@ pub(crate) fn can_reach_endpoint(listen: Option<SocketAddr>, endpoint: SocketAdd
 
 pub(crate) fn device_limits(resource_limits: &TunResourceLimits) -> TunResourceLimits {
     let mut limits = resource_limits.clone();
-    limits.tcp_memory_bytes.get_or_insert(32 * 1024 * 1024);
+    limits
+        .tcp_memory_bytes
+        .get_or_insert(DEFAULT_TCP_MEMORY_BYTES);
     limits.max_tcp_connections.get_or_insert(256);
     limits.max_udp_sessions.get_or_insert(1024);
     limits.max_udp_destinations.get_or_insert(4096);
@@ -498,12 +510,27 @@ mod tests {
     fn wireguard_buffer_defaults_preserve_admission_and_explicit_overrides() {
         use serde_json::json;
 
+        #[cfg(target_os = "ios")]
+        let (expected_buf, larger_buf, larger_conns, mem_32m_conns) = (32768, 131072, 64, 256);
+        #[cfg(not(target_os = "ios"))]
+        let (expected_buf, larger_buf, larger_conns, mem_32m_conns) = (131072, 262144, 128, 64);
+
         for server in [false, true] {
             for (limits, buffer, connections) in [
-                (None, 32768, 256),
-                (Some(json!({})), 32768, 256),
-                (Some(json!({"max_tcp_connections": 17})), 32768, 17),
-                (Some(json!({"tcp_buffer_size": 131072})), 131072, 64),
+                (None, expected_buf, 256),
+                (Some(json!({})), expected_buf, 256),
+                (Some(json!({"max_tcp_connections": 17})), expected_buf, 17),
+                (
+                    Some(json!({"tcp_memory_bytes": 33554432})),
+                    expected_buf,
+                    mem_32m_conns,
+                ),
+                (Some(json!({"tcp_buffer_size": 32768})), 32768, 256),
+                (
+                    Some(json!({"tcp_buffer_size": larger_buf})),
+                    larger_buf,
+                    larger_conns,
+                ),
                 (
                     Some(json!({"tcp_buffer_size": 262144, "tcp_memory_bytes": 268435456})),
                     262144,
