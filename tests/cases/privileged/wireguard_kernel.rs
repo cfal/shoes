@@ -1,5 +1,6 @@
-//! Requires kernel WireGuard, iproute2, wireguard-tools, util-linux and passwordless sudo.
-//! SHOES_TEST_WG_BIN may override the wg executable. Each test owns network/PID namespaces.
+//! Requires kernel WireGuard, iproute2 (ip and tc with sch_tbf/sch_netem), wireguard-tools,
+//! util-linux and passwordless sudo. SHOES_TEST_WG_BIN may override the wg executable. Each test
+//! owns network/PID namespaces.
 
 use crate::wireguard_support as config;
 use serde_json::{Value, json};
