@@ -1,5 +1,6 @@
 use super::{
     TCP_HANDSHAKE_TIMEOUT,
+    egress::{OutputReceiver, OutputSender, output_queue},
     packet::PacketBuffer,
     tcp_conn::{TcpConnection, TcpConnectionControl},
     udp::{UdpConnection, UdpControl},
@@ -27,15 +28,14 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-// Matches Xray's netstack queue so multi-flow TCP bursts reach GotaTun without stalling.
-pub(crate) const OUTPUT_QUEUE_CAPACITY: usize = 1024;
+// Bounds the FQ-CoDel output scheduler while leaving headroom for CoDel to react before
+// capacity eviction on fast links.
+pub(crate) const OUTPUT_QUEUE_CAPACITY: usize = 2048;
 pub(crate) const INPUT_QUEUE_CAPACITY: usize = 256;
 pub(crate) const REPLIES_QUEUE_CAPACITY: usize = 256;
 pub(crate) const UDP_QUEUE_CAPACITY: usize = 256;
 pub(crate) const COMMAND_QUEUE_CAPACITY: usize = 256;
 const ACCEPT_QUEUE_CAPACITY: usize = 64;
-// Output slots TCP egress leaves for best-effort UDP datagrams and ingress replies.
-pub(crate) const OUTPUT_UDP_HEADROOM: usize = 64;
 const EGRESS_POLL_LIMIT: usize = 64;
 const FIRST_EPHEMERAL_PORT: u16 = 49152;
 const LAST_EPHEMERAL_PORT: u16 = 65535;
@@ -107,9 +107,7 @@ pub(crate) struct PacketStack {
     thread: Option<thread::JoinHandle<()>>,
     pub handle: StackHandle,
     pub input: mpsc::Sender<PacketBuffer>,
-    pub output: Option<mpsc::Receiver<PacketBuffer>>,
-    /// Set when TCP egress paused on a full output queue; the drainer clears it and wakes the stack.
-    pub egress_backpressured: Arc<AtomicBool>,
+    pub output: Option<OutputReceiver>,
     pub tcp: Option<mpsc::Receiver<AcceptedTcp>>,
     pub udp: Option<mpsc::Receiver<PacketBuffer>>,
     pub replies: mpsc::Sender<PacketBuffer>,
@@ -122,8 +120,6 @@ pub(crate) struct PacketStack {
 pub(crate) struct FlowCounts {
     pub tcp: AtomicUsize,
     pub outbound_udp: AtomicUsize,
-    #[cfg(test)]
-    pub iterations: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -188,10 +184,9 @@ impl PacketStack {
         let (wake, wake_rx) = Wake::new()?;
         let running = Arc::new(AtomicBool::new(true));
         let drops = Arc::new(PacketDrops::default());
-        let egress_backpressured = Arc::new(AtomicBool::new(false));
         let counts = Arc::new(FlowCounts::default());
         let (input, input_rx) = mpsc::channel(INPUT_QUEUE_CAPACITY);
-        let (output_tx, output) = mpsc::channel(OUTPUT_QUEUE_CAPACITY);
+        let (output_tx, output) = output_queue(OUTPUT_QUEUE_CAPACITY, mtu as usize, drops.clone());
         let accept_capacity = limits
             .tcp_connection_limit()
             .map_or(ACCEPT_QUEUE_CAPACITY, |limit| {
@@ -212,7 +207,6 @@ impl PacketStack {
             output: output_tx,
             mtu: mtu as usize,
             drops: drops.clone(),
-            egress_backpressured: egress_backpressured.clone(),
         };
         let worker_counts = counts.clone();
         let thread = thread::Builder::new()
@@ -247,7 +241,6 @@ impl PacketStack {
             handle,
             input,
             output: Some(output),
-            egress_backpressured,
             tcp: Some(tcp),
             udp: Some(udp),
             replies,
@@ -258,52 +251,23 @@ impl PacketStack {
     }
 }
 
-/// Clears a pending egress backpressure pause after draining output packets and wakes the stack.
-pub(crate) fn wake_after_output_drain(egress_backpressured: &AtomicBool, wake: &Wake) {
-    if egress_backpressured.swap(false, Ordering::AcqRel) {
-        wake.notify();
-    }
-}
-
 struct QueueDevice {
     packet: Option<PacketBuffer>,
-    output: mpsc::Sender<PacketBuffer>,
+    output: OutputSender,
     mtu: usize,
     drops: Arc<PacketDrops>,
-    egress_backpressured: Arc<AtomicBool>,
 }
 impl QueueDevice {
     fn emit(&self, packet: PacketBuffer) {
         if packet.len() > self.mtu {
             self.drops.mtu_exceeded.fetch_add(1, Ordering::Relaxed);
-        } else if self.output.try_send(packet).is_err() {
-            self.drops.output_full.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.output.enqueue(packet);
         }
-    }
-    fn reserve_tx(&self) -> Option<Tx<'_>> {
-        if self.output.capacity() <= OUTPUT_UDP_HEADROOM {
-            return None;
-        }
-        let permit = self.output.try_reserve().ok()?;
-        Some(Tx::Reserved {
-            permit,
-            device: self,
-        })
-    }
-    fn is_egress_backpressured(&self) -> bool {
-        self.egress_backpressured.load(Ordering::Acquire)
     }
 }
 struct Rx(PacketBuffer);
-enum Tx<'a> {
-    /// Socket egress holds a queue slot, so smoltcp never treats a dropped segment as sent.
-    Reserved {
-        permit: mpsc::Permit<'a, PacketBuffer>,
-        device: &'a QueueDevice,
-    },
-    /// Ingress replies, such as RSTs, never wait for egress capacity.
-    BestEffort(&'a QueueDevice),
-}
+struct Tx<'a>(&'a QueueDevice);
 impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
         f(&self.0)
@@ -314,16 +278,7 @@ impl TxToken for Tx<'_> {
         let mut packet = PacketBuffer::with_capacity(len);
         packet.resize(len);
         let result = f(&mut packet);
-        match self {
-            Tx::Reserved { permit, device } => {
-                if packet.len() > device.mtu {
-                    device.drops.mtu_exceeded.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    permit.send(packet);
-                }
-            }
-            Tx::BestEffort(device) => device.emit(packet),
-        }
+        self.0.emit(packet);
         result
     }
 }
@@ -331,18 +286,10 @@ impl Device for QueueDevice {
     type RxToken<'a> = Rx;
     type TxToken<'a> = Tx<'a>;
     fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> {
-        Some((Rx(self.packet.take()?), Tx::BestEffort(self)))
+        Some((Rx(self.packet.take()?), Tx(self)))
     }
     fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
-        if let Some(tx) = self.reserve_tx() {
-            return Some(tx);
-        }
-        // The swap synchronizes with the drainer's swap, so a drain that missed this flag
-        // released its capacity before the re-check below.
-        self.egress_backpressured.swap(true, Ordering::AcqRel);
-        let tx = self.reserve_tx()?;
-        self.egress_backpressured.store(false, Ordering::Release);
-        Some(tx)
+        Some(Tx(self))
     }
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
@@ -474,36 +421,17 @@ fn now() -> Instant {
     std::time::Instant::now().into()
 }
 
-/// Reports pending socket work; queued sends are excluded while egress is paused because
-/// only an output drain can make progress for them.
-fn reconcile_tcp(
-    tcp: &mut TcpFlows,
-    sockets: &mut SocketSet<'_>,
-    counts: &FlowCounts,
-    egress_backpressured: bool,
-    now: Instant,
-) -> bool {
+/// Reclaims closed sockets and reports whether any socket has immediate local buffer work.
+fn reconcile_tcp(tcp: &mut TcpFlows, sockets: &mut SocketSet<'_>, counts: &FlowCounts) -> bool {
     let mut local_work = false;
     tcp.retain(|handle, entry| {
         let socket = sockets.get::<TcpSocket>(handle);
-        if socket.state() == State::Closed {
-            // Under output backpressure a closed aborted/expired orphan cannot emit its final RST,
-            // so reclaim it here to release admission and prevent a zero-delay spin on its deadline.
-            let stalled_orphan = || {
-                egress_backpressured
-                    && (entry.control.should_abort()
-                        || entry
-                            .control
-                            .orphan_deadline()
-                            .is_some_and(|deadline| now >= deadline))
-            };
-            if socket.remote_endpoint().is_none() || stalled_orphan() {
-                sockets.remove(handle);
-                return false;
-            }
+        if socket.state() == State::Closed && socket.remote_endpoint().is_none() {
+            sockets.remove(handle);
+            return false;
         }
         local_work |= socket.can_recv() && !entry.control.recv_buffer_full()
-            || !egress_backpressured && socket.can_send() && !entry.control.send_buffer_empty()
+            || socket.can_send() && !entry.control.send_buffer_empty()
             || socket.state() != State::Closed && entry.control.should_abort();
         true
     });
@@ -588,15 +516,6 @@ fn packet_info(packet: &[u8]) -> Option<PacketInfo> {
     })
 }
 
-/// Paused sockets report an immediate deadline for their unsent data; the output drainer wakes
-/// the stack instead, so only real timer deadlines are kept.
-fn egress_poll_delay(
-    delay: Option<smoltcp::time::Duration>,
-    egress_backpressured: bool,
-) -> Option<smoltcp::time::Duration> {
-    delay.filter(|delay| !egress_backpressured || *delay != smoltcp::time::Duration::ZERO)
-}
-
 fn allocate_local(
     addresses: &[IpAddr],
     target: SocketAddr,
@@ -673,8 +592,6 @@ fn run(
     // A random start keeps restarts from reusing tuples still in a peer's TIME-WAIT.
     let mut next_port = rand::random_range(FIRST_EPHEMERAL_PORT..=LAST_EPHEMERAL_PORT);
     while running.load(Ordering::Acquire) {
-        #[cfg(test)]
-        counts.iterations.fetch_add(1, Ordering::Relaxed);
         if wake_rx.drain().is_err() {
             break;
         }
@@ -896,9 +813,8 @@ fn run(
                 break;
             }
         }
-        let backpressured = device.is_egress_backpressured();
         let timestamp = now();
-        let local_work = reconcile_tcp(&mut tcp, &mut sockets, &counts, backpressured, timestamp);
+        let local_work = reconcile_tcp(&mut tcp, &mut sockets, &counts);
         counts.outbound_udp.store(udp.len(), Ordering::Relaxed);
         if !running.load(Ordering::Acquire) {
             break;
@@ -908,7 +824,7 @@ fn run(
         }
         let delay = super::tcp_poll_delay(
             timestamp,
-            egress_poll_delay(iface.poll_delay(timestamp, &sockets), backpressured),
+            iface.poll_delay(timestamp, &sockets),
             tcp.entries.values().map(|entry| &*entry.control),
         );
         if let Err(error) = wake_rx.wait(-1, delay.map(Into::into))

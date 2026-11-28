@@ -11,7 +11,7 @@ fn direct(factory: Factory) -> (Udp, UdpSender, UdpReceiver) {
 
 fn bound(listen: &str) -> Option<(Udp, UdpSender, UdpReceiver, SocketAddr)> {
     match Factory::new(Some(listen.parse().unwrap()), None, 1 << 20) {
-        Ok((factory, _, local)) => {
+        Ok((factory, _, local, _)) => {
             let (udp, sender, receiver) = direct(factory);
             Some((udp, sender, receiver, local))
         }
@@ -91,13 +91,17 @@ async fn decrypted_packets_wait_for_capacity_and_fail_only_when_closed() {
 }
 
 #[tokio::test]
-async fn ip_source_drains_batches_and_notifies_backpressured_stack() {
-    let (sender, receiver) = mpsc::channel(crate::ip_stack::driver::OUTPUT_QUEUE_CAPACITY);
-    let (wake, mut wake_rx) = Wake::new().unwrap();
-    let backpressured = Arc::new(AtomicBool::new(true));
-    let mut source = IpSource::new(receiver, wake, backpressured.clone(), 1408);
+async fn ip_source_drains_batches_and_gates_under_udp_congestion() {
+    let drops = Arc::new(PacketDrops::default());
+    let (sender, receiver) = crate::ip_stack::egress::output_queue(
+        crate::ip_stack::driver::OUTPUT_QUEUE_CAPACITY,
+        1408,
+        drops,
+    );
+    let gate = Arc::new(TxGate::new());
+    let mut source = IpSource::new(receiver, Some(Arc::clone(&gate)), 1408);
     let mut sent = Vec::new();
-    for port in 0..32 {
+    for port in 0..(CONGESTED_WINDOW + 4) as u16 {
         let bytes = crate::tun::udp_handler::build_udp_packet(
             &[port as u8],
             "10.77.0.1:1".parse().unwrap(),
@@ -105,9 +109,8 @@ async fn ip_source_drains_batches_and_notifies_backpressured_stack() {
         )
         .unwrap();
         sent.push(bytes.to_vec());
-        sender.try_send(bytes).unwrap();
+        sender.enqueue(bytes);
     }
-    assert!(!wake_rx.wait(-1, Some(Duration::ZERO)).unwrap());
     let mut pool = PacketBufPool::new(64);
     let received: Vec<_> = source
         .recv(&mut pool)
@@ -115,49 +118,96 @@ async fn ip_source_drains_batches_and_notifies_backpressured_stack() {
         .unwrap()
         .map(|packet| packet.into_bytes().to_vec())
         .collect();
-    assert_eq!(received, sent);
-    assert!(!backpressured.load(Ordering::Acquire));
-    assert!(wake_rx.wait(-1, Some(Duration::ZERO)).unwrap());
-    wake_rx.drain().unwrap();
+    assert_eq!(received.len(), sent.len());
+    let mut expected_sorted = sent.clone();
+    let mut received_sorted = received;
+    expected_sorted.sort();
+    received_sorted.sort();
+    assert_eq!(received_sorted, expected_sorted);
 
-    // An idle stack is not woken by ordinary drains.
-    sender
-        .try_send(PacketBuffer::copy_from_slice(&sent[0]))
+    // When UDP reports WouldBlock, IpSource pauses until UDP unblocks and completes sends,
+    // and then drains only up to CONGESTED_BATCH packets per call.
+    for payload in &sent {
+        sender.enqueue(PacketBuffer::copy_from_slice(payload));
+    }
+    let mut guard = BlockedGuard::new(&gate);
+    guard.mark_blocked();
+    {
+        let recv = source.recv(&mut pool);
+        tokio::pin!(recv);
+        assert!(futures::poll!(&mut recv).is_pending());
+        drop(guard);
+        gate.on_completed(CONGESTED_WINDOW);
+        let batch: Vec<_> = recv.await.unwrap().collect();
+        assert_eq!(batch.len(), CONGESTED_BATCH);
+    }
+
+    // Drain remaining credits so in_flight reaches CONGESTED_WINDOW, then verify stall recovery
+    // does not deadlock when GotaTun drops packets internally before UDP completes.
+    let second_batch: Vec<_> = source.recv(&mut pool).await.unwrap().collect();
+    assert_eq!(second_batch.len(), CONGESTED_BATCH);
+    let recovered = tokio::time::timeout(Duration::from_secs(1), source.recv(&mut pool))
+        .await
+        .expect("TxGate stalled without UDP completions")
         .unwrap();
-    assert_eq!(source.recv(&mut pool).await.unwrap().count(), 1);
-    assert!(!wake_rx.wait(-1, Some(Duration::ZERO)).unwrap());
-    drop(sender);
-    assert_eq!(
-        source.recv(&mut pool).await.err().unwrap().kind(),
-        io::ErrorKind::BrokenPipe
-    );
+    assert_eq!(recovered.count(), 4);
+
+    // Dropping the output sender while IpSource is waiting on a blocked UDP socket wakes it
+    // with BrokenPipe.
+    let mut guard = BlockedGuard::new(&gate);
+    guard.mark_blocked();
+    {
+        let recv = source.recv(&mut pool);
+        tokio::pin!(recv);
+        assert!(futures::poll!(&mut recv).is_pending());
+        drop(sender);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), recv)
+                .await
+                .expect("IpSource did not exit on output close")
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+    drop(guard);
 }
 
 #[tokio::test]
-async fn factory_sockets_request_the_configured_buffer_size() {
-    for size in [65536, 4 << 20] {
-        let reference = socket2::Socket::new(
-            socket2::Domain::IPV4,
-            socket2::Type::DGRAM,
-            Some(socket2::Protocol::UDP),
-        )
-        .unwrap();
-        let _ = reference.set_recv_buffer_size(size);
-        let _ = reference.set_send_buffer_size(size);
+async fn factory_sockets_request_recv_and_capped_send_buffer_sizes() {
+    for (configured, expected_send) in [(65536, 65536), (4 << 20, 128 << 10)] {
+        let expected = UdpBufferSizes {
+            recv: configured,
+            send: expected_send,
+        };
         for listen in [Some("127.0.0.1:0".parse().unwrap()), None] {
-            let (factory, _, _) = Factory::new(listen, None, size).unwrap();
+            let (factory, _, _, _) = Factory::new(listen, None, configured).unwrap();
             let (udp, _, _) = direct(factory);
-            let socket = socket2::SockRef::from(udp.0.socket());
-            assert_eq!(
-                socket.recv_buffer_size().unwrap(),
-                reference.recv_buffer_size().unwrap()
-            );
-            assert_eq!(
-                socket.send_buffer_size().unwrap(),
-                reference.send_buffer_size().unwrap()
+            crate::socket_util::assert_udp_buffers_match_reference(
+                socket2::SockRef::from(udp.0.socket()),
+                expected,
             );
         }
     }
+}
+
+#[tokio::test]
+async fn single_send_to_round_trips_via_raw_writable_path() {
+    let (_, sender, _, local) = bound("127.0.0.1:0").unwrap();
+    let (_, _, mut receiver, peer) = bound("127.0.0.1:0").unwrap();
+    sender
+        .send_to(packet(b"single-datagram"), peer)
+        .await
+        .unwrap();
+    let mut pool = PacketBufPool::new(4);
+    let (received, source) =
+        tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut pool))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(&*received, b"single-datagram");
+    assert_eq!(source, local);
 }
 
 #[tokio::test]
@@ -299,6 +349,7 @@ fn retry_receive_and_skip_send_classify_transient_and_fatal_errors() {
         socket: None,
         closed: None,
         ipv6: false,
+        gate: Arc::new(TxGate::new()),
         receive_errors: AtomicUsize::new(0),
         send_errors: AtomicUsize::new(0),
     };

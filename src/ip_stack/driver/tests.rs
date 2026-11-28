@@ -1,14 +1,18 @@
 use super::*;
 use smoltcp::wire::TcpControl;
 
-fn queue_device(output: mpsc::Sender<PacketBuffer>) -> QueueDevice {
-    QueueDevice {
-        packet: None,
-        output,
-        mtu: 1408,
-        drops: Arc::default(),
-        egress_backpressured: Arc::default(),
-    }
+fn queue_device() -> (QueueDevice, OutputReceiver) {
+    let drops = Arc::new(PacketDrops::default());
+    let (output, packets) = output_queue(OUTPUT_QUEUE_CAPACITY, 1408, drops.clone());
+    (
+        QueueDevice {
+            packet: None,
+            output,
+            mtu: 1408,
+            drops,
+        },
+        packets,
+    )
 }
 
 fn pump_entry(
@@ -290,10 +294,7 @@ async fn unknown_tcp_segments_receive_resets_without_admitting_flows() {
                     ));
                 }
                 // FIFO processing makes the ACK reply a barrier for the preceding RST.
-                assert!(matches!(
-                    output.try_recv(),
-                    Err(mpsc::error::TryRecvError::Empty)
-                ));
+                assert!(output.try_recv().is_none());
             }
         }
     })
@@ -406,7 +407,7 @@ async fn full_accept_queue_drops_syn_before_sending_synack() {
             .unwrap();
         stack.handle.wake.notify();
         inbound_udp.recv().await.unwrap();
-        while let Ok(packet) = output.try_recv() {
+        while let Some(packet) = output.try_recv() {
             let ip = Ipv4Packet::new_checked(&*packet).unwrap();
             assert_ne!(
                 TcpPacket::new_checked(ip.payload()).unwrap().dst_port(),
@@ -579,8 +580,7 @@ fn orphaned_fin_wait_releases_admission_even_when_peer_keeps_sending_acks() {
     use smoltcp::time::Duration as SmolDuration;
 
     for live_peer in [false, true] {
-        let (output, mut packets) = mpsc::channel(OUTPUT_QUEUE_CAPACITY);
-        let mut device = queue_device(output);
+        let (mut device, mut packets) = queue_device();
         let start = now();
         let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, start);
         let source: SocketAddr = "10.77.0.2:40000".parse().unwrap();
@@ -641,13 +641,7 @@ fn orphaned_fin_wait_releases_admission_even_when_peer_keeps_sending_acks() {
         iface.poll(abandoned, &mut device, &mut sockets);
         assert_eq!(sockets.get::<TcpSocket>(handle).state(), State::FinWait2);
         assert_eq!(sockets.get::<TcpSocket>(handle).keep_alive(), None);
-        assert!(!reconcile_tcp(
-            &mut entries,
-            &mut sockets,
-            &counts,
-            false,
-            abandoned
-        ));
+        assert!(!reconcile_tcp(&mut entries, &mut sockets, &counts));
         assert_eq!(counts.tcp.load(Ordering::Relaxed), 1);
 
         for seconds in [1, 29, 59, 60] {
@@ -668,13 +662,7 @@ fn orphaned_fin_wait_releases_admission_even_when_peer_keeps_sending_acks() {
             );
             pump_entry(&mut entries, &mut sockets, handle, timestamp);
             iface.poll_egress(timestamp, &mut device, &mut sockets);
-            assert!(!reconcile_tcp(
-                &mut entries,
-                &mut sockets,
-                &counts,
-                false,
-                timestamp
-            ));
+            assert!(!reconcile_tcp(&mut entries, &mut sockets, &counts));
             assert_eq!(
                 counts.tcp.load(Ordering::Relaxed),
                 usize::from(seconds < 60)
@@ -794,8 +782,7 @@ async fn reset_releases_half_open_and_established_flows_before_the_next_syn() {
 #[test]
 fn inbound_handshake_timeout_is_lifted_only_after_establishment() {
     for complete in [false, true] {
-        let (output, mut packets) = mpsc::channel(OUTPUT_QUEUE_CAPACITY);
-        let mut device = queue_device(output);
+        let (mut device, mut packets) = queue_device();
         let start = Instant::from_secs(1);
         let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, start);
         let source: SocketAddr = "10.77.0.2:40000".parse().unwrap();
@@ -1299,26 +1286,11 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
 }
 
 /// Queues UDP datagrams until `output` holds `len` undrained packets.
-async fn fill_output(
-    datagrams: &mut UdpConnection,
-    output: &mpsc::Receiver<PacketBuffer>,
-    len: usize,
-) {
+async fn fill_output(datagrams: &mut UdpConnection, output: &OutputReceiver, len: usize) {
     for _ in output.len()..len {
-        write_datagram(datagrams, b"fill").await;
+        write_datagram(datagrams, &[0xdd; 1200]).await;
     }
     wait_until(|| output.len() == len).await;
-}
-
-/// Drains up to one batch the way WireGuard's IpSource does.
-async fn drain_batch(
-    stack: &PacketStack,
-    output: &mut mpsc::Receiver<PacketBuffer>,
-) -> Vec<PacketBuffer> {
-    let mut batch = Vec::new();
-    output.recv_many(&mut batch, 64).await;
-    wake_after_output_drain(&stack.egress_backpressured, &stack.handle.wake);
-    batch
 }
 
 fn is_udp(packet: &[u8]) -> bool {
@@ -1326,9 +1298,7 @@ fn is_udp(packet: &[u8]) -> bool {
 }
 
 #[tokio::test]
-async fn egress_backpressure_pauses_tcp_without_dropping_and_resumes_on_drain() {
-    use tokio::io::AsyncWriteExt;
-
+async fn fq_codel_prioritizes_new_tcp_connect_over_saturated_output_queue() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut stack = PacketStack::new(
             vec!["10.77.0.1".parse().unwrap()],
@@ -1343,39 +1313,49 @@ async fn egress_backpressure_pauses_tcp_without_dropping_and_resumes_on_drain() 
             .open_udp("10.77.0.2:53".parse().unwrap())
             .await
             .unwrap();
-        let paused = OUTPUT_QUEUE_CAPACITY - OUTPUT_UDP_HEADROOM;
-        fill_output(&mut datagrams, &output, paused).await;
-
-        let target: SocketAddr = "10.77.0.2:443".parse().unwrap();
-        let handle = stack.handle.clone();
-        let connect = tokio::spawn(async move { handle.connect(target).await });
-        wait_until(|| stack.egress_backpressured.load(Ordering::Acquire)).await;
-        // A paused stack parks until the drainer wakes it instead of polling its unsent SYN.
-        let iterations = stack.counts.iterations.load(Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(stack.counts.iterations.load(Ordering::Relaxed) - iterations <= 2);
-        assert_eq!(output.len(), paused);
+        // Saturates the queue with one bulk UDP flow and drains three 1228-byte packets so the
+        // bulk bucket exhausts its quantum and rotates into old_flows.
+        fill_output(&mut datagrams, &output, OUTPUT_QUEUE_CAPACITY).await;
+        let bulk_sample = output.recv().await.unwrap();
+        assert!(is_udp(&bulk_sample));
+        assert!(is_udp(&output.recv().await.unwrap()));
+        assert!(is_udp(&output.recv().await.unwrap()));
+        fill_output(&mut datagrams, &output, OUTPUT_QUEUE_CAPACITY).await;
         assert_eq!(stack.drops.total(), 0);
 
-        let mut queued = drain_batch(&stack, &mut output).await;
-        let syn = loop {
-            if queued.is_empty() {
-                queued = drain_batch(&stack, &mut output).await;
-            }
-            let packet = queued.remove(0);
-            if !is_udp(&packet) {
-                break packet;
-            }
+        // Picks a target port whose 5-tuple hashes to a distinct bucket from the bulk UDP flow so
+        // the test does not depend on random hash-seed collisions.
+        let udp_local = datagrams.control.lock().local;
+        let next_local_port = if udp_local.port() == LAST_EPHEMERAL_PORT {
+            FIRST_EPHEMERAL_PORT
+        } else {
+            udp_local.port() + 1
         };
-        assert!(queued.is_empty());
+        let next_local = SocketAddr::new(udp_local.ip(), next_local_port);
+        let bulk_bucket = output.bucket_of(&bulk_sample);
+        let target = (443u16..1024)
+            .map(|port| SocketAddr::new("10.77.0.2".parse().unwrap(), port))
+            .find(|&candidate| {
+                let probe_syn = tcp_segment(next_local, candidate, 1, TcpControl::Syn, None);
+                output.bucket_of(&probe_syn) != bulk_bucket
+            })
+            .unwrap();
+
+        let handle = stack.handle.clone();
+        let connect = tokio::spawn(async move { handle.connect(target).await });
+        wait_until(|| stack.drops.output_full.load(Ordering::Relaxed) >= 1).await;
+
+        let syn = output.recv().await.unwrap();
+        assert!(!is_udp(&syn), "new TCP SYN did not jump ahead of bulk UDP");
         let (syn_info, syn_repr) = tcp_repr(&syn);
         assert_eq!(syn_repr.control, TcpControl::Syn);
-        let local = syn_info.source;
+        assert_eq!(syn_info.target, target);
+
         stack
             .input
             .send(tcp_segment(
                 target,
-                local,
+                syn_info.source,
                 5000,
                 TcpControl::Syn,
                 Some((syn_repr.seq_number + 1).0 as u32),
@@ -1383,145 +1363,10 @@ async fn egress_backpressure_pauses_tcp_without_dropping_and_resumes_on_drain() 
             .await
             .unwrap();
         stack.handle.wake.notify();
-        let mut connection = connect.await.unwrap().unwrap();
-        let ack = output.recv().await.unwrap();
-        let (_, ack) = tcp_repr(&ack);
-        assert!(ack.payload.is_empty() && ack.ack_number.is_some());
-
-        // Pauses established data the same way, then emits it in order once drained.
-        fill_output(&mut datagrams, &output, paused).await;
-        let data: Vec<u8> = (0..20_000).map(|index| index as u8).collect();
-        connection.write_all(&data).await.unwrap();
-        wait_until(|| stack.egress_backpressured.load(Ordering::Acquire)).await;
-        assert_eq!(output.len(), paused);
-
-        let mut next = syn_repr.seq_number + 1;
-        let mut received = Vec::new();
-        while received.len() < data.len() {
-            for packet in drain_batch(&stack, &mut output).await {
-                if is_udp(&packet) {
-                    continue;
-                }
-                let (_, repr) = tcp_repr(&packet);
-                if repr.payload.is_empty() {
-                    continue;
-                }
-                assert_eq!(repr.seq_number, next, "segment retransmitted or reordered");
-                next += repr.payload.len();
-                received.extend_from_slice(repr.payload);
-                stack
-                    .input
-                    .send(tcp_segment(
-                        target,
-                        local,
-                        5001,
-                        TcpControl::None,
-                        Some(next.0 as u32),
-                    ))
-                    .await
-                    .unwrap();
-                stack.handle.wake.notify();
-            }
-        }
-        assert_eq!(received, data);
-        assert_eq!(stack.drops.total(), 0);
+        let _connection = connect.await.unwrap().unwrap();
     })
     .await
     .unwrap();
-}
-
-#[tokio::test]
-async fn tcp_egress_backpressure_preserves_udp_headroom() {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let mut stack = PacketStack::new(
-            vec!["10.77.0.1".parse().unwrap()],
-            1408,
-            false,
-            TunResourceLimits::default(),
-        )
-        .unwrap();
-        let output = stack.output.take().unwrap();
-        let mut datagrams = stack
-            .handle
-            .open_udp("10.77.0.2:53".parse().unwrap())
-            .await
-            .unwrap();
-        fill_output(
-            &mut datagrams,
-            &output,
-            OUTPUT_QUEUE_CAPACITY - OUTPUT_UDP_HEADROOM,
-        )
-        .await;
-        let handle = stack.handle.clone();
-        let _connect =
-            tokio::spawn(async move { handle.connect("10.77.0.2:443".parse().unwrap()).await });
-        wait_until(|| stack.egress_backpressured.load(Ordering::Acquire)).await;
-
-        fill_output(&mut datagrams, &output, OUTPUT_QUEUE_CAPACITY).await;
-        assert_eq!(stack.drops.total(), 0);
-        write_datagram(&mut datagrams, b"overflow").await;
-        wait_until(|| stack.drops.output_full.load(Ordering::Relaxed) == 1).await;
-        assert_eq!(stack.drops.total(), 1);
-        let mut output = output;
-        while let Ok(packet) = output.try_recv() {
-            assert!(is_udp(&packet), "TCP consumed UDP headroom");
-        }
-    })
-    .await
-    .unwrap();
-}
-
-#[test]
-fn backpressured_poll_delay_keeps_only_real_deadlines() {
-    use smoltcp::time::Duration as SmolDuration;
-
-    let deadline = Some(SmolDuration::from_millis(200));
-    assert_eq!(
-        egress_poll_delay(Some(SmolDuration::ZERO), false),
-        Some(SmolDuration::ZERO)
-    );
-    assert_eq!(egress_poll_delay(Some(SmolDuration::ZERO), true), None);
-    assert_eq!(egress_poll_delay(deadline, true), deadline);
-    assert_eq!(egress_poll_delay(None, true), None);
-}
-
-#[test]
-fn transmit_reserves_output_and_flags_backpressure_at_udp_headroom() {
-    let (output, mut packets) = mpsc::channel(OUTPUT_QUEUE_CAPACITY);
-    let filler = output.clone();
-    let mut device = queue_device(output);
-    for _ in 0..OUTPUT_QUEUE_CAPACITY - OUTPUT_UDP_HEADROOM - 1 {
-        filler
-            .try_send(PacketBuffer::copy_from_slice(b"udp"))
-            .unwrap();
-    }
-    let token = device.transmit(Instant::from_millis(0)).unwrap();
-    assert!(matches!(token, Tx::Reserved { .. }));
-    token.consume(20, |bytes| bytes.fill(0));
-    assert!(!device.is_egress_backpressured());
-    assert!(device.transmit(Instant::from_millis(0)).is_none());
-    assert!(device.is_egress_backpressured());
-
-    // Ingress replies stay best-effort and may use the UDP headroom.
-    device.packet = Some(PacketBuffer::copy_from_slice(b"ingress"));
-    let (_, reply) = device.receive(Instant::from_millis(0)).unwrap();
-    assert!(matches!(reply, Tx::BestEffort(_)));
-    reply.consume(20, |bytes| bytes.fill(0));
-    assert_eq!(
-        packets.len(),
-        OUTPUT_QUEUE_CAPACITY - OUTPUT_UDP_HEADROOM + 1
-    );
-
-    // The drainer clears the flag after freeing capacity, as IpSource does.
-    packets.try_recv().unwrap();
-    packets.try_recv().unwrap();
-    assert!(device.egress_backpressured.swap(false, Ordering::AcqRel));
-    assert!(matches!(
-        device.transmit(Instant::from_millis(0)),
-        Some(Tx::Reserved { .. })
-    ));
-    assert!(!device.is_egress_backpressured());
-    assert_eq!(device.drops.total(), 0);
 }
 
 #[tokio::test]
@@ -1593,12 +1438,12 @@ fn poll_segments(
     iface: &mut Interface,
     device: &mut QueueDevice,
     sockets: &mut SocketSet<'_>,
-    packets: &mut mpsc::Receiver<PacketBuffer>,
+    packets: &mut OutputReceiver,
     at: Instant,
 ) -> Segments {
     iface.poll(at, device, sockets);
     let mut segments = Vec::new();
-    while let Ok(packet) = packets.try_recv() {
+    while let Some(packet) = packets.try_recv() {
         let (_, repr) = tcp_repr(&packet);
         if repr.control == TcpControl::Syn || !repr.payload.is_empty() {
             segments.push((repr.seq_number, repr.payload.to_vec()));
@@ -1611,8 +1456,7 @@ fn poll_segments(
 fn tcp_retransmit_uses_200ms_min_rto_after_rtt_sample() {
     use smoltcp::time::Duration as SmolDuration;
 
-    let (output, mut packets) = mpsc::channel(OUTPUT_QUEUE_CAPACITY);
-    let mut device = queue_device(output);
+    let (mut device, mut packets) = queue_device();
     let start = Instant::from_secs(1);
     let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, start);
     let local: SocketAddr = "10.77.0.1:49152".parse().unwrap();
@@ -1748,12 +1592,10 @@ async fn drop_counters_distinguish_mtu_invalid_and_udp_drops() {
 }
 
 #[test]
-fn expired_orphan_under_backpressure_is_reclaimed_without_spinning() {
+fn expired_orphan_at_output_capacity_emits_rst_and_reclaims() {
     use crate::ip_stack::{TCP_ORPHAN_TIMEOUT, tcp_conn::TcpSocketState, tcp_poll_delay};
-    use smoltcp::time::Duration as SmolDuration;
 
-    let (output, mut packets) = mpsc::channel(OUTPUT_QUEUE_CAPACITY);
-    let mut device = queue_device(output.clone());
+    let (mut device, mut packets) = queue_device();
     let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, now());
     iface.update_ip_addrs(|list| {
         list.push(IpCidr::new(
@@ -1816,35 +1658,40 @@ fn expired_orphan_under_backpressure_is_reclaimed_without_spinning() {
     iface.poll_egress(abandoned, &mut device, &mut sockets);
     let _fin = packets.try_recv().unwrap();
 
-    // Fill output to the backpressure threshold so smoltcp cannot transmit the final RST.
-    for _ in 0..(OUTPUT_QUEUE_CAPACITY - OUTPUT_UDP_HEADROOM) {
-        output
-            .try_send(PacketBuffer::copy_from_slice(b"x"))
-            .unwrap();
+    // Fills the output queue to capacity with another flow before the orphan expires.
+    let bulk_packet = crate::tun::udp_handler::build_udp_packet(
+        &[0xaa; 1200],
+        "10.77.0.1:53".parse().unwrap(),
+        "10.77.0.2:5353".parse().unwrap(),
+    )
+    .unwrap();
+    for _ in 0..OUTPUT_QUEUE_CAPACITY {
+        device.emit(PacketBuffer::copy_from_slice(&bulk_packet));
     }
-    let expired = abandoned + SmolDuration::from_secs(60);
-    pump_entry(&mut entries, &mut sockets, handle, expired);
-    assert_eq!(sockets.get::<TcpSocket>(handle).state(), State::Closed);
-    iface.poll_egress(expired, &mut device, &mut sockets);
-    assert!(device.is_egress_backpressured());
-    // smoltcp still holds remote_endpoint because the final RST could not be queued.
-    assert!(sockets.get::<TcpSocket>(handle).remote_endpoint().is_some());
+    assert_eq!(packets.len(), OUTPUT_QUEUE_CAPACITY);
 
-    // Reclaiming the expired orphan under backpressure releases admission and removes the
-    // expired deadline so tcp_poll_delay does not busy-poll with Duration::ZERO.
-    assert!(!reconcile_tcp(
-        &mut entries,
-        &mut sockets,
-        &counts,
-        true,
-        expired
-    ));
+    pump_entry(&mut entries, &mut sockets, handle, deadline);
+    assert_eq!(sockets.get::<TcpSocket>(handle).state(), State::Closed);
+    iface.poll_egress(deadline, &mut device, &mut sockets);
+    assert!(sockets.get::<TcpSocket>(handle).remote_endpoint().is_none());
+    assert_eq!(device.drops.output_full.load(Ordering::Relaxed), 1);
+
+    let mut saw_rst = false;
+    while let Some(packet) = packets.try_recv() {
+        if !is_udp(&packet) && tcp_repr(&packet).1.control == TcpControl::Rst {
+            saw_rst = true;
+            break;
+        }
+    }
+    assert!(saw_rst, "final orphan RST was not retained in output queue");
+
+    assert!(!reconcile_tcp(&mut entries, &mut sockets, &counts));
     assert_eq!(entries.len(), 0);
     assert_eq!(counts.tcp.load(Ordering::Relaxed), 0);
     assert_eq!(
         tcp_poll_delay(
-            expired,
-            egress_poll_delay(iface.poll_delay(expired, &sockets), true),
+            deadline,
+            iface.poll_delay(deadline, &sockets),
             entries.entries.values().map(|entry| &*entry.control),
         ),
         None

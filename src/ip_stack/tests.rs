@@ -26,28 +26,23 @@ fn stack(inbound: bool, ip: &str) -> PacketStack {
     )
     .unwrap()
 }
-/// Forwards like WireGuard's IpSource, waking a source stack whose TCP egress paused.
+/// Forwards packets directly between two stacks.
 fn bridge(left: &mut PacketStack, right: &mut PacketStack) -> JoinSet<()> {
     let mut tasks = JoinSet::new();
-    for (mut input, paused, source, output, wake) in [
+    for (mut input, output, wake) in [
         (
             left.output.take().unwrap(),
-            left.egress_backpressured.clone(),
-            left.handle.wake.clone(),
             right.input.clone(),
             right.handle.wake.clone(),
         ),
         (
             right.output.take().unwrap(),
-            right.egress_backpressured.clone(),
-            right.handle.wake.clone(),
             left.input.clone(),
             left.handle.wake.clone(),
         ),
     ] {
         tasks.spawn(async move {
             while let Some(packet) = input.recv().await {
-                super::driver::wake_after_output_drain(&paused, &source);
                 if output.send(packet).await.is_err() {
                     break;
                 }
@@ -176,7 +171,7 @@ async fn canceled_connects_release_admission_and_stopped_handles_fail() {
         );
     }
     let mut server = stack(true, "10.77.0.1");
-    while client.output.as_mut().unwrap().try_recv().is_ok() {}
+    while client.output.as_mut().unwrap().try_recv().is_some() {}
     let _bridge = bridge(&mut client, &mut server);
     let stream = tokio::time::timeout(
         Duration::from_secs(2),

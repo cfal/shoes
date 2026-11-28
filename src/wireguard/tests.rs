@@ -846,7 +846,7 @@ fn fake_dns_rejects_unbracketed_wireguard_literals() {
 async fn wireguard_ipv4_fallback_selects_a_compatible_resolved_peer() {
     let mut configs = validate(&pair_config(51820)).unwrap();
     let mut prepared = Prepared::new(&mut configs).await.unwrap();
-    let (udp, released, local) = io::Factory::new(
+    let (udp, released, local, _) = io::Factory::new(
         Some("0.0.0.0:0".parse().unwrap()),
         None,
         crate::config::GlobalLimits::default().wireguard_socket_buffer,
