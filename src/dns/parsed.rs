@@ -58,6 +58,7 @@ pub struct ParsedDnsServerEntry {
     pub attempts: usize,
     /// Fixed system lookup memoization window in seconds. 0 disables it.
     pub native_cache_secs: u32,
+    pub cache: crate::config::dns::DnsCacheConfig,
 }
 
 impl ParsedDnsServerEntry {
@@ -79,6 +80,7 @@ impl ParsedDnsServerEntry {
             connect_timeout_secs,
             attempts,
             native_cache_secs: 0,
+            cache: Default::default(),
         }
     }
 }

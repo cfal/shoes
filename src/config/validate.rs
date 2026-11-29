@@ -1097,6 +1097,19 @@ fn expand_dns_specs(
             ));
         }
 
+        let cache = spec.cache();
+        let max_ttl_secs = cache.max_ttl_secs.unwrap_or(hickory_resolver::MAX_TTL);
+        if cache.min_ttl_secs > max_ttl_secs {
+            return Err(std::io::Error::other(format!(
+                "DNS cache min_ttl_secs must not exceed max_ttl_secs ({max_ttl_secs})",
+            )));
+        }
+        if matches!(parsed_url, ParsedDnsUrl::System) && cache != Default::default() {
+            return Err(std::io::Error::other(
+                "DNS cache policy requires a configured upstream; use native_cache_secs for system DNS",
+            ));
+        }
+
         // Expand and validate client chains
         let client_chains_raw = spec.client_chains();
         let mut expanded_chains: Vec<ResolvedClientChain> = Vec::new();
@@ -1178,6 +1191,7 @@ fn expand_dns_specs(
             connect_timeout_secs: spec.connect_timeout_secs(),
             attempts: spec.attempts(),
             native_cache_secs: spec.native_cache_secs().unwrap_or(0),
+            cache,
         });
     }
 
