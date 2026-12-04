@@ -32,6 +32,52 @@ Check every resolved consumer, especially Quinn, tokio-rustls, hyper-rustls,
 rustls-platform-verifier, Hickory and Shoes; absence of unused-patch warnings is
 not sufficient. Keep `publish = false` while workspace patches remain.
 
+### H3
+
+Both Shoes and Hickory use **h3 0.0.8** and **h3-quinn 0.0.10**, the latest
+stable crate releases as of December 4, 2026. The
+[0.1 release proposal](https://github.com/hyperium/h3/pull/390) is not a
+published release. The workspace tracks the
+[fork revision](https://github.com/cfal/h3/tree/0044d8a618c6e85c6dc300fec0ddfaa655ac1bb7)
+on `shoes/h3-20261204-c7b2`, based on unreleased upstream
+[`8485672`](https://github.com/hyperium/h3/commit/84856726b074ce7711b8c2c610bfdecf22a22e55).
+The old series was `fix/bounded-frame-buffering` at
+[`90e3013`](https://github.com/cfal/h3/tree/90e3013710e35143d1969dc3421f5951fbe49966),
+based on `43745ad`. The fork default branch has only the first of its four
+patches. Keep the empty-DATA regression, incremental unknown-frame skipping,
+finite header and frame limits, and stream versus connection error handling.
+Tag deployed pins with annotated `shoes-h3-<short SHA>` tags.
+
+Since the old pin, upstream rejects trailing bytes in single-integer frames
+([#393](https://github.com/hyperium/h3/pull/393)) and duplicate pseudo-headers
+or multiple request Host fields ([#395](https://github.com/hyperium/h3/pull/395)).
+The new extension-stream buffer limit and corrected session IDs affect
+WebTransport, which Shoes does not enable. No backend trait, Quinn version,
+dependency, feature, platform or Rust minimum changed between pins. Shoes keeps
+Quinn 0.11.12, quinn-proto 0.11.19 and quinn-udp 0.5.16. Hickory's existing
+requirements select the same two fork packages; check both inverse
+dependency trees after each refresh.
+
+Once a buffered frame's declared payload is complete, a short integer field
+is malformed: later bytes belong to later frames. A direct trailer read skips
+empty DATA before trailers or FIN, but still rejects DATA after trailers.
+The opt-in decoder's `PayloadLen` and the outstanding DATA count use `u64`
+so a nonempty body cannot wrap to zero on 32-bit targets. Only the amount read
+from an individual buffer narrows to `usize`; no frame-sized allocation is needed.
+This does not address [truncated nonempty DATA](https://github.com/hyperium/h3/issues/386).
+The finite decoded-header limit remains important for
+[QPACK header amplification](https://github.com/hyperium/h3/issues/379);
+do not assume the upstream default offers the same bound.
+
+XHTTP resets unfinished frames rather than sending FIN, and drops pending
+receives to cancel an idle stream without waiting for traffic or closing its
+carrier. Empty DATA is a probe, not EOF, in either direction. The Quinn backend
+still flushes pending writes before FIN and copies from the frame into Quinn's
+send buffer. [#368](https://github.com/hyperium/h3/pull/368) would instead
+retain the original `Bytes`, and with it Shoes' shared byte permits, until QUIC
+acknowledgement or discard. Reassess future zero-copy changes against stalled
+uploads and concurrent downloads before changing this ownership boundary.
+
 ### BLAKE3
 
 The November 15 refresh retains package version **1.8.7**, also the latest

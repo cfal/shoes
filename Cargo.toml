@@ -23,8 +23,8 @@ resolver = "3"
 rustls = { git = "https://github.com/cfal/rustls", rev = "f1a23c187330386e9e7f14a21dbae368034dc430" }
 blake3 = { git = "https://github.com/cfal/BLAKE3", rev = "5bd8a7ef060bac222502a449bb89b7bdcdb8ec09" }
 # Bounds buffered H3 frames before payload reads and skips unknown frames incrementally.
-h3 = { git = "https://github.com/cfal/h3", rev = "90e3013710e35143d1969dc3421f5951fbe49966" }
-h3-quinn = { git = "https://github.com/cfal/h3", rev = "90e3013710e35143d1969dc3421f5951fbe49966" }
+h3 = { git = "https://github.com/cfal/h3", rev = "0044d8a618c6e85c6dc300fec0ddfaa655ac1bb7" }
+h3-quinn = { git = "https://github.com/cfal/h3", rev = "0044d8a618c6e85c6dc300fec0ddfaa655ac1bb7" }
 # Preserves transport failover, bounded receive progress and scoped DoH driver retirement.
 hickory-net = { git = "https://github.com/cfal/hickory-dns", rev = "93435e55f102ee637eadca89126be85931a804f3" }
 hickory-proto = { git = "https://github.com/cfal/hickory-dns", rev = "93435e55f102ee637eadca89126be85931a804f3" }

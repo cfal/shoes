@@ -64,6 +64,8 @@ while its download waits for the old reader to consume or release those bytes.
   not receive this grace period.
 - H1/H2 preserve selected upstream proxy chains. H3 must be the first proxy hop;
   it reuses the existing QUIC/H3 dependencies, not Hysteria2 framing.
+- H3 rejects duplicate pseudo-headers and requests with multiple `Host` fields,
+  even when their values agree. Empty DATA frames keep an idle body open.
 - Server `matching_headers` requires every configured header on every request,
   including OPTIONS, so browser preflights without them are rejected. Names are
   case-insensitive; values must match exactly and occur only once, and an empty

@@ -132,7 +132,7 @@ cargo install shoes
 ```
 
 GitHub release builds pin `h3` and `h3-quinn` to the
-[`cfal/h3` fork](https://github.com/cfal/h3/tree/90e3013710e35143d1969dc3421f5951fbe49966),
+[`cfal/h3` fork](https://github.com/cfal/h3/tree/0044d8a618c6e85c6dc300fec0ddfaa655ac1bb7),
 including the [empty-DATA fix](https://github.com/hyperium/h3/pull/373).
 Empty HTTP/3 DATA frames must not be treated as body EOF; XHTTP uses them for
 idle cancellation probes. The fork also backports
@@ -141,8 +141,8 @@ buffered frames are rejected from their declared lengths, and unknown-frame
 payloads are skipped incrementally. The fork defaults the local decoded-header
 limit to 64 KiB; callers can set their own limit. DATA payloads remain streamed.
 The workspace patches cover direct and transitive
-dependencies, including DNS over HTTP/3. The experimental zero-copy change in
-[h3 #368](https://github.com/hyperium/h3/pull/368) is not included.
+dependencies, including DNS over HTTP/3. See the [H3 maintenance notes](DEPENDENCIES.md#h3)
+for the upstream base and the XHTTP buffer ownership requirement.
 
 The `blake3` patch pins our [binary-context fork](https://github.com/cfal/BLAKE3/tree/5bd8a7ef060bac222502a449bb89b7bdcdb8ec09)
 for VLESS Encryption's arbitrary-byte derivation contexts. It includes unreleased
