@@ -144,11 +144,10 @@ The workspace patches cover direct and transitive
 dependencies, including DNS over HTTP/3. See the [H3 maintenance notes](DEPENDENCIES.md#h3)
 for the upstream base and the XHTTP buffer ownership requirement.
 
-The `blake3` patch pins our [binary-context fork](https://github.com/cfal/BLAKE3/tree/5bd8a7ef060bac222502a449bb89b7bdcdb8ec09)
-for VLESS Encryption's arbitrary-byte derivation contexts. It includes unreleased
-upstream hex-formatting hardening and the earlier alignment and AVX-512 soundness
-fixes. See [fork maintenance notes](DEPENDENCIES.md#blake3) for provenance and
-compatibility requirements.
+The `blake3` patch pins our [binary-context fork](https://github.com/cfal/BLAKE3/tree/965662a46e25fbc2adaffe9891989c08e3d4930d)
+for VLESS Encryption's arbitrary-byte derivation contexts. Its upstream base,
+1.8.9, fixes AVX2 and AVX-512 assembly overreads without changing derived keys.
+See [fork maintenance notes](DEPENDENCIES.md#blake3) for provenance and compatibility requirements.
 
 Published nix 0.31.4 and 0.32.0 include the [iOS socket fix](DEPENDENCIES.md#nix);
 no nix workspace patch is needed.
