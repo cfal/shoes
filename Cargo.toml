@@ -21,7 +21,7 @@ resolver = "3"
 [patch.crates-io]
 # REALITY patches on stable rustls: reality/0.23.46-f04804fa1334. Pins the patched commit, not the branch.
 rustls = { git = "https://github.com/cfal/rustls", rev = "f1a23c187330386e9e7f14a21dbae368034dc430" }
-blake3 = { git = "https://github.com/cfal/BLAKE3", rev = "5bd8a7ef060bac222502a449bb89b7bdcdb8ec09" }
+blake3 = { git = "https://github.com/cfal/BLAKE3", rev = "965662a46e25fbc2adaffe9891989c08e3d4930d" }
 # Bounds buffered H3 frames before payload reads and skips unknown frames incrementally.
 h3 = { git = "https://github.com/cfal/h3", rev = "0044d8a618c6e85c6dc300fec0ddfaa655ac1bb7" }
 h3-quinn = { git = "https://github.com/cfal/h3", rev = "0044d8a618c6e85c6dc300fec0ddfaa655ac1bb7" }
