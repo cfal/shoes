@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Updated BLAKE3 to 1.8.9 to fix out-of-bounds reads in AVX2 and AVX-512 assembly. Hashes, VLESS Encryption keys and Shadowsocks subkeys are unchanged.
 - HTTP/2 fixes cover sensitive headers, flow control and shutdown. Shoes-managed connections keep their reset-stream limits; the Naive HTTP/2 server and DNS-over-HTTPS client now retain resets for up to five seconds. See [connection limits](https://shoes-rs.github.io/config/global-settings/#admission-caps).
 - Hyper's HTTP/1.1 parser rejects bare line feeds in chunked trailers and discards Content-Length on responses that also specify Transfer-Encoding. Remote rule downloads now encode literal carets in URL paths as `%5E`.
 - Updated packet parsing and embedded collections include upstream memory-safety fixes. The pinned Hickory fork does not yet include [0.26.4's resolver security fixes](https://github.com/hickory-dns/hickory-dns/releases/tag/v0.26.4).

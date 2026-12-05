@@ -241,18 +241,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3560a7b1951efe814fcd721938313adc56753ca39f4b23847d7e9a2402f5dbff"
 dependencies = [
  "arrayvec",
- "constant_time_eq",
+ "constant_time_eq 0.4.2",
 ]
 
 [[package]]
 name = "blake3"
-version = "1.8.7"
-source = "git+https://github.com/cfal/BLAKE3?rev=5bd8a7ef060bac222502a449bb89b7bdcdb8ec09#5bd8a7ef060bac222502a449bb89b7bdcdb8ec09"
+version = "1.8.9"
+source = "git+https://github.com/cfal/BLAKE3?rev=965662a46e25fbc2adaffe9891989c08e3d4930d#965662a46e25fbc2adaffe9891989c08e3d4930d"
 dependencies = [
  "arrayvec",
  "cc",
  "cfg-if",
- "constant_time_eq",
+ "constant_time_eq 0.6.2",
  "cpufeatures 0.3.1",
 ]
 
@@ -413,6 +413,15 @@ name = "constant_time_eq"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "core-foundation"
@@ -942,7 +951,7 @@ dependencies = [
  "blake2",
  "bytes",
  "chacha20poly1305",
- "constant_time_eq",
+ "constant_time_eq 0.4.2",
  "duplicate",
  "either",
  "eyre",
@@ -2524,7 +2533,7 @@ checksum = "8ae76b7506744d254fd0eb2c0ff5c5d108201ccbb083111ac04a44eeda105680"
 dependencies = [
  "base64 0.22.1",
  "blake2b_simd",
- "constant_time_eq",
+ "constant_time_eq 0.4.2",
  "crossbeam-utils",
 ]
 

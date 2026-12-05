@@ -80,35 +80,33 @@ uploads and concurrent downloads before changing this ownership boundary.
 
 ### BLAKE3
 
-The November 15 refresh retains package version **1.8.7**, also the latest
-non-yanked stable registry release at that date. The release is based on
-[`f3149ec5bb5449af877ba20377a11008ff499fa2`](https://github.com/BLAKE3-team/BLAKE3/releases/tag/1.8.7);
-the fork instead targets unreleased upstream master
-[`657284b1fa4c4378aa7422b4450dcb5c2c9052fc`](https://github.com/BLAKE3-team/BLAKE3/commit/657284b1fa4c4378aa7422b4450dcb5c2c9052fc).
+As of December 5, 2026, upstream `master` and the latest non-yanked stable
+release, [1.8.9](https://github.com/BLAKE3-team/BLAKE3/releases/tag/1.8.9),
+are the same commit, `3d2992d47ca48a023da9f20dd458d1dadc3ab895`. Shoes pins
+[`965662a46e25fbc2adaffe9891989c08e3d4930d`](https://github.com/cfal/BLAKE3/tree/965662a46e25fbc2adaffe9891989c08e3d4930d)
+on `derive-key-bytes-upstream-20261205-1796428800026000`. The previous 1.8.7
+pin, `5bd8a7ef060bac222502a449bb89b7bdcdb8ec09`, is retained on
+`derive-key-bytes-upstream-20261115-1794700800046000` and was based on
+`657284b1fa4c4378aa7422b4450dcb5c2c9052fc`. Both custom patches (byte-context
+API and allocation-free regression tests) rebased unchanged. A third, test-only
+patch checks Go-derived keys across material block, chunk and subtree boundaries.
+Discover the published series before updating; the fork's default `master`
+does not carry the API.
 
-The source series was `derive-key-bytes-upstream-20261021`, at the previous Shoes
-pin `cd98c1c4112ed3b2cf2140e1844f266b3d665b53`, based on upstream
-`f55849f89cd85083c1c9daa2c5de20766f309c00`. Its one custom API commit is retained
-unchanged by the rebase. A separate test-only fix replaces allocated vectors
-with fixed arrays so the binary-context regression also compiles without `std`.
-The published candidate is
-[`5bd8a7ef060bac222502a449bb89b7bdcdb8ec09`](https://github.com/cfal/BLAKE3/tree/5bd8a7ef060bac222502a449bb89b7bdcdb8ec09)
-on `derive-key-bytes-upstream-20261115-1794700800046000`. Existing branches and
-tags remain intact, retaining old pins. The fork's default `master` does not
-carry the API; discover the published patch series before future refreshes.
+1.8.9 fixes [overreads in AVX2 and AVX-512 assembly](https://github.com/BLAKE3-team/BLAKE3/pull/610)
+on Unix and Windows. The discarded bytes did not affect hashes, but reading an
+unmapped page could crash. The hidden `Platform::hash_many` API now rejects
+zero or non-block-multiple input lengths. [1.8.8](https://github.com/BLAKE3-team/BLAKE3/releases/tag/1.8.8)
+released the alignment and AVX-512 zero-output fixes already in the old pin and
+further hardened hexadecimal encoding and decoding. Invalid hex errors no
+longer identify the offending byte; constant-time execution is not guaranteed.
 
-The only new upstream change replaces secret-indexed hexadecimal lookup with
-nibble arithmetic in `Hash::to_hex`, also used by `Display` and `Debug`.
-Lowercase output bytes are unchanged. Upstream describes this as
-"constant-ish" time, not a compiler-independent constant-time guarantee.
-Earlier stack-buffer alignment and AVX-512 zero-output soundness fixes remain
-included; neither is part of released 1.8.7. Release 1.8.7's removal of the
-compromised `arrayref` dependency was already included in the previous pin.
-Public APIs, features, dependencies, native build scripts, supported targets,
-SIMD dispatch and zeroization are unchanged. Upstream CI's Rust 1.85.1 build
-still works with a fresh MSRV-compatible dependency resolution; this does not
-make newer transitive releases compatible with that compiler. Shoes keeps its
-existing Rust floor and locked dependency versions.
+BLAKE3's public features, native build script, supported targets, SIMD dispatch
+and zeroization are unchanged. Hash equality now uses `constant_time_eq` 0.6.2,
+whose build script detects inline assembly support for the compiler and target;
+other locked consumers still need 0.4.2. The new guard-page regression uses
+`libc` and Windows memory APIs only in the fork's tests. No change to Shoes'
+Rust 1.99.1 minimum or protocol implementations.
 
 [Upstream PR #596](https://github.com/BLAKE3-team/BLAKE3/pull/596) remains unmerged.
 Retain the patch until a non-yanked registry release provides equivalent
