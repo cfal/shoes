@@ -496,3 +496,26 @@ async fn phobos_detour_reconnect_recovers_without_waiting_for_rekey() {
     .await
     .unwrap();
 }
+
+/// A session AmneziaWG keeps past WireGuard's 180 seconds is healthy, so its roamed address must
+/// not be replaced by a DNS answer.
+#[tokio::test]
+async fn amnezia_session_lifetime_delays_stale_refresh() {
+    for (range, expected) in [("170-200", 200), ("60-90", 180), ("0", 180)] {
+        let mut profile = super::test_support::amnezia_profile("3.0");
+        profile["reject_after_time"] = json!(range);
+        let yaml = with_amnezia(&pair_config(free_port()), &profile, &profile);
+        let mut configs = validate(&yaml).unwrap();
+        let mut prepared = Prepared::new(&mut configs).await.unwrap();
+        let client = &mut prepared.endpoints[CLIENT];
+        client.config.peers[0].endpoint = Some("peer.test:51820".into());
+        let refresh = StalePeerRefresh::new(client, "0.0.0.0:0".parse().unwrap()).unwrap();
+        let handshake = tokio::time::Instant::now();
+        let stale_at = |seconds| {
+            let age = Duration::from_secs(seconds);
+            refresh.is_stale(Some(age), Some(handshake), None, handshake + age)
+        };
+        assert!(!stale_at(expected - 1), "{range}");
+        assert!(stale_at(expected), "{range}");
+    }
+}
