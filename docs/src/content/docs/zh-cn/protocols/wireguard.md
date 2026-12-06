@@ -55,7 +55,7 @@ WireGuard 默认为 128 MiB TCP 内存预算、128 KiB TCP 缓冲区（iOS 上�
       action: allow
 ```
 
-对等主机名在准备期间通过本机引导程序 DNS 进行解析，并在重新加载时刷新。直接模式在启动时选择与绑定套接字兼容的第一个解析地址。经过身份验证的 WireGuard 漫游可以更新活动对等方地址，而无需在直接模式下重新加载。当对等方握手过期时，直接模式还会重新解析其配置的主机名：启动后第一分钟内没有完成握手，或距上次握手已超过 180 秒（启用 `persistent_keepalive` 时会加上保活间隔和 15 秒宽限期）。检查随定期报告运行，对等方持续过期时重试间隔从 60 秒退避到 300 秒。解析出不同的兼容地址后，会在不重新加载、不重新绑定套接字的情况下替换活动端点。处于健康窗口内的对等方永远不会被重新解析，因此漫游后的地址会被保留。拒绝不同对等点之间允许的前缀重叠、重复密钥和自对等互连。为每个客户端分配不同的隧道地址。
+对等主机名在准备期间通过本机引导程序 DNS 进行解析，并在重新加载时刷新。直接模式在启动时选择与绑定套接字兼容的第一个解析地址。经过身份验证的 WireGuard 漫游可以更新活动对等方地址，而无需在直接模式下重新加载。当对等方握手过期时，直接模式还会重新解析其配置的主机名：启动后第一分钟内没有完成握手，或距上次握手已超过 180 秒（启用 `persistent_keepalive` 时会加上保活间隔和 15 秒宽限期；如果 AmneziaWG 的 `reject_after_time` 更长，则以其代替 180 秒）。检查随定期报告运行，对等方持续过期时重试间隔从 60 秒退避到 300 秒。解析出不同的兼容地址后，会在不重新加载、不重新绑定套接字的情况下替换活动端点。处于健康窗口内的对等方永远不会被重新解析，因此漫游后的地址会被保留。拒绝不同对等点之间允许的前缀重叠、重复密钥和自对等互连。为每个客户端分配不同的隧道地址。
 
 服务器 `address` 必须是一个文字 UDP 套接字地址，具有非零端口，而不是主机名、端口范围或 Unix 套接字路径。 `0.0.0.0:51820` 仅监听 IPv4； `[::]:51820` 在支持的情况下使用双栈套接字。直接客户端绑定临时双栈通配符，当 IPv6 不可用时使用 IPv4 回退。外插座保留移动插座保护和接口绑定。每个直连套接字按 `global_settings.wireguard_socket_buffer` 请求接收缓冲区（默认 4 MiB），并将请求的发送缓冲区上限约束为 `min(wireguard_socket_buffer, 128 KiB)` 以减少进入主机链路队列的未限速突发；内存受限的路由器可以调低 `wireguard_socket_buffer`，操作系统实际授予的大小可能更小。请参阅[全局设置](/zh-cn/config/global-settings/)。Linux 和 Android 以最多 64 个为一批发送和接收外层数据报，并在这些平台上跳过空数据报和超大数据报。`ENOBUFS` 等暂时性接收错误会被重试，不会停止端点。可选的 `bind_interface` 对于客户端属于客户端配置级别，对于服务器属于 `protocol` 内部； Linux/Android/紫红色支持。未创建操作系统接口、路由、防火墙规则或 NAT 规则。
 
@@ -93,7 +93,7 @@ peer_client_chain:
 
 绕行的目的地对于配置生成是固定的。它们的消息流不公开源地址，因此不支持任意对等地址漫游。与直连模式不同，绕行对等主机名更改需要重新加载。对等和外部代理引导程序使用独立于路由 DNS 和服务器的 `dns` 的本机 DNS。确保主机 DNS 和主机路由本身不需要建立隧道。
 
-外部连接和阻止写入尝试在 10 秒后超时。失败的流会重试，延迟时间从 250 毫秒到 10 秒，永远不会回退到直接 UDP。离线/溢出数据包被丢弃而不是无限期地缓冲； WireGuard 和内部 TCP 执行正常重试。使用 `persistent_keepalive` 维护空闲代理 UDP 映射。没有流错误的静默黑洞仍然是 UDP 损失。队列最多可容纳每个目标 256 个数据包和 256 个聚合接收数据包，外部数据报限制为 2048 字节，高于支持的内部 MTU 加上 WireGuard 开销。关闭等待工人释放他们的协会。
+外部连接和阻止写入尝试在 10 秒后超时。失败的流会重试，延迟时间从 250 毫秒到 10 秒，永远不会回退到直接 UDP。离线/溢出数据包被丢弃而不是无限期地缓冲； WireGuard 和内部 TCP 执行正常重试。使用 `persistent_keepalive` 维护空闲代理 UDP 映射。没有流错误的静默黑洞仍然是 UDP 损失。队列最多可容纳每个目标 256 个数据包和 256 个聚合接收数据包，外部数据报限制为 2048 字节，高于支持的内部 MTU 加上 WireGuard 开销（使用 AmneziaWG 或 Phobos 时为 65,535 字节）。关闭等待工人释放他们的协会。
 
 对等链本身可以从另一个 WireGuard 客户端开始。依赖关系首先启动，无论声明顺序如何；自我依赖和间接循环（包括池替代方案）被拒绝。直接 WireGuard-in-WireGuard 承载层需要 `round_up(inner_mtu, 16) + 80 <= carrier_mtu`，保守地考虑 IPv6、UDP 和 WireGuard 开销。例如，内部 MTU 1280 适合承载层 MTU 1408。承载层分段数据包之后的 TCP 代理则相反。外部路径MTU仍然需要承载层调整； UDP-over-TCP 可以引入队头阻塞。
 
@@ -118,3 +118,67 @@ GotaTun 0.10.3 修正了发起握手的时间戳，使其与 wireguard-go 一致
 27 秒窗口的剩余时间内拒绝新握手，另加重试调度时间。此重放状态延迟会
 自动消失，无需更改配置；对连续性敏感的切换应等待该窗口结束。
 不要让同时运行的发起端共用一个客户端密钥。
+
+## AmneziaWG
+
+AmneziaWG 2.0、3.0 和 3.1 通过 `protocol` 内的 `amnezia` 块配置，服务器和客户端均可使用。默认关闭；没有该块的配置，或者该块没有设置任何超出普通 WireGuard 的内容时，行为与普通 WireGuard 相同。取值由 GotaTun 分支移植的 amneziawg-go 解析器和校验器检查，因此在 amneziawg-go 中可用的配置在这里也会被接受。请参阅[服务器](/zh-cn/examples/amneziawg_server/)和[客户端](/zh-cn/examples/amneziawg_client/)示例；其中的演示密钥必须替换。
+
+```yaml
+amnezia:
+  jc: 3
+  jmin: 40
+  jmax: 70
+  s1: 15
+  s2: 18
+  s3: 20
+  s4: 23
+  h1: "100000-100100"
+  h2: "200000-200100"
+  h3: "300000-300100"
+  h4: "400000-400100"
+  i1: "<b 0xc0ffee><r 16><t>"
+  header_protection_key: "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a"
+  content_padding_addition: "0-32"
+  rekey_after_time: "110-130"
+```
+
+两端必须使用相同的取值。一个服务器只有一个 `amnezia` 块，适用于它的所有对等方；不支持按对等方单独配置。
+
+| 键 | 版本 | 含义 |
+| --- | --- | --- |
+| `jc`、`jmin`、`jmax` | 2.0 | 握手前发送的垃圾数据包数量及其大小范围 |
+| `s1`、`s2`、`s3`、`s4` | 2.0 | 添加在握手发起、握手响应、cookie 和传输数据包之前的随机字节数 |
+| `h1`、`h2`、`h3`、`h4` | 2.0 | 消息类型取值；一个数字或互不重叠的 `lo-hi` 范围 |
+| `i1` 到 `i5` | 2.0 | 握手前发送的自定义签名数据包，写成标签链，例如 `<b 0xc0ffee><r 16><t>` |
+| `header_protection_key` | 3.0 | 32 字节密钥，写成 64 个十六进制字符或 base64；设置后 `s1` 到 `s4` 必须至少为 12 |
+| `content_padding_addition` | 3.0 | 添加到传输数据包中的零字节数，一个数字或 `lo-hi` 范围 |
+| `rekey_after_time`、`rekey_timeout`、`reject_after_time`、`keepalive_timeout`、`max_handshake_attempts` | 3.0 | 使计时器随机化的数字或 `lo-hi` 范围；`0` 保留 WireGuard 默认值 |
+| `random_trailers`、`disable_cookies` | 3.1 | 布尔值 |
+
+`.conf` 文件中的取值对应同名的小写 snake_case 键：`Jc` 变为 `jc`，`S1` 变为 `s1`，`H1` 变为 `h1`，`I1` 变为 `i1`，`HeaderProtectionKey` 变为 `header_protection_key`，`ContentPaddingAddition` 变为 `content_padding_addition`。范围保留 `lo-hi` 文本形式，并应加引号。所有接受数字或范围的键（`h1` 到 `h4`、`content_padding_addition` 以及 3.0 计时器）也接受单个数字。未知的键会被拒绝。尚不支持按对等方设置的 keepalive 范围；请使用普通的 `persistent_keepalive` 秒数。
+
+## Phobos
+
+Phobos 用由密钥派生的 XOR 密钥流、随机尾部以及可选的 STUN 或 RTP 封装来隐藏 WireGuard 数据报。shoes 只实现客户端，用于连接位于 Phobos 代理之后的 WireGuard 服务器。没有 Phobos 服务器。请参阅[客户端示例](/zh-cn/examples/phobos_client/)。
+
+```yaml
+phobos:
+  key: "demonstration-phobos-key"
+  masking: stun
+```
+
+| 键 | 含义 |
+| --- | --- |
+| `key` | 必填的共享密钥。必须是带引号的 YAML 字符串；不带引号的数字会被拒绝 |
+| `masking` | `none`（默认）、`stun`、`media`、`auto` 或 `tls`。`auto` 和 `tls` 在 UDP 上不做任何封装，行为与 `none` 相同 |
+| `max_dummy` | 传输数据包和 cookie 数据包随机尾部的上限 |
+| `obfuscate_bytes` | 密钥流覆盖的前导字节数 |
+| `media_pt`、`media_ssrc`、`media_clock` | `media` 伪装使用的 RTP 头字段 |
+
+`amnezia` 和 `phobos` 在同一个客户端上互斥，因为 Phobos 需要每条 WireGuard 消息的前几个字节保持普通 WireGuard 写入的样子。带有 `phobos` 块的服务器会被拒绝。
+
+直接连接 Phobos 对等方时，shoes 每 2 秒检查一次操作系统会用哪个本地地址访问每个对等方。如果地址发生变化（例如从 Wi-Fi 切换到蜂窝网络），或者路由消失后又恢复，客户端会重新握手。使用 `peer_client_chain` 时，每次绕行重新连接后客户端都会重新握手。
+
+## 混淆下的 MTU
+
+混淆会给每个数据包增加字节。没有显式 `mtu` 时，shoes 使用 `1408` 减去每个数据包的开销：AmneziaWG 为 `s4`，Phobos 伪装为 24（`stun`）或 12（`media`）。结果最低为 1280，触及下限时会给出警告。显式的 `mtu` 按原样使用，且必须在 1280-1420 之间。`content_padding_addition` 和 `random_trailers` 不需要额外空间：填充只会把数据包填到隧道 MTU 为止，不会让已达到最大尺寸的数据包变得更大。

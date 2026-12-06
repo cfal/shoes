@@ -1,5 +1,10 @@
+mod address_watch;
 mod detour;
 mod io;
+#[cfg(test)]
+mod obfuscation_tests;
+/// Junk, handshake and padded packets vary in size, so a detour accepts any UDP payload.
+const OBFUSCATED_MAX_DATAGRAM: usize = 65535;
 #[cfg(test)]
 #[path = "../../tests/cases/wireguard_support.rs"]
 pub(crate) mod test_support;
@@ -11,6 +16,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use gotatun::{
     device::{Device, DeviceBuilder, DeviceTransports, Peer, configure::PeerStats},
     noise::PresharedKey,
+    phobos::{PhobosHandle, PhobosUdpFactory},
     x25519::{PublicKey, StaticSecret},
 };
 use ipnetwork::IpNetwork;
@@ -19,10 +25,11 @@ use std::{
     collections::HashMap,
     fmt, io as stdio,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, OnceLock, atomic::Ordering},
     time::Duration,
 };
 use tokio::{
+    sync::watch,
     task::{JoinHandle, JoinSet},
     time::Instant,
 };
@@ -44,7 +51,8 @@ use crate::{
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(60);
 const ENDPOINT_DNS_TIMEOUT: Duration = Duration::from_secs(10);
-// WireGuard's REJECT_AFTER_TIME: sessions older than this cannot carry data.
+// WireGuard's REJECT_AFTER_TIME: sessions older than this cannot carry data. AmneziaWG can
+// raise it per device.
 const STALE_HANDSHAKE: Duration = Duration::from_secs(180);
 // Grace period for a persistent-keepalive peer to finish re-handshaking after session expiry.
 const HANDSHAKE_REFRESH_GRACE: Duration = Duration::from_secs(15);
@@ -376,6 +384,46 @@ impl Prepared {
     }
 }
 
+/// The device over shoes' sockets, or over the Phobos client wrapping them.
+enum WireguardDevice {
+    Plain(Device<(io::Factory, io::IpSink, io::IpSource)>),
+    Phobos(Device<(PhobosUdpFactory<io::Factory>, io::IpSink, io::IpSource)>),
+}
+
+impl WireguardDevice {
+    async fn wait(&mut self) {
+        match self {
+            Self::Plain(device) => device.wait().await,
+            Self::Phobos(device) => device.wait().await,
+        }
+    }
+
+    async fn peers(&self) -> Vec<PeerStats> {
+        match self {
+            Self::Plain(device) => device.peers().await,
+            Self::Phobos(device) => device.peers().await,
+        }
+    }
+
+    async fn refresh(&self, refresh: &mut StalePeerRefresh, name: &str, peers: &[PeerStats]) {
+        match self {
+            Self::Plain(device) => refresh.run(name, device, peers).await,
+            Self::Phobos(device) => refresh.run(name, device, peers).await,
+        }
+    }
+
+    async fn stop(self) {
+        match self {
+            Self::Plain(device) => device.stop().await,
+            Self::Phobos(device) => device.stop().await,
+        }
+    }
+}
+
+fn startup_error(error: gotatun::device::Error) -> stdio::Error {
+    stdio::Error::other(format!("WireGuard device startup failed: {error}"))
+}
+
 struct EndpointRuntime {
     cancel: CancellationToken,
     task: JoinHandle<()>,
@@ -479,6 +527,22 @@ impl PreparedEndpoint {
         let resolver = self.outer_resolver.clone();
         // Rebuilding after preflight gives each start fresh pool indices and handler lifetimes.
         let outer_chain = self.build_outer_chain()?;
+        let phobos = config
+            .phobos
+            .as_ref()
+            .map(|phobos| phobos.to_gotatun())
+            .transpose()?;
+        // The detour starts before the factory that yields the handle; first connects are
+        // covered by the device's bind.
+        let reconnected = Arc::new(OnceLock::<PhobosHandle>::new());
+        let on_connect = phobos.is_some().then(|| {
+            let reconnected = reconnected.clone();
+            Arc::new(move || {
+                if let Some(handle) = reconnected.get() {
+                    handle.address_changed();
+                }
+            }) as detour::ConnectHook
+        });
         let (udp, released, peers, mut refresh, tx_gate) = if let Some(chain) = &outer_chain {
             let peers = self.peers_for_socket(None)?;
             let (sender, receiver, released) = detour::start(
@@ -487,6 +551,12 @@ impl PreparedEndpoint {
                 resolver,
                 peers.iter().map(|peer| peer.endpoint.unwrap()),
                 stack.drops.clone(),
+                if config.amnezia.is_some() || config.phobos.is_some() {
+                    OBFUSCATED_MAX_DATAGRAM
+                } else {
+                    detour::MAX_DATAGRAM
+                },
+                on_connect,
             );
             log::info!("WireGuard endpoint {} using peer_client_chain", config.id);
             (
@@ -507,8 +577,23 @@ impl PreparedEndpoint {
             let refresh = StalePeerRefresh::new(self, local);
             (udp, released, peers, refresh, Some(gate))
         };
-        let mut device = DeviceBuilder::new()
-            .with_udp(udp)
+        if config.mtu_clamped {
+            log::warn!(
+                "WireGuard endpoint {} MTU clamped to {} because obfuscation overhead is large",
+                config.id,
+                config.mtu,
+            );
+        }
+        // Only the direct path needs a watcher; a detour reconnects through `on_connect`.
+        let watch_targets = (phobos.is_some() && outer_chain.is_none()).then(|| {
+            watch::Sender::new(
+                peers
+                    .iter()
+                    .filter_map(|peer| peer.endpoint)
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let builder = DeviceBuilder::new()
             .with_private_key(StaticSecret::from(config.private_key.0))
             .with_peers(peers)
             .with_ip_pair(
@@ -519,12 +604,30 @@ impl PreparedEndpoint {
                     drops: stack.drops.clone(),
                 },
                 io::IpSource::new(stack.output.take().unwrap(), tx_gate, config.mtu),
-            )
-            .build()
-            .await
-            .map_err(|error| {
-                stdio::Error::other(format!("WireGuard device startup failed: {error}"))
-            })?;
+            );
+        #[cfg(unix)]
+        let builder = match &config.amnezia {
+            Some(amnezia) => builder.with_amnezia(amnezia.to_gotatun()?),
+            None => builder,
+        };
+        let (mut device, phobos_handle) = match phobos {
+            Some(phobos) => {
+                let (udp, handle) = PhobosUdpFactory::new(udp, phobos)
+                    .map_err(|error| startup_error(error.into()))?;
+                let _ = reconnected.set(handle.clone());
+                let device = builder
+                    .with_udp(udp)
+                    .with_phobos_handle(handle.clone())
+                    .build()
+                    .await
+                    .map_err(startup_error)?;
+                (WireguardDevice::Phobos(device), Some(handle))
+            }
+            None => {
+                let device = builder.with_udp(udp).build().await.map_err(startup_error)?;
+                (WireguardDevice::Plain(device), None)
+            }
+        };
         *self.connector.active.lock() = Some(ActiveEndpoint {
             handle: stack.handle.clone(),
             carrier: outer_chain,
@@ -532,6 +635,7 @@ impl PreparedEndpoint {
         let connector = self.connector.clone();
         let name = config.id.clone();
         let report_interval = self.report_interval;
+        let bind_interface = config.bind_interface.clone();
         let cancel = CancellationToken::new();
         let shutdown = cancel.clone();
         let task = tokio::spawn(crate::network_tasks::inherit(async move {
@@ -540,6 +644,18 @@ impl PreparedEndpoint {
             if let Some((selector, resolver)) = inbound {
                 inbound_udp_count = Some(spawn_inbound(
                     &mut tasks, &mut stack, selector, resolver, limits,
+                ));
+            }
+            if let Some(handle) = phobos_handle
+                && let Some(targets) = &watch_targets
+            {
+                tasks.spawn(address_watch::run(
+                    targets.subscribe(),
+                    address_watch::OsProbe {
+                        interface: bind_interface,
+                    },
+                    address_watch::WATCH_INTERVAL,
+                    move || handle.address_changed(),
                 ));
             }
             let mut report = tokio::time::interval(report_interval);
@@ -569,11 +685,21 @@ impl PreparedEndpoint {
                                 peer.stats.tx_bytes,
                             );
                         }
+                        // A stale peer may have been re-resolved since the last report.
+                        if let Some(targets) = &watch_targets {
+                            let endpoints: Vec<_> =
+                                peers.iter().filter_map(|peer| peer.peer.endpoint).collect();
+                            targets.send_if_modified(|current| {
+                                let changed = *current != endpoints;
+                                *current = endpoints;
+                                changed
+                            });
+                        }
                         if let Some(refresh) = &mut refresh {
                             tokio::select! {
                                 biased;
                                 _ = shutdown.cancelled() => break false,
-                                _ = refresh.run(&name, &device, &peers) => {}
+                                _ = device.refresh(refresh, &name, &peers) => {}
                             }
                         }
                     }
@@ -594,6 +720,16 @@ impl PreparedEndpoint {
     }
 }
 
+/// How old a session of this device can get and still carry data.
+fn session_lifetime(config: &WireguardDeviceConfig) -> Duration {
+    config
+        .amnezia
+        .as_ref()
+        .and_then(|amnezia| amnezia.to_gotatun().ok())
+        .and_then(|amnezia| amnezia.timings.reject_after_time)
+        .map_or(STALE_HANDSHAKE, |range| STALE_HANDSHAKE.max(*range.end()))
+}
+
 /// Re-resolves configured peer hostnames for direct-mode peers whose handshake went stale.
 /// Healthy peers are never touched, so authenticated roaming addresses are preserved.
 struct StalePeerRefresh {
@@ -603,6 +739,7 @@ struct StalePeerRefresh {
     local: SocketAddr,
     started: Instant,
     interval: Duration,
+    session_lifetime: Duration,
 }
 
 struct HostnamePeer {
@@ -652,6 +789,7 @@ impl StalePeerRefresh {
             local,
             started,
             interval: endpoint.report_interval,
+            session_lifetime: session_lifetime(&endpoint.config),
         })
     }
 
@@ -659,24 +797,25 @@ impl StalePeerRefresh {
     ///
     /// Idle peers with `persistent_keepalive` do not rekey on keepalive packets until the session
     /// expires at `REJECT_AFTER_TIME`, then re-handshake on the next keepalive tick.
-    fn stale_threshold(keepalive: Option<u16>) -> Duration {
+    fn stale_threshold(session_lifetime: Duration, keepalive: Option<u16>) -> Duration {
         match keepalive.filter(|&seconds| seconds > 0) {
-            Some(seconds) => STALE_HANDSHAKE
+            Some(seconds) => session_lifetime
                 .saturating_add(Duration::from_secs(u64::from(seconds)))
                 .saturating_add(HANDSHAKE_REFRESH_GRACE),
-            None => STALE_HANDSHAKE,
+            None => session_lifetime,
         }
     }
 
     fn is_stale_at(
         started: Instant,
         interval: Duration,
+        session_lifetime: Duration,
         last_handshake: Option<Duration>,
         last_handshake_at: Option<Instant>,
         keepalive: Option<u16>,
         now: Instant,
     ) -> bool {
-        let threshold = Self::stale_threshold(keepalive);
+        let threshold = Self::stale_threshold(session_lifetime, keepalive);
         match (last_handshake, last_handshake_at) {
             (Some(age), _) => age >= threshold,
             // GotaTun drops expired sessions at REJECT_AFTER_TIME, clearing `last_handshake` to
@@ -696,6 +835,7 @@ impl StalePeerRefresh {
         Self::is_stale_at(
             self.started,
             self.interval,
+            self.session_lifetime,
             last_handshake,
             last_handshake_at,
             keepalive,
@@ -712,6 +852,7 @@ impl StalePeerRefresh {
         let now = Instant::now();
         let started = self.started;
         let interval = self.interval;
+        let session_lifetime = self.session_lifetime;
         let stats_by_key: HashMap<_, _> = stats
             .iter()
             .map(|entry| (entry.peer.public_key, entry))
@@ -731,6 +872,7 @@ impl StalePeerRefresh {
             let stale = Self::is_stale_at(
                 started,
                 interval,
+                session_lifetime,
                 current.stats.last_handshake,
                 peer.last_handshake_at,
                 current.peer.keepalive,

@@ -99,20 +99,22 @@ https://github.com/gcc-mirror/gcc/blob/b71f1de6e9cf7181a288c0f39f9b1ef6580cf5c8/
 
 Unix builds, including Android and iOS libraries, link a patched GotaTun 0.10.3
 fork (`gotatun`, `gotatun-crypto`, and `gotatun-packet`) at commit
-`9e8358258197662ff328854369b881b0dd3c35ef` (based on upstream commit
+`f01346e9b602eae227ac650da62d8e3d7d3a33be` (based on `cfal/gotatun` commit
+`9e8358258197662ff328854369b881b0dd3c35ef` and upstream commit
 `3b14873e2c20ffa895312dc96b740488dd2c7950`), an implementation of the
-WireGuard protocol. GotaTun is copyright Mullvad VPN AB and incorporates work
-copyright Cloudflare, Inc. Its source files are covered by the Mozilla Public
-License 2.0 and the notices reproduced in `licenses/MPL-2.0.txt` and
-`licenses/gotatun-CLOUDFLARE.txt`.
+WireGuard protocol with AmneziaWG and Phobos obfuscation. GotaTun is copyright
+Mullvad VPN AB and incorporates work copyright Cloudflare, Inc. Its source files
+are covered by the Mozilla Public License 2.0 and the notices reproduced in
+`licenses/MPL-2.0.txt` and `licenses/gotatun-CLOUDFLARE.txt`.
 
 The corresponding modified source is available at:
 
+- https://github.com/AYastrebov/gotatun/tree/f01346e9b602eae227ac650da62d8e3d7d3a33be
+- https://github.com/AYastrebov/gotatun/archive/f01346e9b602eae227ac650da62d8e3d7d3a33be.tar.gz
+
+The base commits are available at:
+
 - https://github.com/cfal/gotatun/tree/9e8358258197662ff328854369b881b0dd3c35ef
-- https://github.com/cfal/gotatun/archive/9e8358258197662ff328854369b881b0dd3c35ef.tar.gz
-
-The upstream base commit is available at:
-
 - https://github.com/mullvad/gotatun/tree/3b14873e2c20ffa895312dc96b740488dd2c7950
 
 Recipients may obtain, modify, and redistribute the covered source under the
