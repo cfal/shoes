@@ -52,7 +52,7 @@ Regenerate the bundle after changing Cargo.lock, using cargo-about 0.9.3:
 cargo install --locked --features cli cargo-about@0.9.3
 python3 scripts/generate-release-notices.py
 cargo fetch --locked
-rustup component add rust-src --toolchain 1.100.0
+rustup component add rust-src --toolchain 1.100.1
 python3 scripts/test-release-notices.py
 ```
 
@@ -68,18 +68,18 @@ invokes it before uploading tarballs. Do not remove the bundle when redistributi
 
 ## Rust Standard Library
 
-Release builds use Rust 1.100.0. `licenses/rust-1.100.0-COPYRIGHT-library.html`
+Release builds use Rust 1.100.1. `licenses/rust-1.100.1-COPYRIGHT-library.html`
 reproduces the toolchain's standard-library copyright and dependency notices.
-`licenses/rust-1.100.0-sysroot-supplement.txt` supplies the exact vendored licenses
+`licenses/rust-1.100.1-sysroot-supplement.txt` supplies the exact vendored licenses
 for sysroot package versions missing from that upstream document, plus the
 in-tree `core::slice::memchr` attribution. The notice tests reconcile the matching
 `rust-src` lockfile against these files. MIPS builds compile
 this sysroot from the matching `rust-src` rather than using a prebuilt standard
-library. `licenses/rust-1.100.0-compiler-builtins.txt` additionally reproduces
+library. `licenses/rust-1.100.1-compiler-builtins.txt` additionally reproduces
 the compiler-builtins and bundled libm licenses and their source-file notices.
 These files are separate from the Cargo dependency bundle above.
 
-Source: https://github.com/rust-lang/rust/tree/1.100.0/library.
+Source: https://github.com/rust-lang/rust/tree/1.100.1/library.
 
 ## MIPS C Runtime
 

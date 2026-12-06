@@ -107,7 +107,7 @@ async fn free_port() -> u16 {
 }
 
 async fn start_target(hybrid: bool, padded: bool) -> (u16, TaskGuard) {
-    let key = rcgen::KeyPair::generate().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = rcgen::CertificateParams::new(vec!["cover.test".into()]).unwrap();
     if padded {
         params

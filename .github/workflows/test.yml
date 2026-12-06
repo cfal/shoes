@@ -33,7 +33,7 @@ jobs:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
       with:
-        toolchain: 1.100.0
+        toolchain: 1.100.1
         components: rust-src
     - uses: taiki-e/install-action@v2
       with:

@@ -80,7 +80,7 @@ pub fn request(
         .method(if upload { Method::POST } else { Method::GET })
         .uri(uri);
     for (name, value) in &config.headers {
-        request = request.header(name, value);
+        request = request.header(name, value.as_bytes());
     }
     let padding =
         "X".repeat(sample(config.x_padding_bytes.bounds((100, 1000), false)?).max(1) as usize);
@@ -299,6 +299,35 @@ mod tests {
             let request = Request::get(uri).body(()).unwrap();
             assert_eq!(classify(&config, &path, &request), Err(status));
         }
+    }
+
+    #[test]
+    fn configured_header_preserves_utf8_octets() {
+        let value = "caf\u{e9}";
+        let client: ResolvedXhttpClientConfig =
+            crate::config::test_support::from_json(serde_json::json!({
+                "headers": {"X-Token": value}, "protocol": {"type": "socks"}
+            }))
+            .unwrap();
+        let server: ResolvedXhttpServerConfig =
+            crate::config::test_support::from_json(serde_json::json!({
+                "matching_headers": {"X-Token": value}, "protocol": {"type": "socks"}
+            }))
+            .unwrap();
+        client.validate().unwrap();
+        server.validate().unwrap();
+        let request = request(
+            &client,
+            &Path::new("/").unwrap(),
+            "front.test",
+            true,
+            "id",
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(request.headers()["x-token"].as_bytes(), value.as_bytes());
+        assert!(has_matching_headers(&server, request.headers()));
     }
 
     #[test]

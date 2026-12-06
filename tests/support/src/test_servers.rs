@@ -687,7 +687,11 @@ pub async fn start_tls_stream_echo_server(
 pub fn reality_tls_template_config() -> std::io::Result<Arc<ServerConfig>> {
     use rustls::crypto::aws_lc_rs::{cipher_suite, kx_group};
 
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])
+    // The template's 128-byte CertificateVerify record is sized for P-256.
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(std::io::Error::other)?;
+    let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+        .and_then(|params| params.self_signed(&key))
         .map_err(std::io::Error::other)?;
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.cipher_suites = vec![cipher_suite::TLS13_AES_128_GCM_SHA256];
@@ -697,8 +701,8 @@ pub fn reality_tls_template_config() -> std::io::Result<Arc<ServerConfig>> {
         .map_err(std::io::Error::other)?
         .with_no_client_auth()
         .with_single_cert(
-            vec![cert.cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
         )
         .map_err(std::io::Error::other)?;
     Ok(Arc::new(config))

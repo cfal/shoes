@@ -1403,6 +1403,8 @@ Package: windows-implement 0.60.2
 Repository: https://github.com/microsoft/windows-rs
 Package: windows-interface 0.59.3
 Repository: https://github.com/microsoft/windows-rs
+Package: windows-link 0.101.0
+Repository: https://github.com/microsoft/windows-rs
 Package: windows-link 0.2.1
 Repository: https://github.com/microsoft/windows-rs
 Package: windows-registry 0.6.1
@@ -1410,6 +1412,8 @@ Repository: https://github.com/microsoft/windows-rs
 Package: windows-result 0.4.1
 Repository: https://github.com/microsoft/windows-rs
 Package: windows-strings 0.5.1
+Repository: https://github.com/microsoft/windows-rs
+Package: windows-sys 0.101.0
 Repository: https://github.com/microsoft/windows-rs
 Package: windows-sys 0.52.0
 Repository: https://github.com/microsoft/windows-rs
@@ -2262,7 +2266,7 @@ Repository: https://github.com/daxpedda/web-time
 
 
 License: Apache License 2.0 (Apache-2.0)
-Package: instant-acme 0.8.5
+Package: instant-acme 0.8.6
 Repository: https://github.com/djc/instant-acme
 Package: quinn-proto 0.11.19
 Repository: https://github.com/quinn-rs/quinn
@@ -2475,7 +2479,7 @@ Repository: https://github.com/quinn-rs/quinn
 
 
 License: Apache License 2.0 (Apache-2.0)
-Package: ipnet 2.12.2
+Package: ipnet 2.12.3
 Repository: https://github.com/krisprice/ipnet
 Package: prefix-trie 0.8.4
 Repository: https://github.com/tiborschneider/prefix-trie
@@ -3749,7 +3753,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 License: Apache License 2.0 (Apache-2.0)
-Package: http 1.5.0
+Package: http 1.6.0
 Repository: https://github.com/hyperium/http
 
                               Apache License
@@ -5408,7 +5412,7 @@ limitations under the License.
 License: Apache License 2.0 (Apache-2.0)
 Package: rustls 0.23.46
 Repository: https://github.com/rustls/rustls
-Package: arrayvec 0.7.8
+Package: arrayvec 0.7.9
 Repository: https://github.com/bluss/arrayvec
 Package: asn1-rs-derive 0.6.0
 Repository: https://github.com/rusticata/asn1-rs.git
@@ -5416,7 +5420,7 @@ Package: asn1-rs 0.7.2
 Repository: https://github.com/rusticata/asn1-rs.git
 Package: async-channel 2.5.0
 Repository: https://github.com/smol-rs/async-channel
-Package: async-task 4.7.1
+Package: async-task 4.8.0
 Repository: https://github.com/smol-rs/async-task
 Package: atomic-waker 1.1.2
 Repository: https://github.com/smol-rs/atomic-waker
@@ -5434,7 +5438,7 @@ Package: blocking 1.7.0
 Repository: https://github.com/smol-rs/blocking
 Package: bumpalo 3.20.4
 Repository: https://github.com/fitzgen/bumpalo
-Package: cc 1.11.3
+Package: cc 1.13.0
 Repository: https://github.com/rust-lang/cc-rs
 Package: cfg-if 1.0.5
 Repository: https://github.com/rust-lang/cfg-if
@@ -5474,7 +5478,7 @@ Package: eyre 0.6.14
 Repository: https://github.com/eyre-rs/eyre
 Package: fastrand 2.5.0
 Repository: https://github.com/smol-rs/fastrand
-Package: find-msvc-tools 0.1.15
+Package: find-msvc-tools 0.1.17
 Repository: https://github.com/rust-lang/cc-rs
 Package: flate2 1.1.11
 Repository: https://github.com/rust-lang/flate2-rs
@@ -5482,7 +5486,7 @@ Package: fnv 1.0.7
 Repository: https://github.com/servo/rust-fnv
 Package: form_urlencoded 1.2.3
 Repository: https://github.com/servo/rust-url
-Package: futures-lite 2.6.1
+Package: futures-lite 2.7.0
 Repository: https://github.com/smol-rs/futures-lite
 Package: hash32 0.3.1
 Repository: https://github.com/japaric/hash32
@@ -5556,7 +5560,7 @@ Package: rusticata-macros 4.1.0
 Repository: https://github.com/rusticata/rusticata-macros.git
 Package: scopeguard 1.2.0
 Repository: https://github.com/bluss/scopeguard
-Package: signal-hook-registry 1.4.8
+Package: signal-hook-registry 1.4.9
 Repository: https://github.com/vorner/signal-hook
 Package: simd_cesu8 1.2.0
 Repository: https://github.com/seancroach/simd_cesu8
@@ -8263,7 +8267,7 @@ limitations under the License.
 License: Apache License 2.0 (Apache-2.0)
 Package: blake3 1.8.9
 Repository: https://github.com/BLAKE3-team/BLAKE3
-Package: android_system_properties 0.1.6
+Package: android_system_properties 0.1.7
 Repository: https://github.com/nical/android_system_properties
 Package: anyhow 1.0.105
 Repository: https://github.com/dtolnay/anyhow
@@ -8309,7 +8313,7 @@ Package: objc2-core-foundation 0.3.2
 Repository: https://github.com/madsmtm/objc2
 Package: objc2-core-services 0.3.2
 Repository: https://github.com/madsmtm/objc2
-Package: pin-project-lite 0.2.18
+Package: pin-project-lite 0.2.19
 Repository: https://github.com/taiki-e/pin-project-lite
 Package: portable-atomic 1.15.0
 Repository: https://github.com/taiki-e/portable-atomic
@@ -8327,9 +8331,9 @@ Package: rand 0.9.5
 Repository: https://github.com/rust-random/rand
 Package: rand_chacha 0.9.0
 Repository: https://github.com/rust-random/rand
-Package: rcgen 0.14.10
+Package: rcgen 0.14.11
 Repository: https://github.com/rustls/rcgen
-Package: rustc-hash 2.1.3
+Package: rustc-hash 2.1.4
 Repository: https://github.com/rust-lang/rustc-hash
 Package: rustversion 1.0.23
 Repository: https://github.com/dtolnay/rustversion
@@ -10982,7 +10986,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 
 License: MIT License (MIT)
-Package: wintun-bindings 0.7.40
+Package: wintun-bindings 0.7.41
 Repository: https://github.com/tun2proxy/wintun-bindings
 
 Copyright 2024 ssrlive.
@@ -11350,7 +11354,7 @@ SOFTWARE.
 License: MIT License (MIT)
 Package: aho-corasick 1.1.5
 Repository: https://github.com/BurntSushi/aho-corasick
-Package: byteorder 1.5.0
+Package: byteorder 1.5.1
 Repository: https://github.com/BurntSushi/byteorder
 Package: memchr 2.8.3
 Repository: https://github.com/BurntSushi/memchr
@@ -12091,7 +12095,7 @@ ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation a
 
 
 License: Do What The F*ck You Want To Public License (WTFPL)
-Package: tun 0.8.15
+Package: tun 0.8.16
 Repository: https://github.com/meh/rust-tun
 
 DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE

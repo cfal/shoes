@@ -135,7 +135,7 @@ fn validate_header_values<'a>(
     values: impl IntoIterator<Item = &'a String>,
 ) -> io::Result<()> {
     for value in values {
-        http::HeaderValue::try_from(value).map_err(io::Error::other)?;
+        http::HeaderValue::from_bytes(value.as_bytes()).map_err(io::Error::other)?;
         // HTTP/1 receivers strip edge whitespace and HTTP/2 and HTTP/3 forbid it,
         // so such a value never arrives as configured.
         if value.starts_with([' ', '\t']) || value.ends_with([' ', '\t']) {

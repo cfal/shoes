@@ -536,6 +536,46 @@ consumers after re-resolution.
   Release toolchains, Action refs and mobile floors were already current or
   deliberately pinned.
 
+## December 6, 2026 Refresh
+
+- [http 1.6](https://github.com/hyperium/http/blob/v1.6.0/CHANGELOG.md)
+  tightens header-name validation and distinguishes ASCII strings from opaque
+  field values. Hysteria2 clients and configured XHTTP/WebSocket headers retain
+  their existing UTF-8 bytes. Byte validation still rejects CR, LF and NUL;
+  it does not relax header-name, Host or framing rules.
+- rcgen 0.14.11 and instant-acme 0.8.6 change default key generation from
+  P-256 to P-384. Shoes supplies its own CSR and explicitly selects P-256 for
+  the ACME account (ES256), certificate orders and TLS-ALPN-01 challenges.
+  Existing keys need no conversion. REALITY already selects Ed25519 explicitly;
+  its TLS camouflage fixtures retain P-256. A P-384 CertificateVerify does not
+  fit the template's existing 128-byte record.
+- arrayvec fixes undefined behavior in iteration and panic cleanup. cc 1.13
+  honors CPPFLAGS and only inherits Rust flags for the Cargo target; validate
+  native crypto on the release and mobile matrices. tun 0.8.16 changes Windows
+  Wintun DLL lookup to search ancestor directories, not the Unix device code.
+  Shoes' TUN module is Unix-only. Wintun and tun account for the additional
+  windows-sys/link 0.101 family; async-task's cancellation and memory-safety
+  fixes are also on that Windows dependency path, not Shoes' Tokio scheduler.
+- All six cfal source revisions and consumer sets are unchanged. No nix patch
+  remains. Notify 9 and parking_lot 0.13 retain the macOS watcher and 32-bit
+  Android blockers described above. Other incompatible transitive families
+  remain parent-constrained. In particular, GotaTun requires x25519-dalek 2,
+  which requires curve25519-dalek 4. RustSec reports
+  [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+  on both lockfiles; the advisory excludes the x-only operation used by this
+  graph. This is not an upgrade to the fixed 5.1 family. Chrono and
+  unsafe-libyaml retain their unmaintained notices.
+- Release builds use Rust 1.100.1 with corresponding sysroot notices; the
+  library minimum stays at 1.99.1. The docs and release actions advance to
+  setup-node 7.2.0 and action-gh-release 3.0.5 without permission changes.
+  Draft release reruns explicitly retain the existing body instead of replacing
+  manual edits with generated notes. Coverage uses cargo-llvm-cov 0.9.3.
+  Go 1.27.4, cross, Bookworm,
+  the OpenWrt toolchain, Android API 21 and pinned test peers are unchanged.
+- Astro 7.4.14, Starlight 0.43.2 and Vite 8.4.1 now share one rolldown 1.3.4
+  and its native bindings. The docs check verifies both locales, copyable
+  examples, link targets and the sitemap.
+
 ## Validation
 
 Use [the test guide](tests/README.md) and current workflows for exact commands.

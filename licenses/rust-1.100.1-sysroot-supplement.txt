@@ -1,5 +1,5 @@
-Rust 1.100.0 sysroot notice supplement
-Source: https://github.com/rust-lang/rust/tree/1.100.0/library
+Rust 1.100.1 sysroot notice supplement
+Source: https://github.com/rust-lang/rust/tree/1.100.1/library
 
 Package: addr2line 0.27.1
 

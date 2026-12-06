@@ -31,7 +31,7 @@ fn padding(min: usize, max: usize) -> String {
 }
 
 fn auth_request(password: &str) -> io::Result<http::Request<()>> {
-    let mut auth = http::HeaderValue::from_str(password)
+    let mut auth = http::HeaderValue::from_bytes(password.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid HY2 auth header"))?;
     auth.set_sensitive(true);
     http::Request::builder()

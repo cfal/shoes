@@ -151,7 +151,7 @@ hyper-util = { version = "*", features = ["tokio", "server"] }
 hyper-tungstenite = "0.30.0"
 memory-stats = "1.2.0"
 indexmap = "*"
-instant-acme = { version = "=0.8.5", default-features = false, features = ["aws-lc-rs", "rcgen", "time", "x509-parser"] }
+instant-acme = { version = "=0.8.6", default-features = false, features = ["aws-lc-rs", "rcgen", "time", "x509-parser"] }
 ipnetwork = { version = "0.21", features = ["serde"] }
 libc = "*"
 log = { version = "*", features = ["std", "release_max_level_info"] }
