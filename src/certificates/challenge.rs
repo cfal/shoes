@@ -29,7 +29,8 @@ pub(super) fn tls_config(domain: &str, digest: &[u8]) -> io::Result<Arc<rustls::
     if digest.len() != 32 {
         return Err(invalid("invalid ACME authorization digest"));
     }
-    let key = rcgen::KeyPair::generate().map_err(io::Error::other)?;
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(io::Error::other)?;
     let mut params =
         rcgen::CertificateParams::new(vec![domain.to_owned()]).map_err(io::Error::other)?;
     let now = std::time::SystemTime::now();

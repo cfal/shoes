@@ -133,7 +133,7 @@ pub(crate) fn validate_early_data(
     for (name, value) in headers.into_iter().flatten() {
         let name = http::header::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| invalid("invalid WebSocket matching header name"))?;
-        http::HeaderValue::from_str(value)
+        http::HeaderValue::from_bytes(value.as_bytes())
             .map_err(|_| invalid("invalid WebSocket matching header value"))?;
         if !names.insert(name.clone()) || early.header.as_deref() == Some(name.as_str()) {
             return Err(invalid("duplicate or conflicting WebSocket header"));
@@ -230,6 +230,11 @@ mod tests {
                 validate_early_data(Some("/ws"), Some(&headers), 32, Some("x-early"), false)
                     .is_err()
             );
+        }
+        let mut headers = host.clone();
+        headers.insert("X-Token".into(), "caf\u{e9}".into());
+        for server in [false, true] {
+            assert!(validate_early_data(Some("/ws"), Some(&headers), 32, None, server).is_ok());
         }
         for authority in ["", "http://example.test", "user@example.test", "a b"] {
             let headers = HashMap::from_iter([("Host".into(), authority.into())]);

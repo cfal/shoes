@@ -26,7 +26,7 @@ pub struct Hysteria2ClientConfig {
 
 impl Hysteria2ClientConfig {
     pub fn validate(&self) -> io::Result<()> {
-        http::HeaderValue::from_str(&self.password.0)
+        http::HeaderValue::from_bytes(self.password.0.as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid HY2 auth header"))?;
         if self
             .obfs

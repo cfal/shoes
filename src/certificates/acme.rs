@@ -548,7 +548,8 @@ pub(super) fn load_cached(source: &Source, config: &AcmeConfig) -> io::Result<()
 }
 
 fn initial_state(config: &AcmeConfig) -> io::Result<State> {
-    let key = rcgen::KeyPair::generate().map_err(io::Error::other)?;
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(io::Error::other)?;
     let state = State {
         directory_url: config.directory_url.clone(),
         domains: config.domains.clone(),
@@ -982,7 +983,7 @@ impl Scheduler {
                 .cloned()
                 .map(Identifier::Dns)
                 .collect();
-            let key = rcgen::KeyPair::generate()
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
                 .map_err(|_| instant_acme::Error::Crypto)?
                 .serialize_pem();
             let (order, response) = client

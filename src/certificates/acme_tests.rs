@@ -600,6 +600,7 @@ async fn handle(
             assert_eq!(state.orders[id].status, "ready");
             let csr = B64.decode(payload["csr"].as_str().unwrap()).unwrap();
             let mut csr = rcgen::CertificateSigningRequestParams::from_der(&csr.into()).unwrap();
+            assert_eq!(csr.public_key.algorithm(), &rcgen::PKCS_ECDSA_P256_SHA256);
             assert_eq!(
                 csr.params.subject_alt_names,
                 [rcgen::SanType::DnsName("proxy.test".try_into().unwrap())]
