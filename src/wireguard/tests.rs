@@ -215,16 +215,23 @@ fn stale_peer_refresh_respects_keepalive_window_across_session_expiry() {
         local: "0.0.0.0:51820".parse().unwrap(),
         started,
         interval: Duration::from_secs(60),
+        session_lifetime: STALE_HANDSHAKE,
     };
 
-    assert_eq!(StalePeerRefresh::stale_threshold(None), STALE_HANDSHAKE);
-    assert_eq!(StalePeerRefresh::stale_threshold(Some(0)), STALE_HANDSHAKE);
     assert_eq!(
-        StalePeerRefresh::stale_threshold(Some(25)),
+        StalePeerRefresh::stale_threshold(STALE_HANDSHAKE, None),
+        STALE_HANDSHAKE
+    );
+    assert_eq!(
+        StalePeerRefresh::stale_threshold(STALE_HANDSHAKE, Some(0)),
+        STALE_HANDSHAKE
+    );
+    assert_eq!(
+        StalePeerRefresh::stale_threshold(STALE_HANDSHAKE, Some(25)),
         Duration::from_secs(220)
     );
     assert_eq!(
-        StalePeerRefresh::stale_threshold(Some(300)),
+        StalePeerRefresh::stale_threshold(STALE_HANDSHAKE, Some(300)),
         Duration::from_secs(495)
     );
 

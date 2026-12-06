@@ -19,6 +19,7 @@ impl SourceProbe for FakeProbe {
 struct Harness {
     state: Arc<Mutex<io::Result<Option<IpAddr>>>>,
     count: Arc<AtomicUsize>,
+    targets: watch::Sender<Vec<SocketAddr>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -30,8 +31,9 @@ async fn start(initial: &str) -> Harness {
     let state = Arc::new(Mutex::new(Ok(Some(ip(initial)))));
     let count = Arc::new(AtomicUsize::new(0));
     let counter = count.clone();
+    let (targets, watched) = watch::channel(vec!["203.0.113.1:51820".parse().unwrap()]);
     let task = tokio::spawn(run(
-        vec!["203.0.113.1:51820".parse().unwrap()],
+        watched,
         FakeProbe(state.clone()),
         WATCH_INTERVAL,
         move || {
@@ -41,7 +43,12 @@ async fn start(initial: &str) -> Harness {
     // Let the first snapshot finish. Paused time does not auto-advance while a blocking probe
     // runs, so this is deterministic.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    Harness { state, count, task }
+    Harness {
+        state,
+        count,
+        targets,
+        task,
+    }
 }
 
 impl Harness {
@@ -87,6 +94,22 @@ async fn losing_and_regaining_the_route_are_changes() {
     assert_eq!(h.fired(), 2);
     h.ticks(3).await;
     assert_eq!(h.fired(), 2);
+    h.task.abort();
+}
+
+/// A re-resolved peer may be reached from another address without the network having changed.
+#[tokio::test(start_paused = true)]
+async fn new_targets_start_a_new_comparison() {
+    let h = start("192.0.2.1").await;
+    h.ticks(1).await;
+    h.targets
+        .send_replace(vec!["[2001:db8::1]:51820".parse().unwrap()]);
+    *h.state.lock() = Ok(Some(ip("2001:db8::2")));
+    h.ticks(2).await;
+    assert_eq!(h.fired(), 0);
+    *h.state.lock() = Ok(Some(ip("2001:db8::3")));
+    h.ticks(1).await;
+    assert_eq!(h.fired(), 1);
     h.task.abort();
 }
 

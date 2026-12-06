@@ -10,6 +10,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokio::sync::watch;
 
 pub(super) const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -99,23 +100,40 @@ fn summarize(
 }
 
 /// Calls `on_change` once per tick whose snapshot differs from the previous one. Losing the
-/// route and getting it back are both changes; a probe that could not run is not. Never returns.
+/// route and getting it back are both changes; a probe that could not run is not. Neither is a
+/// new set of targets, which only starts a new comparison. Never returns.
 pub(super) async fn run<P: SourceProbe>(
-    targets: Vec<SocketAddr>,
+    mut targets: watch::Receiver<Vec<SocketAddr>>,
     probe: P,
     interval: Duration,
     on_change: impl Fn() + Send,
 ) {
-    let targets: Arc<[SocketAddr]> = targets.into();
     let probe = Arc::new(probe);
-    let mut last = summarize(&targets, &[], snapshot(&targets, &probe).await);
+    let mut current_targets: Arc<[SocketAddr]> = targets.borrow_and_update().as_slice().into();
+    let mut last = summarize(
+        &current_targets,
+        &[],
+        snapshot(&current_targets, &probe).await,
+    );
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
     loop {
         ticker.tick().await;
-        let current = summarize(&targets, &last, snapshot(&targets, &probe).await);
-        if current != last {
+        // An error means the sender is gone, so the targets are final.
+        let retargeted = targets.has_changed().unwrap_or(false);
+        if retargeted {
+            current_targets = targets.borrow_and_update().as_slice().into();
+            last.clear();
+        }
+        let current = summarize(
+            &current_targets,
+            &last,
+            snapshot(&current_targets, &probe).await,
+        );
+        if retargeted {
+            last = current;
+        } else if current != last {
             last = current;
             on_change();
         }
