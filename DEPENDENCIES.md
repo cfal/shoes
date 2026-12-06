@@ -546,7 +546,9 @@ consumers after re-resolution.
 - rcgen 0.14.11 and instant-acme 0.8.6 change default key generation from
   P-256 to P-384. Shoes supplies its own CSR and explicitly selects P-256 for
   the ACME account (ES256), certificate orders and TLS-ALPN-01 challenges.
-  Existing keys need no conversion. REALITY already selects Ed25519 explicitly.
+  Existing keys need no conversion. REALITY already selects Ed25519 explicitly;
+  its TLS camouflage fixtures retain P-256. A P-384 CertificateVerify does not
+  fit the template's existing 128-byte record.
 - arrayvec fixes undefined behavior in iteration and panic cleanup. cc 1.13
   honors CPPFLAGS and only inherits Rust flags for the Cargo target; validate
   native crypto on the release and mobile matrices. tun 0.8.16 changes Windows
