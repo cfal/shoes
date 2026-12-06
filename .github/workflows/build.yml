@@ -102,7 +102,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
           targets: ${{ !matrix.build_std && matrix.target || '' }}
           components: ${{ matrix.build_std && 'rust-src' || '' }}
 
@@ -271,9 +271,11 @@ jobs:
           subject-path: release-artifacts/*
 
       - name: Create Draft Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: release-artifacts/*
           fail_on_unmatched_files: true
           draft: true
           generate_release_notes: true
+          # Retains any manually edited draft text when regenerating notes on a rerun.
+          append_body: true

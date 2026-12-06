@@ -6,7 +6,7 @@ from pathlib import Path
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
-RELEASE_RUST_VERSION = "1.100.0"
+RELEASE_RUST_VERSION = "1.100.1"
 
 
 def expected_notices():

@@ -1,5 +1,5 @@
-Rust 1.100.0 compiler-builtins and bundled libm
-Source: https://github.com/rust-lang/rust/tree/1.100.0/library/compiler-builtins
+Rust 1.100.1 compiler-builtins and bundled libm
+Source: https://github.com/rust-lang/rust/tree/1.100.1/library/compiler-builtins
 
 Source: LICENSE.txt
 
