@@ -718,6 +718,7 @@ fn build_resolver_with_limits(
             request_timeout: (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs as u64)),
             connect_timeout: Duration::from_secs(entry.connect_timeout_secs as u64),
             attempts: entry.attempts,
+            cache: entry.cache,
             quic_memory_bytes: limits.quic_dns_memory_bytes,
             quic_socket_buffer: limits.quic_socket_buffer,
         };
@@ -788,6 +789,7 @@ fn try_build_hickory_pool(
         }
         if entry.timeout_secs != first.timeout_secs
             || entry.connect_timeout_secs != first.connect_timeout_secs
+            || entry.cache != first.cache
             || entry.attempts != first.attempts
             || entry.ip_strategy != first.ip_strategy
         {
@@ -801,6 +803,7 @@ fn try_build_hickory_pool(
         request_timeout: (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs as u64)),
         connect_timeout: Duration::from_secs(first.connect_timeout_secs as u64),
         attempts: first.attempts,
+        cache: first.cache,
         quic_memory_bytes: limits.quic_dns_memory_bytes,
         quic_socket_buffer: limits.quic_socket_buffer,
     };
@@ -1106,6 +1109,7 @@ async fn build_entry_and_plan(
         request_timeout: (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs as u64)),
         connect_timeout: Duration::from_secs(spec.connect_timeout_secs as u64),
         attempts: spec.attempts,
+        cache: spec.cache,
         quic_memory_bytes: registry.limits.quic_dns_memory_bytes,
         quic_socket_buffer: registry.limits.quic_socket_buffer,
     };
@@ -1169,6 +1173,7 @@ async fn build_entry_and_plan(
         spec.attempts,
     );
     entry.native_cache_secs = spec.native_cache_secs;
+    entry.cache = spec.cache;
 
     Ok((entry, plan))
 }

@@ -1856,6 +1856,7 @@ async fn test_dns_system_with_client_chain_rejected() {
             connect_timeout_secs: 5,
             attempts: 1,
             native_cache_secs: None,
+            cache: Default::default(),
         }),
     })];
 
@@ -1979,6 +1980,7 @@ async fn test_dns_udp_with_proxy_chain_rejected() {
                 connect_timeout_secs: 5,
                 attempts: 1,
                 native_cache_secs: None,
+                cache: Default::default(),
             }),
         }),
     ];
@@ -2022,6 +2024,7 @@ async fn test_dns_udp_with_direct_chain_allowed() {
                 connect_timeout_secs: 5,
                 attempts: 1,
                 native_cache_secs: None,
+                cache: Default::default(),
             }),
         }),
     ];
@@ -2067,6 +2070,7 @@ async fn test_dns_h3_with_proxy_chain_rejected() {
                 connect_timeout_secs: 5,
                 attempts: 1,
                 native_cache_secs: None,
+                cache: Default::default(),
             }),
         }),
     ];
@@ -2110,6 +2114,7 @@ async fn test_dns_h3_with_direct_chain_allowed() {
                 connect_timeout_secs: 5,
                 attempts: 1,
                 native_cache_secs: None,
+                cache: Default::default(),
             }),
         }),
     ];
@@ -2146,6 +2151,7 @@ async fn test_dns_tcp_with_client_chain_allowed() {
                 connect_timeout_secs: 5,
                 attempts: 1,
                 native_cache_secs: None,
+                cache: Default::default(),
             }),
         }),
     ];
@@ -2183,6 +2189,7 @@ async fn test_dns_tls_with_client_chain_allowed() {
                 connect_timeout_secs: 5,
                 attempts: 1,
                 native_cache_secs: None,
+                cache: Default::default(),
             }),
         }),
     ];
@@ -2220,6 +2227,7 @@ async fn test_dns_https_with_client_chain_allowed() {
                 connect_timeout_secs: 5,
                 attempts: 1,
                 native_cache_secs: None,
+                cache: Default::default(),
             }),
         }),
     ];
@@ -2377,6 +2385,7 @@ async fn test_dns_group_composition_with_bootstrap() {
                     connect_timeout_secs: 5,
                     attempts: 1,
                     native_cache_secs: None,
+                    cache: Default::default(),
                 },
             ]),
         }),
@@ -2634,4 +2643,61 @@ async fn test_server_dns_unknown_group_ref() {
         "error should mention group name: {}",
         err
     );
+}
+
+#[test]
+fn test_dns_upstream_cache_policy() {
+    for (url, cache, expected_min_ttl) in [
+        (
+            "tcp://192.0.2.1",
+            "{size: 8192, min_ttl_secs: 60}",
+            Some(60),
+        ),
+        ("udp://192.0.2.1", "{size: 0, min_ttl_secs: 0}", Some(0)),
+        (
+            "tls://192.0.2.1",
+            "{size: 20, min_ttl_secs: 60, max_ttl_secs: 60}",
+            Some(60),
+        ),
+        (
+            "tcp://192.0.2.1",
+            "{min_ttl_secs: 60, max_ttl_secs: 30}",
+            None,
+        ),
+        ("tcp://192.0.2.1", "{min_ttl_secs: 86400}", Some(86400)),
+        ("tcp://192.0.2.1", "{min_ttl_secs: 86401}", None),
+        (
+            "tcp://192.0.2.1",
+            "{min_ttl_secs: 86401, max_ttl_secs: 86401}",
+            Some(86401),
+        ),
+        ("system", "{min_ttl_secs: 60}", None),
+    ] {
+        let yaml = format!(
+            "- dns_group: source\n  dns_servers: [{{url: '{url}', cache: {cache}}}]\n- dns_group: composed\n  dns_servers: source\n"
+        );
+        let result = create_server_configs(serde_yaml::from_str(&yaml).unwrap());
+        assert_eq!(
+            result.is_ok(),
+            expected_min_ttl.is_some(),
+            "{yaml}: {:?}",
+            result.as_ref().err()
+        );
+        if let Some(min_ttl) = expected_min_ttl {
+            let config = result.unwrap();
+            assert_eq!(config.dns_groups.len(), 2);
+            for group in config.dns_groups {
+                assert_eq!(group.specs[0].cache.min_ttl_secs, min_ttl);
+            }
+        }
+    }
+    for cache in [
+        "{size: -1}",
+        "{min_ttl_secs: -1}",
+        "{min_ttl_secs: null}",
+        "{min_ttl_sec: 60}",
+    ] {
+        let yaml = format!("url: tcp://192.0.2.1\ncache: {cache}");
+        assert!(serde_yaml::from_str::<DnsServerSpec>(&yaml).is_err());
+    }
 }

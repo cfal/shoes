@@ -41,6 +41,7 @@ fn make_spec(url: &str) -> ExpandedDnsSpec {
         connect_timeout_secs: 5,
         attempts: 1,
         native_cache_secs: 0,
+        cache: Default::default(),
     }
 }
 
@@ -1400,4 +1401,100 @@ async fn test_plan_group_falls_back_for_incompatible_specs() {
         "incompatible specs should fall back to CompositeResolver, got: {}",
         debug
     );
+}
+
+#[test]
+fn test_dns_different_cache_policies_prevent_pooling() {
+    let (chain, bootstrap) = shared_test_deps();
+    for change in 0..3 {
+        let a = make_entry(
+            ParsedDnsServer::Udp {
+                addr: "192.0.2.1:53".parse().unwrap(),
+            },
+            &chain,
+            &bootstrap,
+        );
+        let mut b = make_entry(
+            ParsedDnsServer::Udp {
+                addr: "192.0.2.2:53".parse().unwrap(),
+            },
+            &chain,
+            &bootstrap,
+        );
+        match change {
+            0 => b.cache.size = 0,
+            1 => b.cache.min_ttl_secs = 60,
+            _ => b.cache.max_ttl_secs = Some(60),
+        }
+        assert!(
+            try_build_hickory_pool(&[a, b], GlobalLimits::default())
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_dns_upstream_cache_policy_controls_lookups() {
+    use crate::address::NetLocation;
+    use hickory_resolver::proto::{
+        op::Message,
+        rr::{RData, Record, RecordType, rdata::A},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::UdpSocket;
+    use tokio_util::task::AbortOnDropHandle;
+
+    for (size, min_ttl_secs, expected_queries) in [(128, 60, 1), (128, 0, 2), (0, 60, 2)] {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let yaml = format!(
+            "- dns_group: test-dns
+  dns_servers:
+    - url: udp://{}
+      ip_strategy: ipv4_only
+      timeout_secs: 2
+      attempts: 1
+      cache: {{size: {size}, min_ttl_secs: {min_ttl_secs}}}
+",
+            socket.local_addr().unwrap()
+        );
+        let validated =
+            crate::config::create_server_configs(serde_yaml::from_str(&yaml).unwrap()).unwrap();
+        let registry = build_dns_registry(validated.dns_groups).await.unwrap();
+        let resolver = registry.get_by_name("test-dns").unwrap();
+
+        let queries = Arc::new(AtomicUsize::new(0));
+        let server_queries = queries.clone();
+        let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut bytes = [0; 2048];
+            loop {
+                let (len, peer) = socket.recv_from(&mut bytes).await.unwrap();
+                let mut reply = Message::from_vec(&bytes[..len]).unwrap().into_response();
+                assert_eq!(reply.queries[0].query_type, RecordType::A);
+                reply.add_answer(Record::from_rdata(
+                    reply.queries[0].name().clone(),
+                    0,
+                    RData::A(A::new(192, 0, 2, 42)),
+                ));
+                server_queries.fetch_add(1, Ordering::Relaxed);
+                socket
+                    .send_to(&reply.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        }));
+
+        let location = NetLocation::from_str("cache.test.:443", None).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                resolver.resolve_location(&location).await.unwrap(),
+                ["192.0.2.42:443".parse().unwrap()]
+            );
+        }
+        assert_eq!(
+            queries.load(Ordering::Relaxed),
+            expected_queries,
+            "size={size}, min_ttl_secs={min_ttl_secs}"
+        );
+    }
 }

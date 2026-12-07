@@ -40,6 +40,9 @@
       timeout_secs: 3
       connect_timeout_secs: 1
       attempts: 1
+      cache:
+        size: 8192
+        min_ttl_secs: 60
     - url: tls://8.8.8.8
       server_name: dns.google
       ip_strategy: ipv4_only
