@@ -558,7 +558,7 @@ pub enum ClientProxyConfig {
     #[serde(alias = "ws")]
     Websocket(WebsocketClientConfig),
     #[serde(alias = "splithttp")]
-    Xhttp(super::xhttp::XhttpClientConfig),
+    Xhttp(Box<super::xhttp::XhttpClientConfig>),
     #[serde(alias = "noop")]
     PortForward,
     /// AnyTLS outbound protocol
@@ -786,7 +786,7 @@ pub enum ResolvedClientProxyConfig {
         h2mux: Option<H2MuxConfig>,
     },
     Websocket(crate::config::resolved::ResolvedWebsocketClientConfig),
-    Xhttp(crate::config::resolved::ResolvedXhttpClientConfig),
+    Xhttp(Box<crate::config::resolved::ResolvedXhttpClientConfig>),
     PortForward,
     Anytls {
         password: String,

@@ -160,7 +160,7 @@ impl Client {
         mode: XhttpMode,
         security: Security,
     ) -> io::Result<Self> {
-        let path = Path::new(&config.path)?;
+        let path = Path::client(&config)?;
         Ok(Self {
             memory: Arc::new(Budget::new(config.limits.max_buffered_bytes)),
             admission: Arc::new(Budget::new(config.limits.max_sessions)),
@@ -487,7 +487,7 @@ impl Client {
         let session = if self.mode == XhttpMode::StreamOne {
             String::new()
         } else {
-            crate::uuid_util::generate_uuid()
+            wire::session_id(&self.config)?
         };
         let (errors, mut error_receiver) = tokio::sync::mpsc::channel(1);
         let upload_finished = tokio_util::sync::CancellationToken::new();
@@ -775,15 +775,22 @@ impl Client {
                             done = inflight.next(), if !inflight.is_empty() => window.acknowledge(done.unwrap()?),
                         }
                     };
-                    let mut request = self.request(
-                        session,
-                        Some(sequence),
-                        true,
-                        Body::Chunks(chunks.into_iter().map(|chunk| chunk.into_bytes()).collect()),
-                    )?;
-                    request
-                        .headers_mut()
-                        .insert(http::header::CONTENT_LENGTH, size.into());
+                    let chunks: std::collections::VecDeque<_> =
+                        chunks.into_iter().map(|chunk| chunk.into_bytes()).collect();
+                    let mut request = if self.config.inline_uplink_data() {
+                        let payload: Vec<u8> = chunks.iter().flatten().copied().collect();
+                        let mut request =
+                            self.request(session, Some(sequence), true, Body::Empty)?;
+                        wire::inline_payload(&self.config, request.headers_mut(), &payload)?;
+                        request
+                    } else {
+                        let mut request =
+                            self.request(session, Some(sequence), true, Body::Chunks(chunks))?;
+                        request
+                            .headers_mut()
+                            .insert(http::header::CONTENT_LENGTH, size.into());
+                        request
+                    };
                     let (written, mut uploaded) = UploadSignal::channel();
                     request.extensions_mut().insert(written);
                     next_post_at = tokio::time::Instant::now()
