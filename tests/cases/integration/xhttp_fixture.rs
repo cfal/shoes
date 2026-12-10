@@ -114,6 +114,8 @@ pub struct Fixture {
     pub server_packet_timeout_secs: Option<u64>,
     pub h2_window_bytes: Option<usize>,
     pub matching_headers: Option<Value>,
+    /// Merged into Xray's XHTTP `extra`, on whichever side Xray runs.
+    pub xray_extra: Option<Value>,
     pub pressure: bool,
     cert: PathBuf,
     key: PathBuf,
@@ -269,6 +271,7 @@ impl Fixture {
             server_packet_timeout_secs: None,
             h2_window_bytes: None,
             matching_headers: None,
+            xray_extra: None,
             pressure: false,
             cert,
             key,
@@ -428,6 +431,12 @@ impl Fixture {
                 "certificates":[{"certificateFile":self.cert,"keyFile":self.key}]
             }
         });
+        if let Some(Value::Object(extra)) = &self.xray_extra {
+            stream["xhttpSettings"]["extra"]
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.clone());
+        }
         if !shoes_client {
             stream["tlsSettings"]["pinnedPeerCertSha256"] = json!(self.pin);
         }

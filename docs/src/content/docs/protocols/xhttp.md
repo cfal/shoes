@@ -42,6 +42,77 @@ END_STREAM. A clean EOF already queued to the application remains clean. Retaine
 application bytes still count against byte limits, so a replacement can connect
 while its download waits for the old reader to consume or release those bytes.
 
+## Request layout
+
+These client settings reproduce Xray's options for where a request carries its
+session ID, packet sequence number, padding and packet data, and which method
+uploads use. Set them only to match an Xray server configured with the same
+options. A Shoes server has none of them and reads only the default layout: the
+session ID and sequence number in the path, `x_padding` in a Referer URL, and
+packets in POST or GET bodies, `X-Data-<n>` headers or `X-Data_<n>` cookies.
+
+The fields take Xray's names in snake case, and Xray's values. This sketch matches
+an Xray `extra` with `"xPaddingObfsMode": true`, `"xPaddingKey": "_dc"`,
+`"xPaddingHeader": "Referer"`, `"xPaddingMethod": "tokenish"`,
+`"uplinkHTTPMethod": "GET"`, `"sessionIDPlacement": "query"`,
+`"sessionIDKey": "sid"`, `"seqPlacement": "query"` and `"seqKey": "page"`:
+
+```yaml
+protocol:
+  type: xhttp
+  path: /tunnel
+  mode: packet-up
+  x_padding_bytes: 100-500
+  x_padding_obfs_mode: true
+  x_padding_key: _dc
+  x_padding_header: Referer
+  x_padding_method: tokenish
+  uplink_http_method: GET
+  session_id_placement: query
+  session_id_key: sid
+  seq_placement: query
+  seq_key: page
+  protocol:
+    type: vless
+    user_id: <uuid>
+```
+
+- `session_id_placement` and `seq_placement`: `path` (default), `query`, `header`
+  or `cookie`. `session_id_key` and `seq_key` name the query parameter, header or
+  cookie: `x_session` and `x_seq` by default, `X-Session` and `X-Seq` in a header.
+  As in Xray, the path ends with `/` only while one of the two is in the path.
+- `session_id_table` and `session_id_length`: session IDs of `session_id_length`
+  characters (a number or a `min-max` range from 1 to 256) drawn from the table,
+  instead of UUIDs. The table is a string of letters, digits, `-` and `_`, or one
+  of Xray's names: `ALPHABET`, `Alphabet`, `alphabet`, `BASE36`, `base36`,
+  `Base62`, `HEX`, `hex` or `number`. As in Xray, it must allow at least 2^31 IDs.
+- `x_padding_obfs_mode: true` uses the padding settings below instead of the
+  `x_padding` query in a Referer URL; without it they are ignored.
+  `x_padding_placement` is `queryInHeader` (default: a URL in `x_padding_header`
+  whose `x_padding_key` query parameter is the padding), `header` (the value of
+  `x_padding_header`), `query` or `cookie` (both named `x_padding_key`).
+  `x_padding_header` defaults to `X-Padding` and `x_padding_key` to `x_padding`.
+  `x_padding_method` is `repeat-x` (default) or `tokenish`: random letters and
+  digits whose HPACK Huffman length is within two bytes of the `x_padding_bytes`
+  sample.
+- `uplink_http_method`: the method of upload requests, `POST` by default and
+  case-insensitive. `GET` requires `mode: packet-up`; `CONNECT` is refused.
+  Downloads always use GET.
+- `uplink_data_placement`: `auto` or `body` (default; both send packets as the
+  body), `header` or `cookie`, the last two only with `mode: packet-up`. Packets
+  are then sent as unpadded URL-safe base64 split into `<uplink_data_key>-0`,
+  `-1`, … headers or `<uplink_data_key>_0`, `_1`, … cookies of
+  `uplink_chunk_size` characters (default 3000-4000 for headers and 2048-3072 for
+  cookies, at least 64). `uplink_data_key` defaults to `X-Data` for headers and
+  `x_data` for cookies. A packet is still up to `sc_max_each_post_bytes`; keep it
+  small enough for the server's header limit, which in Xray is
+  `serverMaxHeaderBytes` (8192 by default).
+
+The names a client sets must differ from each other and from `headers`, and be
+valid where they go: a header name other than Host, Cookie or a framing header
+(Referer only for padding), or an RFC 6265 cookie name. `headers` cannot include
+Cookie while the client sets cookies.
+
 ## Modes and transport
 
 - `http_version: auto`: H1 for plaintext TCP, H2 for TLS/REALITY, H3 for QUIC.

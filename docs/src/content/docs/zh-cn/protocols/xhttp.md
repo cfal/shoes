@@ -21,6 +21,41 @@ H2 客户端在 45 秒未收到传输数据后发送 PING，并要求在 10 秒�
 
 H2 正常关闭时，已接纳的响应可以继续读取。确认连接失败时，则立即取消被阻塞的会话任务并释放准入名额。已进入应用读取队列的字节仍可在错误之前读取；传输层或中间缓冲区中的字节可能被丢弃，即使已经收到线上的 END_STREAM。已进入应用队列的正常 EOF 不会被后续错误替换。保留的应用字节仍计入字节上限，因此替代会话可以建立连接，但其下载可能需要等待旧读取者消费或释放这些字节。
 
+<a id="request-layout"></a>
+## 请求布局
+
+这些客户端设置对应 Xray 的选项：请求在何处携带会话 ID、数据包序号、填充和数据包内容，以及上传使用哪种方法。仅在需要匹配配置了相同选项的 Xray 服务端时设置它们。Shoes 服务端没有这些选项，只读取默认布局：会话 ID 和序号位于路径中，`x_padding` 位于 Referer URL 中，数据包位于 POST 或 GET 请求体、`X-Data-<n>` 标头或 `X-Data_<n>` Cookie 中。
+
+字段采用 Xray 名称的 snake case 形式，取值与 Xray 相同。下面的草图对应 Xray `extra` 中的 `"xPaddingObfsMode": true`、`"xPaddingKey": "_dc"`、`"xPaddingHeader": "Referer"`、`"xPaddingMethod": "tokenish"`、`"uplinkHTTPMethod": "GET"`、`"sessionIDPlacement": "query"`、`"sessionIDKey": "sid"`、`"seqPlacement": "query"` 和 `"seqKey": "page"`：
+
+```yaml
+protocol:
+  type: xhttp
+  path: /tunnel
+  mode: packet-up
+  x_padding_bytes: 100-500
+  x_padding_obfs_mode: true
+  x_padding_key: _dc
+  x_padding_header: Referer
+  x_padding_method: tokenish
+  uplink_http_method: GET
+  session_id_placement: query
+  session_id_key: sid
+  seq_placement: query
+  seq_key: page
+  protocol:
+    type: vless
+    user_id: <uuid>
+```
+
+- `session_id_placement` 和 `seq_placement`：`path`（默认）、`query`、`header` 或 `cookie`。`session_id_key` 和 `seq_key` 指定查询参数、标头或 Cookie 的名称：默认为 `x_session` 和 `x_seq`，放在标头中时为 `X-Session` 和 `X-Seq`。与 Xray 相同，仅当二者之一位于路径中时，路径才以 `/` 结尾。
+- `session_id_table` 和 `session_id_length`：会话 ID 改为从字符表中抽取 `session_id_length` 个字符（数字或 1 到 256 之间的 `min-max` 范围），而不是 UUID。字符表是由字母、数字、`-` 和 `_` 组成的字符串，或 Xray 的预设名称之一：`ALPHABET`、`Alphabet`、`alphabet`、`BASE36`、`base36`、`Base62`、`HEX`、`hex` 或 `number`。与 Xray 相同，它必须至少允许 2^31 个 ID。
+- `x_padding_obfs_mode: true` 使用下面的填充设置，而不是 Referer URL 中的 `x_padding` 查询参数；未启用时这些设置被忽略。`x_padding_placement` 为 `queryInHeader`（默认：`x_padding_header` 中的 URL，其 `x_padding_key` 查询参数即为填充）、`header`（`x_padding_header` 的值）、`query` 或 `cookie`（二者均以 `x_padding_key` 命名）。`x_padding_header` 默认为 `X-Padding`，`x_padding_key` 默认为 `x_padding`。`x_padding_method` 为 `repeat-x`（默认）或 `tokenish`：随机字母和数字，其 HPACK Huffman 编码长度与 `x_padding_bytes` 的采样值相差不超过两个字节。
+- `uplink_http_method`：上传请求的方法，默认为 `POST`，不区分大小写。`GET` 需要 `mode: packet-up`；`CONNECT` 会被拒绝。下载始终使用 GET。
+- `uplink_data_placement`：`auto` 或 `body`（默认；二者都将数据包作为请求体发送）、`header` 或 `cookie`，后两者仅可用于 `mode: packet-up`。此时数据包以不带填充的 URL 安全 base64 编码，拆分为每段 `uplink_chunk_size` 个字符的 `<uplink_data_key>-0`、`-1`…… 标头或 `<uplink_data_key>_0`、`_1`…… Cookie（标头默认 3000-4000，Cookie 默认 2048-3072，至少 64）。`uplink_data_key` 用于标头时默认为 `X-Data`，用于 Cookie 时默认为 `x_data`。每个数据包仍最多为 `sc_max_each_post_bytes`；请使其足够小，以适应服务端的标头上限，Xray 中为 `serverMaxHeaderBytes`（默认 8192）。
+
+客户端设置的名称必须彼此不同，也不能与 `headers` 重复，并且在其位置上有效：除 Host、Cookie 和传输帧相关标头之外的标头名称（Referer 仅可用于填充），或符合 RFC 6265 的 Cookie 名称。客户端设置 Cookie 时，`headers` 不能包含 Cookie。
+
 ## 模式与传输
 
 - `http_version: auto`：H1为明文TCP，H2为TLS/REALITY，H3为QUIC。 `http/1.1` 的显式 TLS ALPN 选择 H1。显式明文H2使用h2c先验知识，而不是HTTP升级。

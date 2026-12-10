@@ -31,6 +31,76 @@ pub enum XhttpVersion {
     H3,
 }
 
+/// Where a client puts its session ID or packet sequence number.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum XhttpPlacement {
+    #[default]
+    Path,
+    Query,
+    Header,
+    Cookie,
+}
+
+/// Where a client puts its padding when `x_padding_obfs_mode` is set.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum XhttpPaddingPlacement {
+    /// A URL in `x_padding_header` whose query holds the padding.
+    #[default]
+    #[serde(rename = "queryInHeader")]
+    QueryInHeader,
+    #[serde(rename = "header")]
+    Header,
+    #[serde(rename = "query")]
+    Query,
+    #[serde(rename = "cookie")]
+    Cookie,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum XhttpPaddingMethod {
+    /// A run of `X`.
+    #[default]
+    RepeatX,
+    /// Random base62 whose HPACK Huffman length is the padding length.
+    Tokenish,
+}
+
+/// Where a packet-up client puts each packet.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum XhttpDataPlacement {
+    /// The body, as `body` does.
+    #[default]
+    Auto,
+    Body,
+    Header,
+    Cookie,
+}
+
+/// Xray's named session ID alphabets.
+const SESSION_ID_TABLES: [(&str, &str); 9] = [
+    ("ALPHABET", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+    (
+        "Alphabet",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    ),
+    ("BASE36", "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+    (
+        "Base62",
+        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    ),
+    ("HEX", "0123456789ABCDEF"),
+    ("alphabet", "abcdefghijklmnopqrstuvwxyz"),
+    ("base36", "0123456789abcdefghijklmnopqrstuvwxyz"),
+    ("hex", "0123456789abcdef"),
+    ("number", "0123456789"),
+];
+
+/// The longest session ID a Shoes server accepts.
+const MAX_SESSION_ID_LENGTH: u32 = 256;
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum XhttpRange {
@@ -318,6 +388,46 @@ pub struct XhttpClientRecord<P> {
     pub sc_min_posts_interval_ms: XhttpRange,
     #[serde(default)]
     pub no_grpc_header: bool,
+    /// Uses the `x_padding_*` settings below instead of `x_padding` in a Referer URL.
+    #[serde(default)]
+    pub x_padding_obfs_mode: bool,
+    /// The padding's query or cookie name; empty is `x_padding`.
+    #[serde(default)]
+    pub x_padding_key: String,
+    /// The padding's header; empty is `X-Padding`.
+    #[serde(default)]
+    pub x_padding_header: String,
+    #[serde(default)]
+    pub x_padding_placement: XhttpPaddingPlacement,
+    #[serde(default)]
+    pub x_padding_method: XhttpPaddingMethod,
+    /// The method of upload requests; empty is POST. GET needs packet-up.
+    #[serde(default)]
+    pub uplink_http_method: String,
+    #[serde(default)]
+    pub session_id_placement: XhttpPlacement,
+    /// Empty is `x_session` in a query or cookie and `X-Session` in a header.
+    #[serde(default)]
+    pub session_id_key: String,
+    /// Session ID characters, or one of Xray's named tables; empty sends UUIDs.
+    #[serde(default)]
+    pub session_id_table: String,
+    #[serde(default)]
+    pub session_id_length: XhttpRange,
+    #[serde(default)]
+    pub seq_placement: XhttpPlacement,
+    /// Empty is `x_seq` in a query or cookie and `X-Seq` in a header.
+    #[serde(default)]
+    pub seq_key: String,
+    #[serde(default)]
+    pub uplink_data_placement: XhttpDataPlacement,
+    /// Packets go in `<key>-<n>` headers or `<key>_<n>` cookies; empty is
+    /// `X-Data` for headers and `x_data` for cookies.
+    #[serde(default)]
+    pub uplink_data_key: String,
+    /// Base64 characters per data header or cookie; 3000-4000 and 2048-3072 by default.
+    #[serde(default)]
+    pub uplink_chunk_size: XhttpRange,
     #[serde(default = "default_download_idle_timeout_secs")]
     pub download_idle_timeout_secs: u64,
     #[serde(default = "default_packet_pipeline_depth")]
@@ -332,6 +442,269 @@ pub struct XhttpClientRecord<P> {
 }
 
 pub type XhttpClientConfig = XhttpClientRecord<ClientProxyConfig>;
+
+/// A request name the client sets besides the configured `headers`.
+enum Slot<'a> {
+    Header(&'a str),
+    Cookie(&'a str),
+    Query(&'a str),
+}
+
+impl<'a> Slot<'a> {
+    fn new(placement: XhttpPlacement, key: &'a str) -> Option<Self> {
+        match placement {
+            XhttpPlacement::Path => None,
+            XhttpPlacement::Query => Some(Self::Query(key)),
+            XhttpPlacement::Header => Some(Self::Header(key)),
+            XhttpPlacement::Cookie => Some(Self::Cookie(key)),
+        }
+    }
+}
+
+fn key_or<'a>(key: &'a str, default: &'a str) -> &'a str {
+    if key.is_empty() { default } else { key }
+}
+
+/// RFC 6265's cookie-name: an RFC 7230 token.
+fn is_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn validate_slot_header(name: &str, padding: bool) -> io::Result<http::HeaderName> {
+    let header = http::HeaderName::try_from(name).map_err(io::Error::other)?;
+    if header == http::header::HOST
+        || header == http::header::COOKIE
+        || (conflicts_with_framing(&header) && !(padding && header == http::header::REFERER))
+    {
+        return Err(invalid(&format!(
+            "XHTTP cannot place request data in the {name} header"
+        )));
+    }
+    Ok(header)
+}
+
+impl<P> XhttpClientRecord<P> {
+    /// The method of upload requests.
+    pub fn uplink_method(&self) -> io::Result<http::Method> {
+        if self.uplink_http_method.is_empty() {
+            return Ok(http::Method::POST);
+        }
+        http::Method::from_bytes(self.uplink_http_method.to_ascii_uppercase().as_bytes())
+            .map_err(|_| invalid("XHTTP uplink_http_method is not an HTTP method"))
+    }
+
+    pub fn session_id_key(&self) -> &str {
+        key_or(
+            &self.session_id_key,
+            if self.session_id_placement == XhttpPlacement::Header {
+                "X-Session"
+            } else {
+                "x_session"
+            },
+        )
+    }
+
+    pub fn seq_key(&self) -> &str {
+        key_or(
+            &self.seq_key,
+            if self.seq_placement == XhttpPlacement::Header {
+                "X-Seq"
+            } else {
+                "x_seq"
+            },
+        )
+    }
+
+    pub fn padding_key(&self) -> &str {
+        key_or(&self.x_padding_key, "x_padding")
+    }
+
+    pub fn padding_header(&self) -> &str {
+        key_or(&self.x_padding_header, "X-Padding")
+    }
+
+    pub fn uplink_data_key(&self) -> &str {
+        key_or(
+            &self.uplink_data_key,
+            if self.uplink_data_placement == XhttpDataPlacement::Cookie {
+                "x_data"
+            } else {
+                "X-Data"
+            },
+        )
+    }
+
+    /// Whether packets travel in headers or cookies instead of the body.
+    pub fn inline_uplink_data(&self) -> bool {
+        matches!(
+            self.uplink_data_placement,
+            XhttpDataPlacement::Header | XhttpDataPlacement::Cookie
+        )
+    }
+
+    /// Base64 characters per data header or cookie, at least 64 as in Xray.
+    pub fn uplink_chunk_bounds(&self) -> io::Result<(u32, u32)> {
+        let default = if self.uplink_data_placement == XhttpDataPlacement::Cookie {
+            (2048, 3072)
+        } else {
+            (3000, 4000)
+        };
+        let (min, max) = self.uplink_chunk_size.bounds(default, false)?;
+        Ok((min.max(64), max.max(64)))
+    }
+
+    /// Whether the session ID or the sequence number extends the path.
+    pub fn ids_in_path(&self) -> bool {
+        self.session_id_placement == XhttpPlacement::Path
+            || self.seq_placement == XhttpPlacement::Path
+    }
+
+    /// The session ID alphabet, with Xray's table names resolved.
+    pub fn session_id_table(&self) -> Option<&str> {
+        if self.session_id_table.is_empty() {
+            return None;
+        }
+        Some(
+            SESSION_ID_TABLES
+                .iter()
+                .find(|(name, _)| *name == self.session_id_table)
+                .map_or(self.session_id_table.as_str(), |(_, table)| table),
+        )
+    }
+
+    fn validate_request_layout(&self) -> io::Result<()> {
+        let method = self.uplink_method()?;
+        if method == http::Method::CONNECT {
+            return Err(invalid("XHTTP uplink_http_method cannot be CONNECT"));
+        }
+        if method == http::Method::GET && self.mode != XhttpMode::PacketUp {
+            return Err(invalid(
+                "XHTTP uplink_http_method GET requires mode packet-up",
+            ));
+        }
+        if self.inline_uplink_data() && self.mode != XhttpMode::PacketUp {
+            return Err(invalid(
+                "XHTTP uplink_data_placement header or cookie requires mode packet-up",
+            ));
+        }
+        self.uplink_chunk_size.bounds((0, 0), false)?;
+        if let Some(table) = self.session_id_table() {
+            if !table
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(invalid(
+                    "XHTTP session_id_table may hold only letters, digits, '-' and '_'",
+                ));
+            }
+            let (min, max) = self.session_id_length.bounds((0, 0), false)?;
+            if min == 0 || max > MAX_SESSION_ID_LENGTH {
+                return Err(invalid("XHTTP session_id_length must be between 1 and 256"));
+            }
+            // Xray's floor: at least 2^31 possible IDs.
+            let base = table.len() as u128;
+            let mut room = 0u128;
+            for length in min..=max {
+                room = room.saturating_add(base.saturating_pow(length));
+                if room >= 1 << 31 {
+                    break;
+                }
+            }
+            if room < 1 << 31 {
+                return Err(invalid(
+                    "XHTTP session_id_table and session_id_length allow too few session IDs",
+                ));
+            }
+        }
+
+        let mut slots: Vec<(Slot<'_>, bool)> = [
+            Slot::new(self.session_id_placement, self.session_id_key()),
+            Slot::new(self.seq_placement, self.seq_key()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|slot| (slot, false))
+        .collect();
+        if self.x_padding_obfs_mode {
+            slots.push((
+                match self.x_padding_placement {
+                    XhttpPaddingPlacement::QueryInHeader | XhttpPaddingPlacement::Header => {
+                        Slot::Header(self.padding_header())
+                    }
+                    XhttpPaddingPlacement::Query => Slot::Query(self.padding_key()),
+                    XhttpPaddingPlacement::Cookie => Slot::Cookie(self.padding_key()),
+                },
+                true,
+            ));
+        }
+        let data_key = self.uplink_data_key();
+        let (mut data_header, mut data_cookie) = (None, None);
+        match self.uplink_data_placement {
+            XhttpDataPlacement::Header => {
+                validate_slot_header(&format!("{data_key}-0"), false)?;
+                data_header = Some(format!("{data_key}-").to_ascii_lowercase());
+            }
+            XhttpDataPlacement::Cookie => {
+                if !is_cookie_name(&format!("{data_key}_0")) {
+                    return Err(invalid("XHTTP uplink_data_key is not a cookie name"));
+                }
+                data_cookie = Some(format!("{data_key}_"));
+            }
+            XhttpDataPlacement::Auto | XhttpDataPlacement::Body => {}
+        }
+        // A data name is the key, its separator, then a chunk number.
+        let numbered = |name: &str, prefix: &Option<String>| {
+            prefix.as_ref().is_some_and(|prefix| {
+                name.strip_prefix(prefix.as_str())
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+        };
+        let is_data_header = |name: &str| numbered(&name.to_ascii_lowercase(), &data_header);
+        let clash = || {
+            invalid(
+                "XHTTP session, sequence, padding and data names must differ from each other and from headers",
+            )
+        };
+        if self.headers.keys().any(|name| is_data_header(name)) {
+            return Err(clash());
+        }
+        let mut headers: HashSet<http::HeaderName> = self
+            .headers
+            .keys()
+            .filter_map(|name| http::HeaderName::try_from(name).ok())
+            .collect();
+        let mut cookies = HashSet::new();
+        let mut queries = HashSet::new();
+        for (slot, padding) in slots {
+            let unique = match slot {
+                Slot::Header(name) => {
+                    !is_data_header(name) && headers.insert(validate_slot_header(name, padding)?)
+                }
+                Slot::Cookie(name) => {
+                    if !is_cookie_name(name) {
+                        return Err(invalid(&format!("XHTTP {name} is not a cookie name")));
+                    }
+                    !numbered(name, &data_cookie) && cookies.insert(name)
+                }
+                Slot::Query(name) => !name.is_empty() && queries.insert(name),
+            };
+            if !unique {
+                return Err(clash());
+            }
+        }
+        if (!cookies.is_empty() || self.uplink_data_placement == XhttpDataPlacement::Cookie)
+            && headers.contains(&http::header::COOKIE)
+        {
+            return Err(invalid(
+                "XHTTP headers cannot include Cookie when the client sets cookies",
+            ));
+        }
+        Ok(())
+    }
+}
 
 fn default_download_idle_timeout_secs() -> u64 {
     15 * 60
@@ -373,7 +746,7 @@ impl<P> XhttpClientRecord<P> {
         }
         validate_header_names("headers", self.headers.keys())?;
         validate_header_values("headers", self.headers.values())?;
-        Ok(())
+        self.validate_request_layout()
     }
 }
 
@@ -1010,12 +1383,7 @@ mod tests {
                 serde_json::json!({"type":"splithttp", "mode":mode, "protocol":{"type":"socks"}});
             let config: ClientProxyConfig = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(config).unwrap()["type"], "xhttp");
-            for field in [
-                "download_settings",
-                "xmux",
-                "session_id",
-                "x_padding_obfs_mode",
-            ] {
+            for field in ["download_settings", "xmux", "session_id"] {
                 let mut bad = value.clone();
                 bad[field] = serde_json::json!({});
                 assert!(serde_json::from_value::<ClientProxyConfig>(bad).is_err());
@@ -1057,5 +1425,198 @@ fn server_packet_size_must_fit_both_byte_budgets() {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    fn client(fields: serde_json::Value) -> io::Result<ResolvedXhttpClientConfig> {
+        let mut value = serde_json::json!({"protocol": {"type": "socks"}});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let config: ResolvedXhttpClientConfig =
+            crate::config::test_support::from_json(value).map_err(io::Error::other)?;
+        config.validate().map(|()| config)
+    }
+
+    fn refused(fields: serde_json::Value) -> String {
+        client(fields.clone())
+            .map(|_| panic!("accepted {fields}"))
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn defaults_are_xrays() {
+        let config = client(serde_json::json!({})).unwrap();
+        assert_eq!(config.uplink_method().unwrap(), http::Method::POST);
+        assert_eq!(config.session_id_key(), "x_session");
+        assert_eq!(config.seq_key(), "x_seq");
+        assert_eq!(config.padding_key(), "x_padding");
+        assert_eq!(config.padding_header(), "X-Padding");
+        assert_eq!(config.uplink_data_key(), "X-Data");
+        assert!(config.ids_in_path());
+        assert!(!config.inline_uplink_data());
+        assert_eq!(config.session_id_table(), None);
+        let config = client(serde_json::json!({
+            "session_id_placement": "header", "seq_placement": "header",
+            "uplink_data_placement": "cookie", "mode": "packet-up",
+        }))
+        .unwrap();
+        assert_eq!(config.session_id_key(), "X-Session");
+        assert_eq!(config.seq_key(), "X-Seq");
+        assert_eq!(config.uplink_data_key(), "x_data");
+        assert_eq!(config.uplink_chunk_bounds().unwrap(), (2048, 3072));
+        assert!(!config.ids_in_path());
+        let config = client(serde_json::json!({
+            "uplink_data_placement": "header", "uplink_chunk_size": "10-100",
+            "mode": "packet-up", "uplink_http_method": "get",
+        }))
+        .unwrap();
+        assert_eq!(config.uplink_chunk_bounds().unwrap(), (64, 100));
+        assert_eq!(config.uplink_method().unwrap(), http::Method::GET);
+    }
+
+    #[test]
+    fn xray_share_link_layout_is_accepted() {
+        let config = client(serde_json::json!({
+            "path": "/cdn-bridge", "mode": "packet-up", "x_padding_bytes": "100-500",
+            "x_padding_obfs_mode": true, "x_padding_key": "_dc", "x_padding_header": "Referer",
+            "x_padding_placement": "queryInHeader", "x_padding_method": "tokenish",
+            "uplink_http_method": "GET", "session_id_placement": "query", "session_id_key": "sid",
+            "seq_placement": "query", "seq_key": "page", "sc_max_each_post_bytes": 65536,
+        }))
+        .unwrap();
+        assert_eq!(
+            config.x_padding_placement,
+            XhttpPaddingPlacement::QueryInHeader
+        );
+        assert_eq!(config.x_padding_method, XhttpPaddingMethod::Tokenish);
+        assert_eq!(config.padding_key(), "_dc");
+        assert!(!config.ids_in_path());
+        for placement in ["header", "query", "cookie"] {
+            client(
+                serde_json::json!({"x_padding_obfs_mode": true, "x_padding_placement": placement}),
+            )
+            .unwrap();
+        }
+        assert!(client(serde_json::json!({"x_padding_placement": "query_in_header"})).is_err());
+    }
+
+    #[test]
+    fn named_and_literal_session_id_tables() {
+        let config = client(serde_json::json!({
+            "session_id_table": "hex", "session_id_length": "8-16",
+        }))
+        .unwrap();
+        assert_eq!(config.session_id_table(), Some("0123456789abcdef"));
+        let config = client(serde_json::json!({
+            "session_id_table": "ab-_", "session_id_length": 16,
+        }))
+        .unwrap();
+        assert_eq!(config.session_id_table(), Some("ab-_"));
+        for (fields, message) in [
+            (
+                serde_json::json!({"session_id_table": "hex"}),
+                "between 1 and 256",
+            ),
+            (
+                serde_json::json!({"session_id_table": "hex", "session_id_length": 257}),
+                "between 1 and 256",
+            ),
+            (
+                serde_json::json!({"session_id_table": "number", "session_id_length": "1-9"}),
+                "too few",
+            ),
+            (
+                serde_json::json!({"session_id_table": "a/b", "session_id_length": 64}),
+                "only letters",
+            ),
+            (
+                serde_json::json!({"session_id_table": "a.b", "session_id_length": 64}),
+                "only letters",
+            ),
+        ] {
+            assert!(refused(fields.clone()).contains(message), "{fields}");
+        }
+        // 10^1 + ... + 10^10 IDs: just over Xray's 2^31 floor.
+        client(serde_json::json!({"session_id_table": "number", "session_id_length": "1-10"}))
+            .unwrap();
+    }
+
+    #[test]
+    fn methods_and_data_placements_follow_the_mode() {
+        for mode in ["auto", "stream-up", "stream-one"] {
+            assert!(
+                refused(serde_json::json!({"mode": mode, "uplink_http_method": "GET"}))
+                    .contains("requires mode packet-up")
+            );
+            for placement in ["header", "cookie"] {
+                assert!(
+                    refused(serde_json::json!({"mode": mode, "uplink_data_placement": placement}))
+                        .contains("requires mode packet-up")
+                );
+            }
+            client(serde_json::json!({"mode": mode, "uplink_http_method": "PUT"})).unwrap();
+            client(serde_json::json!({"mode": mode, "uplink_data_placement": "body"})).unwrap();
+        }
+        assert!(refused(serde_json::json!({"uplink_http_method": "CONNECT"})).contains("CONNECT"));
+        assert!(
+            refused(serde_json::json!({"uplink_http_method": "PO ST"}))
+                .contains("not an HTTP method")
+        );
+    }
+
+    #[test]
+    fn names_must_be_valid_and_distinct() {
+        for fields in [
+            serde_json::json!({"session_id_placement": "header", "session_id_key": "Content-Length"}),
+            serde_json::json!({"session_id_placement": "header", "session_id_key": "Referer"}),
+            serde_json::json!({"session_id_placement": "header", "session_id_key": "Cookie"}),
+            serde_json::json!({"seq_placement": "header", "seq_key": "Host"}),
+            serde_json::json!({"seq_placement": "header", "seq_key": "bad header"}),
+            serde_json::json!({"session_id_placement": "cookie", "session_id_key": "a;b"}),
+            serde_json::json!({"x_padding_obfs_mode": true, "x_padding_placement": "cookie", "x_padding_key": "a b"}),
+            serde_json::json!({"x_padding_obfs_mode": true, "x_padding_header": "Transfer-Encoding"}),
+            serde_json::json!({"mode": "packet-up", "uplink_data_placement": "cookie", "uplink_data_key": "a=b"}),
+            serde_json::json!({"mode": "packet-up", "uplink_data_placement": "header", "uplink_data_key": "X Data"}),
+        ] {
+            refused(fields);
+        }
+        for fields in [
+            serde_json::json!({"session_id_placement": "header", "seq_placement": "header",
+                "session_id_key": "X-Id", "seq_key": "x-id"}),
+            serde_json::json!({"session_id_placement": "header", "session_id_key": "X-Token",
+                "headers": {"x-token": "1"}}),
+            serde_json::json!({"session_id_placement": "cookie", "x_padding_obfs_mode": true,
+                "x_padding_placement": "cookie", "x_padding_key": "x_session"}),
+            serde_json::json!({"session_id_placement": "query", "seq_placement": "query",
+                "session_id_key": "id", "seq_key": "id"}),
+            serde_json::json!({"mode": "packet-up", "uplink_data_placement": "header",
+                "seq_placement": "header", "seq_key": "X-Data-0"}),
+            serde_json::json!({"mode": "packet-up", "uplink_data_placement": "header",
+                "headers": {"X-Data-1": "1"}}),
+        ] {
+            assert!(refused(fields.clone()).contains("must differ"), "{fields}");
+        }
+        assert!(
+            refused(
+                serde_json::json!({"session_id_placement": "cookie", "headers": {"Cookie": "a=1"}})
+            )
+            .contains("cannot include Cookie")
+        );
+        // Placed in the path, a key is unused; padding keys count only in obfs mode.
+        client(serde_json::json!({"session_id_key": "Host", "x_padding_header": "Host"})).unwrap();
+        client(serde_json::json!({"x_padding_obfs_mode": true, "x_padding_header": "Referer"}))
+            .unwrap();
+        client(
+            serde_json::json!({"mode": "packet-up", "uplink_data_placement": "header",
+            "headers": {"X-Data": "1", "X-Data-a": "1"}}),
+        )
+        .unwrap();
     }
 }

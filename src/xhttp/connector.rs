@@ -272,7 +272,7 @@ pub(crate) fn build_with_limits(
         resolver,
     )?;
     let client = Client::new(
-        xhttp,
+        *xhttp,
         config.address.clone(),
         authority,
         version,
