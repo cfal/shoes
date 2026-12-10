@@ -167,7 +167,7 @@ fn client_protocol(
             })
         }
         ClientProxyConfig::Xhttp(config) => {
-            ResolvedClientProxyConfig::Xhttp(ResolvedXhttpClientConfig {
+            ResolvedClientProxyConfig::Xhttp(Box::new(ResolvedXhttpClientConfig {
                 path: config.path,
                 host: config.host,
                 mode: config.mode,
@@ -176,13 +176,28 @@ fn client_protocol(
                 sc_max_each_post_bytes: config.sc_max_each_post_bytes,
                 sc_min_posts_interval_ms: config.sc_min_posts_interval_ms,
                 no_grpc_header: config.no_grpc_header,
+                x_padding_obfs_mode: config.x_padding_obfs_mode,
+                x_padding_key: config.x_padding_key,
+                x_padding_header: config.x_padding_header,
+                x_padding_placement: config.x_padding_placement,
+                x_padding_method: config.x_padding_method,
+                uplink_http_method: config.uplink_http_method,
+                session_id_placement: config.session_id_placement,
+                session_id_key: config.session_id_key,
+                session_id_table: config.session_id_table,
+                session_id_length: config.session_id_length,
+                seq_placement: config.seq_placement,
+                seq_key: config.seq_key,
+                uplink_data_placement: config.uplink_data_placement,
+                uplink_data_key: config.uplink_data_key,
+                uplink_chunk_size: config.uplink_chunk_size,
                 download_idle_timeout_secs: config.download_idle_timeout_secs,
                 packet_pipeline_depth: config.packet_pipeline_depth,
                 headers: config.headers,
                 limits: config.limits,
                 pool: config.pool,
                 protocol: Box::new(client_protocol(*config.protocol, None)),
-            })
+            }))
         }
         ClientProxyConfig::PortForward => ResolvedClientProxyConfig::PortForward,
         ClientProxyConfig::Anytls {

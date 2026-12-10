@@ -2,7 +2,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use aws_lc_rs::signature::{self, KeyPair};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde_json::json;
+use serde_json::{Value, json};
 use shoes_test_support::{
     socks5::Socks5UdpAssociation,
     test_fixture::{generate_reality_keypair, start_shoes_server},
@@ -972,6 +972,139 @@ async fn client_matching_headers(peer: Peer) -> fixture::Result {
                 .is_err(),
             "{peer:?}, header {key:?}: rejected request dialed the target"
         );
+    }
+    Ok(())
+}
+
+/// Xray's request layout settings: where the session ID, sequence number,
+/// padding and packets go, and the upload method. Each case gives Xray's
+/// `extra` and the Shoes client fields that say the same.
+struct Layout {
+    name: &'static str,
+    /// HTTP versions and modes.
+    cases: &'static [(&'static str, &'static str)],
+    xray_extra: Value,
+    shoes_fields: Value,
+}
+
+fn request_layouts() -> Vec<Layout> {
+    vec![
+        Layout {
+            name: "share link",
+            cases: &[
+                ("h1", "packet-up"),
+                ("h2", "packet-up"),
+                ("h3", "packet-up"),
+            ],
+            xray_extra: json!({"xPaddingBytes":"100-500","xPaddingObfsMode":true,"xPaddingKey":"_dc",
+                "xPaddingHeader":"Referer","xPaddingPlacement":"queryInHeader",
+                "xPaddingMethod":"tokenish","uplinkHTTPMethod":"GET",
+                "sessionIDPlacement":"query","sessionIDKey":"sid",
+                "seqPlacement":"query","seqKey":"page"}),
+            shoes_fields: json!({"x_padding_bytes":"100-500","x_padding_obfs_mode":true,"x_padding_key":"_dc",
+                "x_padding_header":"Referer","x_padding_placement":"queryInHeader",
+                "x_padding_method":"tokenish","uplink_http_method":"GET",
+                "session_id_placement":"query","session_id_key":"sid",
+                "seq_placement":"query","seq_key":"page"}),
+        },
+        Layout {
+            name: "headers",
+            cases: &[("h1", "packet-up"), ("h2", "packet-up")],
+            xray_extra: json!({"xPaddingObfsMode":true,"xPaddingHeader":"X-Pad","xPaddingPlacement":"header",
+                "uplinkHTTPMethod":"PUT","sessionIDPlacement":"header","sessionIDKey":"X-Sid",
+                "seqPlacement":"cookie","uplinkDataPlacement":"header","uplinkDataKey":"X-Up",
+                "serverMaxHeaderBytes":65536}),
+            shoes_fields: json!({"x_padding_obfs_mode":true,"x_padding_header":"X-Pad","x_padding_placement":"header",
+                "uplink_http_method":"PUT","session_id_placement":"header","session_id_key":"X-Sid",
+                "seq_placement":"cookie","uplink_data_placement":"header","uplink_data_key":"X-Up"}),
+        },
+        Layout {
+            name: "cookies",
+            cases: &[("h2", "packet-up")],
+            xray_extra: json!({"xPaddingObfsMode":true,"xPaddingKey":"pad","xPaddingPlacement":"cookie",
+                "xPaddingMethod":"tokenish","sessionIDPlacement":"cookie","seqPlacement":"header",
+                "sessionIDTable":"Base62","sessionIDLength":"20-24",
+                "uplinkDataPlacement":"cookie","serverMaxHeaderBytes":65536}),
+            shoes_fields: json!({"x_padding_obfs_mode":true,"x_padding_key":"pad","x_padding_placement":"cookie",
+                "x_padding_method":"tokenish","session_id_placement":"cookie","seq_placement":"header",
+                "session_id_table":"Base62","session_id_length":"20-24",
+                "uplink_data_placement":"cookie"}),
+        },
+        Layout {
+            name: "streams",
+            cases: &[
+                ("h2", "stream-up"),
+                ("h2", "stream-one"),
+                ("h1", "stream-up"),
+            ],
+            xray_extra: json!({"xPaddingObfsMode":true,"xPaddingKey":"pad","xPaddingPlacement":"query",
+                "uplinkHTTPMethod":"PUT","sessionIDPlacement":"query"}),
+            shoes_fields: json!({"x_padding_obfs_mode":true,"x_padding_key":"pad","x_padding_placement":"query",
+                "uplink_http_method":"PUT","session_id_placement":"query"}),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn shoes_client_xray_server_request_layouts() -> fixture::Result {
+    let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
+    let target: SocketAddr = ([127, 0, 0, 1], echo.local_addr().port()).into();
+    for Layout {
+        name,
+        cases,
+        xray_extra,
+        shoes_fields,
+    } in request_layouts()
+    {
+        let mut fixture = Fixture::new(Peer::Xray).await?;
+        // Packets in headers or cookies must fit the server's header limit.
+        if shoes_fields.get("uplink_data_placement").is_some() {
+            fixture.post_bytes = 8192;
+        }
+        fixture.xray_extra = Some(xray_extra);
+        for &(version, mode) in cases {
+            for matching in [true, false] {
+                eprintln!("XHTTP request layout {name}: {version} {mode}, matching={matching}");
+                let fields = shoes_fields.clone();
+                let pair = fixture
+                    .start_with_client_patch(
+                        fixture::Case {
+                            peer: Peer::Xray,
+                            shoes_client: true,
+                            protocol: "vless",
+                            version,
+                            mode,
+                        },
+                        move |endpoint| {
+                            if matching {
+                                let xhttp = fixture::shoes_xhttp(endpoint);
+                                for (key, value) in fields.as_object().unwrap() {
+                                    xhttp[key] = value.clone();
+                                }
+                            }
+                        },
+                    )
+                    .await?;
+                let context = format!("{name}, {version} {mode}, matching={matching}");
+                if matching {
+                    tokio::time::timeout(Duration::from_secs(30), async {
+                        tokio::try_join!(
+                            exchange(pair.socks, target, 0),
+                            exchange(pair.socks, target, 1),
+                        )?;
+                        exchange(pair.socks, target, 2).await
+                    })
+                    .await
+                    .map_err(|error| format!("{context}: {error}"))?
+                    .map_err(|error| format!("{context}: {error}"))?;
+                } else {
+                    // Xray must hold the client to the layout, or the cases above prove nothing.
+                    assert_rejected(pair.socks, target)
+                        .await
+                        .map_err(|error| format!("{context}: {error}"))?;
+                }
+            }
+        }
     }
     Ok(())
 }
