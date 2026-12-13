@@ -380,23 +380,8 @@ impl Prepared {
 
     pub async fn start(&self, dns: &mut DnsRegistry, running: &mut Running) -> stdio::Result<()> {
         for endpoint in &self.endpoints {
-            if let Some(index) = running.endpoints[..running.retained]
-                .iter()
-                .position(|runtime| Arc::ptr_eq(&runtime.connector.lock(), &endpoint.connector))
-            {
-                let runtime = &mut running.endpoints[index];
-                if !runtime.cancel.is_cancelled()
-                    && !runtime.task.is_finished()
-                    && endpoint.connector.active.lock().is_some()
-                {
-                    continue;
-                }
-                // Retirement and activation can be seconds apart. A replacement belongs
-                // to this attempt, not the prefix that survives failed listener binds.
-                runtime.cancel.cancel();
-                let _ = (&mut runtime.task).await;
-                running.endpoints.remove(index);
-                running.retained -= 1;
+            if running.reuse_retained(&endpoint.connector).await {
+                continue;
             }
             let runtime = endpoint.start(dns).await?;
             running.endpoints.push(runtime);
@@ -426,6 +411,45 @@ struct EndpointRuntime {
     cancel: CancellationToken,
     task: JoinHandle<()>,
 }
+
+impl EndpointRuntime {
+    fn is_running(&self) -> bool {
+        !self.cancel.is_cancelled() && !self.task.is_finished()
+    }
+
+    fn try_transfer(&self, previous: &Prepared, next: &Prepared) -> bool {
+        let mut current = self.connector.lock();
+        let Some(old) = previous
+            .endpoints
+            .iter()
+            .find(|endpoint| Arc::ptr_eq(&endpoint.connector, &current))
+        else {
+            return false;
+        };
+        let Some(replacement) = next
+            .endpoints
+            .iter()
+            .find(|endpoint| old.can_reuse(endpoint))
+        else {
+            return false;
+        };
+        if !self.is_running() {
+            return false;
+        }
+
+        // Revoke pending dials from retired DNS, probes and selectors without
+        // disturbing established flows on the shared stack.
+        let Some(mut active) = current.active.lock().take() else {
+            return false;
+        };
+        let old_admission = std::mem::take(&mut active.admission);
+        old_admission.cancel();
+        *replacement.connector.active.lock() = Some(active);
+        *current = replacement.connector.clone();
+        true
+    }
+}
+
 impl Drop for EndpointRuntime {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -436,8 +460,10 @@ impl Drop for EndpointRuntime {
 #[derive(Default)]
 pub(crate) struct Running {
     endpoints: Vec<EndpointRuntime>,
-    retained: usize,
+    // Only this prefix survives a failed activation attempt.
+    retained_len: usize,
 }
+
 impl Running {
     #[cfg(test)]
     pub fn len(&self) -> usize {
@@ -449,37 +475,35 @@ impl Running {
             self.stop().await;
             return;
         }
-        let mut kept = 0;
+        self.retained_len = 0;
         for index in 0..self.endpoints.len() {
-            let runtime = &self.endpoints[index];
-            let mut current = runtime.connector.lock();
-            let Some(old) = previous
-                .endpoints
-                .iter()
-                .find(|e| Arc::ptr_eq(&e.connector, &current))
-            else {
-                continue;
-            };
-            let Some(new) = next.endpoints.iter().find(|e| old.can_reuse(e)) else {
-                continue;
-            };
-            if runtime.cancel.is_cancelled() || runtime.task.is_finished() {
-                continue;
+            if self.endpoints[index].try_transfer(previous, next) {
+                self.endpoints.swap(self.retained_len, index);
+                self.retained_len += 1;
             }
-            // Transfer admission, not the connector: retired DNS, probes and selectors
-            // must not open new flows, even if the device and existing flows survive.
-            let Some(mut active) = current.active.lock().take() else {
-                continue;
-            };
-            std::mem::take(&mut active.admission).cancel();
-            *new.connector.active.lock() = Some(active);
-            *current = new.connector.clone();
-            drop(current);
-            self.endpoints.swap(kept, index);
-            kept += 1;
         }
-        self.retained = kept;
-        self.stop_new().await;
+        self.stop_unretained().await;
+    }
+
+    async fn reuse_retained(&mut self, connector: &Arc<Connector>) -> bool {
+        let Some(index) = self.endpoints[..self.retained_len]
+            .iter()
+            .position(|runtime| Arc::ptr_eq(&runtime.connector.lock(), connector))
+        else {
+            return false;
+        };
+        let runtime = &mut self.endpoints[index];
+        if runtime.is_running() && connector.active.lock().is_some() {
+            return true;
+        }
+
+        // A device can stop between handoff and activation. Its replacement
+        // belongs to this attempt, not the retained prefix.
+        runtime.cancel.cancel();
+        let _ = (&mut runtime.task).await;
+        self.endpoints.remove(index);
+        self.retained_len -= 1;
+        false
     }
 
     pub(crate) fn cancel(&self) {
@@ -489,16 +513,18 @@ impl Running {
     }
 
     pub async fn stop(&mut self) {
-        self.retained = 0;
-        self.stop_new().await;
+        self.retained_len = 0;
+        self.stop_unretained().await;
     }
 
-    pub async fn stop_new(&mut self) {
-        for endpoint in &self.endpoints[self.retained..] {
+    pub async fn stop_unretained(&mut self) {
+        for endpoint in &self.endpoints[self.retained_len..] {
             endpoint.cancel.cancel();
         }
-        while self.endpoints.len() > self.retained {
-            let _ = (&mut self.endpoints.last_mut().unwrap().task).await;
+        // Keep the task in the list until joined in case shutdown interrupts us.
+        while self.endpoints.len() > self.retained_len {
+            let endpoint = self.endpoints.last_mut().unwrap();
+            let _ = (&mut endpoint.task).await;
             self.endpoints.pop();
         }
     }
@@ -521,13 +547,17 @@ impl PreparedEndpoint {
             resource_limits,
         } = &self.config;
         let new = &next.config;
-        inbound.is_none()
-            && new.inbound.is_none()
-            && peer_client_chain.is_none()
-            && new.peer_client_chain.is_none()
-            && listen.is_none()
-            && new.listen.is_none()
-            && private_key == &new.private_key
+        if inbound.is_some()
+            || new.inbound.is_some()
+            || peer_client_chain.is_some()
+            || new.peer_client_chain.is_some()
+            || listen.is_some()
+            || new.listen.is_some()
+        {
+            return false;
+        }
+
+        private_key == &new.private_key
             && addresses == &new.addresses
             && peers == &new.peers
             && bind_interface == &new.bind_interface

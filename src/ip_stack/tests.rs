@@ -216,6 +216,11 @@ fn shutdown_during_wake_acknowledgment_never_parks_the_worker() {
     received.recv_timeout(Duration::from_secs(5)).unwrap();
 }
 
+fn queue_udp_reply(stack: &PacketStack, remote: SocketAddr, local: SocketAddr, data: &[u8]) {
+    let packet = crate::tun::udp_handler::build_udp_packet(data, remote, local).unwrap();
+    stack.input.try_send(packet).unwrap();
+}
+
 #[tokio::test]
 async fn udp_receive_bursts_are_bounded_ordered_and_isolated() {
     use std::sync::atomic::Ordering;
@@ -227,19 +232,11 @@ async fn udp_receive_bursts_are_bounded_ordered_and_isolated() {
         let local = stream.control.lock().local;
         let mut other = stack.handle.open_udp(remote).await.unwrap();
         let other_local = other.control.lock().local;
-        let inject = |byte, target| {
-            stack
-                .input
-                .try_send(
-                    crate::tun::udp_handler::build_udp_packet(&[byte], remote, target).unwrap(),
-                )
-                .unwrap();
-        };
         for byte in 0..144 {
-            inject(byte, local);
+            queue_udp_reply(&stack, remote, local, &[byte]);
         }
         // The other flow is a FIFO barrier: the entire burst arrived before we read it.
-        inject(200, other_local);
+        queue_udp_reply(&stack, remote, other_local, &[200]);
         stack.handle.wake.notify();
         assert_eq!(read_udp(&mut other).await.unwrap(), [200]);
         assert_eq!(stack.drops.total(), 16);
@@ -247,7 +244,7 @@ async fn udp_receive_bursts_are_bounded_ordered_and_isolated() {
         for byte in 0..128 {
             assert_eq!(read_udp(&mut stream).await.unwrap(), [byte]);
         }
-        inject(201, local);
+        queue_udp_reply(&stack, remote, local, &[201]);
         stack.handle.wake.notify();
         assert_eq!(read_udp(&mut stream).await.unwrap(), [201]);
         assert_eq!(stack.drops.total(), 16);
@@ -267,8 +264,12 @@ async fn udp_receive_bursts_are_bounded_ordered_and_isolated() {
 
 #[tokio::test]
 async fn udp_receive_budget_is_shared_and_recovers_on_read_and_close() {
-    use crate::tun::udp_handler::build_udp_packet;
     use std::sync::atomic::Ordering;
+
+    const BUDGET: usize = 65535;
+    const BURST: usize = 50;
+    const PAYLOAD: usize = 1300;
+    const REMAINING: usize = BUDGET - BURST * PAYLOAD;
 
     tokio::time::timeout(Duration::from_secs(3), async {
         let stack = stack(false, "10.77.0.2");
@@ -276,30 +277,25 @@ async fn udp_receive_budget_is_shared_and_recovers_on_read_and_close() {
         let mut first = stack.handle.open_udp(remote).await.unwrap();
         let mut second = stack.handle.open_udp(remote).await.unwrap();
         let budget = first.control.lock().budget.clone();
-        let local = first.control.lock().local;
-        let other = second.control.lock().local;
-        let inject = |data: &[u8], target| {
-            stack
-                .input
-                .try_send(build_udp_packet(data, remote, target).unwrap())
-                .unwrap();
-        };
-        for _ in 0..50 {
-            inject(&[1; 1300], local);
+        let first_local = first.control.lock().local;
+        let second_local = second.control.lock().local;
+        for _ in 0..BURST {
+            queue_udp_reply(&stack, remote, first_local, &[1; PAYLOAD]);
         }
-        inject(&[2; 536], other);
-        inject(&[3; 535], other);
+        queue_udp_reply(&stack, remote, second_local, &[2; REMAINING + 1]);
+        queue_udp_reply(&stack, remote, second_local, &[3; REMAINING]);
         stack.handle.wake.notify();
-        assert_eq!(read_udp(&mut second).await.unwrap(), [3; 535]);
+        assert_eq!(read_udp(&mut second).await.unwrap(), [3; REMAINING]);
         assert_eq!(stack.drops.udp_rx_budget.load(Ordering::Relaxed), 1);
-        assert_eq!(budget.snapshot().peak, 65535);
-        assert_eq!(budget.available_permits(), 535);
-        assert_eq!(read_udp(&mut first).await.unwrap(), [1; 1300]);
-        inject(&[4; 1300], other);
+        assert_eq!(budget.snapshot().peak, BUDGET);
+        assert_eq!(budget.available_permits(), REMAINING);
+
+        assert_eq!(read_udp(&mut first).await.unwrap(), [1; PAYLOAD]);
+        queue_udp_reply(&stack, remote, second_local, &[4; PAYLOAD]);
         stack.handle.wake.notify();
-        assert_eq!(read_udp(&mut second).await.unwrap(), [4; 1300]);
+        assert_eq!(read_udp(&mut second).await.unwrap(), [4; PAYLOAD]);
         drop(first);
-        assert_eq!(budget.available_permits(), 65535);
+        assert_eq!(budget.available_permits(), BUDGET);
         assert_eq!(stack.drops.total(), 1);
     })
     .await

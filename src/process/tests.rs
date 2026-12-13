@@ -1129,6 +1129,11 @@ async fn wireguard_region_rotation_preserves_live_flows_and_rolls_back() {
         Ok(())
     }
 
+    async fn assert_closed(stream: &mut Box<dyn AsyncMessageStream>, byte: u8) {
+        let error = echo(stream, byte).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
     const CHILD: &str = "SHOES_WIREGUARD_ROTATION_CHILD";
     if std::env::var_os(CHILD).is_none() {
         shoes_test_support::isolated::run_isolated(
@@ -1197,10 +1202,7 @@ async fn wireguard_region_rotation_preserves_live_flows_and_rolls_back() {
         running.stop_for_reload(&first, &second).await;
         assert_eq!(running.wireguard.len(), 1);
         assert!(original.connect(&resolver, &tcp).await.is_err());
-        assert_eq!(
-            echo(&mut rotated, 3).await.unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
+        assert_closed(&mut rotated, 3).await;
         echo(&mut live, 4).await.unwrap();
         running.start_retry(&mut second).await.unwrap();
         running.commit_activation(&second, None).await.unwrap();
@@ -1246,10 +1248,7 @@ async fn wireguard_region_rotation_preserves_live_flows_and_rolls_back() {
         assert!(discarded.connect(&resolver, &tcp).await.is_err());
         echo(&mut live, 7).await.unwrap();
         echo(&mut fresh, 8).await.unwrap();
-        assert_eq!(
-            echo(&mut replacement, 9).await.unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
+        assert_closed(&mut replacement, 9).await;
         let mut restored = connector(&mut second, new)
             .connect_udp_bidirectional(&resolver, udp)
             .await
@@ -1260,16 +1259,10 @@ async fn wireguard_region_rotation_preserves_live_flows_and_rolls_back() {
         running.stop_for_reload(&second, &last).await;
         running.start_retry(&mut last).await.unwrap();
         assert_eq!(running.wireguard.len(), 1);
-        assert_eq!(
-            echo(&mut restored, 11).await.unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
+        assert_closed(&mut restored, 11).await;
         echo(&mut live, 12).await.unwrap();
         running.shutdown(&[&last]).await.unwrap();
-        assert_eq!(
-            echo(&mut live, 13).await.unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
+        assert_closed(&mut live, 13).await;
         remote.stop().await;
     })
     .await

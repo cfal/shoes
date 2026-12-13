@@ -593,7 +593,7 @@ impl RunningServers {
             };
             self.stop_workers().await;
             #[cfg(unix)]
-            self.wireguard.stop_new().await;
+            self.wireguard.stop_unretained().await;
             if error.kind() != io::ErrorKind::AddrInUse {
                 return Err(error);
             }
@@ -959,7 +959,7 @@ async fn run_inner(
     let mut retry_at = tokio::time::Instant::now();
     loop {
         let can_retry = reconnecting && network.available();
-        enum Reload {
+        enum ReloadCause {
             Signal,
             Recovery,
             Files,
@@ -968,7 +968,7 @@ async fn run_inner(
         enum Change {
             Shutdown,
             TunFailure(io::Error),
-            Reload(Reload),
+            Reload(ReloadCause),
             Reconnect,
         }
         let change = wait_with_reconciliation(
@@ -978,9 +978,9 @@ async fn run_inner(
                     _ = shutdown.recv() => Change::Shutdown,
                     error = running.tun_failure() => Change::TunFailure(error),
                     _ = std::future::ready(()), if force_network_reset => Change::Reconnect,
-                    _ = reload.recv() => Change::Reload(Reload::Signal),
-                    _ = lifetime.scope(remote_rule_change(&mut prepared)), if !reconnecting => Change::Reload(Reload::Rules),
-                    _ = watches.changed(&mut changes) => Change::Reload(Reload::Files),
+                    _ = reload.recv() => Change::Reload(ReloadCause::Signal),
+                    _ = lifetime.scope(remote_rule_change(&mut prepared)), if !reconnecting => Change::Reload(ReloadCause::Rules),
+                    _ = watches.changed(&mut changes) => Change::Reload(ReloadCause::Files),
                     _ = tokio::time::sleep_until(retry_at), if can_retry => Change::Reconnect,
                 }
             },
@@ -1055,7 +1055,7 @@ async fn run_inner(
                 match result {
                     Ok(()) if pending_reload => {
                         pending_reload = false;
-                        Reload::Recovery
+                        ReloadCause::Recovery
                     }
                     Ok(()) => {
                         tokio::select! {
@@ -1091,7 +1091,7 @@ async fn run_inner(
                 )));
             }
         };
-        if matches!(cause, Reload::Files) {
+        if matches!(cause, ReloadCause::Files) {
             let settled = tokio::select! {
                 biased;
                 _ = shutdown.recv() => return running.shutdown_network(&[&prepared], network).await,
@@ -1102,8 +1102,8 @@ async fn run_inner(
                 result = wait_with_reconciliation(async {
                     tokio::select! {
                         biased;
-                        _ = reload.recv() => Reload::Signal,
-                        _ = watches.debounce(&mut changes) => Reload::Files,
+                        _ = reload.recv() => ReloadCause::Signal,
+                        _ = watches.debounce(&mut changes) => ReloadCause::Files,
                     }
                 }, network) => result,
             };
@@ -1177,10 +1177,11 @@ async fn run_inner(
         }
         let retirement = async {
             // SIGHUP is also the operator's way to force a fresh handshake after peer loss.
-            if matches!(cause, Reload::Signal | Reload::Recovery) {
-                running.stop().await;
-            } else {
-                running.stop_for_reload(&prepared, &candidate).await;
+            match cause {
+                ReloadCause::Signal | ReloadCause::Recovery => running.stop().await,
+                ReloadCause::Files | ReloadCause::Rules => {
+                    running.stop_for_reload(&prepared, &candidate).await;
+                }
             }
             prepared.tcp.retain_shared(&candidate.tcp);
             prepared

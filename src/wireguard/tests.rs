@@ -916,8 +916,8 @@ async fn wireguard_reload_requires_matching_direct_device_and_bootstrap_policy()
     let candidate = &mut next.endpoints[CLIENT];
     candidate.config.id = "client-99".into();
     assert!(old.can_reuse(candidate));
-    for change in [
-        (|c: &mut WireguardDeviceConfig| c.private_key.0[4] ^= 1) as fn(&mut WireguardDeviceConfig),
+    let changes: &[fn(&mut WireguardDeviceConfig)] = &[
+        |c| c.private_key.0[4] ^= 1,
         |c| c.peers[0].public_key.0[4] ^= 1,
         |c| c.peers[0].pre_shared_key = None,
         |c| c.peers[0].persistent_keepalive = 5,
@@ -935,7 +935,8 @@ async fn wireguard_reload_requires_matching_direct_device_and_bootstrap_policy()
                 .unwrap(),
             )
         },
-    ] {
+    ];
+    for change in changes {
         change(&mut candidate.config);
         assert!(!old.can_reuse(candidate));
         candidate.config = old.config.clone();
@@ -985,16 +986,14 @@ async fn wireguard_reload_rebuilds_failed_retained_device_in_either_direction() 
             .await
             .unwrap();
         assert_eq!(running.len(), 1);
-        to.endpoints[CLIENT]
-            .connector
-            .active()
-            .unwrap()
+        let active = to.endpoints[CLIENT].connector.active().unwrap();
+        active
             .handle
             .open_udp("127.0.0.1:53".parse().unwrap())
             .await
             .unwrap();
     }
-    running.stop_new().await;
+    running.stop_unretained().await;
     assert_eq!(running.len(), 0);
 }
 

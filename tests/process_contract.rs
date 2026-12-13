@@ -195,7 +195,8 @@ async fn wireguard_watched_reload_preserves_direct_tcp_and_udp() -> io::Result<(
         &server_path,
         serde_yaml::to_string(&[wireguard_support::server(port)]).unwrap(),
     )?;
-    std::fs::write(&client_path, serde_yaml::to_string(&client_config).unwrap())?;
+    let client_yaml = serde_yaml::to_string(&client_config).unwrap();
+    std::fs::write(&client_path, &client_yaml)?;
     drop(socket);
     let mut server = Process::start(&server_path, &["--no-reload"]);
     let mut client = Process::start(&client_path, &[]);
@@ -218,7 +219,7 @@ async fn wireguard_watched_reload_preserves_direct_tcp_and_udp() -> io::Result<(
     echo.check(entry, None).await?;
 
     // SIGHUP during the next watch debounce must still force a device restart.
-    std::fs::write(&client_path, serde_yaml::to_string(&client_config).unwrap())?;
+    std::fs::write(&client_path, client_yaml)?;
     tokio::time::sleep(Duration::from_millis(200)).await;
     client.signal(libc::SIGHUP);
     client
