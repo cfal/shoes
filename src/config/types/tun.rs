@@ -48,7 +48,7 @@ impl Default for LinuxTunOptions {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TunResourceLimits {
     pub tcp_buffer_size: usize,

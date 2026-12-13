@@ -329,7 +329,7 @@ async fn wireguard_tcp_udp_both_families_empty_outer_and_reload_rebind() {
         let prepared = Prepared::new(&mut configs).await.unwrap();
         drop(reservation);
         let connector = prepared.endpoints[CLIENT].connector.clone();
-        assert!(connector.handle().is_err());
+        assert!(connector.active().is_err());
         let mut dns = DnsRegistry::new();
         let mut running = Running::default();
         for _ in 0..2 {
@@ -343,7 +343,7 @@ async fn wireguard_tcp_udp_both_families_empty_outer_and_reload_rebind() {
                 check_echo(connector.as_ref(), tcp, udp).await;
             }
             running.stop().await;
-            assert!(connector.handle().is_err());
+            assert!(connector.active().is_err());
             let _rebind = UdpSocket::bind(("0.0.0.0", port)).await.unwrap();
         }
     })
@@ -907,6 +907,129 @@ fn wireguard_bind_validates_peer_address_families() {
 }
 
 #[tokio::test]
+async fn wireguard_reload_requires_matching_direct_device_and_bootstrap_policy() {
+    let mut configs = validate(&pair_config(51820)).unwrap();
+    let first = Prepared::new(&mut configs).await.unwrap();
+    let mut next = Prepared::new(&mut configs).await.unwrap();
+    let old = &first.endpoints[CLIENT];
+    assert!(!first.endpoints[SERVER].can_reuse(&next.endpoints[SERVER]));
+    let candidate = &mut next.endpoints[CLIENT];
+    candidate.config.id = "client-99".into();
+    assert!(old.can_reuse(candidate));
+    let changes: &[fn(&mut WireguardDeviceConfig)] = &[
+        |c| c.private_key.0[4] ^= 1,
+        |c| c.peers[0].public_key.0[4] ^= 1,
+        |c| c.peers[0].pre_shared_key = None,
+        |c| c.peers[0].persistent_keepalive = 5,
+        |c| c.peers[0].endpoint = Some("localhost:51820".into()),
+        |c| c.peers[0].allowed_ips.truncate(1),
+        |c| c.addresses.truncate(1),
+        |c| c.mtu -= 1,
+        |c| c.resource_limits.max_udp_sessions = Some(1),
+        |c| c.bind_interface = Some("lo".into()),
+        |c| {
+            c.peer_client_chain = Some(
+                crate::config::test_support::from_yaml(
+                    "- address: '127.0.0.1:9'\n  protocol: {type: socks}",
+                )
+                .unwrap(),
+            )
+        },
+    ];
+    for change in changes {
+        change(&mut candidate.config);
+        assert!(!old.can_reuse(candidate));
+        candidate.config = old.config.clone();
+    }
+    candidate.global_limits.wireguard_socket_buffer *= 2;
+    assert!(!old.can_reuse(candidate));
+    candidate.global_limits = old.global_limits;
+    candidate.peers[0].endpoints = vec!["127.0.0.2:51820".parse().unwrap()];
+    assert!(!old.can_reuse(candidate));
+
+    configs.wireguard_endpoints.truncate(1);
+    let first = Prepared::new(&mut configs).await.unwrap();
+    let next = Prepared::with_forbidden(&mut configs, &["198.18.0.0/15".parse().unwrap()])
+        .await
+        .unwrap();
+    let mut running = start_prepared(&first).await;
+    running.retain_for_reload(&first, &next).await;
+    assert_eq!(running.len(), 0);
+    assert!(first.endpoints[CLIENT].connector.active().is_err());
+    assert!(next.endpoints[CLIENT].connector.active().is_err());
+}
+
+#[tokio::test]
+async fn wireguard_reload_rebuilds_failed_retained_device_in_either_direction() {
+    let mut configs = validate(&pair_config(51820)).unwrap();
+    configs.wireguard_endpoints.truncate(1);
+    let previous = Prepared::new(&mut configs).await.unwrap();
+    let next = Prepared::new(&mut configs).await.unwrap();
+    let mut running = start_prepared(&previous).await;
+    for (from, to, abort) in [(&previous, &next, false), (&next, &previous, true)] {
+        running.retain_for_reload(from, to).await;
+        let runtime = &running.endpoints[0];
+        if abort {
+            // Simulate a panic before the task clears the active connector.
+            runtime.task.abort();
+        } else {
+            runtime.cancel.cancel();
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !runtime.task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        to.start(&mut DnsRegistry::new(), &mut running)
+            .await
+            .unwrap();
+        assert_eq!(running.len(), 1);
+        let active = to.endpoints[CLIENT].connector.active().unwrap();
+        active
+            .handle
+            .open_udp("127.0.0.1:53".parse().unwrap())
+            .await
+            .unwrap();
+    }
+    running.stop_unretained().await;
+    assert_eq!(running.len(), 0);
+}
+
+#[tokio::test]
+async fn wireguard_reload_revokes_dials_waiting_for_dns() {
+    #[derive(Debug)]
+    struct Delayed;
+    impl Resolver for Delayed {
+        fn resolve_location(&self, _: &NetLocation) -> crate::resolver::ResolveFuture {
+            Box::pin(async {
+                tokio::task::yield_now().await;
+                Ok(vec!["127.0.0.1:53".parse().unwrap()])
+            })
+        }
+    }
+
+    let mut configs = validate(&pair_config(51820)).unwrap();
+    configs.wireguard_endpoints.truncate(1);
+    let previous = Prepared::new(&mut configs).await.unwrap();
+    let next = Prepared::new(&mut configs).await.unwrap();
+    let mut running = start_prepared(&previous).await;
+    let old = &previous.endpoints[CLIENT].connector;
+    let resolver: Arc<dyn Resolver> = Arc::new(Delayed);
+    let target = ResolvedLocation::from(NetLocation::from_str("pending.test:53", None).unwrap());
+    let mut udp = old.connect_udp_bidirectional(&resolver, target.clone());
+    let mut tcp = old.connect(&resolver, &target);
+    assert!(futures::poll!(&mut udp).is_pending());
+    assert!(futures::poll!(&mut tcp).is_pending());
+    running.retain_for_reload(&previous, &next).await;
+    assert_eq!(running.len(), 1);
+    assert!(matches!(udp.await, Err(e) if e.kind() == stdio::ErrorKind::NotConnected));
+    assert!(matches!(tcp.await, Err(e) if e.kind() == stdio::ErrorKind::NotConnected));
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn wireguard_copied_clients_share_a_connector_only_within_their_generation() {
     use serde_json::{Value, json};
     let mut raw: Value = serde_yaml::from_str(&pair_config(10001)).unwrap();
@@ -1271,7 +1394,7 @@ async fn wireguard_nested_outer_chain_and_reload() {
                 check_echo(client.connector.as_ref(), tcp, udp).await;
             }
             running.stop().await;
-            assert!(client.connector.handle().is_err());
+            assert!(client.connector.active().is_err());
         }
     })
     .await
@@ -1468,8 +1591,9 @@ async fn wireguard_replay_corruption_and_authenticated_endpoint_roaming() {
         );
         let mut stream = prepared.endpoints[CLIENT]
             .connector
-            .handle()
+            .active()
             .unwrap()
+            .handle
             .open_udp(target_addr)
             .await
             .unwrap();
@@ -1529,7 +1653,7 @@ async fn wireguard_outer_socket_protection_failure_prevents_binding() {
         stdio::ErrorKind::PermissionDenied
     );
     running.stop().await;
-    assert!(prepared.endpoints[SERVER].connector.handle().is_err());
+    assert!(prepared.endpoints[SERVER].connector.active().is_err());
     std::net::UdpSocket::bind(("0.0.0.0", port)).unwrap();
 }
 
@@ -1561,8 +1685,9 @@ async fn wireguard_rejects_wrong_psk_spoofed_sources_and_unsolicited_flows() {
             );
             let mut stream = prepared.endpoints[CLIENT]
                 .connector
-                .handle()
+                .active()
                 .unwrap()
+                .handle
                 .open_udp(address)
                 .await
                 .unwrap();

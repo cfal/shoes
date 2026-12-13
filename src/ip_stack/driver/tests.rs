@@ -1564,7 +1564,7 @@ async fn drop_counters_distinguish_mtu_invalid_and_udp_drops() {
             crate::tun::udp_handler::build_udp_packet(&[0; 1400], remote, local).unwrap();
         assert!(oversized.len() > 1408);
         stack.input.send(oversized).await.unwrap();
-        for _ in 0..9 {
+        for _ in 0..=crate::ip_stack::udp::RX_QUEUE_CAPACITY {
             stack
                 .input
                 .send(crate::tun::udp_handler::build_udp_packet(b"queued", remote, local).unwrap())
@@ -1573,19 +1573,50 @@ async fn drop_counters_distinguish_mtu_invalid_and_udp_drops() {
         }
         stack.handle.wake.notify();
         write_datagram(&mut connection, &[0; 1400]).await;
-        wait_until(|| stack.drops.udp_queue_full.load(Ordering::Relaxed) == 1).await;
+        wait_until(|| stack.drops.udp_rx_full.load(Ordering::Relaxed) == 1).await;
 
         let drops = &stack.drops;
         assert_eq!(drops.invalid_packet.load(Ordering::Relaxed), 1);
         assert_eq!(drops.mtu_exceeded.load(Ordering::Relaxed), 2);
-        assert_eq!(drops.udp_queue_full.load(Ordering::Relaxed), 1);
+        assert_eq!(drops.udp_rx_full.load(Ordering::Relaxed), 1);
         assert_eq!(drops.output_full.load(Ordering::Relaxed), 0);
         assert_eq!(drops.detour_dropped.load(Ordering::Relaxed), 0);
         assert_eq!(drops.total(), 4);
         assert_eq!(
             drops.to_string(),
-            "packet_drops=4 output_drops=0 mtu_drops=2 invalid_drops=1 udp_drops=1 detour_drops=0"
+            "packet_drops=4 output_drops=0 mtu_drops=2 invalid_drops=1 udp_drops=1 detour_drops=0 \
+             udp_rx_full=1 udp_rx_closed=0 udp_rx_budget=0 udp_tx_budget=0 udp_inbound_full=0 udp_inbound_closed=0"
         );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn udp_inbound_channel_drops_distinguish_full_and_closed() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut stack = PacketStack::new(
+            vec!["10.77.0.1".parse().unwrap()],
+            1408,
+            true,
+            TunResourceLimits::default(),
+        )
+        .unwrap();
+        let source = "10.77.0.2:1000".parse().unwrap();
+        let target = "10.77.0.1:53".parse().unwrap();
+        let inject = || async {
+            let packet = crate::tun::udp_handler::build_udp_packet(b"in", source, target).unwrap();
+            stack.input.send(packet).await.unwrap();
+            stack.handle.wake.notify();
+        };
+        for _ in 0..=UDP_QUEUE_CAPACITY {
+            inject().await;
+        }
+        wait_until(|| stack.drops.udp_inbound_full.load(Ordering::Relaxed) == 1).await;
+        drop(stack.udp.take());
+        inject().await;
+        wait_until(|| stack.drops.udp_inbound_closed.load(Ordering::Relaxed) == 1).await;
+        assert_eq!(stack.drops.total(), 2);
     })
     .await
     .unwrap();

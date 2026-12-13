@@ -14,7 +14,9 @@ use std::{
 };
 use tokio::io::ReadBuf;
 
-const FLOW_QUEUE_CAPACITY: usize = 8;
+// Absorb two full WireGuard receive batches without enlarging the writer's burst.
+pub(super) const RX_QUEUE_CAPACITY: usize = 128;
+const TX_QUEUE_CAPACITY: usize = 8;
 
 pub(crate) struct Datagram {
     pub packet: PacketBuffer,
@@ -33,12 +35,18 @@ pub(crate) struct UdpControl {
 }
 
 impl UdpControl {
-    pub fn receive(&mut self, packet: PacketBuffer) -> bool {
-        if self.closed || self.incoming.len() == FLOW_QUEUE_CAPACITY {
-            return false;
+    pub fn receive(&mut self, packet: PacketBuffer, drops: &PacketDrops) {
+        if self.closed {
+            drops.udp_rx_closed.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if self.incoming.len() == RX_QUEUE_CAPACITY {
+            drops.udp_rx_full.fetch_add(1, Ordering::Relaxed);
+            return;
         }
         let Some(permit) = self.budget.acquire(packet.len()) else {
-            return false;
+            drops.udp_rx_budget.fetch_add(1, Ordering::Relaxed);
+            return;
         };
         self.incoming.push_back(Datagram {
             packet: packet.into_payload(true),
@@ -47,7 +55,6 @@ impl UdpControl {
         if let Some(waker) = self.reader.take() {
             waker.wake();
         }
-        true
     }
     pub fn close(&mut self) {
         self.closed = true;
@@ -118,12 +125,12 @@ impl AsyncWriteMessage for UdpConnection {
             self.drops.mtu_exceeded.fetch_add(1, Ordering::Relaxed);
             return Poll::Ready(Ok(()));
         }
-        if control.outgoing.len() == FLOW_QUEUE_CAPACITY {
+        if control.outgoing.len() == TX_QUEUE_CAPACITY {
             control.writer = Some(cx.waker().clone());
             return Poll::Pending;
         }
         let Some(permit) = control.budget.acquire(data.len() + overhead) else {
-            self.drops.udp_queue_full.fetch_add(1, Ordering::Relaxed);
+            self.drops.udp_tx_budget.fetch_add(1, Ordering::Relaxed);
             return Poll::Ready(Ok(()));
         };
         let packet =

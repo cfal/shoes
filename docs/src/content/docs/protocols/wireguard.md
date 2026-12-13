@@ -240,6 +240,8 @@ Default admission limits are 256 TCP connections, 128 KiB TCP buffers, a
 1024 UDP sessions, 4096 UDP destinations, 64
 destinations per inbound UDP session, and 8 MiB queued UDP payloads.
 UDP forwarding and outbound associations have separate bounded pools.
+Each outbound UDP flow queues up to 128 replies and eight outgoing datagrams
+within the device byte budget. A full send queue backpressures the writer.
 Missing or null limit fields use WireGuard defaults rather than the unlimited
 TUN defaults. The stack output queue uses a 2,048-packet FQ-CoDel scheduler that hashes five-tuples
 into flow buckets; input, inbound UDP forwarding and reply, and command queues hold
@@ -270,12 +272,19 @@ and available memory rather than increasing buffers unconditionally.
 Periodic logs report endpoint flow counts and each peer's public key, handshake
 age, and byte counters. Drop counts appear as total `packet_drops` plus causes:
 `output_drops` for stack output queue congestion or overflow drops, `mtu_drops` for packets above the
-MTU, `invalid_drops` for malformed or unsupported packets, `udp_drops` for full
-UDP queues or budgets, and `detour_drops` for peer chain losses. The shutdown log
-repeats them. Private keys and PSKs are redacted.
+MTU, `invalid_drops` for malformed or unsupported packets, `udp_drops` for UDP
+queue losses, and `detour_drops` for peer chain losses. The breakdown of `udp_drops`
+distinguishes outbound flow reply queues (`udp_rx_full`, `udp_rx_closed`), byte
+budget exhaustion (`udp_rx_budget`, `udp_tx_budget`), and the inbound forwarding
+channel (`udp_inbound_full`, `udp_inbound_closed`). It excludes kernel socket drops.
+The shutdown log repeats these counters. Private keys and PSKs are redacted.
 
-Preparation failures retain the old configuration. Reload activation stops
-existing tunnel flows and rebuilds endpoints; sessions are not migrated.
+Preparation failures retain the old configuration. On automatic reloads, direct
+outbound clients retain their sockets, sessions and active tunnel flows when
+device settings, resolved peer addresses, global limits and bootstrap DNS
+guards match. Inbound and detoured devices restart with the new policy.
+Changed and removed devices close their flows. Underlay resets and explicit
+SIGHUP reloads restart all devices, including clients with stale sessions.
 Bind failures during activation trigger rollback to the previous configuration,
 but disconnected tunnel sessions are not restored. If rollback fails, shoes
 exits with status 1. Shutdown waits for buffered UDP tasks to release their

@@ -1063,6 +1063,214 @@ async fn unchanged_tcp_socket_queues_connections_between_generations() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn wireguard_region_rotation_preserves_live_flows_and_rolls_back() {
+    use crate::async_stream::{AsyncMessageStream, AsyncReadMessage, AsyncWriteMessage};
+    use crate::resolver::{NativeResolver, Resolver};
+    use crate::tcp::socket_connector::SocketConnector;
+    use crate::wireguard::test_support as wg;
+    use serde_json::json;
+    use shoes_test_support::test_servers::{
+        start_tcp_stream_echo_server, start_udp_echo_server_with_suffix,
+    };
+    use std::{pin::Pin, sync::Arc};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
+
+    async fn generation(
+        sg: u16,
+        region: Option<(&str, u16)>,
+        previous: Option<&PreparedServers>,
+    ) -> PreparedServers {
+        let mut socks = wg::socks(0);
+        let mut raw = vec![wg::client(sg)];
+        if let Some((name, port)) = region {
+            let mut other = wg::client(port);
+            other["client_group"] = json!(name);
+            raw.push(other);
+            socks["rules"][0]["client_chain"] = json!([{"pool": ["wg", name]}]);
+        }
+        raw.push(socks);
+        prepare_tracking(
+            &[],
+            serde_yaml::from_str(&serde_json::to_string(&raw).unwrap()).unwrap(),
+            previous.map(|p| &p.dns),
+            previous,
+            &mut |_, _, _| {},
+            &mut None,
+            &crate::desktop::NetworkSession::default().topology(),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn connector(servers: &mut PreparedServers, port: u16) -> Arc<dyn SocketConnector> {
+        let mut found = None;
+        servers
+            .validated
+            .visit_clients(&mut |client| {
+                if let config::ResolvedClientProxyConfig::Wireguard(reference) = &client.protocol
+                    && client.address.port() == port
+                {
+                    found = reference.connector.clone();
+                }
+                Ok(())
+            })
+            .unwrap();
+        found.unwrap()
+    }
+
+    async fn echo(stream: &mut Box<dyn AsyncMessageStream>, byte: u8) -> io::Result<()> {
+        futures::future::poll_fn(|cx| Pin::new(&mut *stream).poll_write_message(cx, &[byte]))
+            .await?;
+        let mut data = [0; 32];
+        let mut buf = ReadBuf::new(&mut data);
+        futures::future::poll_fn(|cx| Pin::new(&mut *stream).poll_read_message(cx, &mut buf))
+            .await?;
+        assert_eq!(buf.filled(), [byte]);
+        Ok(())
+    }
+
+    async fn assert_closed(stream: &mut Box<dyn AsyncMessageStream>, byte: u8) {
+        let error = echo(stream, byte).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    const CHILD: &str = "SHOES_WIREGUARD_ROTATION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        shoes_test_support::isolated::run_isolated(
+            "process::tests::wireguard_region_rotation_preserves_live_flows_and_rolls_back",
+            CHILD,
+            "1",
+        );
+        return;
+    }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        // Keep all three remote peers alive independently of the reloading client.
+        let reservations = [(); 3].map(|_| std::net::UdpSocket::bind("0.0.0.0:0").unwrap());
+        let ports = reservations
+            .each_ref()
+            .map(|s| s.local_addr().unwrap().port());
+        let [sg, old, new] = ports;
+        let mut peers = config::create_server_configs(
+            serde_yaml::from_str(&serde_json::to_string(&ports.map(wg::server)).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let prepared = crate::wireguard::Prepared::new(&mut peers).await.unwrap();
+        let mut remote = crate::wireguard::Running::default();
+        drop(reservations);
+        prepared
+            .start(&mut DnsRegistry::new(), &mut remote)
+            .await
+            .unwrap();
+        let socket = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"")
+            .await
+            .unwrap();
+        let listener = start_tcp_stream_echo_server("0.0.0.0", 0).await.unwrap();
+        let target = |addr: std::net::SocketAddr| {
+            crate::address::ResolvedLocation::from(NetLocation::from_ip_addr(
+                std::net::Ipv4Addr::LOCALHOST.into(),
+                addr.port(),
+            ))
+        };
+        let udp = target(socket.local_addr());
+        let tcp = target(listener.local_addr());
+
+        let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
+        let mut running = RunningServers::default();
+        let mut first = generation(sg, Some(("alpha", old)), None).await;
+        running.start(&mut first).await.unwrap();
+        let original = connector(&mut first, sg);
+        let mut live = original
+            .connect_udp_bidirectional(&resolver, udp.clone())
+            .await
+            .unwrap();
+        let mut stream = original.connect(&resolver, &tcp).await.unwrap();
+        let mut rotated = connector(&mut first, old)
+            .connect_udp_bidirectional(&resolver, udp.clone())
+            .await
+            .unwrap();
+        echo(&mut live, 1).await.unwrap();
+        echo(&mut rotated, 2).await.unwrap();
+        stream.write_all(b"before").await.unwrap();
+        let mut bytes = [0; 6];
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"before");
+
+        // Sorted group names also swap the two generation-local client IDs.
+        let mut second = generation(sg, Some(("zulu", new)), Some(&first)).await;
+        let current = connector(&mut second, sg);
+        assert!(current.connect(&resolver, &tcp).await.is_err());
+        running.stop_for_reload(&first, &second).await;
+        assert_eq!(running.wireguard.len(), 1);
+        assert!(original.connect(&resolver, &tcp).await.is_err());
+        assert_closed(&mut rotated, 3).await;
+        echo(&mut live, 4).await.unwrap();
+        running.start_retry(&mut second).await.unwrap();
+        running.commit_activation(&second, None).await.unwrap();
+        drop(first);
+        stream.write_all(b"after!").await.unwrap();
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"after!");
+        let mut fresh = current
+            .connect_udp_bidirectional(&resolver, udp.clone())
+            .await
+            .unwrap();
+        echo(&mut fresh, 5).await.unwrap();
+        let mut replacement = connector(&mut second, new)
+            .connect_udp_bidirectional(&resolver, udp.clone())
+            .await
+            .unwrap();
+        echo(&mut replacement, 6).await.unwrap();
+
+        let mut rejected = generation(sg, Some(("alpha", old)), Some(&second)).await;
+        running.stop_for_reload(&second, &rejected).await;
+        // Force a listener failure after the new WireGuard device has started.
+        let ResolvedConfig::Server(server) = &mut rejected.validated.configs[0] else {
+            unreachable!();
+        };
+        server.transport = config::Transport::Udp;
+        assert_eq!(
+            running.start_retry(&mut rejected).await.unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(running.wireguard.len(), 1);
+        assert!(
+            connector(&mut rejected, old)
+                .connect(&resolver, &tcp)
+                .await
+                .is_err()
+        );
+        let discarded = connector(&mut rejected, sg);
+        running
+            .discard_candidate(&mut second, &mut rejected)
+            .await
+            .unwrap();
+        running.start_retry(&mut second).await.unwrap();
+        assert!(discarded.connect(&resolver, &tcp).await.is_err());
+        echo(&mut live, 7).await.unwrap();
+        echo(&mut fresh, 8).await.unwrap();
+        assert_closed(&mut replacement, 9).await;
+        let mut restored = connector(&mut second, new)
+            .connect_udp_bidirectional(&resolver, udp)
+            .await
+            .unwrap();
+        echo(&mut restored, 10).await.unwrap();
+
+        let mut last = generation(sg, None, Some(&second)).await;
+        running.stop_for_reload(&second, &last).await;
+        running.start_retry(&mut last).await.unwrap();
+        assert_eq!(running.wireguard.len(), 1);
+        assert_closed(&mut restored, 11).await;
+        echo(&mut live, 12).await.unwrap();
+        running.shutdown(&[&last]).await.unwrap();
+        assert_closed(&mut live, 13).await;
+        remote.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

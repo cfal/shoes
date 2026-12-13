@@ -472,6 +472,22 @@ impl RunningServers {
     }
 
     async fn stop(&mut self) {
+        self.stop_workers().await;
+        #[cfg(unix)]
+        self.wireguard.stop().await;
+    }
+
+    async fn stop_for_reload(&mut self, previous: &PreparedServers, next: &PreparedServers) {
+        self.stop_workers().await;
+        #[cfg(unix)]
+        self.wireguard
+            .retain_for_reload(&previous.wireguard, &next.wireguard)
+            .await;
+        #[cfg(not(unix))]
+        let _ = (previous, next);
+    }
+
+    async fn stop_workers(&mut self) {
         if let Some(ntp) = &mut self.ntp {
             ntp.stop().await;
         }
@@ -490,8 +506,6 @@ impl RunningServers {
         for task in self.listeners.drain(..) {
             let _ = task.await;
         }
-        #[cfg(unix)]
-        self.wireguard.stop().await;
         self.reporter = None;
         self.dns_snapshots = None;
     }
@@ -514,14 +528,10 @@ impl RunningServers {
         self.reporter = Some(resources::ResourceReporter::start());
         self.dns_snapshots = Some(prepared.dns.snapshot_task());
         #[cfg(unix)]
-        if let Err(error) = prepared
+        prepared
             .wireguard
             .start(&mut prepared.dns, &mut self.wireguard)
-            .await
-        {
-            self.stop().await;
-            return Err(error);
-        }
+            .await?;
         for config in &prepared.validated.configs {
             let dns_ref = match config {
                 ResolvedConfig::Server(server) => server.dns.as_ref(),
@@ -556,19 +566,10 @@ impl RunningServers {
                     }
                 }
                 // The registry retains the descriptor through rollback; each stack borrows a duplicate.
-                match crate::tun::start_tun_server_with_fd_ownership(
-                    config.clone(),
-                    resolver,
-                    false,
-                )
-                .await
-                {
-                    Ok(task) => self.tun.push(task),
-                    Err(error) => {
-                        self.stop().await;
-                        return Err(error);
-                    }
-                }
+                let task =
+                    crate::tun::start_tun_server_with_fd_ownership(config.clone(), resolver, false)
+                        .await?;
+                self.tun.push(task);
                 continue;
             }
             let startup = crate::tcp::tcp_server::start_servers_with_listeners(
@@ -576,13 +577,8 @@ impl RunningServers {
                 resolver,
                 &mut prepared.tcp,
             );
-            match self.quic_retirements.track(startup).await {
-                Ok(tasks) => self.listeners.extend(tasks),
-                Err(error) => {
-                    self.stop().await;
-                    return Err(error);
-                }
-            }
+            self.listeners
+                .extend(self.quic_retirements.track(startup).await?);
         }
         Ok(())
     }
@@ -595,7 +591,9 @@ impl RunningServers {
                 Ok(()) => return Ok(()),
                 Err(error) => error,
             };
-            self.stop().await;
+            self.stop_workers().await;
+            #[cfg(unix)]
+            self.wireguard.stop_unretained().await;
             if error.kind() != io::ErrorKind::AddrInUse {
                 return Err(error);
             }
@@ -640,7 +638,7 @@ impl RunningServers {
         previous: &mut PreparedServers,
         candidate: &mut PreparedServers,
     ) -> io::Result<()> {
-        self.stop().await;
+        self.stop_for_reload(candidate, previous).await;
         candidate
             .certificates
             .retire_unused(&previous.certificates)
@@ -961,10 +959,16 @@ async fn run_inner(
     let mut retry_at = tokio::time::Instant::now();
     loop {
         let can_retry = reconnecting && network.available();
+        enum ReloadCause {
+            Signal,
+            Recovery,
+            Files,
+            Rules,
+        }
         enum Change {
             Shutdown,
             TunFailure(io::Error),
-            Reload { debounce: bool },
+            Reload(ReloadCause),
             Reconnect,
         }
         let change = wait_with_reconciliation(
@@ -974,16 +978,16 @@ async fn run_inner(
                     _ = shutdown.recv() => Change::Shutdown,
                     error = running.tun_failure() => Change::TunFailure(error),
                     _ = std::future::ready(()), if force_network_reset => Change::Reconnect,
-                    _ = reload.recv() => Change::Reload { debounce: false },
-                    _ = lifetime.scope(remote_rule_change(&mut prepared)), if !reconnecting => Change::Reload { debounce: false },
-                    _ = watches.changed(&mut changes) => Change::Reload { debounce: true },
+                    _ = reload.recv() => Change::Reload(ReloadCause::Signal),
+                    _ = lifetime.scope(remote_rule_change(&mut prepared)), if !reconnecting => Change::Reload(ReloadCause::Rules),
+                    _ = watches.changed(&mut changes) => Change::Reload(ReloadCause::Files),
                     _ = tokio::time::sleep_until(retry_at), if can_retry => Change::Reconnect,
                 }
             },
             network,
         )
         .await;
-        let debounce = match change {
+        let mut cause = match change {
             Ok(Some(Change::Shutdown)) => {
                 return running.shutdown_network(&[&prepared], network).await;
             }
@@ -991,13 +995,13 @@ async fn run_inner(
                 let _ = running.shutdown_network(&[&prepared], network).await;
                 return Err(error);
             }
-            Ok(Some(Change::Reload { debounce })) => {
+            Ok(Some(Change::Reload(cause))) => {
                 if reconnecting {
                     pending_reload = true;
                     force_network_reset = network.available();
                     continue;
                 }
-                debounce
+                cause
             }
             Ok(None) | Ok(Some(Change::Reconnect)) => {
                 force_network_reset = false;
@@ -1051,7 +1055,7 @@ async fn run_inner(
                 match result {
                     Ok(()) if pending_reload => {
                         pending_reload = false;
-                        false
+                        ReloadCause::Recovery
                     }
                     Ok(()) => {
                         tokio::select! {
@@ -1087,7 +1091,7 @@ async fn run_inner(
                 )));
             }
         };
-        if debounce {
+        if matches!(cause, ReloadCause::Files) {
             let settled = tokio::select! {
                 biased;
                 _ = shutdown.recv() => return running.shutdown_network(&[&prepared], network).await,
@@ -1097,13 +1101,14 @@ async fn run_inner(
                 },
                 result = wait_with_reconciliation(async {
                     tokio::select! {
-                        _ = reload.recv() => {},
-                        _ = watches.debounce(&mut changes) => {},
+                        biased;
+                        _ = reload.recv() => ReloadCause::Signal,
+                        _ = watches.debounce(&mut changes) => ReloadCause::Files,
                     }
                 }, network) => result,
             };
             match settled {
-                Ok(Some(())) => {}
+                Ok(Some(settled)) => cause = settled,
                 Ok(None) => {
                     pending_reload = true;
                     force_network_reset = true;
@@ -1171,7 +1176,13 @@ async fn run_inner(
             continue;
         }
         let retirement = async {
-            running.stop().await;
+            // SIGHUP is also the operator's way to force a fresh handshake after peer loss.
+            match cause {
+                ReloadCause::Signal | ReloadCause::Recovery => running.stop().await,
+                ReloadCause::Files | ReloadCause::Rules => {
+                    running.stop_for_reload(&prepared, &candidate).await;
+                }
+            }
             prepared.tcp.retain_shared(&candidate.tcp);
             prepared
                 .certificates

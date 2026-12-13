@@ -175,6 +175,68 @@ async fn wireguard_conflicting_shared_client_reload_retains_live_flows() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn wireguard_watched_reload_preserves_direct_tcp_and_udp() -> io::Result<()> {
+    use shoes_test_support::port_helper::PortHelper;
+    use shoes_test_support::socks5::Socks5UdpAssociation;
+    use shoes_test_support::wireguard::{EchoTargets, connect};
+
+    let directory = tempfile::tempdir()?;
+    let server_path = directory.path().join("server.yaml");
+    let client_path = directory.path().join("client.yaml");
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    let port = socket.local_addr()?.port();
+    let (_, entry) = PortHelper::new().get_localhost_listener_port();
+    let client_config = [
+        wireguard_support::client(port),
+        wireguard_support::socks(entry),
+    ];
+    std::fs::write(
+        &server_path,
+        serde_yaml::to_string(&[wireguard_support::server(port)]).unwrap(),
+    )?;
+    let client_yaml = serde_yaml::to_string(&client_config).unwrap();
+    std::fs::write(&client_path, &client_yaml)?;
+    drop(socket);
+    let mut server = Process::start(&server_path, &["--no-reload"]);
+    let mut client = Process::start(&client_path, &[]);
+    server.wait_for("Servers ready").await;
+    client.wait_for("Servers ready").await;
+    let echo = EchoTargets::new(false).await?;
+    let mut tcp = connect(entry, echo.tcp()).await?;
+    let udp = Socks5UdpAssociation::connect("127.0.0.1", entry).await?;
+    roundtrip(&mut tcp).await;
+    assert_eq!(udp.send_to(echo.udp(), b"before").await?, b"before");
+
+    let replacement = directory.path().join("replacement.yaml");
+    std::fs::write(&replacement, serde_json::to_vec(&client_config).unwrap())?;
+    std::fs::rename(replacement, &client_path)?;
+    client
+        .wait_for_timeout("Servers ready", Duration::from_secs(15))
+        .await;
+    roundtrip(&mut tcp).await;
+    assert_eq!(udp.send_to(echo.udp(), b"after").await?, b"after");
+    echo.check(entry, None).await?;
+
+    // SIGHUP during the next watch debounce must still force a device restart.
+    std::fs::write(&client_path, client_yaml)?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client.signal(libc::SIGHUP);
+    client
+        .wait_for_timeout("Servers ready", Duration::from_secs(3))
+        .await;
+    assert!(!matches!(
+        timeout(Duration::from_secs(3), tcp.read(&mut [0; 1])).await,
+        Ok(Ok(1)) | Err(_)
+    ));
+    client.signal(libc::SIGTERM);
+    server.signal(libc::SIGTERM);
+    assert!(client.exit().await.success());
+    assert!(server.exit().await.success());
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn wireguard_reload(detour: bool) {
     use serde_json::json;
     let directory = tempfile::tempdir().unwrap();
