@@ -135,6 +135,7 @@ async fn url_test_idle_reconnects_do_not_activate_lazy_groups() {
             active: Mutex::new(Some(crate::wireguard::ActiveEndpoint {
                 handle: stack.handle.clone(),
                 carrier: Some(carrier),
+                admission: CancellationToken::new(),
             })),
             addresses: vec!["10.0.0.2".parse().unwrap()],
             routes: vec!["0.0.0.0/0".parse().unwrap()],

@@ -127,36 +127,65 @@ pub(crate) struct PacketDrops {
     pub output_full: AtomicU64,
     pub mtu_exceeded: AtomicU64,
     pub invalid_packet: AtomicU64,
-    pub udp_queue_full: AtomicU64,
+    pub udp_rx_full: AtomicU64,
+    pub udp_rx_closed: AtomicU64,
+    pub udp_rx_budget: AtomicU64,
+    pub udp_tx_budget: AtomicU64,
+    pub udp_inbound_full: AtomicU64,
+    pub udp_inbound_closed: AtomicU64,
     pub detour_dropped: AtomicU64,
 }
 
 impl PacketDrops {
-    pub fn total(&self) -> u64 {
+    fn udp_counts(&self) -> [u64; 6] {
+        [
+            &self.udp_rx_full,
+            &self.udp_rx_closed,
+            &self.udp_rx_budget,
+            &self.udp_tx_budget,
+            &self.udp_inbound_full,
+            &self.udp_inbound_closed,
+        ]
+        .map(|counter| counter.load(Ordering::Relaxed))
+    }
+
+    fn other_counts(&self) -> [u64; 4] {
         [
             &self.output_full,
             &self.mtu_exceeded,
             &self.invalid_packet,
-            &self.udp_queue_full,
             &self.detour_dropped,
         ]
-        .into_iter()
         .map(|counter| counter.load(Ordering::Relaxed))
-        .sum()
+    }
+
+    #[cfg(test)]
+    pub fn total(&self) -> u64 {
+        self.other_counts().iter().sum::<u64>() + self.udp_counts().iter().sum::<u64>()
     }
 }
 
 impl std::fmt::Display for PacketDrops {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let udp = self.udp_counts();
+        let [
+            rx_full,
+            rx_closed,
+            rx_budget,
+            tx_budget,
+            inbound_full,
+            inbound_closed,
+        ] = udp;
+        let other = self.other_counts();
+        let [output, mtu, invalid, detour] = other;
+        let udp_total = udp.iter().sum::<u64>();
+        let total = other.iter().sum::<u64>() + udp_total;
         write!(
             f,
-            "packet_drops={} output_drops={} mtu_drops={} invalid_drops={} udp_drops={} detour_drops={}",
-            self.total(),
-            self.output_full.load(Ordering::Relaxed),
-            self.mtu_exceeded.load(Ordering::Relaxed),
-            self.invalid_packet.load(Ordering::Relaxed),
-            self.udp_queue_full.load(Ordering::Relaxed),
-            self.detour_dropped.load(Ordering::Relaxed),
+            "packet_drops={total} output_drops={output} mtu_drops={mtu} invalid_drops={invalid} \
+             udp_drops={udp_total} detour_drops={detour} udp_rx_full={rx_full} udp_rx_closed={rx_closed} \
+             udp_rx_budget={rx_budget} udp_tx_budget={tx_budget} udp_inbound_full={inbound_full} \
+             udp_inbound_closed={inbound_closed}"
         )
     }
 }
@@ -706,12 +735,14 @@ fn run(
                     let mut control = entry.0.lock();
                     if control.remote == info.source {
                         packet.retain_range(info.transport_offset + 8..info.length);
-                        if !control.receive(packet) {
-                            device.drops.udp_queue_full.fetch_add(1, Ordering::Relaxed);
-                        }
+                        control.receive(packet, &device.drops);
                     }
-                } else if inbound && inbound_udp.try_send(packet).is_err() {
-                    device.drops.udp_queue_full.fetch_add(1, Ordering::Relaxed);
+                } else if inbound && let Err(error) = inbound_udp.try_send(packet) {
+                    let counter = match error {
+                        mpsc::error::TrySendError::Full(_) => &device.drops.udp_inbound_full,
+                        mpsc::error::TrySendError::Closed(_) => &device.drops.udp_inbound_closed,
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
                 }
                 continue;
             }
