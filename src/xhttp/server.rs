@@ -399,7 +399,7 @@ impl XhttpServer {
                         .await
                         .map_err(io::Error::other)?;
                     loop {
-                        // h3 0.0.8 has no send-side cancellation waiter. An empty
+                        // h3 has no send-side cancellation waiter. An empty
                         // DATA frame detects STOP_SENDING without changing the
                         // inner byte stream or closing a shared QUIC connection.
                         let frame =

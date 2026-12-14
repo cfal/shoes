@@ -14,11 +14,9 @@ The workspace patches in `Cargo.toml` are required by checkout/release builds:
 - `cfal/rustls`: REALITY/TLS integration; retain the matching exact rustls
   requirements in both workspace manifests.
 - `cfal/BLAKE3`: binary-context derivation for VLESS Encryption.
-- `cfal/h3`: empty-DATA handling and idle-stream cancellation, plus the
-  [bounded-frame backport](https://github.com/hyperium/h3/pull/366) that rejects
-  oversized buffered frames from their declared lengths and skips unknown-frame
-  payloads incrementally. The fork also defaults the local decoded-header limit
-  to 64 KiB. Used by both Shoes and Hickory through h3/h3-quinn.
+- `cfal/h3`: empty-DATA handling, a 64 KiB default decoded-header limit and
+  per-stream rejection of oversized HEADERS. Shoes and Hickory share both
+  h3 and h3-quinn.
 - `cfal/hickory-dns`: connection-close recovery, healthy-upstream failover and
   bounded TCP/DoT receive progress.
 - `cfal/smoltcp`: TUN/WireGuard TCP retransmission ACK sequencing.
@@ -34,40 +32,47 @@ not sufficient. Keep `publish = false` while workspace patches remain.
 
 ### H3
 
-Both Shoes and Hickory use **h3 0.0.8** and **h3-quinn 0.0.10**, the latest
-stable crate releases as of December 4, 2026. The
-[0.1 release proposal](https://github.com/hyperium/h3/pull/390) is not a
-published release. The workspace tracks the
-[fork revision](https://github.com/cfal/h3/tree/0044d8a618c6e85c6dc300fec0ddfaa655ac1bb7)
-on `shoes/h3-20261204-c7b2`, based on unreleased upstream
-[`8485672`](https://github.com/hyperium/h3/commit/84856726b074ce7711b8c2c610bfdecf22a22e55).
-The old series was `fix/bounded-frame-buffering` at
-[`90e3013`](https://github.com/cfal/h3/tree/90e3013710e35143d1969dc3421f5951fbe49966),
-based on `43745ad`. The fork default branch has only the first of its four
-patches. Keep the empty-DATA regression, incremental unknown-frame skipping,
-finite header and frame limits, and stream versus connection error handling.
-Tag deployed pins with annotated `shoes-h3-<short SHA>` tags.
+Shoes and Hickory share [h3 0.0.9](https://github.com/hyperium/h3/releases/tag/h3-v0.0.9)
+and [h3-quinn 0.0.12](https://github.com/hyperium/h3/releases/tag/h3-quinn-v0.0.12),
+the stable releases from December 10, 2026. Upstream
+[`059daa9`](https://github.com/hyperium/h3/commit/059daa9706a43fed7d2d940b5c64403d0a19eb03)
+matches both tagged crate trees. The unreleased changes are the fork patches
+on [`shoes/h3-20261214-b761`](https://github.com/cfal/h3/tree/0499e8647bf4d95d2658370feadeeea900638502).
+This series rebases `shoes/h3-20261204-c7b2` at
+[`0044d8a`](https://github.com/cfal/h3/tree/0044d8a618c6e85c6dc300fec0ddfaa655ac1bb7)
+from upstream `8485672`. The fork default branch lacks the full series.
+Preserve annotated `shoes-h3-<short SHA>` tags for deployed pins.
 
-Since the old pin, upstream rejects trailing bytes in single-integer frames
-([#393](https://github.com/hyperium/h3/pull/393)) and duplicate pseudo-headers
-or multiple request Host fields ([#395](https://github.com/hyperium/h3/pull/395)).
-The new extension-stream buffer limit and corrected session IDs affect
-WebTransport, which Shoes does not enable. No backend trait, Quinn version,
-dependency, feature, platform or Rust minimum changed between pins. Shoes keeps
-Quinn 0.11.12, quinn-proto 0.11.19 and quinn-udp 0.5.16. Hickory's existing
-requirements select the same two fork packages; check both inverse
-dependency trees after each refresh.
+Upstream now rejects [truncated DATA](https://github.com/hyperium/h3/pull/397)
+with H3_FRAME_ERROR, drains buffered DATA before polling QUIC, caches buffer
+lengths and handles header-map capacity errors. Its
+[frame decoder](https://github.com/hyperium/h3/pull/398) supersedes the
+incremental skip and length checks from [#366](https://github.com/hyperium/h3/pull/366).
+It checks SETTINGS first on the control stream, caps SETTINGS at 64 KiB and
+PUSH_PROMISE at 1 MiB, and limits ignored frames across the connection to
+4096 frames and 16 MiB of declared payload per one-second window. Empty DATA
+does not consume that budget. Upstream also rejects short fields in complete
+frames and tracks DATA lengths as `u64`. Keep the fork regressions for both.
 
-Once a buffered frame's declared payload is complete, a short integer field
-is malformed: later bytes belong to later frames. A direct trailer read skips
-empty DATA before trailers or FIN, but still rejects DATA after trailers.
-The opt-in decoder's `PayloadLen` and the outstanding DATA count use `u64`
-so a nonempty body cannot wrap to zero on 32-bit targets. Only the amount read
-from an individual buffer narrows to `usize`; no frame-sized allocation is needed.
-This does not address [truncated nonempty DATA](https://github.com/hyperium/h3/issues/386).
-The finite decoded-header limit remains important for
-[QPACK header amplification](https://github.com/hyperium/h3/issues/379);
-do not assume the upstream default offers the same bound.
+The fork still skips [empty DATA](https://github.com/hyperium/h3/pull/373)
+on body and direct trailer reads in either direction. These probes count
+toward the decoder’s 64 steps per poll, so a long run yields and resumes
+without signaling EOF. DATA after trailers is invalid. The local decoded
+limit defaults to 64 KiB to bound
+[QPACK expansion](https://github.com/hyperium/h3/issues/379). Omitted peer
+limits remain unlimited. The encoded HEADERS ceiling is the larger of 1 MiB
+and the local field limit, subject to addressable buffer size. This preserves
+larger XHTTP settings. Oversized HEADERS reject the affected request without
+closing sibling streams. Control and post-trailer violations remain fatal.
+
+Hickory 0.26.3 previously required h3 0.0.8 and h3-quinn 0.0.10, excluding
+both new versions. [`cfal/hickory-dns`](https://github.com/cfal/hickory-dns/tree/1d80934f6b203f6e620cabe3378a6923ad059973)
+on `shoes/h3-20261214-b761` updates just those requirements and the lockfile
+over `shoes-doh-recovery` at `93435e5`. Keep all three Hickory pins together.
+Check both inverse Cargo trees for a single fork source shared by Shoes and
+hickory-net. The new http 1.1 minimum is satisfied by 1.6.0. Backend traits,
+features, Rust 1.74 crate minimums, platform support and Quinn versions
+(0.11.12, quinn-proto 0.11.19, quinn-udp 0.5.16) are unchanged from the old pin.
 
 XHTTP resets unfinished frames rather than sending FIN, and drops pending
 receives to cancel an idle stream without waiting for traffic or closing its
@@ -169,7 +174,9 @@ archives identify that exact source commit. The release branch has newer,
 unreleased commits despite still declaring 0.26.3; main is 0.27.0-alpha.1.
 Neither is a published stable upgrade.
 
-The maintained series is pinned at
+The [current H3 pin](#h3) builds on the DoH recovery changes in
+[`93435e5`](https://github.com/cfal/hickory-dns/commit/93435e55f102ee637eadca89126be85931a804f3)
+and the earlier multiplexer fix in
 [`14df4ec4d6c501e23d7815cecd7f556b1cece4a1`](https://github.com/cfal/hickory-dns/commit/14df4ec4d6c501e23d7815cecd7f556b1cece4a1)
 on `shoes/0.26.3-multiplexer-wakeup-20261107-1794067200053000`.
 It retains both original commits from `fix/0.26-closed-transport-failover`,

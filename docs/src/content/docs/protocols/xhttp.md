@@ -66,6 +66,8 @@ while its download waits for the old reader to consume or release those bytes.
   it reuses the existing QUIC/H3 dependencies, not Hysteria2 framing.
 - H3 rejects duplicate pseudo-headers and requests with multiple `Host` fields,
   even when their values agree. Empty DATA frames keep an idle body open.
+  If a stream ends before the declared DATA payload arrives, H3 closes the
+  connection with `H3_FRAME_ERROR`. This interrupts all streams on that carrier.
 - Server `matching_headers` requires every configured header on every request,
   including OPTIONS, so browser preflights without them are rejected. Names are
   case-insensitive; values must match exactly and occur only once, and an empty

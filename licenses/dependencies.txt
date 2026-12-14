@@ -10794,9 +10794,9 @@ DEALINGS IN THE SOFTWARE.
 
 
 License: MIT License (MIT)
-Package: h3 0.0.8
+Package: h3 0.0.9
 Repository: https://github.com/hyperium/h3
-Package: h3-quinn 0.0.10
+Package: h3-quinn 0.0.12
 Repository: https://github.com/hyperium/h3
 
 Copyright (c) 2020 h3 authors
