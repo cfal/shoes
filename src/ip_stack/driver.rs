@@ -46,6 +46,10 @@ fn tcp_socket(buffer_size: usize) -> TcpSocket<'static> {
     socket
 }
 
+fn connect_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "WireGuard TCP connect timed out")
+}
+
 enum Command {
     Tcp(SocketAddr, oneshot::Sender<io::Result<TcpConnection>>),
     Udp(SocketAddr, oneshot::Sender<io::Result<UdpConnection>>),
@@ -86,7 +90,7 @@ impl StackHandle {
                 .map_err(|_| io::Error::from(io::ErrorKind::NotConnected))?
         })
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WireGuard TCP connect timed out"))?
+        .map_err(|_| connect_timeout())?
     }
     pub async fn open_udp(&self, target: SocketAddr) -> io::Result<UdpConnection> {
         let (tx, rx) = oneshot::channel();
@@ -120,6 +124,8 @@ pub(crate) struct PacketStack {
 pub(crate) struct FlowCounts {
     pub tcp: AtomicUsize,
     pub outbound_udp: AtomicUsize,
+    // Counts handshake expirations in the driver, independent of caller deadlines.
+    pub tcp_expired: AtomicU64,
 }
 
 #[derive(Default)]
@@ -328,13 +334,19 @@ impl Device for QueueDevice {
     }
 }
 
+struct PendingConnect {
+    result: oneshot::Sender<io::Result<TcpConnection>>,
+    connection: TcpConnection,
+    earliest_timeout: Instant,
+}
+
 struct TcpEntry {
     control: Arc<TcpConnectionControl>,
     remote: SocketAddr,
     local: SocketAddr,
     outbound: bool,
     established: bool,
-    pending_connect: Option<(oneshot::Sender<io::Result<TcpConnection>>, TcpConnection)>,
+    pending_connect: Option<PendingConnect>,
     pending_accept: Option<(mpsc::OwnedPermit<AcceptedTcp>, AcceptedTcp)>,
 }
 impl TcpEntry {
@@ -343,15 +355,15 @@ impl TcpEntry {
             self.established = true;
             socket.set_timeout(Some(super::TCP_PEER_SILENCE_TIMEOUT));
         }
-        if let Some((result, _)) = &self.pending_connect {
-            if result.is_closed() {
+        if let Some(pending) = &self.pending_connect {
+            if pending.result.is_closed() {
                 self.pending_connect = None;
                 socket.abort();
             } else if self.established {
-                let (result, connection) = self.pending_connect.take().unwrap();
-                let _ = result.send(Ok(connection));
+                let pending = self.pending_connect.take().unwrap();
+                let _ = pending.result.send(Ok(pending.connection));
             } else if socket.state() == State::Closed {
-                let (result, _) = self.pending_connect.take().unwrap();
+                let result = self.pending_connect.take().unwrap().result;
                 let _ = result.send(Err(io::ErrorKind::ConnectionRefused.into()));
             }
         }
@@ -451,11 +463,28 @@ fn now() -> Instant {
 }
 
 /// Reclaims closed sockets and reports whether any socket has immediate local buffer work.
-fn reconcile_tcp(tcp: &mut TcpFlows, sockets: &mut SocketSet<'_>, counts: &FlowCounts) -> bool {
+fn reconcile_tcp(
+    tcp: &mut TcpFlows,
+    sockets: &mut SocketSet<'_>,
+    counts: &FlowCounts,
+    iface: &Interface,
+    timestamp: Instant,
+) -> bool {
     let mut local_work = false;
     tcp.retain(|handle, entry| {
         let socket = sockets.get::<TcpSocket>(handle);
         if socket.state() == State::Closed && socket.remote_endpoint().is_none() {
+            // The pump already handled ingress resets and cancellation. Egress can
+            // expire the handshake or reset a missing source address. The timer
+            // starts on first dispatch, so admission gives a lower bound on expiry.
+            if let Some(pending) = entry.pending_connect.take()
+                && timestamp >= pending.earliest_timeout
+                && socket.timeout() == Some(TCP_HANDSHAKE_TIMEOUT)
+                && iface.has_ip_addr(entry.local.ip())
+            {
+                counts.tcp_expired.fetch_add(1, Ordering::Relaxed);
+                let _ = pending.result.send(Err(connect_timeout()));
+            }
             sockets.remove(handle);
             return false;
         }
@@ -671,7 +700,11 @@ fn run(
                             local,
                             outbound: true,
                             established: false,
-                            pending_connect: Some((result, connection)),
+                            pending_connect: Some(PendingConnect {
+                                result,
+                                connection,
+                                earliest_timeout: now() + TCP_HANDSHAKE_TIMEOUT,
+                            }),
                             pending_accept: None,
                         },
                     );
@@ -845,7 +878,7 @@ fn run(
             }
         }
         let timestamp = now();
-        let local_work = reconcile_tcp(&mut tcp, &mut sockets, &counts);
+        let local_work = reconcile_tcp(&mut tcp, &mut sockets, &counts, &iface, timestamp);
         counts.outbound_udp.store(udp.len(), Ordering::Relaxed);
         if !running.load(Ordering::Acquire) {
             break;

@@ -641,7 +641,13 @@ fn orphaned_fin_wait_releases_admission_even_when_peer_keeps_sending_acks() {
         iface.poll(abandoned, &mut device, &mut sockets);
         assert_eq!(sockets.get::<TcpSocket>(handle).state(), State::FinWait2);
         assert_eq!(sockets.get::<TcpSocket>(handle).keep_alive(), None);
-        assert!(!reconcile_tcp(&mut entries, &mut sockets, &counts));
+        assert!(!reconcile_tcp(
+            &mut entries,
+            &mut sockets,
+            &counts,
+            &iface,
+            abandoned
+        ));
         assert_eq!(counts.tcp.load(Ordering::Relaxed), 1);
 
         for seconds in [1, 29, 59, 60] {
@@ -662,7 +668,13 @@ fn orphaned_fin_wait_releases_admission_even_when_peer_keeps_sending_acks() {
             );
             pump_entry(&mut entries, &mut sockets, handle, timestamp);
             iface.poll_egress(timestamp, &mut device, &mut sockets);
-            assert!(!reconcile_tcp(&mut entries, &mut sockets, &counts));
+            assert!(!reconcile_tcp(
+                &mut entries,
+                &mut sockets,
+                &counts,
+                &iface,
+                timestamp
+            ));
             assert_eq!(
                 counts.tcp.load(Ordering::Relaxed),
                 usize::from(seconds < 60)
@@ -1716,7 +1728,13 @@ fn expired_orphan_at_output_capacity_emits_rst_and_reclaims() {
     }
     assert!(saw_rst, "final orphan RST was not retained in output queue");
 
-    assert!(!reconcile_tcp(&mut entries, &mut sockets, &counts));
+    assert!(!reconcile_tcp(
+        &mut entries,
+        &mut sockets,
+        &counts,
+        &iface,
+        deadline
+    ));
     assert_eq!(entries.len(), 0);
     assert_eq!(counts.tcp.load(Ordering::Relaxed), 0);
     assert_eq!(
@@ -1727,4 +1745,124 @@ fn expired_orphan_at_output_capacity_emits_rst_and_reclaims() {
         ),
         None
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_expired_outbound_handshakes_report_driver_timeout() {
+    use io::ErrorKind::{ConnectionRefused, NotConnected, TimedOut};
+
+    // Only smoltcp advances, keeping the Tokio wrapper from supplying the error.
+    for (elapsed, lose_address, reset, expected) in [
+        (30, false, false, TimedOut),
+        (30, true, false, NotConnected),
+        (30, false, true, ConnectionRefused),
+        (1, false, false, NotConnected),
+    ] {
+        let (mut device, mut packets) = queue_device();
+        let start = Instant::from_secs(1);
+        let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, start);
+        let local: SocketAddr = "10.77.0.1:49152".parse().unwrap();
+        let remote = "10.77.0.2:443".parse().unwrap();
+        iface.update_ip_addrs(|ips| ips.push(IpCidr::new(local.ip().into(), 0)).unwrap());
+        let mut socket = tcp_socket(4096);
+        socket.connect(iface.context(), remote, local).unwrap();
+        let mut sockets = SocketSet::new(vec![]);
+        let handle = sockets.add(socket);
+        let (commands, mut rx) = mpsc::channel(1);
+        let (wake, _wake_rx) = Wake::new().unwrap();
+        let stack = StackHandle {
+            commands,
+            wake,
+            running: Arc::new(AtomicBool::new(true)),
+        };
+        let mut dial = Box::pin(stack.connect(remote));
+        assert!(futures::poll!(&mut dial).is_pending());
+        let Command::Tcp(_, result) = rx.try_recv().unwrap() else {
+            unreachable!()
+        };
+        let control = Arc::new(TcpConnectionControl::new(4096, 4096));
+        let connection = TcpConnection::new(control.clone(), stack.wake.clone());
+        let mut entries = TcpFlows::default();
+        entries.insert(
+            handle,
+            TcpEntry {
+                control,
+                remote,
+                local,
+                outbound: true,
+                established: false,
+                pending_connect: Some(PendingConnect {
+                    result,
+                    connection,
+                    earliest_timeout: start + TCP_HANDSHAKE_TIMEOUT,
+                }),
+                pending_accept: None,
+            },
+        );
+        let counts = FlowCounts::default();
+        iface.poll_egress(start, &mut device, &mut sockets);
+        let syn = packets.try_recv().unwrap();
+        let (_, segment) = tcp_repr(&syn);
+        assert_eq!(segment.control, TcpControl::Syn);
+        let at = start + smoltcp::time::Duration::from_secs(elapsed);
+        if reset {
+            device.packet = Some(tcp_segment(
+                remote,
+                local,
+                0,
+                TcpControl::Rst,
+                Some((segment.seq_number + 1).0 as u32),
+            ));
+            iface.poll_ingress_single(at, &mut device, &mut sockets);
+        }
+        pump_entry(&mut entries, &mut sockets, handle, at);
+        if lose_address {
+            iface.update_ip_addrs(|ips| ips.clear());
+        } else if elapsed == 1 {
+            // A non-timer close between pump and cleanup must not look like expiry.
+            sockets.get_mut::<TcpSocket>(handle).abort();
+        }
+        iface.poll_egress(at, &mut device, &mut sockets);
+        assert!(!reconcile_tcp(
+            &mut entries,
+            &mut sockets,
+            &counts,
+            &iface,
+            at
+        ));
+        assert_eq!(entries.len(), 0);
+        let std::task::Poll::Ready(Err(error)) = futures::poll!(&mut dial) else {
+            panic!("missing dial error");
+        };
+        assert_eq!(error.kind(), expected);
+        assert_eq!(
+            counts.tcp_expired.load(Ordering::Relaxed),
+            u64::from(expected == TimedOut)
+        );
+    }
+}
+
+#[tokio::test]
+async fn shutdown_during_pending_connect_stays_not_connected() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut stack = PacketStack::new(
+            vec!["10.77.0.1".parse().unwrap()],
+            1408,
+            false,
+            TunResourceLimits::default(),
+        )
+        .unwrap();
+        let handle = stack.handle.clone();
+        let mut dial = Box::pin(handle.connect("10.77.0.2:443".parse().unwrap()));
+        assert!(futures::poll!(&mut dial).is_pending());
+        let syn = stack.output.as_mut().unwrap().recv().await.unwrap();
+        assert_eq!(tcp_repr(&syn).1.control, TcpControl::Syn);
+        drop(stack);
+        assert_eq!(
+            dial.await.err().unwrap().kind(),
+            io::ErrorKind::NotConnected
+        );
+    })
+    .await
+    .unwrap();
 }
