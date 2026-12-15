@@ -54,23 +54,40 @@ fn interleave_tcp_addresses(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
     ordered
 }
 
-pub(crate) async fn connect_tcp_candidates<T, F>(
+pub(crate) fn connect_tcp_candidates<T, F>(
     addresses: Vec<SocketAddr>,
     connect: impl FnMut(SocketAddr) -> std::io::Result<F>,
-) -> std::io::Result<T>
+) -> impl Future<Output = std::io::Result<T>>
 where
-    F: std::future::Future<Output = std::io::Result<T>>,
+    F: Future<Output = std::io::Result<T>>,
 {
-    connect_tcp_candidates_bounded(addresses, None, connect).await
+    connect_tcp_candidates_bounded(addresses, None, connect)
 }
 
-pub(crate) async fn connect_tcp_candidates_bounded<T, F>(
+pub(crate) fn connect_tcp_candidates_bounded<T, F>(
+    addresses: Vec<SocketAddr>,
+    extra_attempts: Option<&tokio::sync::Semaphore>,
+    connect: impl FnMut(SocketAddr) -> std::io::Result<F>,
+) -> impl Future<Output = std::io::Result<T>>
+where
+    F: Future<Output = std::io::Result<T>>,
+{
+    connect_tcp_candidates_observed(addresses, extra_attempts, connect, |_| {})
+}
+
+pub(crate) enum TcpAttemptEvent {
+    Started,
+    Finished { timed_out: bool },
+}
+
+pub(crate) async fn connect_tcp_candidates_observed<T, F>(
     addresses: Vec<SocketAddr>,
     extra_attempts: Option<&tokio::sync::Semaphore>,
     mut connect: impl FnMut(SocketAddr) -> std::io::Result<F>,
+    observe: impl Fn(TcpAttemptEvent) + Copy,
 ) -> std::io::Result<T>
 where
-    F: std::future::Future<Output = std::io::Result<T>>,
+    F: Future<Output = std::io::Result<T>>,
 {
     if addresses.len() == 1 {
         return connect(addresses[0])?.await;
@@ -119,11 +136,13 @@ where
                 // Socket creation, binding and protection still fail closed.
                 let attempt = connect(address)?;
                 attempts.push(async move {
-                    let result = tokio::time::timeout(TCP_ATTEMPT_TIMEOUT, attempt)
-                        .await
-                        .unwrap_or_else(|_| Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut, format!("TCP connect to {address} timed out"),
-                        )));
+                    // A queued fallback can lose the race before its first poll.
+                    observe(TcpAttemptEvent::Started);
+                    let result = tokio::time::timeout(TCP_ATTEMPT_TIMEOUT, attempt).await;
+                    observe(TcpAttemptEvent::Finished { timed_out: result.is_err() });
+                    let result = result.unwrap_or_else(|_| Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut, format!("TCP connect to {address} timed out"),
+                    )));
                     (index, address, result)
                 });
                 next_launch = tokio::time::Instant::now() + TCP_FALLBACK_DELAY;

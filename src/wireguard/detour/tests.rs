@@ -132,11 +132,12 @@ async fn url_test_idle_reconnects_do_not_activate_lazy_groups() {
     let connector = |carrier| {
         Arc::new(crate::wireguard::Connector {
             name: "demand".into(),
-            active: Mutex::new(Some(crate::wireguard::ActiveEndpoint {
+            active: Mutex::new(Some(Arc::new(crate::wireguard::ActiveEndpoint {
                 handle: stack.handle.clone(),
                 carrier: Some(carrier),
                 admission: CancellationToken::new(),
-            })),
+                tcp: Arc::default(),
+            }))),
             addresses: vec!["10.0.0.2".parse().unwrap()],
             routes: vec!["0.0.0.0/0".parse().unwrap()],
         })

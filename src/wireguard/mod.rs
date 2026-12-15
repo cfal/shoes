@@ -1,11 +1,13 @@
 mod detour;
 mod io;
+mod tcp_outcomes;
 #[cfg(test)]
 #[path = "../../tests/cases/wireguard_support.rs"]
 pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
+use self::tcp_outcomes::TcpOutcomes;
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gotatun::{
@@ -58,7 +60,7 @@ fn canonical_socket_addr(mut address: SocketAddr) -> SocketAddr {
 
 struct Connector {
     name: String,
-    active: Mutex<Option<ActiveEndpoint>>,
+    active: Mutex<Option<Arc<ActiveEndpoint>>>,
     addresses: Vec<IpAddr>,
     routes: Vec<IpNetwork>,
 }
@@ -68,7 +70,22 @@ struct ActiveEndpoint {
     handle: StackHandle,
     carrier: Option<Arc<crate::client_proxy_chain::ClientProxyChain>>,
     admission: CancellationToken,
+    tcp: Arc<TcpOutcomes>,
 }
+
+impl ActiveEndpoint {
+    async fn dial<T>(&self, open: impl Future<Output = stdio::Result<T>>) -> stdio::Result<T> {
+        if let Some(carrier) = &self.carrier {
+            carrier.record_carrier_demand();
+        }
+        tokio::select! {
+            biased;
+            _ = self.admission.cancelled() => Err(stdio::ErrorKind::NotConnected.into()),
+            result = open => result,
+        }
+    }
+}
+
 impl fmt::Debug for Connector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WireguardConnector")
@@ -77,27 +94,13 @@ impl fmt::Debug for Connector {
     }
 }
 impl Connector {
-    fn active(&self) -> stdio::Result<ActiveEndpoint> {
+    fn active(&self) -> stdio::Result<Arc<ActiveEndpoint>> {
         self.active.lock().clone().ok_or_else(|| {
             stdio::Error::new(
                 stdio::ErrorKind::NotConnected,
                 format!("WireGuard endpoint {} is not active", self.name),
             )
         })
-    }
-    async fn dial<T, F: Future<Output = stdio::Result<T>>>(
-        &self,
-        open: impl FnOnce(StackHandle) -> F,
-    ) -> stdio::Result<T> {
-        let active = self.active()?;
-        if let Some(carrier) = active.carrier {
-            carrier.record_carrier_demand();
-        }
-        tokio::select! {
-            biased;
-            _ = active.admission.cancelled() => Err(stdio::ErrorKind::NotConnected.into()),
-            result = open(active.handle) => result,
-        }
     }
     fn reachable(&self, address: SocketAddr) -> bool {
         self.addresses
@@ -150,15 +153,15 @@ impl SocketConnector for Connector {
         resolver: &Arc<dyn Resolver>,
         target: &ResolvedLocation,
     ) -> stdio::Result<Box<dyn AsyncStream>> {
-        let stream = self
-            .dial(|handle| async move {
-                let addresses = self.destinations(resolver, target).await?;
-                crate::tcp::socket_connector_impl::connect_tcp_candidates(addresses, |address| {
-                    Ok(handle.connect(address))
-                })
+        let active = self.active()?;
+        let open = async {
+            let addresses = self.destinations(resolver, target).await?;
+            active
+                .tcp
+                .connect(addresses, |address| active.handle.connect(address))
                 .await
-            })
-            .await?;
+        };
+        let stream = active.tcp.measure(active.dial(open)).await?;
         Ok(Box::new(stream))
     }
     async fn connect_udp_bidirectional(
@@ -166,10 +169,11 @@ impl SocketConnector for Connector {
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
     ) -> stdio::Result<Box<dyn AsyncMessageStream>> {
-        let stream = self
-            .dial(|handle| async move {
+        let active = self.active()?;
+        let stream = active
+            .dial(async {
                 let address = self.destinations(resolver, &target).await?[0];
-                handle.open_udp(address).await
+                active.handle.open_udp(address).await
             })
             .await?;
         Ok(Box::new(stream))
@@ -442,8 +446,8 @@ impl EndpointRuntime {
         let Some(mut active) = current.active.lock().take() else {
             return false;
         };
-        let old_admission = std::mem::take(&mut active.admission);
-        old_admission.cancel();
+        active.admission.cancel();
+        Arc::make_mut(&mut active).admission = CancellationToken::new();
         *replacement.connector.active.lock() = Some(active);
         *current = replacement.connector.clone();
         true
@@ -690,11 +694,13 @@ impl PreparedEndpoint {
             .map_err(|error| {
                 stdio::Error::other(format!("WireGuard device startup failed: {error}"))
             })?;
-        *self.connector.active.lock() = Some(ActiveEndpoint {
+        let tcp = Arc::new(TcpOutcomes::default());
+        *self.connector.active.lock() = Some(Arc::new(ActiveEndpoint {
             handle: stack.handle.clone(),
             carrier: outer_chain,
             admission: CancellationToken::new(),
-        });
+            tcp: tcp.clone(),
+        }));
         let connector = Arc::new(Mutex::new(self.connector.clone()));
         let current = connector.clone();
         let report_interval = self.report_interval;
@@ -720,11 +726,20 @@ impl PreparedEndpoint {
                     _ = report.tick() => {
                         let name = current.lock().name.clone();
                         log::info!(
-                            "WireGuard endpoint {name} tcp_flows={} outbound_udp_flows={} inbound_udp_destinations={} {}",
+                            "WireGuard endpoint {name} tcp_flows={} outbound_udp_flows={} inbound_udp_destinations={} {} \
+                             {tcp} tcp_expired={} tcp_limit_rejected={} tcp_limit_deferred={} \
+                             synack_established={} synack_ignored={} synack_unmatched={} synack_late={}",
                             stack.counts.tcp.load(Ordering::Relaxed),
                             stack.counts.outbound_udp.load(Ordering::Relaxed),
                             inbound_udp_count.as_ref().map_or(0, |count| count.snapshot().active),
                             stack.drops,
+                            stack.counts.tcp_expired.load(Ordering::Relaxed),
+                            stack.counts.tcp_limit_rejected.load(Ordering::Relaxed),
+                            stack.counts.tcp_limit_deferred.load(Ordering::Relaxed),
+                            stack.counts.synack_established.load(Ordering::Relaxed),
+                            stack.counts.synack_ignored.load(Ordering::Relaxed),
+                            stack.counts.synack_unmatched.load(Ordering::Relaxed),
+                            stack.counts.synack_late.load(Ordering::Relaxed),
                         );
                         let peers = device.peers().await;
                         for peer in &peers {

@@ -279,6 +279,30 @@ budget exhaustion (`udp_rx_budget`, `udp_tx_budget`), and the inbound forwarding
 channel (`udp_inbound_full`, `udp_inbound_closed`). It excludes kernel socket drops.
 The shutdown log repeats these counters. Private keys and PSKs are redacted.
 
+The periodic endpoint log also reports cumulative TCP counters. They survive
+reloads that retain the device and reset when the device is replaced. Each
+counter is read independently, so totals can differ briefly during a sample.
+
+- `logical` counts outbound TCP connection requests on an active endpoint,
+  including address resolution. Each request can try several addresses but ends
+  once in `logical_ok`, `logical_error`, or `logical_cancel` (caller dropped).
+- `race_timeout` counts address attempts that reached the 10-second deadline
+  when several addresses were available. `race_lost` counts pending attempts
+  cancelled when another address succeeded. Both can occur on a successful request.
+- `tcp_expired` counts outbound handshakes that expired in the TCP stack.
+  The caller's own 30-second timer can expire first.
+- At the connection limit, `tcp_limit_deferred` counts outbound address attempts
+  given a cleanup pass and `tcp_limit_rejected` counts attempts refused.
+  A deferred attempt can still be rejected.
+- When a SYN-ACK matches an outbound socket in `SYN-SENT`, it counts toward
+  `synack_established` if processing it moves the socket to `ESTABLISHED`
+  and `synack_ignored` otherwise. All other matches count toward `synack_late`,
+  including duplicates on established connections. `synack_unmatched` means
+  no socket matched.
+
+Use the logical outcomes to measure request failures. Adding packet, attempt
+or stack events to those outcomes would double-count some requests.
+
 Preparation failures retain the old configuration. On automatic reloads, direct
 outbound clients retain their sockets, sessions and active tunnel flows when
 device settings, resolved peer addresses, global limits and bootstrap DNS
