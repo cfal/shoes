@@ -293,10 +293,11 @@ counter is read independently, so totals can differ briefly during a sample.
   The caller's own 30-second timer can expire first. `tcp_limit_deferred` counts
   requests given a cleanup pass at capacity and `tcp_limit_rejected` counts
   requests refused at the limit. A deferred request can still be rejected.
-- For incoming SYN-ACKs, `synack_established` and `synack_ignored` count replies
-  that matched a pending open and did or did not establish the connection.
-  `synack_unmatched` means no matching socket. `synack_late` means a socket
-  matched outside the pending handshake state. Duplicates can contribute.
+- When a SYN-ACK matches an outbound socket in `SYN-SENT`, it counts toward
+  `synack_established` if processing it moves the socket to `ESTABLISHED`
+  and `synack_ignored` otherwise. All other matches count toward `synack_late`,
+  including duplicates on established connections. `synack_unmatched` means
+  no socket matched.
 
 Use the logical outcomes to measure request failures. Adding packet, attempt
 or stack events to those outcomes would double-count some requests.

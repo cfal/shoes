@@ -120,7 +120,7 @@ TCP 缓冲区绑定通告的接收窗口和隧道中的传输数据。128 KiB �
 - `logical` 统计活动端点上的出站 TCP 连接请求，包括地址解析。一个请求可以尝试多个地址，但最终只计入 `logical_ok`（成功）、`logical_error`（错误）或 `logical_cancel`（调用方取消）中的一项。
 - 有多个候选地址时，`race_timeout` 统计达到 10 秒时限的单个地址尝试，`race_lost` 统计因其他地址连接成功而取消的未完成尝试。请求最终成功时也可能出现这两种情况。
 - `tcp_expired` 统计 TCP 协议栈内超时的出站握手。调用方的 30 秒计时器可能先到期。`tcp_limit_deferred` 统计达到连接上限时等待一轮清理的请求，`tcp_limit_rejected` 统计因达到上限而被拒绝的请求。等待清理后仍可能被拒绝。
-- 收到 SYN-ACK 时，如果匹配正在发起连接的套接字，成功建立连接的报文计入 `synack_established`，未建立连接的计入 `synack_ignored`。找不到匹配套接字的计入 `synack_unmatched`，匹配的套接字已不在等待握手响应状态的计入 `synack_late`。重复报文也可能计入。
+- 收到 SYN-ACK 时，如果匹配的出站套接字处于 `SYN-SENT` 状态，处理该报文后转为 `ESTABLISHED` 状态的计入 `synack_established`，否则计入 `synack_ignored`。其余匹配的报文均计入 `synack_late`，包括已建立连接上的重复报文。找不到匹配套接字的报文计入 `synack_unmatched`。
 
 统计请求失败次数时请使用请求级结果。再加上报文、地址尝试或协议栈事件会导致部分请求被重复计算。
 
