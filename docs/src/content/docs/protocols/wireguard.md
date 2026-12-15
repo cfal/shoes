@@ -290,9 +290,10 @@ counter is read independently, so totals can differ briefly during a sample.
   when several addresses were available. `race_lost` counts pending attempts
   cancelled when another address succeeded. Both can occur on a successful request.
 - `tcp_expired` counts outbound handshakes that expired in the TCP stack.
-  The caller's own 30-second timer can expire first. `tcp_limit_deferred` counts
-  requests given a cleanup pass at capacity and `tcp_limit_rejected` counts
-  requests refused at the limit. A deferred request can still be rejected.
+  The caller's own 30-second timer can expire first.
+- At the connection limit, `tcp_limit_deferred` counts outbound address attempts
+  given a cleanup pass and `tcp_limit_rejected` counts attempts refused.
+  A deferred attempt can still be rejected.
 - When a SYN-ACK matches an outbound socket in `SYN-SENT`, it counts toward
   `synack_established` if processing it moves the socket to `ESTABLISHED`
   and `synack_ignored` otherwise. All other matches count toward `synack_late`,

@@ -60,7 +60,7 @@ fn canonical_socket_addr(mut address: SocketAddr) -> SocketAddr {
 
 struct Connector {
     name: String,
-    active: Mutex<Option<ActiveEndpoint>>,
+    active: Mutex<Option<Arc<ActiveEndpoint>>>,
     addresses: Vec<IpAddr>,
     routes: Vec<IpNetwork>,
 }
@@ -94,7 +94,7 @@ impl fmt::Debug for Connector {
     }
 }
 impl Connector {
-    fn active(&self) -> stdio::Result<ActiveEndpoint> {
+    fn active(&self) -> stdio::Result<Arc<ActiveEndpoint>> {
         self.active.lock().clone().ok_or_else(|| {
             stdio::Error::new(
                 stdio::ErrorKind::NotConnected,
@@ -446,8 +446,8 @@ impl EndpointRuntime {
         let Some(mut active) = current.active.lock().take() else {
             return false;
         };
-        let old_admission = std::mem::take(&mut active.admission);
-        old_admission.cancel();
+        active.admission.cancel();
+        Arc::make_mut(&mut active).admission = CancellationToken::new();
         *replacement.connector.active.lock() = Some(active);
         *current = replacement.connector.clone();
         true
@@ -695,12 +695,12 @@ impl PreparedEndpoint {
                 stdio::Error::other(format!("WireGuard device startup failed: {error}"))
             })?;
         let tcp = Arc::new(TcpOutcomes::default());
-        *self.connector.active.lock() = Some(ActiveEndpoint {
+        *self.connector.active.lock() = Some(Arc::new(ActiveEndpoint {
             handle: stack.handle.clone(),
             carrier: outer_chain,
             admission: CancellationToken::new(),
             tcp: tcp.clone(),
-        });
+        }));
         let connector = Arc::new(Mutex::new(self.connector.clone()));
         let current = connector.clone();
         let report_interval = self.report_interval;

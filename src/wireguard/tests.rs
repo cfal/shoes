@@ -580,6 +580,8 @@ async fn wireguard_concurrent_tcp_transfers_preserve_all_data() {
         while let Some(result) = flows.join_next().await {
             result.unwrap();
         }
+        let active = prepared.endpoints[CLIENT].connector.active().unwrap();
+        assert_eq!(active.tcp.snapshot(), [16, 16, 0, 0, 0, 0]);
         running.stop().await;
     })
     .await
@@ -671,10 +673,7 @@ async fn wireguard_tcp_race_separates_deadlines_from_losers() {
     });
     assert_eq!(tcp.measure(race).await.unwrap(), 3);
     assert_eq!(start.elapsed(), Duration::from_secs(11));
-    assert_eq!(
-        tcp.to_string(),
-        "logical=1 logical_ok=1 logical_error=0 logical_cancel=0 race_timeout=2 race_lost=1"
-    );
+    assert_eq!(tcp.snapshot(), [1, 1, 0, 0, 2, 1]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -685,10 +684,7 @@ async fn wireguard_tcp_parent_cancel_does_not_lose_a_race() {
     tokio::time::timeout(Duration::from_secs(1), race)
         .await
         .unwrap_err();
-    assert_eq!(
-        tcp.to_string(),
-        "logical=1 logical_ok=0 logical_error=0 logical_cancel=1 race_timeout=0 race_lost=0"
-    );
+    assert_eq!(tcp.snapshot(), [1, 0, 0, 1, 0, 0]);
 
     let error = tcp
         .measure(tcp.connect(tcp_candidates(2), silent))
@@ -696,10 +692,7 @@ async fn wireguard_tcp_parent_cancel_does_not_lose_a_race() {
         .unwrap_err();
     assert_eq!(error.kind(), stdio::ErrorKind::TimedOut);
     assert_eq!(error.to_string(), "TCP connect to 127.0.0.1:2 timed out");
-    assert_eq!(
-        tcp.to_string(),
-        "logical=2 logical_ok=0 logical_error=1 logical_cancel=1 race_timeout=2 race_lost=0"
-    );
+    assert_eq!(tcp.snapshot(), [2, 0, 1, 1, 2, 0]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -718,10 +711,7 @@ async fn wireguard_tcp_singleton_and_socket_errors_keep_their_deadlines() {
         }
     });
     tcp.measure(race).await.unwrap();
-    assert_eq!(
-        tcp.to_string(),
-        "logical=2 logical_ok=2 logical_error=0 logical_cancel=0 race_timeout=0 race_lost=0"
-    );
+    assert_eq!(tcp.snapshot(), [2, 2, 0, 0, 0, 0]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -740,10 +730,7 @@ async fn wireguard_tcp_unpolled_fallback_is_not_a_loser() {
         }
     });
     tcp.measure(race).await.unwrap();
-    assert_eq!(
-        tcp.to_string(),
-        "logical=1 logical_ok=1 logical_error=0 logical_cancel=0 race_timeout=0 race_lost=0"
-    );
+    assert_eq!(tcp.snapshot(), [1, 1, 0, 0, 0, 0]);
 }
 
 #[tokio::test]
@@ -787,6 +774,8 @@ async fn wireguard_dual_stack_connect_falls_back_without_waiting_for_blackholed_
         stream.read_exact(&mut response).await.unwrap();
         assert_eq!(&response, b"fallback");
         drop(stream);
+        let active = prepared.endpoints[CLIENT].connector.active().unwrap();
+        assert_eq!(active.tcp.snapshot(), [1, 1, 0, 0, 0, 1]);
         running.stop().await;
     })
     .await
@@ -1123,11 +1112,9 @@ async fn wireguard_reload_revokes_dials_waiting_for_dns() {
     assert_eq!(running.len(), 1);
     assert!(matches!(udp.await, Err(e) if e.kind() == stdio::ErrorKind::NotConnected));
     assert!(matches!(tcp.await, Err(e) if e.kind() == stdio::ErrorKind::NotConnected));
-    let counts = next.endpoints[CLIENT].connector.active().unwrap().tcp;
-    assert_eq!(
-        counts.to_string(),
-        "logical=2 logical_ok=0 logical_error=1 logical_cancel=1 race_timeout=0 race_lost=0"
-    );
+    let active = next.endpoints[CLIENT].connector.active().unwrap();
+    assert!(!active.admission.is_cancelled());
+    assert_eq!(active.tcp.snapshot(), [2, 0, 1, 1, 0, 0]);
     running.stop().await;
 }
 

@@ -24,7 +24,6 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -84,7 +83,7 @@ impl StackHandle {
     pub async fn connect(&self, target: SocketAddr) -> io::Result<TcpConnection> {
         let (tx, rx) = oneshot::channel();
         let _cancel = WakeOnDrop(self.wake.clone());
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(TCP_HANDSHAKE_TIMEOUT.into(), async {
             self.send(Command::Tcp(target, tx)).await?;
             rx.await
                 .map_err(|_| io::Error::from(io::ErrorKind::NotConnected))?
@@ -133,9 +132,7 @@ pub(crate) struct FlowCounts {
     pub synack_unmatched: AtomicU64,
     pub synack_late: AtomicU64,
     #[cfg(test)]
-    before_commands: Mutex<Option<super::test_gate::TestGate>>,
-    #[cfg(test)]
-    skip_egress_once: AtomicBool,
+    before_commands: Mutex<Option<(super::test_gate::TestGate, usize)>>,
 }
 
 #[derive(Default)]
@@ -357,9 +354,43 @@ struct TcpEntry {
     outbound: bool,
     established: bool,
     pending_connect: Option<PendingConnect>,
-    pending_accept: Option<(mpsc::OwnedPermit<AcceptedTcp>, AcceptedTcp)>,
+    pending_accept: Option<(mpsc::OwnedPermit<AcceptedTcp>, TcpConnection)>,
 }
 impl TcpEntry {
+    fn outbound(
+        local: SocketAddr,
+        target: SocketAddr,
+        buffer_size: usize,
+        wake: Wake,
+        result: oneshot::Sender<io::Result<TcpConnection>>,
+        admitted_at: Instant,
+    ) -> Self {
+        let control = Arc::new(TcpConnectionControl::new(buffer_size, buffer_size));
+        let connection = TcpConnection::new(control.clone(), wake);
+        Self {
+            control,
+            // smoltcp and the return packet use IP and port only.
+            remote: SocketAddr::new(target.ip(), target.port()),
+            local,
+            outbound: true,
+            established: false,
+            pending_connect: Some(PendingConnect {
+                result,
+                connection,
+                earliest_timeout: admitted_at + TCP_HANDSHAKE_TIMEOUT,
+            }),
+            pending_accept: None,
+        }
+    }
+
+    fn needs_abort(&self) -> bool {
+        // Until handoff the driver owns the connection, so it cannot be abandoned.
+        if let Some(pending) = &self.pending_connect {
+            return pending.result.is_closed();
+        }
+        self.pending_accept.is_none() && self.control.should_abort()
+    }
+
     fn pump(&mut self, handle: SocketHandle, socket: &mut TcpSocket<'_>, now: Instant) {
         if !self.established && matches!(socket.state(), State::Established | State::CloseWait) {
             self.established = true;
@@ -381,7 +412,11 @@ impl TcpEntry {
             && let Some((permit, connection)) = self.pending_accept.take()
         {
             // Unlike OwnedPermit::send, try_send drops the connection if the receiver is gone.
-            let _ = permit.release().try_send(connection);
+            let _ = permit.release().try_send(AcceptedTcp {
+                connection,
+                source: self.remote,
+                target: self.local,
+            });
         }
         super::pump_tcp(handle, socket, &self.control, now);
     }
@@ -450,15 +485,6 @@ impl TcpFlows {
     }
     fn find(&self, remote: SocketAddr, local: SocketAddr) -> Option<SocketHandle> {
         self.index.by_tuple.get(&(remote, local)).copied()
-    }
-    fn has_cancelled_dial_or_abort(&self) -> bool {
-        self.entries.values().any(|entry| {
-            entry
-                .pending_connect
-                .as_ref()
-                .is_some_and(|p| p.result.is_closed())
-                || entry.control.should_abort()
-        })
     }
     fn uses_local(&self, local: SocketAddr) -> bool {
         self.index.locals.contains_key(&local)
@@ -683,10 +709,15 @@ fn run(
         if wake_rx.drain().is_err() {
             break;
         }
+        let egress_polls = EGRESS_POLL_LIMIT;
         #[cfg(test)]
-        if let Some(gate) = counts.before_commands.lock().take() {
-            gate.pause();
-        }
+        let egress_polls = {
+            let next = counts.before_commands.lock().take();
+            next.map_or(egress_polls, |(gate, limit)| {
+                gate.pause();
+                limit
+            })
+        };
         // A resumed batch has already spent its cancellation scan. Keeping its
         // original boundary gives later arrivals a fresh scan after the pump.
         let (mut retry, batch) = match deferred.take() {
@@ -698,13 +729,14 @@ fn run(
             let Some(command) = retry.take().or_else(|| commands.try_recv().ok()) else {
                 break;
             };
-            if !checked_cancellations
+            let at_tcp_limit = tcp_limit.is_some_and(|limit| tcp.len() >= limit);
+            if at_tcp_limit
+                && !checked_cancellations
                 && let Command::Tcp(_, result) = &command
                 && !result.is_closed()
-                && tcp_limit.is_some_and(|limit| tcp.len() >= limit)
             {
                 checked_cancellations = true;
-                if tcp.has_cancelled_dial_or_abort() {
+                if tcp.entries.values().any(TcpEntry::needs_abort) {
                     // Holds the FIFO head for one pump/egress pass. The retry still
                     // requires a reclaimed slot, including for abandoned connections.
                     counts.tcp_limit_deferred.fetch_add(1, Ordering::Relaxed);
@@ -730,7 +762,7 @@ fn run(
                             continue;
                         }
                     };
-                    if tcp_limit.is_some_and(|limit| tcp.len() >= limit) {
+                    if at_tcp_limit {
                         counts.tcp_limit_rejected.fetch_add(1, Ordering::Relaxed);
                         let _ = result.send(Err(crate::resources::exhausted()));
                         continue;
@@ -740,27 +772,16 @@ fn run(
                         let _ = result.send(Err(io::ErrorKind::InvalidInput.into()));
                         continue;
                     }
-                    let control = Arc::new(TcpConnectionControl::new(
-                        limits.tcp_buffer_size,
-                        limits.tcp_buffer_size,
-                    ));
-                    let connection = TcpConnection::new(control.clone(), wake.clone());
                     tcp.insert(
                         sockets.add(socket),
-                        TcpEntry {
-                            control,
-                            // smoltcp and the return packet use IP and port only.
-                            remote: SocketAddr::new(target.ip(), target.port()),
+                        TcpEntry::outbound(
                             local,
-                            outbound: true,
-                            established: false,
-                            pending_connect: Some(PendingConnect {
-                                result,
-                                connection,
-                                earliest_timeout: now() + TCP_HANDSHAKE_TIMEOUT,
-                            }),
-                            pending_accept: None,
-                        },
+                            target,
+                            limits.tcp_buffer_size,
+                            wake.clone(),
+                            result,
+                            now(),
+                        ),
                     );
                 }
                 Command::Udp(target, result) => {
@@ -846,10 +867,7 @@ fn run(
                 if !inbound || tcp.is_outbound_local(info.target) {
                     continue;
                 }
-                if limits
-                    .tcp_connection_limit()
-                    .is_some_and(|limit| tcp.len() >= limit)
-                {
+                if tcp_limit.is_some_and(|limit| tcp.len() >= limit) {
                     continue;
                 }
                 let Ok(permit) = accepted.clone().try_reserve_owned() else {
@@ -872,11 +890,6 @@ fn run(
                     limits.tcp_buffer_size,
                 ));
                 let connection = TcpConnection::new(control.clone(), wake.clone());
-                let accepted_connection = AcceptedTcp {
-                    connection,
-                    source: info.source,
-                    target: info.target,
-                };
                 tcp.insert(
                     handle,
                     TcpEntry {
@@ -886,16 +899,15 @@ fn run(
                         outbound: false,
                         established: false,
                         pending_connect: None,
-                        pending_accept: Some((permit, accepted_connection)),
+                        pending_accept: Some((permit, connection)),
                     },
                 );
                 continue;
             };
             let entry = &tcp.entries[&handle];
             // A second SYN-ACK can arrive in the same batch before pump clears the sender.
-            let awaiting_reply = info.synack
-                && entry.pending_connect.is_some()
-                && sockets.get::<TcpSocket>(handle).state() == State::SynSent;
+            let awaiting_reply =
+                info.synack && sockets.get::<TcpSocket>(handle).state() == State::SynSent;
             device.packet = Some(packet);
             iface.poll_ingress_single(now(), &mut device, &mut sockets);
             let socket = sockets.get::<TcpSocket>(handle);
@@ -942,11 +954,7 @@ fn run(
             };
             device.emit(packet);
         }
-        for _ in 0..EGRESS_POLL_LIMIT {
-            #[cfg(test)]
-            if counts.skip_egress_once.swap(false, Ordering::Relaxed) {
-                break;
-            }
+        for _ in 0..egress_polls {
             if iface.poll_egress(now(), &mut device, &mut sockets)
                 == smoltcp::iface::PollResult::None
             {
