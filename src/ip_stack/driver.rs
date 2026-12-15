@@ -134,6 +134,8 @@ pub(crate) struct FlowCounts {
     pub synack_late: AtomicU64,
     #[cfg(test)]
     before_commands: Mutex<Option<super::test_gate::TestGate>>,
+    #[cfg(test)]
+    skip_egress_once: AtomicBool,
 }
 
 #[derive(Default)]
@@ -685,17 +687,18 @@ fn run(
         if let Some(gate) = counts.before_commands.lock().take() {
             gate.pause();
         }
-        // A fixed batch lets all full-limit requests share one cancellation scan.
-        // Commands arriving after the scan get a fresh check after the next pump.
-        let batch = commands.len() + usize::from(deferred.is_some());
-        let mut checked_cancellations = false;
-        for _ in 0..batch.min(COMMAND_QUEUE_CAPACITY) {
-            let retry = deferred.is_some();
-            let Some(command) = deferred.take().or_else(|| commands.try_recv().ok()) else {
+        // A resumed batch has already spent its cancellation scan. Keeping its
+        // original boundary gives later arrivals a fresh scan after the pump.
+        let (mut retry, batch) = match deferred.take() {
+            Some((head, remaining)) => (Some(head), remaining),
+            None => (None, commands.len().min(COMMAND_QUEUE_CAPACITY)),
+        };
+        let mut checked_cancellations = retry.is_some();
+        for remaining in (1..=batch).rev() {
+            let Some(command) = retry.take().or_else(|| commands.try_recv().ok()) else {
                 break;
             };
             if !checked_cancellations
-                && !retry
                 && let Command::Tcp(_, result) = &command
                 && !result.is_closed()
                 && tcp_limit.is_some_and(|limit| tcp.len() >= limit)
@@ -705,7 +708,7 @@ fn run(
                     // Holds the FIFO head for one pump/egress pass. The retry still
                     // requires a reclaimed slot, including for abandoned connections.
                     counts.tcp_limit_deferred.fetch_add(1, Ordering::Relaxed);
-                    deferred = Some(command);
+                    deferred = Some((command, remaining));
                     break;
                 }
             }
@@ -940,6 +943,10 @@ fn run(
             device.emit(packet);
         }
         for _ in 0..EGRESS_POLL_LIMIT {
+            #[cfg(test)]
+            if counts.skip_egress_once.swap(false, Ordering::Relaxed) {
+                break;
+            }
             if iface.poll_egress(now(), &mut device, &mut sockets)
                 == smoltcp::iface::PollResult::None
             {

@@ -1981,6 +1981,59 @@ async fn cancelled_connect_releases_capacity_for_the_fifo_head() {
 }
 
 #[tokio::test]
+async fn failed_reclamation_does_not_defer_the_rest_of_the_batch() {
+    use super::super::test_gate::TestGate;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stack = PacketStack::new(
+            vec!["10.77.0.1".parse().unwrap()],
+            1408,
+            false,
+            TunResourceLimits {
+                max_tcp_connections: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let target = "10.77.0.2:443".parse().unwrap();
+        let (tx, original) = oneshot::channel();
+        stack.handle.send(Command::Tcp(target, tx)).await.unwrap();
+        let mut output = stack.output.take().unwrap();
+        assert_eq!(
+            tcp_repr(&output.recv().await.unwrap()).1.control,
+            TcpControl::Syn
+        );
+
+        let (gate, paused) = TestGate::new();
+        *stack.counts.before_commands.lock() = Some(gate);
+        stack.handle.wake.notify();
+        paused.wait();
+        // Keeps the aborted socket's tuple until the pass after the retry.
+        stack.counts.skip_egress_once.store(true, Ordering::Relaxed);
+        drop(original);
+        let mut requests = Vec::new();
+        for _ in 0..3 {
+            let (tx, rx) = oneshot::channel();
+            stack.handle.send(Command::Tcp(target, tx)).await.unwrap();
+            requests.push(rx);
+        }
+        let (tx, udp) = oneshot::channel();
+        stack.handle.send(Command::Udp(target, tx)).await.unwrap();
+        drop(paused);
+
+        let _udp = udp.await.unwrap().unwrap();
+        assert_eq!(stack.counts.tcp_limit_deferred.load(Ordering::Relaxed), 1);
+        assert_eq!(stack.counts.tcp_limit_rejected.load(Ordering::Relaxed), 3);
+        for mut request in requests {
+            let error = request.try_recv().unwrap().err().unwrap();
+            assert!(crate::resources::is_exhausted(&error));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn synack_outcomes_require_matching_tuple_and_state_transition() {
     tokio::time::timeout(Duration::from_secs(5), async {
         for (local, target) in [("10.77.0.1", "10.77.0.2:443"), ("fd77::1", "[fd77::2]:443")] {
