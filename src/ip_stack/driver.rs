@@ -126,6 +126,10 @@ pub(crate) struct FlowCounts {
     pub outbound_udp: AtomicUsize,
     // Counts handshake expirations in the driver, independent of caller deadlines.
     pub tcp_expired: AtomicU64,
+    pub tcp_limit_rejected: AtomicU64,
+    pub tcp_limit_deferred: AtomicU64,
+    #[cfg(test)]
+    before_commands: Mutex<Option<super::test_gate::TestGate>>,
 }
 
 #[derive(Default)]
@@ -441,6 +445,15 @@ impl TcpFlows {
     fn find(&self, remote: SocketAddr, local: SocketAddr) -> Option<SocketHandle> {
         self.index.by_tuple.get(&(remote, local)).copied()
     }
+    fn has_cancelled_dial_or_abort(&self) -> bool {
+        self.entries.values().any(|entry| {
+            entry
+                .pending_connect
+                .as_ref()
+                .is_some_and(|p| p.result.is_closed())
+                || entry.control.should_abort()
+        })
+    }
     fn uses_local(&self, local: SocketAddr) -> bool {
         self.index.locals.contains_key(&local)
     }
@@ -649,14 +662,40 @@ fn run(
     let budget = Arc::new(Budget::new(limits.max_udp_queued_bytes));
     // A random start keeps restarts from reusing tuples still in a peer's TIME-WAIT.
     let mut next_port = rand::random_range(FIRST_EPHEMERAL_PORT..=LAST_EPHEMERAL_PORT);
+    let tcp_limit = limits.tcp_connection_limit();
+    let mut deferred = None;
     while running.load(Ordering::Acquire) {
         if wake_rx.drain().is_err() {
             break;
         }
-        for _ in 0..COMMAND_QUEUE_CAPACITY {
-            let Ok(command) = commands.try_recv() else {
+        #[cfg(test)]
+        if let Some(gate) = counts.before_commands.lock().take() {
+            gate.pause();
+        }
+        // A fixed batch lets all full-limit requests share one cancellation scan.
+        // Commands arriving after the scan get a fresh check after the next pump.
+        let batch = commands.len() + usize::from(deferred.is_some());
+        let mut checked_cancellations = false;
+        for _ in 0..batch.min(COMMAND_QUEUE_CAPACITY) {
+            let retry = deferred.is_some();
+            let Some(command) = deferred.take().or_else(|| commands.try_recv().ok()) else {
                 break;
             };
+            if !checked_cancellations
+                && !retry
+                && let Command::Tcp(_, result) = &command
+                && !result.is_closed()
+                && tcp_limit.is_some_and(|limit| tcp.len() >= limit)
+            {
+                checked_cancellations = true;
+                if tcp.has_cancelled_dial_or_abort() {
+                    // Holds the FIFO head for one pump/egress pass. The retry still
+                    // requires a reclaimed slot, including for abandoned connections.
+                    counts.tcp_limit_deferred.fetch_add(1, Ordering::Relaxed);
+                    deferred = Some(command);
+                    break;
+                }
+            }
             let target = match &command {
                 Command::Tcp(target, _) | Command::Udp(target, _) => *target,
             };
@@ -675,10 +714,8 @@ fn run(
                             continue;
                         }
                     };
-                    if limits
-                        .tcp_connection_limit()
-                        .is_some_and(|limit| tcp.len() >= limit)
-                    {
+                    if tcp_limit.is_some_and(|limit| tcp.len() >= limit) {
+                        counts.tcp_limit_rejected.fetch_add(1, Ordering::Relaxed);
                         let _ = result.send(Err(crate::resources::exhausted()));
                         continue;
                     }
@@ -883,7 +920,12 @@ fn run(
         if !running.load(Ordering::Acquire) {
             break;
         }
-        if !input.is_empty() || !replies.is_empty() || !commands.is_empty() || local_work {
+        if deferred.is_some()
+            || !input.is_empty()
+            || !replies.is_empty()
+            || !commands.is_empty()
+            || local_work
+        {
             continue;
         }
         let delay = super::tcp_poll_delay(

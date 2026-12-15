@@ -640,6 +640,7 @@ fn orphaned_fin_wait_releases_admission_even_when_peer_keeps_sending_acks() {
         ));
         iface.poll(abandoned, &mut device, &mut sockets);
         assert_eq!(sockets.get::<TcpSocket>(handle).state(), State::FinWait2);
+        assert!(!entries.has_cancelled_dial_or_abort());
         assert_eq!(sockets.get::<TcpSocket>(handle).keep_alive(), None);
         assert!(!reconcile_tcp(
             &mut entries,
@@ -1865,4 +1866,116 @@ async fn shutdown_during_pending_connect_stays_not_connected() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_connect_releases_capacity_for_the_fifo_head() {
+    use super::super::test_gate::TestGate;
+
+    for delivered in [false, true] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stack = PacketStack::new(
+                vec!["10.77.0.1".parse().unwrap()],
+                1408,
+                false,
+                TunResourceLimits {
+                    max_tcp_connections: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let target = "10.77.0.2:443".parse().unwrap();
+            let mut output = stack.output.take().unwrap();
+            let (tx, original) = oneshot::channel();
+            stack.handle.send(Command::Tcp(target, tx)).await.unwrap();
+            let initial = output.recv().await.unwrap();
+            let (first, syn) = tcp_repr(&initial);
+            assert_eq!(syn.control, TcpControl::Syn);
+            if delivered {
+                stack
+                    .input
+                    .send(tcp_segment(
+                        target,
+                        first.source,
+                        5000,
+                        TcpControl::Syn,
+                        Some((syn.seq_number + 1).0 as u32),
+                    ))
+                    .await
+                    .unwrap();
+                stack.handle.wake.notify();
+                // Leaves the established connection inside the unread oneshot.
+                wait_until(|| !original.is_empty()).await;
+            }
+
+            // Forces cancellation and replacement into the same command batch.
+            let (gate, paused) = TestGate::new();
+            *stack.counts.before_commands.lock() = Some(gate);
+            stack.handle.wake.notify();
+            paused.wait();
+            assert_eq!(stack.counts.tcp.load(Ordering::Relaxed), 1);
+            while output.try_recv().is_some() {}
+            drop(original);
+            let (tx, replacement) = oneshot::channel();
+            stack
+                .handle
+                .commands
+                .try_send(Command::Tcp(target, tx))
+                .unwrap();
+            let mut trailing = Vec::new();
+            if delivered {
+                for _ in 1..COMMAND_QUEUE_CAPACITY {
+                    let (tx, rx) = oneshot::channel();
+                    stack
+                        .handle
+                        .commands
+                        .try_send(Command::Tcp(target, tx))
+                        .unwrap();
+                    trailing.push(rx);
+                }
+            }
+            drop(paused);
+
+            let mut saw_reset = false;
+            let mut reply = None;
+            for _ in 0..2 {
+                let packet = output.recv().await.unwrap();
+                let (info, segment) = tcp_repr(&packet);
+                if segment.control == TcpControl::Rst {
+                    assert_eq!(info.source, first.source);
+                    saw_reset = true;
+                } else {
+                    assert_eq!(segment.control, TcpControl::Syn);
+                    assert_ne!(info.source, first.source);
+                    reply = Some(tcp_segment(
+                        target,
+                        info.source,
+                        6000,
+                        TcpControl::Syn,
+                        Some((segment.seq_number + 1).0 as u32),
+                    ));
+                }
+            }
+            assert!(saw_reset);
+            let rejected = trailing.len();
+            for rx in trailing {
+                let error = rx.await.unwrap().err().unwrap();
+                assert!(crate::resources::is_exhausted(&error));
+            }
+            stack.input.send(reply.unwrap()).await.unwrap();
+            stack.handle.wake.notify();
+            let _live = replacement.await.unwrap().unwrap();
+            let error = stack.handle.connect(target).await.err().unwrap();
+            assert!(crate::resources::is_exhausted(&error));
+            assert_eq!(stack.counts.tcp.load(Ordering::Relaxed), 1);
+            assert_eq!(stack.counts.tcp_limit_deferred.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                stack.counts.tcp_limit_rejected.load(Ordering::Relaxed),
+                rejected as u64 + 1
+            );
+            assert_eq!(stack.counts.tcp_expired.load(Ordering::Relaxed), 0);
+        })
+        .await
+        .unwrap();
+    }
 }
