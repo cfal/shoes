@@ -1979,3 +1979,58 @@ async fn cancelled_connect_releases_capacity_for_the_fifo_head() {
         .unwrap();
     }
 }
+
+#[tokio::test]
+async fn synack_outcomes_require_matching_tuple_and_state_transition() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for (local, target) in [("10.77.0.1", "10.77.0.2:443"), ("fd77::1", "[fd77::2]:443")] {
+            let mut stack = PacketStack::new(
+                vec![local.parse().unwrap()],
+                1408,
+                false,
+                TunResourceLimits::default(),
+            )
+            .unwrap();
+            let wire_target: SocketAddr = target.parse().unwrap();
+            let mut target = wire_target;
+            if let SocketAddr::V6(addr) = &mut target {
+                addr.set_flowinfo(123);
+                addr.set_scope_id(7);
+            }
+            let mut dial = Box::pin(stack.handle.connect(target));
+            assert!(futures::poll!(&mut dial).is_pending());
+            let packet = stack.output.as_mut().unwrap().recv().await.unwrap();
+            let (info, syn) = tcp_repr(&packet);
+            assert_eq!(info.target, wire_target);
+            let reply = |port, ack: usize| {
+                tcp_segment(
+                    SocketAddr::new(target.ip(), port),
+                    info.source,
+                    1234,
+                    TcpControl::Syn,
+                    Some((syn.seq_number + ack).0 as u32),
+                )
+            };
+            let mut corrupt = reply(443, 1);
+            corrupt[info.transport_offset + 16] ^= 1;
+            stack.input.send(corrupt).await.unwrap();
+            // Exercises a wrong tuple, bad ACK, valid ACK and duplicate SYN-ACK.
+            for (port, ack) in [(444, 1), (443, 2), (443, 1), (443, 1)] {
+                stack.input.send(reply(port, ack)).await.unwrap();
+            }
+            stack.handle.wake.notify();
+            let _connected = dial.await.unwrap();
+            wait_until(|| stack.counts.synack_late.load(Ordering::Relaxed) == 1).await;
+            assert_eq!(stack.drops.invalid_packet.load(Ordering::Relaxed), 1);
+            for counter in [
+                &stack.counts.synack_unmatched,
+                &stack.counts.synack_ignored,
+                &stack.counts.synack_established,
+            ] {
+                assert_eq!(counter.load(Ordering::Relaxed), 1);
+            }
+        }
+    })
+    .await
+    .unwrap();
+}

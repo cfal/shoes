@@ -128,6 +128,10 @@ pub(crate) struct FlowCounts {
     pub tcp_expired: AtomicU64,
     pub tcp_limit_rejected: AtomicU64,
     pub tcp_limit_deferred: AtomicU64,
+    pub synack_established: AtomicU64,
+    pub synack_ignored: AtomicU64,
+    pub synack_unmatched: AtomicU64,
+    pub synack_late: AtomicU64,
     #[cfg(test)]
     before_commands: Mutex<Option<super::test_gate::TestGate>>,
 }
@@ -515,6 +519,7 @@ struct PacketInfo {
     source: SocketAddr,
     target: SocketAddr,
     syn: bool,
+    synack: bool,
     transport_offset: usize,
     length: usize,
 }
@@ -555,7 +560,7 @@ fn packet_info(packet: &[u8]) -> Option<PacketInfo> {
     if src.is_unspecified() || src.is_multicast() || dst.is_unspecified() || dst.is_multicast() {
         return None;
     }
-    let (sport, dport, syn, length) = match protocol {
+    let (sport, dport, syn, synack, length) = match protocol {
         IpProtocol::Tcp => {
             let tcp = TcpPacket::new_checked(payload).ok()?;
             if !tcp.verify_checksum(&src.into(), &dst.into()) {
@@ -565,6 +570,7 @@ fn packet_info(packet: &[u8]) -> Option<PacketInfo> {
                 tcp.src_port(),
                 tcp.dst_port(),
                 tcp.syn() && !tcp.ack(),
+                tcp.syn() && tcp.ack() && !tcp.rst(),
                 payload.len(),
             )
         }
@@ -573,7 +579,13 @@ fn packet_info(packet: &[u8]) -> Option<PacketInfo> {
             if !udp.verify_checksum(&src.into(), &dst.into()) {
                 return None;
             }
-            (udp.src_port(), udp.dst_port(), false, udp.len() as usize)
+            (
+                udp.src_port(),
+                udp.dst_port(),
+                false,
+                false,
+                udp.len() as usize,
+            )
         }
         _ => return None,
     };
@@ -582,6 +594,7 @@ fn packet_info(packet: &[u8]) -> Option<PacketInfo> {
         source: SocketAddr::new(src, sport),
         target: SocketAddr::new(dst, dport),
         syn,
+        synack,
         transport_offset: offset,
         length: offset + length,
     })
@@ -733,7 +746,8 @@ fn run(
                         sockets.add(socket),
                         TcpEntry {
                             control,
-                            remote: target,
+                            // smoltcp and the return packet use IP and port only.
+                            remote: SocketAddr::new(target.ip(), target.port()),
                             local,
                             outbound: true,
                             established: false,
@@ -817,6 +831,9 @@ fn run(
                 continue;
             }
             let Some(handle) = tcp.find(info.source, info.target) else {
+                if info.synack {
+                    counts.synack_unmatched.fetch_add(1, Ordering::Relaxed);
+                }
                 if !info.syn {
                     // Lets smoltcp reset stale flows without answering RSTs or admitting new flows.
                     device.packet = Some(packet);
@@ -871,12 +888,27 @@ fn run(
                 );
                 continue;
             };
+            let entry = &tcp.entries[&handle];
+            // A second SYN-ACK can arrive in the same batch before pump clears the sender.
+            let awaiting_reply = info.synack
+                && entry.pending_connect.is_some()
+                && sockets.get::<TcpSocket>(handle).state() == State::SynSent;
             device.packet = Some(packet);
             iface.poll_ingress_single(now(), &mut device, &mut sockets);
+            let socket = sockets.get::<TcpSocket>(handle);
+            if info.synack {
+                let counter = if !awaiting_reply {
+                    &counts.synack_late
+                } else if socket.state() == State::Established {
+                    &counts.synack_established
+                } else {
+                    &counts.synack_ignored
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
             // A reset passive open returns to Listen and must not capture the next peer's SYN.
             // Outbound entries stay until pump reports refusal to their pending connects.
-            let socket = sockets.get::<TcpSocket>(handle);
-            if !tcp.entries[&handle].outbound
+            if !entry.outbound
                 && matches!(socket.state(), State::Listen | State::Closed)
                 && socket.remote_endpoint().is_none()
             {

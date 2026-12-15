@@ -652,6 +652,100 @@ async fn wireguard_ipv6_outer_transport() {
     .unwrap();
 }
 
+fn tcp_candidates(count: u16) -> Vec<SocketAddr> {
+    (1..=count)
+        .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn wireguard_tcp_race_separates_deadlines_from_losers() {
+    let tcp = TcpOutcomes::default();
+    let start = Instant::now();
+    let race = tcp.connect(tcp_candidates(4), |address| async move {
+        if address.port() < 3 {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        Ok(address.port())
+    });
+    assert_eq!(tcp.measure(race).await.unwrap(), 3);
+    assert_eq!(start.elapsed(), Duration::from_secs(11));
+    assert_eq!(
+        tcp.to_string(),
+        "logical=1 logical_ok=1 logical_error=0 logical_cancel=0 race_timeout=2 race_lost=1"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn wireguard_tcp_parent_cancel_does_not_lose_a_race() {
+    let tcp = TcpOutcomes::default();
+    let silent = |_| std::future::pending::<stdio::Result<()>>();
+    let race = tcp.measure(tcp.connect(tcp_candidates(2), silent));
+    tokio::time::timeout(Duration::from_secs(1), race)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        tcp.to_string(),
+        "logical=1 logical_ok=0 logical_error=0 logical_cancel=1 race_timeout=0 race_lost=0"
+    );
+
+    let error = tcp
+        .measure(tcp.connect(tcp_candidates(2), silent))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), stdio::ErrorKind::TimedOut);
+    assert_eq!(error.to_string(), "TCP connect to 127.0.0.1:2 timed out");
+    assert_eq!(
+        tcp.to_string(),
+        "logical=2 logical_ok=0 logical_error=1 logical_cancel=1 race_timeout=2 race_lost=0"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn wireguard_tcp_singleton_and_socket_errors_keep_their_deadlines() {
+    let tcp = TcpOutcomes::default();
+    let singleton = tcp.connect(tcp_candidates(1), |_| async {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        Ok(())
+    });
+    tcp.measure(singleton).await.unwrap();
+    let race = tcp.connect(tcp_candidates(2), |address| async move {
+        if address.port() == 1 {
+            Err(stdio::ErrorKind::TimedOut.into())
+        } else {
+            Ok(())
+        }
+    });
+    tcp.measure(race).await.unwrap();
+    assert_eq!(
+        tcp.to_string(),
+        "logical=2 logical_ok=2 logical_error=0 logical_cancel=0 race_timeout=0 race_lost=0"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn wireguard_tcp_unpolled_fallback_is_not_a_loser() {
+    let tcp = TcpOutcomes::default();
+    let ready = &tokio::sync::Notify::new();
+    let race = tcp.connect(tcp_candidates(2), |address| {
+        if address.port() == 2 {
+            // Queues the primary before the fallback enters FuturesUnordered.
+            ready.notify_one();
+        }
+        async move {
+            assert_eq!(address.port(), 1);
+            ready.notified().await;
+            Ok(())
+        }
+    });
+    tcp.measure(race).await.unwrap();
+    assert_eq!(
+        tcp.to_string(),
+        "logical=1 logical_ok=1 logical_error=0 logical_cancel=0 race_timeout=0 race_lost=0"
+    );
+}
+
 #[tokio::test]
 async fn wireguard_dual_stack_connect_falls_back_without_waiting_for_blackholed_ipv6() {
     #[derive(Debug)]
@@ -1018,6 +1112,9 @@ async fn wireguard_reload_revokes_dials_waiting_for_dns() {
     let old = &previous.endpoints[CLIENT].connector;
     let resolver: Arc<dyn Resolver> = Arc::new(Delayed);
     let target = ResolvedLocation::from(NetLocation::from_str("pending.test:53", None).unwrap());
+    let mut dropped = old.connect(&resolver, &target);
+    assert!(futures::poll!(&mut dropped).is_pending());
+    drop(dropped);
     let mut udp = old.connect_udp_bidirectional(&resolver, target.clone());
     let mut tcp = old.connect(&resolver, &target);
     assert!(futures::poll!(&mut udp).is_pending());
@@ -1026,6 +1123,11 @@ async fn wireguard_reload_revokes_dials_waiting_for_dns() {
     assert_eq!(running.len(), 1);
     assert!(matches!(udp.await, Err(e) if e.kind() == stdio::ErrorKind::NotConnected));
     assert!(matches!(tcp.await, Err(e) if e.kind() == stdio::ErrorKind::NotConnected));
+    let counts = next.endpoints[CLIENT].connector.active().unwrap().tcp;
+    assert_eq!(
+        counts.to_string(),
+        "logical=2 logical_ok=0 logical_error=1 logical_cancel=1 race_timeout=0 race_lost=0"
+    );
     running.stop().await;
 }
 

@@ -64,10 +64,22 @@ where
     connect_tcp_candidates_bounded(addresses, None, connect).await
 }
 
-pub(crate) async fn connect_tcp_candidates_bounded<T, F>(
+pub(crate) fn connect_tcp_candidates_bounded<T, F>(
+    addresses: Vec<SocketAddr>,
+    extra_attempts: Option<&tokio::sync::Semaphore>,
+    connect: impl FnMut(SocketAddr) -> std::io::Result<F>,
+) -> impl Future<Output = std::io::Result<T>>
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    connect_tcp_candidates_observed(addresses, extra_attempts, connect, || {})
+}
+
+pub(crate) async fn connect_tcp_candidates_observed<T, F>(
     addresses: Vec<SocketAddr>,
     extra_attempts: Option<&tokio::sync::Semaphore>,
     mut connect: impl FnMut(SocketAddr) -> std::io::Result<F>,
+    on_timeout: impl Fn() + Copy,
 ) -> std::io::Result<T>
 where
     F: std::future::Future<Output = std::io::Result<T>>,
@@ -121,6 +133,7 @@ where
                 attempts.push(async move {
                     let result = tokio::time::timeout(TCP_ATTEMPT_TIMEOUT, attempt)
                         .await
+                        .inspect_err(|_| on_timeout())
                         .unwrap_or_else(|_| Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut, format!("TCP connect to {address} timed out"),
                         )));
