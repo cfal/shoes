@@ -2427,6 +2427,7 @@ async fn test_server_dns_with_group_ref() {
         Config::Server(ServerConfig {
             name: None,
             sniff: false,
+            path_permissions: None,
             bind_location: BindLocation::Address(OneOrSome::One(
                 NetLocationPortRange::new(
                     crate::address::Address::Ipv4(std::net::Ipv4Addr::LOCALHOST),
@@ -2481,6 +2482,7 @@ async fn test_server_dns_with_mixed_group_and_url() {
         Config::Server(ServerConfig {
             name: None,
             sniff: false,
+            path_permissions: None,
             bind_location: BindLocation::Address(OneOrSome::One(
                 NetLocationPortRange::new(
                     crate::address::Address::Ipv4(std::net::Ipv4Addr::LOCALHOST),
@@ -2549,6 +2551,7 @@ async fn test_server_dns_with_multiple_group_refs() {
         Config::Server(ServerConfig {
             name: None,
             sniff: false,
+            path_permissions: None,
             bind_location: BindLocation::Address(OneOrSome::One(
                 NetLocationPortRange::new(
                     crate::address::Address::Ipv4(std::net::Ipv4Addr::LOCALHOST),
@@ -2604,6 +2607,7 @@ async fn test_server_dns_unknown_group_ref() {
     let configs = vec![Config::Server(ServerConfig {
         name: None,
         sniff: false,
+        path_permissions: None,
         bind_location: BindLocation::Address(OneOrSome::One(
             NetLocationPortRange::new(
                 crate::address::Address::Ipv4(std::net::Ipv4Addr::LOCALHOST),

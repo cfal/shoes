@@ -94,7 +94,7 @@ async fn run_tcp_server(
 
 #[cfg(target_family = "unix")]
 async fn run_unix_server(
-    listener: tokio::net::UnixListener,
+    bound: Arc<unix::Bound>,
     resolver: Arc<dyn Resolver>,
     server_handler: Arc<dyn TcpServerHandler>,
 ) -> std::io::Result<()> {
@@ -102,7 +102,7 @@ async fn run_unix_server(
 
     loop {
         let accepted = tokio::select! {
-            result = listener.accept() => result,
+            result = bound.listener.accept() => result,
             _ = tasks.join_next(), if !tasks.is_empty() => continue,
         };
         let (stream, addr) = match accepted {
@@ -447,9 +447,14 @@ pub async fn start_servers(
     start_servers_with_listeners(config, resolver, &mut TcpListeners::default()).await
 }
 
+#[cfg(unix)]
+mod unix;
+
 /// Socket ownership is independent of handlers and routing generations.
 #[derive(Default)]
 pub(crate) struct TcpListeners {
+    #[cfg(unix)]
+    unix: unix::Listeners,
     sockets: HashMap<SocketAddr, Arc<tokio::net::TcpListener>>,
     // Automatic ports participate in overlap checks without extending socket ownership.
     automatic_sockets: Vec<Weak<tokio::net::TcpListener>>,
@@ -465,13 +470,15 @@ impl TcpListeners {
         let mut next = Self::default();
         next.defer_admission();
         let mut seen = std::collections::HashSet::new();
-        for config in configs {
-            let ResolvedConfig::Server(server) = config else {
-                continue;
-            };
-            if server.transport != Transport::Tcp {
-                continue;
-            }
+        let tcp_servers = || {
+            configs.iter().filter_map(|config| match config {
+                ResolvedConfig::Server(server) if server.transport == Transport::Tcp => {
+                    Some(server)
+                }
+                _ => None,
+            })
+        };
+        for server in tcp_servers() {
             let BindLocation::Address(addresses) = &server.bind_location else {
                 continue;
             };
@@ -517,10 +524,20 @@ impl TcpListeners {
                 }
             }
         }
+        #[cfg(unix)]
+        {
+            let paths = tcp_servers().filter_map(|server| match &server.bind_location {
+                BindLocation::Path(path) => Some((path.as_path(), server.path_permissions)),
+                _ => None,
+            });
+            next.unix = unix::Listeners::prepare(&previous.unix, paths)?;
+        }
         Ok(next)
     }
 
     pub(crate) fn retain_shared(&mut self, next: &Self) {
+        // Unix paths need no port-overlap handoff. Keeping even removed sockets
+        // until commit preserves their original permissions on rollback.
         self.sockets.retain(|address, listener| {
             next.sockets
                 .get(address)
@@ -533,7 +550,23 @@ impl TcpListeners {
         self.admission = Some(tokio_util::sync::CancellationToken::new());
     }
 
-    pub(crate) fn activate(&self) {
+    pub(crate) fn prepare_activation(&mut self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        self.unix.prepare_activation()?;
+        Ok(())
+    }
+
+    pub(crate) fn discard_candidate(&mut self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        self.unix.rollback()?;
+        // Candidate-only sockets can overlap addresses the previous listeners rebind.
+        *self = Self::default();
+        Ok(())
+    }
+
+    pub(crate) fn activate(&mut self) {
+        #[cfg(unix)]
+        self.unix.commit();
         if let Some(admission) = &self.admission {
             admission.cancel();
         }
@@ -697,14 +730,7 @@ async fn start_tcp_servers(
         BindLocation::Path(path_buf) => {
             #[cfg(target_family = "unix")]
             {
-                if tokio::fs::symlink_metadata(&path_buf).await.is_ok() {
-                    println!(
-                        "WARNING: replacing file at socket path {}",
-                        path_buf.display()
-                    );
-                    tokio::fs::remove_file(&path_buf).await?;
-                }
-                let listener = crate::socket_util::new_unix_listener(path_buf, 4096)?;
+                let listener = sockets.unix.bind(&path_buf, config.path_permissions)?;
                 let tcp_handler: Arc<dyn TcpServerHandler> =
                     create_tcp_server_handler(protocol, &client_proxy_selector, &resolver, None)?
                         .into();

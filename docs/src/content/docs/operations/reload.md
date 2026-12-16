@@ -27,9 +27,30 @@ On Linux, if directory permissions prevent watching a readable configuration's p
 During ordinary reloads, replacement configurations, certificates, and DNS resolvers are prepared while
 the current listeners continue serving. A preparation failure leaves the current
 configuration running. Unchanged fixed TCP listen addresses retain their sockets
-across generations. New-generation TCP and Unix listeners accept queued
-connections only after activation completes; connections may wait in the kernel
-backlog during that interval.
+across generations. TCP and Unix connections can queue in the kernel backlog
+during handoff. Only after activation succeeds do the new handlers accept them
+and apply the new rules.
+
+Unix stream servers retain the socket inode, mode and ACLs when the filesystem
+path and resolved [path permissions](/config/server/#unix-socket-permissions)
+stay the same. Relative paths and parent-directory aliases can refer to the
+same socket. If a directory rename moves a live socket to a different canonical
+path, Shoes rejects the reload before retiring the current handlers. On Linux,
+named abstract sockets retain their queues when the address bytes match
+exactly. An empty address requests a separate automatic bind each time.
+
+Changing the resolved `user`, `group`, or `mode` of an existing listener
+requires a restart. This includes adding or removing `path_permissions`.
+Shoes rejects the entire reload before retiring the current handlers.
+Equivalent settings, such as a group name and its numeric ID, keep the
+same listener and queue. New listeners receive their configured permissions
+when bound.
+
+Shoes can rebind a missing socket with the same policy. Activation fails if
+a socket is missing or replaced at the check before controller publication
+and certificate startup. Shoes moves removed sockets into private staging
+directories before announcing readiness. If a move or activation fails,
+rollback restores the paths already moved.
 
 If ordinary reload activation fails, shoes stops the candidate services and restores the previous
 configuration, including control state, resource limits, DNS ownership, and

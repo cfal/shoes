@@ -289,6 +289,7 @@ impl Inline for ResolvedServerConfig {
             name: source.name,
             sniff: source.sniff,
             bind_location: source.bind_location,
+            path_permissions: source.path_permissions.map(|p| p.resolve().unwrap()),
             protocol: ResolvedServerProxyConfig::inline(source.protocol),
             transport: source.transport,
             tcp_settings: source.tcp_settings,

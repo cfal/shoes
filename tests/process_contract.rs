@@ -742,6 +742,12 @@ impl Process {
         assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
     }
 
+    #[cfg(unix)]
+    async fn reload_and_wait(&mut self, marker: &str) {
+        self.signal(libc::SIGHUP);
+        self.wait_for(marker).await;
+    }
+
     fn stop(&mut self, graceful: bool) {
         if matches!(self.child.try_wait(), Ok(None)) {
             shoes_test_support::process::stop_child(&mut self.child, graceful, "process-contract");
@@ -852,7 +858,7 @@ fn forward(address: SocketAddr, target: SocketAddr) -> String {
     )
 }
 
-async fn roundtrip(stream: &mut TcpStream) {
+async fn roundtrip(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
     timeout(Duration::from_secs(2), async {
         stream.write_all(b"still serving").await.unwrap();
         let mut response = [0; 13];
@@ -1519,6 +1525,168 @@ async fn hard_link_updates_trigger_reload() {
     }
     child.signal(libc::SIGTERM);
     assert!(child.exit().await.success());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_permission_changes_require_restart_before_worker_retirement() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = tempfile::tempdir()?;
+    let config = directory.path().join("config.json");
+    let path = directory.path().join("proxy.sock");
+    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+        .await
+        .unwrap();
+    let write_config = |mode: Option<&str>| {
+        let settings = serde_json::json!({"global_settings": {"reload_grace_secs": 0}});
+        let mut server = serde_json::json!({
+            "path": path,
+            "protocol": {"type": "forward", "target": echo.local_addr().to_string()},
+        });
+        if let Some(mode) = mode {
+            server["path_permissions"] = serde_json::json!({"mode": mode});
+        }
+        std::fs::write(&config, serde_json::to_vec(&[settings, server])?)
+    };
+    let rejection = format!(
+        "Reload rejected; current servers retained: changing path_permissions for {} requires a restart",
+        path.display()
+    );
+    write_config(None)?;
+    let mut child = Process::start(&config, &["--no-reload"]);
+    child.wait_for("Servers ready").await;
+    let original = path.symlink_metadata()?;
+    write_config(Some("0600"))?;
+    child.reload_and_wait(&rejection).await;
+    assert_eq!(path.symlink_metadata()?.ino(), original.ino());
+    child.signal(libc::SIGTERM);
+    assert!(child.exit().await.success());
+
+    let mut child = Process::start(&config, &["--no-reload"]);
+    child.wait_for("Servers ready").await;
+    let restarted = path.symlink_metadata()?;
+    assert_eq!(restarted.mode() & 0o777, 0o600);
+    let mut active = tokio::net::UnixStream::connect(&path).await?;
+    roundtrip(&mut active).await;
+    for mode in [Some("0660"), None] {
+        write_config(mode)?;
+        child.reload_and_wait(&rejection).await;
+        roundtrip(&mut active).await;
+        let retained = path.symlink_metadata()?;
+        assert_eq!(retained.ino(), restarted.ino());
+        assert_eq!(retained.mode(), restarted.mode());
+    }
+    write_config(Some("600"))?;
+    child.reload_and_wait("Servers ready").await;
+    assert_eq!(path.symlink_metadata()?.ino(), restarted.ino());
+    child.signal(libc::SIGTERM);
+    assert!(child.exit().await.success());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_retirement_failure_preserves_previous_sockets() -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let parent = directory.path().join("locked");
+    std::fs::create_dir(&parent)?;
+    let removed = parent.join("old.sock");
+    let retained = directory.path().join("live.sock");
+    let config = directory.path().join("config.json");
+    let server = serde_json::json!({
+        "path": retained,
+        "protocol": {"type": "socks"},
+        "path_permissions": {"mode": "0600"},
+    });
+    let old_server = serde_json::json!({"path": removed, "protocol": {"type": "socks"}});
+    std::fs::write(&config, serde_json::to_vec(&[&server, &old_server])?)?;
+    let mut child = Process::start(&config, &["--no-reload"]);
+    child.wait_for("Servers ready").await;
+    let original = retained.symlink_metadata()?;
+    let old = removed.symlink_metadata()?;
+    std::fs::write(&config, serde_json::to_vec(&[server])?)?;
+    // Without search permission, the old socket cannot be verified for rollback.
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o400))?;
+    child
+        .reload_and_wait("Reload rejected; current servers retained")
+        .await;
+    assert_eq!(retained.symlink_metadata()?.ino(), original.ino());
+
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500))?;
+    child
+        .reload_and_wait("Reload rejected; previous servers restored")
+        .await;
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))?;
+    assert_eq!(removed.symlink_metadata()?.ino(), old.ino());
+    assert_eq!(retained.symlink_metadata()?.ino(), original.ino());
+    assert_eq!(retained.symlink_metadata()?.mode(), original.mode());
+    child.signal(libc::SIGTERM);
+    assert!(child.exit().await.success());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_reload_readiness_excludes_retired_sockets() -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::path::PathBuf;
+
+    let directory = tempfile::tempdir()?;
+    let config = directory.path().join("config.json");
+    let stable = directory.path().join("stable.sock");
+    let [first, second] = [0, 1].map(|batch| {
+        (0..24)
+            .map(|i| directory.path().join(format!("{batch}-{i}.sock")))
+            .collect::<Vec<_>>()
+    });
+    let write_config = |batch: &[PathBuf]| {
+        let servers: Vec<_> = std::iter::once(&stable)
+            .chain(batch)
+            .map(|path| serde_json::json!({"path": path, "protocol": {"type": "socks"}}))
+            .collect();
+        std::fs::write(&config, serde_json::to_vec(&servers)?)
+    };
+    write_config(&first)?;
+    let mut child = Process::start(&config, &["--no-reload"]);
+    child.wait_for("Servers ready").await;
+    let original = stable.symlink_metadata()?;
+    assert!(original.file_type().is_socket());
+    let check_active = |batch: &[PathBuf]| -> io::Result<()> {
+        for path in batch {
+            assert!(path.symlink_metadata()?.file_type().is_socket());
+        }
+        let retained = stable.symlink_metadata()?;
+        assert_eq!(
+            (retained.dev(), retained.ino()),
+            (original.dev(), original.ino())
+        );
+        Ok(())
+    };
+    check_active(&first)?;
+    let mut previous = &first;
+    for current in [&second, &first, &second, &first] {
+        write_config(current)?;
+        child.reload_and_wait("Servers ready").await;
+        // Polling here would hide retirement after the readiness notification.
+        for path in previous {
+            assert!(
+                !path.try_exists()?,
+                "{} still present at readiness",
+                path.display()
+            );
+        }
+        check_active(current)?;
+        previous = current;
+    }
+    child.signal(libc::SIGTERM);
+    assert!(child.exit().await.success());
+    Ok(())
 }
 
 #[cfg(unix)]

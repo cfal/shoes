@@ -29,6 +29,8 @@ cargo build --release --locked
 
 将构建好的可执行文件放入 `PATH`。如果从仓库根目录运行，也可以在后续指南中使用 `./target/release/shoes` 代替 `shoes`。
 
+Android 原生库要求 API 级别 24 或更高版本。使用 `cargo ndk` 构建时指定 `-P 24`，并将集成该库的应用的 `minSdk` 设为 24 或更高。
+
 ### 构建元数据
 
 即使使用 `--release` 或从发行版标签构建，本地构建仍包含提交哈希。官方发布流程显式设置

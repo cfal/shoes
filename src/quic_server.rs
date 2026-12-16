@@ -423,6 +423,7 @@ mod tests {
         let config = ResolvedServerConfig {
             name: None,
             sniff: false,
+            path_permissions: None,
             bind_location: BindLocation::Address(OneOrSome::Some(
                 [first_addr, occupied_addr]
                     .into_iter()

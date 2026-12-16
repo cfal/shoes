@@ -6,8 +6,6 @@ use std::mem::ManuallyDrop;
 
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
-#[cfg(target_family = "unix")]
-use std::path::Path;
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
@@ -341,26 +339,6 @@ pub fn new_tcp_listener(
 
     let std_listener: std::net::TcpListener = socket.into();
     tokio::net::TcpListener::from_std(std_listener)
-}
-
-#[cfg(target_family = "unix")]
-pub fn new_unix_listener<P: AsRef<Path>>(
-    path: P,
-    backlog: u32,
-) -> std::io::Result<tokio::net::UnixListener> {
-    let path = path.as_ref();
-
-    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-    socket.set_nonblocking(true)?;
-
-    let addr = SockAddr::unix(path)?;
-    socket.bind(&addr)?;
-
-    let backlog = backlog.try_into().unwrap_or(4096);
-    socket.listen(backlog)?;
-
-    let std_listener: std::os::unix::net::UnixListener = socket.into();
-    tokio::net::UnixListener::from_std(std_listener)
 }
 
 #[cfg(test)]

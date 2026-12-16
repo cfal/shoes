@@ -467,7 +467,7 @@ async fn reconnect_restarts_certificate_workers_retired_by_a_rejected_candidate(
         .unwrap();
     let mut running = RunningServers::default();
     old.scope(running.start_retry(&mut prepared)).await.unwrap();
-    old.scope(running.commit_activation(&prepared, None))
+    old.scope(running.activate(&mut prepared, None, Activation::Publish))
         .await
         .unwrap();
     challenge(address).await;
@@ -502,7 +502,7 @@ async fn reconnect_restarts_certificate_workers_retired_by_a_rejected_candidate(
         "certificate worker admitted a request before recovery activation"
     );
     fresh
-        .scope(running.finish_activation(&prepared, None))
+        .scope(running.activate(&mut prepared, None, Activation::Resume))
         .await
         .unwrap();
     let mut response = String::new();
@@ -570,7 +570,7 @@ async fn recovery_retry_restores_runtime_before_dns_bootstrap() {
         let mut previous = old.scope(prepare(&paths, None)).await.unwrap();
         let mut running = RunningServers::default();
         old.scope(running.start_retry(&mut previous)).await.unwrap();
-        old.scope(running.commit_activation(&previous, None)).await.unwrap();
+        old.scope(running.activate(&mut previous, None, Activation::Publish)).await.unwrap();
         assert!(observations.recv().await.unwrap().0);
         running.pause_network(&mut previous, None, &old).await.unwrap();
 
@@ -598,7 +598,7 @@ async fn recovery_retry_restores_runtime_before_dns_bootstrap() {
             &mut previous, &crate::desktop::NetworkSession::default(),
         )).await.unwrap();
         retry.scope(running.start_retry(&mut previous)).await.unwrap();
-        retry.scope(running.finish_activation(&previous, None)).await.unwrap();
+        retry.scope(running.activate(&mut previous, None, Activation::Resume)).await.unwrap();
         let (admitted, offset) = observations.recv().await.unwrap();
         assert!(admitted, "recovery bootstrap used the rejected QUIC limit");
         assert!(offset < Duration::from_secs(1), "recovery bootstrap used the rejected clock: {offset:?}");
@@ -685,7 +685,7 @@ async fn network_reset_keeps_controller_generation_and_explicit_selection() {
         .await
         .unwrap();
     fresh
-        .scope(running.finish_activation(&prepared, Some(&control)))
+        .scope(running.activate(&mut prepared, Some(&control), Activation::Resume))
         .await
         .unwrap();
     assert!(
@@ -923,7 +923,7 @@ async fn reconnect_uses_memory_and_cancels_current_and_draining_connections() {
         lifetime.scope(running.refresh_network(&mut prepared, &crate::desktop::NetworkSession::default()))
             .await.unwrap();
         lifetime.scope(running.start_retry(&mut prepared)).await.unwrap();
-        lifetime.scope(running.finish_activation(&prepared, None)).await.unwrap();
+        lifetime.scope(running.activate(&mut prepared, None, Activation::Resume)).await.unwrap();
         let mut fresh = tokio::net::TcpStream::connect(listen).await.unwrap();
         fresh.write_all(b"fresh!").await.unwrap();
         fresh.read_exact(&mut bytes).await.unwrap();
@@ -1059,6 +1059,210 @@ async fn unchanged_tcp_socket_queues_connections_between_generations() {
     })
     .await
     .unwrap();
+}
+
+#[cfg(unix)]
+fn unix_socks_server(path: &Path) -> serde_json::Value {
+    serde_json::json!({"path": path, "protocol": {"type": "socks"}})
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_listener_disappearing_before_commit_blocks_admission() -> io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let directory = tempfile::tempdir()?;
+    let config = directory.path().join("config.json");
+    let first = directory.path().join("first.sock");
+    let second = directory.path().join("second.sock");
+    let state = directory.path().join("state");
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let servers = serde_json::json!([
+        {
+            "certificate_source": "managed",
+            "type": "acme",
+            "domains": ["proxy.test"],
+            "directory_url": "http://127.0.0.1:9/directory",
+            "state_dir": state,
+            "challenge": {"type": "http01", "listen": [reservation.local_addr()?.to_string()]},
+        },
+        unix_socks_server(&first),
+        unix_socks_server(&second),
+    ]);
+    std::fs::write(&config, serde_json::to_vec(&servers)?)?;
+    drop(reservation);
+    let mut candidate = prepare(&[config.to_str().unwrap().into()], None).await?;
+    candidate.tcp =
+        TcpListeners::prepare(&candidate.validated.configs, &TcpListeners::default(), &[])?;
+    let mut running = RunningServers::default();
+    running.start(&mut candidate).await?;
+    let mut queued = tokio::net::UnixStream::connect(&second).await?;
+    queued.write_all(&[5, 1, 0]).await?;
+    std::fs::remove_file(&first)?;
+    assert!(
+        running
+            .activate(&mut candidate, None, Activation::Publish)
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), queued.read_u8())
+            .await
+            .is_err()
+    );
+    assert!(
+        !state.join("state.json").try_exists()?,
+        "uncommitted ACME worker persisted state"
+    );
+    running.shutdown(&[&candidate]).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_listener_rejection_keeps_controller_paused_on_previous_generation() -> io::Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let socket = directory.path().join("controller-test.sock");
+    let config = directory.path().join("config.json");
+    let paths = [config.to_str().unwrap().to_owned()];
+    std::fs::write(&config, serde_json::to_vec(&[unix_socks_server(&socket)])?)?;
+    let mut service = Some(crate::control::runtime::ControlService::new(
+        Default::default(),
+    )?);
+    let topology = crate::desktop::NetworkSession::default().topology();
+    let previous = prepare_tracking(
+        &paths,
+        config::load_config_files(&paths).await?,
+        None,
+        None,
+        &mut |_, _, _| {},
+        &mut service,
+        &topology,
+    )
+    .await?;
+    let accepted = previous.generation.clone().unwrap();
+    let runtime = service.as_ref().unwrap().runtime.clone();
+    runtime.publish(accepted.clone()).await?;
+    runtime.resume().await?;
+    let mut candidate = prepare_tracking(
+        &paths,
+        config::load_config_files(&paths).await?,
+        Some(&previous.dns),
+        Some(&previous),
+        &mut |_, _, _| {},
+        &mut service,
+        &topology,
+    )
+    .await?;
+    runtime
+        .begin_activation(candidate.generation.as_ref().unwrap())
+        .await?;
+    candidate.tcp = TcpListeners::prepare(&candidate.validated.configs, &previous.tcp, &[])?;
+    let mut running = RunningServers::default();
+    running.start(&mut candidate).await?;
+    std::fs::remove_file(&socket)?;
+    for activation in [Activation::Publish, Activation::Resume] {
+        assert!(
+            running
+                .activate(&mut candidate, service.as_ref(), activation)
+                .await
+                .is_err()
+        );
+    }
+    assert!(std::sync::Arc::ptr_eq(&accepted, &runtime.generation()?));
+    assert!(
+        runtime
+            .activating
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    running.shutdown(&[&previous, &candidate]).await?;
+    service.unwrap().shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_listener_survives_handler_change_and_activation_rollback() -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    fn identity(socket: &Path) -> io::Result<(u64, u64, u32)> {
+        let metadata = socket.symlink_metadata()?;
+        Ok((metadata.dev(), metadata.ino(), metadata.mode()))
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for reject in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("config.json");
+            let paths = [path.to_str().unwrap().to_owned()];
+            let stable = directory.path().join("stable.sock");
+            let old = directory.path().join("old.sock");
+            let new = directory.path().join("new.sock");
+            let initial = [unix_socks_server(&stable), unix_socks_server(&old)];
+            std::fs::write(&path, serde_json::to_vec(&initial)?)?;
+            let mut previous = prepare(&paths, None).await?;
+            let mut running = RunningServers::default();
+            running.start(&mut previous).await?;
+            std::fs::set_permissions(&stable, std::fs::Permissions::from_mode(0o620))?;
+            let original = identity(&stable)?;
+            let old_socket = identity(&old)?;
+
+            let mut configs = vec![
+                serde_json::json!({"path": stable, "protocol": {
+                    "type": "socks", "username": "user", "password": "pass"
+                }}),
+                serde_json::json!({"path": new, "protocol": {"type": "socks"},
+                    "path_permissions": {"mode": "0660"}}),
+            ];
+            if reject {
+                configs.push(unix_socks_server(
+                    &directory.path().join("missing/fail.sock"),
+                ));
+            }
+            std::fs::write(&path, serde_json::to_vec(&configs)?)?;
+            let mut candidate = prepare(&paths, Some(&previous.dns)).await?;
+            candidate.tcp =
+                TcpListeners::prepare(&candidate.validated.configs, &previous.tcp, &[])?;
+            running.stop().await;
+            previous.tcp.retain_shared(&candidate.tcp);
+            let mut queued = UnixStream::connect(&stable).await?;
+            queued.write_all(&[5, 2, 0, 2]).await?;
+
+            let result = running.start_retry(&mut candidate).await;
+            let active = if reject {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+                running
+                    .discard_candidate(&mut previous, &mut candidate)
+                    .await?;
+                running.start_retry(&mut previous).await?;
+                &mut previous
+            } else {
+                result?;
+                assert_eq!(identity(&new)?.2 & 0o777, 0o660);
+                &mut candidate
+            };
+            assert_eq!(identity(&stable)?, original);
+            assert_eq!(identity(&old)?, old_socket);
+            assert_eq!(UnixStream::connect(&new).await.is_ok(), !reject);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), queued.read_u8())
+                    .await
+                    .is_err()
+            );
+            running.activate(active, None, Activation::Publish).await?;
+            // The previous registry is still alive when activation retires the path.
+            assert_eq!(UnixStream::connect(&old).await.is_ok(), reject);
+            let mut reply = [0; 2];
+            queued.read_exact(&mut reply).await?;
+            assert_eq!(reply, [5, if reject { 0 } else { 2 }]);
+            drop(queued);
+            running.shutdown(&[active]).await?;
+        }
+        Ok(())
+    })
+    .await?
 }
 
 #[cfg(unix)]
@@ -1205,7 +1409,10 @@ async fn wireguard_region_rotation_preserves_live_flows_and_rolls_back() {
         assert_closed(&mut rotated, 3).await;
         echo(&mut live, 4).await.unwrap();
         running.start_retry(&mut second).await.unwrap();
-        running.commit_activation(&second, None).await.unwrap();
+        running
+            .activate(&mut second, None, Activation::Publish)
+            .await
+            .unwrap();
         drop(first);
         stream.write_all(b"after!").await.unwrap();
         stream.read_exact(&mut bytes).await.unwrap();
@@ -1340,7 +1547,10 @@ async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
                     .await
                     .unwrap();
                 running.start_retry(&mut previous).await.unwrap();
-                running.commit_activation(&previous, None).await.unwrap();
+                running
+                    .activate(&mut previous, None, Activation::Publish)
+                    .await
+                    .unwrap();
             }
             drop(candidate);
             assert!(resolver.upgrade().is_none());

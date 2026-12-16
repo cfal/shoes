@@ -178,12 +178,12 @@ This repository does not ship Kotlin wrappers, AARs, or XCFrameworks. Applicatio
 own their platform glue and packaging, including Android `VpnService` or iOS
 Network Extension setup.
 
-For Android, install `cargo-ndk` 4.1.2, set `ANDROID_NDK_HOME` to an installed Android
-NDK, and build the native libraries:
+Android embedding requires API level 24 or newer. Install `cargo-ndk` 4.1.2,
+set `ANDROID_NDK_HOME` to an installed Android NDK, and build the native libraries:
 
 ```sh
 rustup target add aarch64-linux-android armv7-linux-androideabi
-CARGO_BUILD_JOBS=1 cargo ndk -t arm64-v8a -t armeabi-v7a -P 21 -- build --release --lib --locked
+CARGO_BUILD_JOBS=1 cargo ndk -t arm64-v8a -t armeabi-v7a -P 24 -- build --release --lib --locked
 ```
 
 The resulting `target/<target>/release/libshoes.so` files expose the JNI methods

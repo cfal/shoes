@@ -1199,6 +1199,13 @@ fn resolve_server_config(
     named_pems: &HashMap<String, String>,
     global_limits: GlobalLimits,
 ) -> std::io::Result<ResolvedServerConfig> {
+    if server_config.path_permissions.is_some() {
+        ServerConfig::check_permission_context(
+            &server_config.bind_location,
+            &server_config.transport,
+            &server_config.protocol,
+        )?;
+    }
     crate::sudoku_mask::validate_server(&server_config.protocol, &server_config.transport)?;
     if let ServerProxyConfig::Wireguard(config) = &server_config.protocol {
         if server_config.transport != Transport::Udp
@@ -1255,6 +1262,7 @@ fn resolve_server_config(
             name: server_config.name,
             sniff: server_config.sniff,
             bind_location: server_config.bind_location,
+            path_permissions: None,
             protocol,
             transport: server_config.transport,
             tcp_settings: server_config.tcp_settings,
@@ -1385,6 +1393,11 @@ fn resolve_server_config(
         name: server_config.name,
         sniff: server_config.sniff,
         bind_location: server_config.bind_location,
+        path_permissions: server_config
+            .path_permissions
+            .filter(|p| p.user.is_some() || p.group.is_some() || p.mode.is_some())
+            .map(super::PathPermissions::resolve)
+            .transpose()?,
         protocol,
         transport: server_config.transport,
         tcp_settings: server_config.tcp_settings,
