@@ -667,7 +667,7 @@ Repository: https://github.com/jhpratt/deranged
 License: Apache License 2.0 (Apache-2.0)
 Package: cmov 0.5.4
 Repository: https://github.com/RustCrypto/utils
-Package: ctutils 0.4.8
+Package: ctutils 0.4.9
 Repository: https://github.com/RustCrypto/utils
 Package: lru-slab 0.1.3
 Repository: https://github.com/Ralith/lru-slab
@@ -1403,13 +1403,19 @@ Package: windows-implement 0.60.2
 Repository: https://github.com/microsoft/windows-rs
 Package: windows-interface 0.59.3
 Repository: https://github.com/microsoft/windows-rs
+Package: windows-link 0.100.0
+Repository: https://github.com/microsoft/windows-rs
 Package: windows-link 0.101.0
 Repository: https://github.com/microsoft/windows-rs
 Package: windows-link 0.2.1
 Repository: https://github.com/microsoft/windows-rs
-Package: windows-registry 0.6.1
+Package: windows-registry 0.101.0
+Repository: https://github.com/microsoft/windows-rs
+Package: windows-result 0.101.0
 Repository: https://github.com/microsoft/windows-rs
 Package: windows-result 0.4.1
+Repository: https://github.com/microsoft/windows-rs
+Package: windows-strings 0.101.0
 Repository: https://github.com/microsoft/windows-rs
 Package: windows-strings 0.5.1
 Repository: https://github.com/microsoft/windows-rs
@@ -5204,7 +5210,7 @@ limitations under the License.
 
 
 License: Apache License 2.0 (Apache-2.0)
-Package: chrono 0.4.45
+Package: chrono 0.4.46
 Repository: https://github.com/chronotope/chrono
 
                               Apache License
@@ -5424,7 +5430,7 @@ Package: async-task 4.8.0
 Repository: https://github.com/smol-rs/async-task
 Package: atomic-waker 1.1.2
 Repository: https://github.com/smol-rs/atomic-waker
-Package: autocfg 1.5.1
+Package: autocfg 1.5.2
 Repository: https://github.com/cuviper/autocfg
 Package: base64 0.22.1
 Repository: https://github.com/marshallpierce/rust-base64
@@ -5438,7 +5444,7 @@ Package: blocking 1.7.0
 Repository: https://github.com/smol-rs/blocking
 Package: bumpalo 3.20.4
 Repository: https://github.com/fitzgen/bumpalo
-Package: cc 1.13.0
+Package: cc 1.14.0
 Repository: https://github.com/rust-lang/cc-rs
 Package: cfg-if 1.0.5
 Repository: https://github.com/rust-lang/cfg-if
@@ -5478,7 +5484,7 @@ Package: eyre 0.6.14
 Repository: https://github.com/eyre-rs/eyre
 Package: fastrand 2.5.0
 Repository: https://github.com/smol-rs/fastrand
-Package: find-msvc-tools 0.1.17
+Package: find-msvc-tools 0.1.18
 Repository: https://github.com/rust-lang/cc-rs
 Package: flate2 1.1.11
 Repository: https://github.com/rust-lang/flate2-rs
@@ -5502,9 +5508,9 @@ Package: idna 1.1.0
 Repository: https://github.com/servo/rust-url/
 Package: idna_adapter 1.2.2
 Repository: https://github.com/hsivonen/idna_adapter
-Package: indexmap 2.14.2
+Package: indexmap 2.15.0
 Repository: https://github.com/indexmap-rs/indexmap
-Package: ipconfig 0.3.4
+Package: ipconfig 0.3.5
 Repository: https://github.com/liranringel/ipconfig
 Package: itertools 0.15.0
 Repository: https://github.com/rust-itertools/itertools
@@ -5562,11 +5568,11 @@ Package: scopeguard 1.2.0
 Repository: https://github.com/bluss/scopeguard
 Package: signal-hook-registry 1.4.9
 Repository: https://github.com/vorner/signal-hook
-Package: simd_cesu8 1.2.0
+Package: simd_cesu8 1.2.1
 Repository: https://github.com/seancroach/simd_cesu8
 Package: smallvec 1.16.6
 Repository: https://github.com/smallvec/smallvec
-Package: socket2 0.6.5
+Package: socket2 0.6.7
 Repository: https://github.com/rust-lang/socket2
 Package: stable_deref_trait 1.2.1
 Repository: https://github.com/storyyeller/stable_deref_trait
@@ -5574,9 +5580,9 @@ Package: system-configuration-sys 0.6.0
 Repository: https://github.com/mullvad/system-configuration-rs
 Package: system-configuration 0.7.0
 Repository: https://github.com/mullvad/system-configuration-rs
-Package: tikv-jemalloc-sys 0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8
+Package: tikv-jemalloc-sys 0.8.0+5.4.0-1-g27ab18cd0c6e61b78bd38b900d106509f257fd72
 Repository: https://github.com/tikv/jemallocator
-Package: tikv-jemallocator 0.7.0
+Package: tikv-jemallocator 0.8.0
 Repository: https://github.com/tikv/jemallocator
 Package: tungstenite 0.30.0
 Repository: https://github.com/snapview/tungstenite-rs
@@ -5813,7 +5819,7 @@ limitations under the License.
 
 
 License: Apache License 2.0 (Apache-2.0)
-Package: hashlink 0.12.2
+Package: hashlink 0.12.3
 Repository: https://github.com/djc/hashlink
 
                               Apache License
@@ -6228,7 +6234,7 @@ limitations under the License.
 License: Apache License 2.0 (Apache-2.0)
 Package: blake2 0.11.0
 Repository: https://github.com/RustCrypto/hashes
-Package: block-buffer 0.12.1
+Package: block-buffer 0.12.2
 Repository: https://github.com/RustCrypto/utils
 Package: chacha20 0.10.2
 Repository: https://github.com/RustCrypto/stream-ciphers
@@ -6240,7 +6246,7 @@ Package: const-oid 0.10.3
 Repository: https://github.com/RustCrypto/formats
 Package: cpufeatures 0.2.17
 Repository: https://github.com/RustCrypto/utils
-Package: cpufeatures 0.3.1
+Package: cpufeatures 0.3.2
 Repository: https://github.com/RustCrypto/utils
 Package: crypto-common 0.2.2
 Repository: https://github.com/RustCrypto/traits
@@ -6248,17 +6254,17 @@ Package: digest 0.11.3
 Repository: https://github.com/RustCrypto/traits
 Package: hmac 0.13.0
 Repository: https://github.com/RustCrypto/MACs
-Package: hybrid-array 0.4.15
+Package: hybrid-array 0.4.16
 Repository: https://github.com/RustCrypto/hybrid-array
 Package: inout 0.2.6
 Repository: https://github.com/RustCrypto/utils
-Package: keccak 0.2.2
+Package: keccak 0.2.3
 Repository: https://github.com/RustCrypto/sponges
 Package: md-5 0.11.0
 Repository: https://github.com/RustCrypto/hashes
-Package: ml-kem 0.3.4
+Package: ml-kem 0.3.8
 Repository: https://github.com/RustCrypto/KEMs
-Package: module-lattice 0.2.4
+Package: module-lattice 0.2.7
 Repository: https://github.com/RustCrypto/KEMs
 Package: poly1305 0.9.1
 Repository: https://github.com/RustCrypto/universal-hashes
@@ -6888,7 +6894,7 @@ Package: getrandom 0.2.17
 Repository: https://github.com/rust-random/getrandom
 Package: getrandom 0.3.4
 Repository: https://github.com/rust-random/getrandom
-Package: getrandom 0.4.3
+Package: getrandom 0.4.4
 Repository: https://github.com/rust-random/getrandom
 
                               Apache License
@@ -7302,7 +7308,7 @@ limitations under the License.
 
 
 License: Apache License 2.0 (Apache-2.0)
-Package: aws-lc-sys 0.47.0
+Package: aws-lc-sys 0.48.0
 Repository: https://github.com/aws/aws-lc-rs
 
 AWS Libcrypto (AWS-LC)
@@ -7644,7 +7650,7 @@ Please refer to the LICENSE-APACHE file for more details on the Apache License 2
 
 
 License: Apache License 2.0 (Apache-2.0)
-Package: httpdate 1.0.3
+Package: httpdate 1.0.4
 Repository: https://github.com/pyfisch/httpdate
 
 Apache License
@@ -8291,11 +8297,11 @@ Package: indenter 0.3.4
 Repository: https://github.com/yaahc/indenter
 Package: itoa 1.0.19
 Repository: https://github.com/dtolnay/itoa
-Package: jni-macros 0.22.4
+Package: jni-macros 0.22.5
 Repository: https://github.com/jni-rs/jni-rs
 Package: jni-sys-macros 0.4.1
 Repository: https://github.com/jni-rs/jni-sys
-Package: jni 0.22.4
+Package: jni 0.22.5
 Repository: https://github.com/jni-rs/jni-rs
 Package: kem 0.3.0
 Repository: https://github.com/RustCrypto/traits
@@ -8323,17 +8329,17 @@ Package: quote 1.0.47
 Repository: https://github.com/dtolnay/quote
 Package: r-efi 5.3.0
 Repository: https://github.com/r-efi/r-efi
-Package: r-efi 6.0.0
+Package: r-efi 7.2.0
 Repository: https://github.com/r-efi/r-efi
-Package: rand 0.10.4
+Package: rand 0.10.5
 Repository: https://github.com/rust-random/rand
 Package: rand 0.9.5
 Repository: https://github.com/rust-random/rand
 Package: rand_chacha 0.9.0
 Repository: https://github.com/rust-random/rand
-Package: rcgen 0.14.11
+Package: rcgen 0.14.12
 Repository: https://github.com/rustls/rcgen
-Package: rustc-hash 2.1.4
+Package: rustc-hash 2.1.5
 Repository: https://github.com/rust-lang/rustc-hash
 Package: rustversion 1.0.23
 Repository: https://github.com/dtolnay/rustversion
@@ -8341,13 +8347,13 @@ Package: ryu 1.0.23
 Repository: https://github.com/dtolnay/ryu
 Package: semver 1.0.28
 Repository: https://github.com/dtolnay/semver
-Package: serde 1.0.229
+Package: serde 1.0.230
 Repository: https://github.com/serde-rs/serde
-Package: serde_core 1.0.229
+Package: serde_core 1.0.230
 Repository: https://github.com/serde-rs/serde
-Package: serde_derive 1.0.229
+Package: serde_derive 1.0.230
 Repository: https://github.com/serde-rs/serde
-Package: serde_json 1.0.154
+Package: serde_json 1.0.157
 Repository: https://github.com/serde-rs/json
 Package: serde_yaml 0.9.34+deprecated
 Repository: https://github.com/dtolnay/serde-yaml
@@ -8755,7 +8761,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 License: BSD 2-Clause "Simplified" License (BSD-2-Clause)
-Package: tikv-jemalloc-sys 0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8
+Package: tikv-jemalloc-sys 0.8.0+5.4.0-1-g27ab18cd0c6e61b78bd38b900d106509f257fd72
 Repository: https://github.com/tikv/jemallocator
 
 Unless otherwise specified, files in the jemalloc source distribution are
@@ -8788,7 +8794,7 @@ ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 License: BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
-Package: aws-lc-sys 0.47.0
+Package: aws-lc-sys 0.48.0
 Repository: https://github.com/aws/aws-lc-rs
 
 AWS Libcrypto (AWS-LC)
@@ -9385,7 +9391,7 @@ Repository: https://github.com/briansmith/untrusted
 
 
 License: ISC License (ISC)
-Package: aws-lc-sys 0.47.0
+Package: aws-lc-sys 0.48.0
 Repository: https://github.com/aws/aws-lc-rs
 
 AWS Libcrypto (AWS-LC)
@@ -9806,7 +9812,7 @@ third-party/chromium/LICENSE.
 
 
 License: ISC License (ISC)
-Package: aws-lc-rs 1.19.0
+Package: aws-lc-rs 1.20.0
 Repository: https://github.com/aws/aws-lc-rs
 
 SPDX-License-Identifier: ISC AND (Apache-2.0 OR ISC)
@@ -10046,7 +10052,7 @@ The `cfg_aliases!` macro uses a lot of the code from [`tectonic_cfg_support::tar
 
 
 License: MIT License (MIT)
-Package: aws-lc-sys 0.47.0
+Package: aws-lc-sys 0.48.0
 Repository: https://github.com/aws/aws-lc-rs
 
 AWS Libcrypto (AWS-LC)
@@ -10368,7 +10374,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 
 License: MIT License (MIT)
-Package: mio 1.2.5
+Package: mio 1.2.6
 Repository: https://github.com/tokio-rs/mio
 
 Copyright (c) 2014 Carl Lerche and other MIO contributors
@@ -10419,7 +10425,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
 License: MIT License (MIT)
-Package: hyper 1.13.0
+Package: hyper 1.13.1
 Repository: https://github.com/hyperium/hyper
 
 Copyright (c) 2014-2026 Sean McArthur
@@ -10726,11 +10732,11 @@ DEALINGS IN THE SOFTWARE.
 
 
 License: MIT License (MIT)
-Package: tracing-attributes 0.1.31
+Package: tracing-attributes 0.1.32
 Repository: https://github.com/tokio-rs/tracing
-Package: tracing-core 0.1.36
+Package: tracing-core 0.1.37
 Repository: https://github.com/tokio-rs/tracing
-Package: tracing 0.1.44
+Package: tracing 0.1.45
 Repository: https://github.com/tokio-rs/tracing
 
 Copyright (c) 2019 Tokio Contributors
@@ -10827,7 +10833,7 @@ DEALINGS IN THE SOFTWARE.
 
 
 License: MIT License (MIT)
-Package: hyper-util 0.1.21
+Package: hyper-util 0.1.22
 Repository: https://github.com/hyperium/hyper-util
 
 Copyright (c) 2023-2025 Sean McArthur
@@ -11025,33 +11031,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 License: MIT License (MIT)
-Package: fs_extra 1.3.0
-Repository: https://github.com/webdesus/fs_extra
-
-MIT License
-
-Copyright (c) 2017 Denis Kurilenko
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-
-License: MIT License (MIT)
 Package: blake2b_simd 1.0.5
 Repository: https://github.com/oconnor663/blake2_simd
 
@@ -11205,7 +11184,7 @@ SOFTWARE.
 License: MIT License (MIT)
 Package: tokio-util 0.7.20
 Repository: https://github.com/tokio-rs/tokio
-Package: tokio 1.54.1
+Package: tokio 1.54.2
 Repository: https://github.com/tokio-rs/tokio
 
 MIT License
@@ -11356,7 +11335,7 @@ Package: aho-corasick 1.1.5
 Repository: https://github.com/BurntSushi/aho-corasick
 Package: byteorder 1.5.1
 Repository: https://github.com/BurntSushi/byteorder
-Package: memchr 2.8.3
+Package: memchr 2.8.4
 Repository: https://github.com/BurntSushi/memchr
 Package: walkdir 2.5.1
 Repository: https://github.com/BurntSushi/walkdir
@@ -11441,34 +11420,6 @@ SOFTWARE.
 
 
 License: MIT License (MIT)
-Package: combine 4.6.9
-Repository: https://github.com/Marwes/combine
-
-The MIT License (MIT)
-
-Copyright (c) 2015 Markus Westerlind
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-
-
-
-License: MIT License (MIT)
 Package: data-encoding 2.11.1
 Repository: https://github.com/ia0/data-encoding
 
@@ -11497,7 +11448,7 @@ SOFTWARE.
 
 
 License: MIT License (MIT)
-Package: pem 4.0.0
+Package: pem 4.0.1
 Repository: https://github.com/jcreekmore/pem-rs.git
 
 The MIT License (MIT)
@@ -12095,7 +12046,7 @@ ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation a
 
 
 License: Do What The F*ck You Want To Public License (WTFPL)
-Package: tun 0.8.16
+Package: tun 0.8.17
 Repository: https://github.com/meh/rust-tun
 
 DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE
