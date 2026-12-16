@@ -35,18 +35,22 @@ Unix stream servers retain the socket inode, mode and ACLs when the filesystem
 path and resolved [path permissions](/config/server/#unix-socket-permissions)
 stay the same. Relative paths and parent-directory aliases can refer to the
 same socket. If a directory rename moves a live socket to a different canonical
-path, Shoes rejects the reload before retiring the current handlers. Abstract
-and unnamed sockets have no filesystem entry and are outside these guarantees.
+path, Shoes rejects the reload before retiring the current handlers. On Linux,
+named abstract sockets retain their queues when the address bytes match
+exactly. An empty address requests a separate automatic bind each time.
 
-Shoes can rebind a missing socket when starting a generation. If a staged
-replacement disappears during a retry, or a socket is missing or replaced at
-the check before controller publication and certificate startup, activation fails.
+Changing the resolved `user`, `group`, or `mode` of an existing listener
+requires a restart. This includes adding or removing `path_permissions`.
+Shoes rejects the entire reload before retiring the current handlers.
+Equivalent settings, such as a group name and its numeric ID, keep the
+same listener and queue. New listeners receive their configured permissions
+when bound.
 
-Changing or removing the permission settings creates a new socket with a
-separate queue. Clients queued on the old socket must reconnect after a
-successful change. If activation fails, rollback restores the original socket
-and its permissions. Removing a listener retires its socket on successful
-reload.
+Shoes can rebind a missing socket with the same policy. Activation fails if
+a socket is missing or replaced at the check before controller publication
+and certificate startup. Shoes moves removed sockets into private staging
+directories before announcing readiness. If a move or activation fails,
+rollback restores the paths already moved.
 
 If ordinary reload activation fails, shoes stops the candidate services and restores the previous
 configuration, including control state, resource limits, DNS ownership, and

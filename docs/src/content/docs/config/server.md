@@ -71,6 +71,11 @@ optional. Omitted fields keep the operating system's creation defaults, includin
 the effect of the process umask and directory ACLs. An empty mapping (`{}`) is
 equivalent to omitting `path_permissions`.
 
+Shoes applies these settings when binding a new socket, including one added
+by [hot reload](/operations/reload/). **Restart Shoes** to add, change, or
+remove permissions on an existing listener. A reload that changes its
+resolved permissions is rejected before the current handlers stop.
+
 - `user` and `group` accept system names or numeric IDs (integers or decimal
   strings). Names are resolved during validation. Unknown names, negative IDs
   and the reserved ID `4294967295` are rejected.
@@ -81,17 +86,14 @@ equivalent to omitting `path_permissions`.
   Shoes rejects numeric modes such as `660` and `0o660` and special mode bits.
 
 Create a trusted parent directory first. Shoes needs permission to create the
-socket there and, when setting permissions, a private staging directory.
-Replacing a live socket after a policy change requires hard links to socket
-nodes for rollback. Publishing a new staged socket also requires hard links
-except on Linux systems that support a no-replace rename.
+socket there. Setting permissions or retiring a listener during reload also
+requires creating a private staging directory in the same parent.
+Publishing a new staged socket requires hard links to socket nodes except on
+Linux systems that support a no-replace rename.
 
 Linux and Android use `/proc/self/fd` for staging. If a non-dumpable process
 such as a binary with file capabilities set by `setcap` cannot traverse this
-directory, staging fails. Use ambient capabilities or run as root. On Linux
-with `fs.protected_hardlinks = 1`, replacing a live socket owned by another
-user requires `CAP_FOWNER` alongside `CAP_CHOWN` or root privileges to create
-the backup link.
+directory, staging fails. Use ambient capabilities or run as root.
 
 On other Unix systems the private socket path must also fit the system limit.
 On macOS, allow 31 bytes for staging after the parent directory name. Shoes
@@ -100,9 +102,10 @@ directory in the path. Check your system's Unix socket access rules before
 relying on mode bits alone.
 
 At startup, Shoes refuses to replace a live or inaccessible socket or any
-non-socket entry, including a symbolic link. After a refused connection,
-Linux and Android use `SOCK_DIAG` to check for sockets bound but not yet
-listening. Multiple hard links, a matching inode or even a matching filename
+non-socket entry, including a symbolic link. Linux and Android check
+`SOCK_DIAG` for a local owner before trying to connect. Only a refused
+connection after a clear ownership check permits cleanup. Multiple hard
+links, a matching inode or even a matching filename
 in another directory can prevent cleanup. The check covers only the current
 network namespace. Avoid sharing socket paths across namespaces. If the check
 is unavailable or inconclusive, including on other Unix systems, confirm the
@@ -111,5 +114,4 @@ old owner has stopped before manually removing a stale socket.
 Shoes sets the requested permissions before listening. A process can set the
 mode on its own socket and typically select a group it belongs to. Changing
 the owner normally requires additional privileges. Failure to apply a setting
-prevents activation. See [hot reloading](/operations/reload/) for how changes
-affect queued connections.
+prevents activation.
