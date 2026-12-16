@@ -9,6 +9,22 @@ const UNIX_DIAG_NAME: u16 = 0;
 const UNIX_DIAG_VFS: u16 = 1;
 const SEQUENCE: u32 = 1;
 
+// Linux UAPI nlmsghdr followed by unix_diag_req, in native byte order.
+fn dump_request() -> [u8; 40] {
+    let mut request = [0u8; 40];
+    let length = request.len() as u32;
+    request[..4].copy_from_slice(&length.to_ne_bytes());
+    request[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+    let flags = (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16;
+    request[6..8].copy_from_slice(&flags.to_ne_bytes());
+    request[8..12].copy_from_slice(&SEQUENCE.to_ne_bytes());
+    request[16] = libc::AF_UNIX as u8;
+    request[20..24].copy_from_slice(&u32::MAX.to_ne_bytes());
+    let show = (1u32 << UNIX_DIAG_VFS) | (1u32 << UNIX_DIAG_NAME);
+    request[28..32].copy_from_slice(&show.to_ne_bytes());
+    request
+}
+
 // Only a complete kernel dump without a match permits cleanup. Missing
 // unix_diag support, restricted netlink access and malformed replies fail closed.
 pub(super) fn appears_stale(path: &Path) -> Option<bool> {
@@ -25,18 +41,7 @@ pub(super) fn appears_stale(path: &Path) -> Option<bool> {
     .ok()?;
     let timeout = Duration::from_millis(250);
     socket.set_read_timeout(Some(timeout)).ok()?;
-
-    // Linux UAPI nlmsghdr followed by unix_diag_req, in native byte order.
-    let mut request = [0u8; 40];
-    request[..4].copy_from_slice(&40u32.to_ne_bytes());
-    request[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
-    let flags = (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16;
-    request[6..8].copy_from_slice(&flags.to_ne_bytes());
-    request[8..12].copy_from_slice(&SEQUENCE.to_ne_bytes());
-    request[16] = libc::AF_UNIX as u8;
-    request[20..24].copy_from_slice(&u32::MAX.to_ne_bytes());
-    let show = (1u32 << UNIX_DIAG_VFS) | (1u32 << UNIX_DIAG_NAME);
-    request[28..32].copy_from_slice(&show.to_ne_bytes());
+    let request = dump_request();
     if socket.send(&request).ok()? != request.len() {
         return None;
     }
@@ -148,13 +153,19 @@ fn matches_socket(payload: &[u8], inode: u32, name: &[u8]) -> Option<bool> {
     Some(false)
 }
 
-#[test]
-fn unix_listener_diag_distinguishes_filesystem_and_abstract_names() {
+#[cfg(test)]
+fn socket_message(kind: u16, value: &[u8]) -> Vec<u8> {
     let mut message = vec![0; 16];
     message[0] = libc::AF_UNIX as u8;
-    message.extend_from_slice(&12u16.to_ne_bytes());
-    message.extend_from_slice(&UNIX_DIAG_NAME.to_ne_bytes());
-    message.extend_from_slice(b"./x/a\nb\0");
+    message.extend_from_slice(&(4 + value.len() as u16).to_ne_bytes());
+    message.extend_from_slice(&kind.to_ne_bytes());
+    message.extend_from_slice(value);
+    message
+}
+
+#[test]
+fn unix_listener_diag_distinguishes_filesystem_and_abstract_names() {
+    let mut message = socket_message(UNIX_DIAG_NAME, b"./x/a\nb\0");
     assert_eq!(matches_socket(&message, 1, b"a\nb"), Some(true));
     message[20] = 0;
     assert_eq!(matches_socket(&message, 1, b"a\nb"), Some(false));
@@ -198,12 +209,8 @@ fn unix_listener_diag_requires_a_successful_complete_dump() {
 
 #[test]
 fn unix_listener_diag_checks_every_message_before_cleanup() {
-    let mut payload = vec![0; 16];
-    payload[0] = libc::AF_UNIX as u8;
-    payload.extend_from_slice(&12u16.to_ne_bytes());
-    payload.extend_from_slice(&UNIX_DIAG_VFS.to_ne_bytes());
-    payload.extend_from_slice(&42u32.to_ne_bytes());
-    payload.extend_from_slice(&0u32.to_ne_bytes());
+    let vfs = [42u32.to_ne_bytes(), 0u32.to_ne_bytes()].concat();
+    let payload = socket_message(UNIX_DIAG_VFS, &vfs);
     let mut bytes = frame(libc::NLMSG_ERROR, &0i32.to_ne_bytes());
     bytes.extend(frame(i32::from(SOCK_DIAG_BY_FAMILY), &payload));
     assert_eq!(parse_datagram(&bytes, 7, b"other"), Some(Dump::More));
