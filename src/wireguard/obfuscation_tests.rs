@@ -253,6 +253,15 @@ fn phobos_codec_round_trips_between_two_codecs() {
 ///
 /// Like a Phobos server, it forwards nothing from an address that has not sent an initiation.
 async fn phobos_relay(config: gotatun::phobos::PhobosConfig, server: SocketAddr) -> PhobosRelay {
+    phobos_relay_blocking(config, server, 0).await
+}
+
+/// Like [`phobos_relay`], behind a filter that drops all from the first `blocked` sources.
+async fn phobos_relay_blocking(
+    config: gotatun::phobos::PhobosConfig,
+    server: SocketAddr,
+    blocked: usize,
+) -> PhobosRelay {
     use gotatun::phobos::{PhobosCodec, Unwrapped};
     let outside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let inside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -266,10 +275,17 @@ async fn phobos_relay(config: gotatun::phobos::PhobosConfig, server: SocketAddr)
         let mut from_client = vec![0; 65536];
         let mut from_server = vec![0; 65536];
         let mut framed = Vec::new();
+        let mut filtered = HashSet::new();
         loop {
             tokio::select! {
                 received = outside.recv_from(&mut from_client) => {
                     let (len, source) = received.unwrap();
+                    if filtered.len() < blocked {
+                        filtered.insert(source);
+                    }
+                    if filtered.contains(&source) {
+                        continue;
+                    }
                     match codec.unwrap(&mut from_client[..len], source) {
                         Unwrapped::WireGuard(bytes) => {
                             if bytes[0] == 1 {
@@ -341,6 +357,34 @@ async fn phobos_client_through_gated_relay_per_masking() {
         .await
         .unwrap_or_else(|_| panic!("phobos {masking} through the relay timed out"));
     }
+}
+
+/// A filter that blocks the client's UDP flow blocks every retry from the same port. The client
+/// opens another one once handshakes went unanswered for 12 s, which is at the third retry.
+#[tokio::test]
+async fn phobos_client_moves_to_a_new_port_when_its_flow_is_blocked() {
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let server_port = free_port();
+        let server = format!("127.0.0.1:{server_port}").parse().unwrap();
+        let relay = phobos_relay_blocking(phobos_config("stun"), server, 1).await;
+        let mut parsed: Vec<Value> = serde_yaml::from_str(&pair_config(server_port)).unwrap();
+        let protocol = &mut parsed[1]["client_chains"][0];
+        protocol["address"] = json!(relay.address.to_string());
+        protocol["protocol"]["phobos"] = json!({"key": PHOBOS_KEY, "masking": "stun"});
+        let mut configs = validate(&serde_yaml::to_string(&parsed).unwrap()).unwrap();
+        let prepared = Prepared::new(&mut configs).await.unwrap();
+        let mut running = start_prepared(&prepared).await;
+        while relay.initiated.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (tcp, udp, _servers) = echo_servers(false).await;
+        check_echo(prepared.endpoints[CLIENT].connector.as_ref(), tcp, udp).await;
+        assert_eq!(relay.initiated.lock().len(), 1, "one move is enough");
+        running.stop().await;
+        relay.task.abort();
+    })
+    .await
+    .expect("the client must reach the relay from a new source port");
 }
 
 #[tokio::test]

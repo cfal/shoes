@@ -405,6 +405,10 @@ after a Wi-Fi to cellular switch, or if the route disappears and comes back,
 the client re-handshakes. When `peer_client_chain` is used, the client
 re-handshakes each time the detour reconnects.
 
+A filter that blocks one UDP flow also blocks every retry from the same port. When
+handshakes to a direct peer go unanswered for 12 seconds, the next retry moves the
+client to a new source port. This does not apply to a `peer_client_chain`.
+
 ## MTU with obfuscation
 
 Obfuscation adds bytes to every packet. Without an explicit `mtu`, shoes uses

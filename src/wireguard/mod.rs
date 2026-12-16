@@ -1,9 +1,9 @@
 mod address_watch;
 mod detour;
 mod io;
-mod tcp_outcomes;
 #[cfg(test)]
 mod obfuscation_tests;
+mod tcp_outcomes;
 /// Junk, handshake and padded packets vary in size, so a detour accepts any UDP payload.
 const OBFUSCATED_MAX_DATAGRAM: usize = 65535;
 #[cfg(test)]
@@ -446,6 +446,14 @@ impl WireguardDevice {
         }
     }
 
+    /// Binds again, to the socket on `port` that the factory holds by now.
+    async fn rebind(&self, port: u16) -> Result<(), gotatun::device::Error> {
+        match self {
+            Self::Plain(device) => device.set_listen_port(port).await,
+            Self::Phobos(device) => device.set_listen_port(port).await,
+        }
+    }
+
     async fn stop(self) {
         match self {
             Self::Plain(device) => device.stop().await,
@@ -456,6 +464,26 @@ impl WireguardDevice {
 
 fn startup_error(error: gotatun::device::Error) -> stdio::Error {
     stdio::Error::other(format!("WireGuard device startup failed: {error}"))
+}
+
+/// Moves a Phobos client to a new source port when its server stops answering handshakes: a
+/// filter that blocks one UDP flow blocks every retry from the same port.
+struct PhobosPorts {
+    handle: PhobosHandle,
+    sockets: io::PortChanger,
+}
+
+impl PhobosPorts {
+    /// Waits until a new port is needed. Never returns without anything that could change it.
+    async fn needed(ports: Option<&Self>) -> &Self {
+        match ports {
+            Some(ports) => {
+                ports.handle.new_port_needed().await;
+                ports
+            }
+            None => std::future::pending().await,
+        }
+    }
 }
 
 struct EndpointRuntime {
@@ -784,8 +812,13 @@ impl PreparedEndpoint {
             Some(amnezia) => builder.with_amnezia(amnezia.to_gotatun()?),
             None => builder,
         };
-        let (mut device, phobos_handle) = match phobos {
+        let (mut device, phobos_handle, phobos_ports) = match phobos {
             Some(phobos) => {
+                let sockets = udp.port_changer(
+                    config.listen,
+                    config.bind_interface.clone(),
+                    self.global_limits.wireguard_socket_buffer,
+                );
                 let (udp, handle) = PhobosUdpFactory::new(udp, phobos)
                     .map_err(|error| startup_error(error.into()))?;
                 let _ = reconnected.set(handle.clone());
@@ -795,11 +828,15 @@ impl PreparedEndpoint {
                     .build()
                     .await
                     .map_err(startup_error)?;
-                (WireguardDevice::Phobos(device), Some(handle))
+                let ports = sockets.map(|sockets| PhobosPorts {
+                    handle: handle.clone(),
+                    sockets,
+                });
+                (WireguardDevice::Phobos(device), Some(handle), ports)
             }
             None => {
                 let device = builder.with_udp(udp).build().await.map_err(startup_error)?;
-                (WireguardDevice::Plain(device), None)
+                (WireguardDevice::Plain(device), None, None)
             }
         };
         let tcp = Arc::new(TcpOutcomes::default());
@@ -844,6 +881,26 @@ impl PreparedEndpoint {
                     _ = device.wait() => break true,
                     _ = &mut stack.done => break true,
                     _ = tasks.join_next(), if !tasks.is_empty() => break true,
+                    ports = PhobosPorts::needed(phobos_ports.as_ref()) => {
+                        let name = current.lock().name.clone();
+                        let local = match ports.sockets.open() {
+                            Ok(local) => local,
+                            // The next unanswered handshake asks again.
+                            Err(error) => {
+                                log::warn!(
+                                    "WireGuard endpoint {name} could not open a new source port: {error}"
+                                );
+                                continue;
+                            }
+                        };
+                        log::info!(
+                            "WireGuard endpoint {name} gets no answer to handshakes, moving to {local}"
+                        );
+                        if let Err(error) = device.rebind(local.port()).await {
+                            log::error!("WireGuard endpoint {name} could not rebind: {error}");
+                            break true;
+                        }
+                    }
                     _ = report.tick() => {
                         let name = current.lock().name.clone();
                         log::info!(
@@ -902,6 +959,7 @@ impl PreparedEndpoint {
             }
             tasks.shutdown().await;
             device.stop().await;
+            drop(phobos_ports);
             // GotaTun aborts buffered socket tasks during stop; their destruction releases the bind.
             let _ = released.await;
             log::info!("WireGuard endpoint {name} stopped; {}", stack.drops);

@@ -1,6 +1,6 @@
 //! Detects local network changes on the direct path so a Phobos client can reconnect.
 //!
-//! shoes binds the WireGuard socket once, so a Wi-Fi to cellular switch leaves it on a stale
+//! shoes keeps the WireGuard socket through a Wi-Fi to cellular switch, which leaves it on a stale
 //! source address. The watcher asks the OS which source address it would use for each peer
 //! and reports when any answer changes.
 

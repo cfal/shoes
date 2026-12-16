@@ -2,7 +2,7 @@ use super::*;
 use std::time::Duration;
 
 fn direct(factory: Factory) -> (Udp, UdpSender, UdpReceiver) {
-    let (sender, receiver) = factory.0.unwrap();
+    let (sender, receiver) = factory.0.lock().take().unwrap();
     let UdpSender::Direct(udp) = &sender else {
         panic!("expected a direct socket");
     };
@@ -193,6 +193,35 @@ async fn factory_sockets_request_recv_and_capped_send_buffer_sizes() {
 }
 
 #[tokio::test]
+async fn changed_port_opens_beside_the_old_socket_and_holds_the_release() {
+    let any = Some("127.0.0.1:0".parse().unwrap());
+    let (mut factory, mut released, first, _) = Factory::new(any, None, 65536).unwrap();
+    let ports = factory.port_changer(any, None, 65536).unwrap();
+    let params = UdpTransportFactoryParams {
+        addr: None,
+        port: 0,
+        #[cfg(target_os = "linux")]
+        fwmark: None,
+    };
+    let old = factory.bind(&params).await.unwrap();
+    assert!(factory.bind(&params).await.is_err(), "nothing new to bind");
+
+    let second = ports.open().unwrap();
+    assert_ne!(first.port(), second.port());
+    let new = factory.bind(&params).await.unwrap();
+    assert_eq!(new.0.local_addr().unwrap(), Some(second));
+
+    drop((old, ports));
+    assert!(released.try_recv().is_err(), "the new socket is still open");
+    drop(new);
+    released.await.unwrap();
+
+    let fixed = Some(first);
+    let (factory, _, _, _) = Factory::new(fixed, None, 65536).unwrap();
+    assert!(factory.port_changer(fixed, None, 65536).is_none());
+}
+
+#[tokio::test]
 async fn single_send_to_round_trips_via_raw_writable_path() {
     let (_, sender, _, local) = bound("127.0.0.1:0").unwrap();
     let (_, _, mut receiver, peer) = bound("127.0.0.1:0").unwrap();
@@ -347,7 +376,7 @@ async fn per_destination_send_errors_do_not_drop_healthy_peer_tail() {
 fn retry_receive_and_skip_send_classify_transient_and_fatal_errors() {
     let socket = Socket {
         socket: None,
-        closed: None,
+        closed: Arc::new(Closed(None)),
         ipv6: false,
         gate: Arc::new(TxGate::new()),
         receive_errors: AtomicUsize::new(0),
