@@ -100,7 +100,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.100.1
           targets: ${{ !matrix.build_std && matrix.target || '' }}
@@ -271,7 +271,7 @@ jobs:
           subject-path: release-artifacts/*
 
       - name: Create Draft Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: release-artifacts/*
           fail_on_unmatched_files: true

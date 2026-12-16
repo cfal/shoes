@@ -159,7 +159,8 @@ lru = "*"
 md-5 = "*"
 memchr = "*"
 mime_guess = "*"
-ml-kem = { version = "0.3.4", features = ["zeroize"] }
+# AWS-LC encapsulates, so key validation needs no cached ML-KEM matrix.
+ml-kem = { version = "0.3.8", default-features = false, features = ["zeroize"] }
 # Version 9 needs a macOS watch-set handoff that does not exhaust FSEvents roots.
 notify = "8"
 # 0.13's futex_time64 probe triggers SIGSYS on 32-bit Android API 26-29.
