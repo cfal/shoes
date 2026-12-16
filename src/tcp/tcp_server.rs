@@ -94,7 +94,7 @@ async fn run_tcp_server(
 
 #[cfg(target_family = "unix")]
 async fn run_unix_server(
-    listener: Arc<unix::Bound>,
+    bound: Arc<unix::Bound>,
     resolver: Arc<dyn Resolver>,
     server_handler: Arc<dyn TcpServerHandler>,
 ) -> std::io::Result<()> {
@@ -102,7 +102,7 @@ async fn run_unix_server(
 
     loop {
         let accepted = tokio::select! {
-            result = listener.listener.accept() => result,
+            result = bound.listener.accept() => result,
             _ = tasks.join_next(), if !tasks.is_empty() => continue,
         };
         let (stream, addr) = match accepted {
@@ -470,31 +470,15 @@ impl TcpListeners {
         let mut next = Self::default();
         next.defer_admission();
         let mut seen = std::collections::HashSet::new();
-        #[cfg(unix)]
-        let mut paths = std::collections::HashSet::new();
-        for config in configs {
-            let ResolvedConfig::Server(server) = config else {
-                continue;
-            };
-            if server.transport != Transport::Tcp {
-                continue;
-            }
-            #[cfg(unix)]
-            if let BindLocation::Path(path) = &server.bind_location {
-                if !unix::filesystem(path) {
-                    continue;
+        let tcp_servers = || {
+            configs.iter().filter_map(|config| match config {
+                ResolvedConfig::Server(server) if server.transport == Transport::Tcp => {
+                    Some(server)
                 }
-                let canonical = unix::key(path).ok();
-                if !paths.insert(canonical.as_deref().unwrap_or(path).to_owned()) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AddrInUse,
-                        format!("duplicate Unix listener at {}", path.display()),
-                    ));
-                }
-                next.unix
-                    .inherit(&previous.unix, path, canonical.as_deref())?;
-                continue;
-            }
+                _ => None,
+            })
+        };
+        for server in tcp_servers() {
             let BindLocation::Address(addresses) = &server.bind_location else {
                 continue;
             };
@@ -540,6 +524,14 @@ impl TcpListeners {
                 }
             }
         }
+        #[cfg(unix)]
+        {
+            let paths = tcp_servers().filter_map(|server| match &server.bind_location {
+                BindLocation::Path(path) => Some((path.as_path(), server.path_permissions)),
+                _ => None,
+            });
+            next.unix = unix::Listeners::prepare(&previous.unix, paths)?;
+        }
         Ok(next)
     }
 
@@ -558,19 +550,23 @@ impl TcpListeners {
         self.admission = Some(tokio_util::sync::CancellationToken::new());
     }
 
-    #[cfg(unix)]
-    pub(crate) fn verify_unix(&self) -> std::io::Result<()> {
-        self.unix.verify()
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn rollback_unix(&mut self) -> std::io::Result<()> {
-        self.unix.rollback()
-    }
-
-    pub(crate) fn activate(&self) {
+    pub(crate) fn prepare_activation(&mut self) -> std::io::Result<()> {
         #[cfg(unix)]
-        self.unix.activate();
+        self.unix.prepare_activation()?;
+        Ok(())
+    }
+
+    pub(crate) fn discard_candidate(&mut self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        self.unix.rollback()?;
+        // Candidate-only sockets can overlap addresses the previous listeners rebind.
+        *self = Self::default();
+        Ok(())
+    }
+
+    pub(crate) fn activate(&mut self) {
+        #[cfg(unix)]
+        self.unix.commit();
         if let Some(admission) = &self.admission {
             admission.cancel();
         }

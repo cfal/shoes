@@ -1,6 +1,7 @@
 use crate::config::PathPermissions;
-use parking_lot::Mutex;
+use socket2::{Domain, SockAddr, Socket, Type};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -17,25 +18,51 @@ type Policy = Option<PathPermissions<u32>>;
 struct Node(u64, u64);
 
 impl Node {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self(metadata.dev(), metadata.ino())
+    }
+
     fn at(path: &Path) -> io::Result<Option<Self>> {
-        match fs::symlink_metadata(path) {
-            Ok(m) if m.file_type().is_socket() => Ok(Some(Self(m.dev(), m.ino()))),
+        match path.symlink_metadata() {
+            Ok(m) if m.file_type().is_socket() => Ok(Some(Self::from_metadata(&m))),
             Ok(_) => Err(conflict(path)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    fn remove(self, path: &Path) {
-        if self.check(path).unwrap_or(false) {
-            let _ = fs::remove_file(path);
+    fn require(path: &Path) -> io::Result<Self> {
+        Self::at(path)?.ok_or_else(|| conflict(path))
+    }
+
+    // A missing name may be rebound or restored. An occupied one must match.
+    fn check(self, path: &Path) -> io::Result<bool> {
+        match Self::at(path)? {
+            Some(current) if current == self => Ok(true),
+            Some(_) => Err(conflict(path)),
+            None => Ok(false),
         }
     }
 
-    fn check(self, path: &Path) -> io::Result<bool> {
-        match Self::at(path)? {
-            Some(current) if current != self => Err(conflict(path)),
-            current => Ok(current.is_some()),
+    fn require_match(self, path: &Path) -> io::Result<()> {
+        if self.check(path)? {
+            Ok(())
+        } else {
+            Err(conflict(path))
+        }
+    }
+
+    // Retirement leaves a replacement entry alone. Reuse must reject it.
+    fn owns(self, path: &Path) -> io::Result<bool> {
+        match self.check(path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            result => result,
+        }
+    }
+
+    fn remove(self, path: &Path) {
+        if self.owns(path).unwrap_or(false) {
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -50,12 +77,22 @@ fn conflict(path: &Path) -> io::Error {
     )
 }
 
-pub(super) fn filesystem(path: &Path) -> bool {
+fn listener_error(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("Unix listener {}: {error}", path.display()),
+    )
+}
+
+fn is_filesystem_path(path: &Path) -> bool {
     !matches!(path.as_os_str().as_encoded_bytes().first(), None | Some(0))
 }
 
-pub(super) fn key(path: &Path) -> io::Result<PathBuf> {
-    // Only resolves parent aliases. Missing directories fail at activation as before.
+fn listener_key(path: &Path) -> io::Result<PathBuf> {
+    if !is_filesystem_path(path) {
+        return Ok(path.to_owned());
+    }
+    // The final component must never follow a symlink.
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -67,75 +104,172 @@ pub(super) fn key(path: &Path) -> io::Result<PathBuf> {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod diag;
 
-fn appears_stale(path: &Path) -> bool {
+// A refused connection alone cannot distinguish a stale socket from one
+// bound before listen. Checking ownership first avoids queuing a probe on it.
+fn remove_stale(path: &Path, address: &SockAddr, node: Node) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    return diag::appears_stale(path).unwrap_or(false);
+    let stale = diag::appears_stale(path) == Some(true);
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        let _ = path;
-        false
+    let stale = false;
+    if !stale {
+        return Err(conflict(path));
     }
+
+    let probe = stream_socket()?;
+    match probe.connect(address) {
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
+        _ => return Err(conflict(path)),
+    }
+    if node.check(path)? {
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 pub(super) struct Bound {
     pub(super) listener: UnixListener,
-    path: PathBuf,
+    canonical: PathBuf,
     node: Option<Node>,
     policy: Policy,
+}
+
+impl Bound {
+    fn check_destination(&self, path: &Path, canonical: &Path) -> io::Result<()> {
+        // Path equality would normalize slashes in abstract names.
+        if self.canonical.as_os_str() != canonical.as_os_str() {
+            return Err(conflict(path));
+        }
+        Ok(())
+    }
+
+    fn check_policy(&self, path: &Path, policy: Policy) -> io::Result<()> {
+        if self.policy != policy {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "changing path_permissions for {} requires a restart",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Bound {
     fn drop(&mut self) {
         if let Some(node) = self.node {
-            node.remove(&self.path);
+            node.remove(&self.canonical);
         }
     }
 }
 
 #[derive(Default)]
 pub(super) struct Listeners {
-    bound: HashMap<PathBuf, Arc<Bound>>,
-    replacements: Mutex<Vec<Replacement>>,
+    // Configured spellings are needed for verification. OsString also keeps
+    // every byte of an abstract name, including repeated slashes and NULs.
+    bound: HashMap<OsString, Arc<Bound>>,
+    // A new alias must still point at the destination checked during preparation.
+    pending: HashMap<OsString, OsString>,
+    retiring: Vec<Retirement>,
 }
 
 impl Listeners {
-    pub(super) fn inherit(
-        &mut self,
-        previous: &Self,
-        path: &Path,
-        canonical: Option<&Path>,
-    ) -> io::Result<()> {
-        let existing = previous.bound.get(path).or_else(|| {
-            previous
-                .bound
-                .values()
-                .find(|bound| canonical.is_some_and(|c| bound.path == c) || bound.path == path)
-        });
-        if let Some(bound) = existing {
-            if Some(bound.path.as_path()) != canonical {
-                return Err(conflict(path));
+    fn requested_paths<'a>(
+        &self,
+        paths: impl IntoIterator<Item = (&'a Path, Policy)>,
+    ) -> io::Result<HashMap<OsString, (&'a Path, Policy)>> {
+        let mut requested = HashMap::new();
+        for (path, policy) in paths {
+            if path.as_os_str().is_empty() {
+                continue;
             }
-            if let Some(node) = bound.node {
-                node.check(path)?;
+            // Every spelling must also work on a cold start.
+            SockAddr::unix(path).map_err(|e| listener_error(path, e))?;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            if policy.is_some() {
+                let socket = Stage::directory_path(path, 0).join("socket");
+                Stage::address(&socket).map_err(|e| listener_error(path, e))?;
             }
-            self.bound.insert(path.to_owned(), bound.clone());
-        } else if let Ok(Some(node)) = Node::at(path)
-            && previous
-                .bound
-                .values()
-                .any(|bound| bound.node == Some(node))
-        {
-            // A renamed directory or second hard link can make rollback to the
-            // previous pathname impossible. Reject before retiring the workers.
-            return Err(conflict(path));
+            // Missing parents on new paths are reported at bind time.
+            let canonical = listener_key(path).unwrap_or_else(|_| path.to_owned());
+            if let Some(bound) = self.bound.get(path.as_os_str()) {
+                bound.check_destination(path, &canonical)?;
+            }
+            if requested
+                .insert(canonical.into_os_string(), (path, policy))
+                .is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("duplicate Unix listener at {}", path.display()),
+                ));
+            }
         }
-        Ok(())
+
+        Ok(requested)
     }
 
-    pub(super) fn verify(&self) -> io::Result<()> {
-        for (path, bound) in &self.bound {
+    pub(super) fn prepare<'a>(
+        previous: &Self,
+        paths: impl IntoIterator<Item = (&'a Path, Policy)>,
+    ) -> io::Result<Self> {
+        let mut requested = previous.requested_paths(paths)?;
+        let mut next = Self::default();
+        for (configured, bound) in &previous.bound {
+            if let Some((path, policy)) = requested.remove(bound.canonical.as_os_str()) {
+                bound.check_policy(path, policy)?;
+                if let Some(node) = bound.node {
+                    if listener_key(Path::new(configured))? != bound.canonical {
+                        return Err(conflict(&bound.canonical));
+                    }
+                    node.check(path)?;
+                }
+                next.bound
+                    .insert(path.as_os_str().to_owned(), bound.clone());
+            } else if let Some(node) = bound.node
+                && node.owns(&bound.canonical)?
+            {
+                next.retiring.push(Retirement {
+                    path: bound.canonical.clone(),
+                    node,
+                    stage: None,
+                });
+            }
+        }
+
+        for (canonical, (path, _)) in requested {
+            if !is_filesystem_path(path) {
+                continue;
+            }
+            // A rename or hard link cannot transfer ownership of a live listener.
+            if let Ok(Some(node)) = Node::at(path)
+                && previous
+                    .bound
+                    .values()
+                    .any(|bound| bound.node == Some(node))
+            {
+                return Err(conflict(path));
+            }
+            next.pending.insert(path.as_os_str().to_owned(), canonical);
+        }
+        Ok(next)
+    }
+
+    pub(super) fn prepare_activation(&mut self) -> io::Result<()> {
+        // A failed move can still reject activation and restore earlier moves.
+        for retirement in &mut self.retiring {
+            retirement.stage().map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("retiring Unix listener {}: {e}", retirement.path.display()),
+                )
+            })?;
+        }
+        for (configured, bound) in &self.bound {
+            let path = Path::new(configured);
             if let Some(node) = bound.node
-                && (!node.check(path)? || !node.check(&bound.path)?)
+                && (!node.check(path)? || !node.check(&bound.canonical)?)
             {
                 return Err(conflict(path));
             }
@@ -145,144 +279,126 @@ impl Listeners {
 
     pub(super) fn bind(&mut self, path: &Path, policy: Policy) -> io::Result<Arc<Bound>> {
         self.bind_inner(path, policy)
-            .map_err(|e| io::Error::new(e.kind(), format!("Unix listener {}: {e}", path.display())))
+            .map_err(|e| listener_error(path, e))
     }
 
     fn bind_inner(&mut self, path: &Path, policy: Policy) -> io::Result<Arc<Bound>> {
-        let address = socket2::SockAddr::unix(path)?;
-        // Linux abstract and unnamed sockets have no filesystem node to retain.
-        if !filesystem(path) {
-            return Ok(Arc::new(Bound {
-                listener: crate::socket_util::new_unix_listener(path, 4096, || Ok(()))?,
-                path: path.into(),
-                node: None,
-                policy: None,
-            }));
-        }
-        let canonical = key(path)?;
-        let mut replace = None;
-        if let Some(bound) = self.bound.get(path) {
-            if bound.path != canonical {
+        let address = SockAddr::unix(path)?;
+        let canonical = listener_key(path)?;
+        let configured = path.as_os_str();
+        if let Some(bound) = self.bound.get(configured) {
+            bound.check_destination(path, &canonical)?;
+            bound.check_policy(path, policy)?;
+            let present = match bound.node {
+                Some(node) => node.check(path)?,
+                None => true,
+            };
+            if present {
+                return Ok(bound.clone());
+            }
+        } else if is_filesystem_path(path) {
+            if let Some(expected) = self.pending.get(configured)
+                && expected != canonical.as_os_str()
+            {
                 return Err(conflict(path));
             }
-            if let Some(node) = bound.node
-                && node.check(path)?
-            {
-                if policy == bound.policy {
-                    return Ok(bound.clone());
-                }
-                replace = Some(node);
-            } else if self
-                .replacements
-                .get_mut()
-                .iter()
-                .any(|r| r.path == canonical)
-            {
-                // Rebinding a lost candidate would invalidate its rollback record.
-                return Err(conflict(path));
-            }
-        } else if let Some(node) = Node::at(path)? {
-            // A prior process can leave a socket behind. A live or inaccessible
-            // listener must not be unlinked.
-            let probe = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-            probe.set_nonblocking(true)?;
-            match probe.connect(&address) {
-                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused && appears_stale(path) => {
-                    if node.check(path)? {
-                        fs::remove_file(path)?;
-                    }
-                }
-                _ => return Err(conflict(path)),
+            if let Some(node) = Node::at(path)? {
+                remove_stale(path, &address, node)?;
             }
         }
 
-        let (listener, node) = if policy.is_some() || replace.is_some() {
-            // A fresh accept queue separates clients admitted by different access policies.
-            let stage = Stage::new(path)?;
-            let mut staged = None;
-            let socket = stage.socket();
-            socket2::SockAddr::unix(&socket).map_err(|error| io::Error::new(error.kind(),
-                format!("Unix socket staging path does not fit, use a shorter parent directory: {error}")))?;
-            let listener = crate::socket_util::new_unix_listener(&socket, 4096, || {
-                let node = Node::at(&socket)?.ok_or_else(|| conflict(&socket))?;
-                staged = Some(node);
-                if let Some(policy) = policy {
-                    stage
-                        .apply(node, policy)
-                        .map_err(|e| io::Error::new(e.kind(), format!("path_permissions: {e}")))?;
-                }
-                Ok(())
-            })?;
-            let node = staged.unwrap();
-            if !node.check(&socket)? {
-                return Err(conflict(&socket));
+        let (listener, node) = match policy {
+            Some(policy) => {
+                let (listener, node) = Stage::bind(path, policy)?;
+                (listener, Some(node))
             }
-            if let Some(old) = replace {
-                // Keeps the previous inode and its ACL intact through a failed activation.
-                let backup = stage.backup();
-                fs::hard_link(path, &backup)?;
-                if !old.check(&backup)? || !old.check(path)? {
-                    return Err(conflict(path));
-                }
-                fs::rename(&socket, path)?;
-                self.replacements.get_mut().push(Replacement {
-                    stage,
-                    path: canonical.clone(),
-                    old,
-                    new: node,
-                });
-            } else {
-                stage.publish(path)?;
-            }
-            (listener, node)
-        } else {
-            let listener = crate::socket_util::new_unix_listener(path, 4096, || Ok(()))?;
-            let node = Node::at(path)?.ok_or_else(|| conflict(path))?;
-            (listener, node)
+            None => bind_direct(path, &address)?,
         };
         let bound = Arc::new(Bound {
             listener,
-            path: canonical,
-            node: Some(node),
+            canonical,
+            node,
             policy,
         });
-        self.bound.insert(path.to_owned(), bound.clone());
+        // An empty address requests an independent kernel autobind each time.
+        if !configured.is_empty() {
+            self.bound.insert(configured.to_owned(), bound.clone());
+        }
         Ok(bound)
     }
 
-    pub(super) fn activate(&self) {
-        self.replacements.lock().clear();
+    pub(super) fn commit(&mut self) {
+        self.pending = HashMap::new();
+        self.retiring.clear();
     }
 
     pub(super) fn rollback(&mut self) -> io::Result<()> {
+        // Restores every path even after a conflict and reports the first error.
         let mut result = Ok(());
-        for replacement in self.replacements.get_mut().drain(..) {
-            result = result.and(replacement.restore());
+        for retirement in self.retiring.drain(..) {
+            let restored = retirement.restore();
+            result = result.and(restored);
         }
         result
     }
 }
 
-struct Replacement {
-    stage: Stage,
-    path: PathBuf,
-    old: Node,
-    new: Node,
+fn stream_socket() -> io::Result<Socket> {
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
 }
 
-impl Replacement {
-    fn restore(self) -> io::Result<()> {
-        let backup = self.stage.backup();
-        if !self.old.check(&backup)? {
-            return Err(conflict(&backup));
+fn listen(socket: Socket) -> io::Result<UnixListener> {
+    socket.listen(4096)?;
+    UnixListener::from_std(socket.into())
+}
+
+fn bind_direct(path: &Path, address: &SockAddr) -> io::Result<(UnixListener, Option<Node>)> {
+    let socket = stream_socket()?;
+    socket.bind(address)?;
+    if !is_filesystem_path(path) {
+        return Ok((listen(socket)?, None));
+    }
+    let node = Node::require(path)?;
+    let listener = listen(socket).inspect_err(|_| node.remove(path))?;
+    Ok((listener, Some(node)))
+}
+
+struct Retirement {
+    path: PathBuf,
+    node: Node,
+    stage: Option<Stage>,
+}
+
+impl Retirement {
+    fn stage(&mut self) -> io::Result<()> {
+        if self.stage.is_some() || !self.node.owns(&self.path)? {
+            return Ok(());
         }
-        self.new.check(&self.path)?;
-        fs::rename(backup, &self.path)
+        let stage = Stage::new(&self.path)?;
+        if self.node.owns(&self.path)? {
+            fs::rename(&self.path, stage.socket())?;
+            self.stage = Some(stage);
+        }
+        Ok(())
+    }
+
+    fn restore(self) -> io::Result<()> {
+        let Some(stage) = self.stage else {
+            return Ok(());
+        };
+        let socket = stage.socket();
+        self.node.require_match(&socket)?;
+        if Node::at(&self.path)?.is_some() {
+            return Err(conflict(&self.path));
+        }
+        fs::rename(socket, self.path)
     }
 }
 
-// A private directory on the same filesystem isolates permission changes from
-// the public socket name and holds the original inode until activation commits.
+// A private directory holds a new socket until its permissions are set,
+// or a removed socket until the reload commits.
 struct Stage {
     path: PathBuf,
     directory: File,
@@ -304,25 +420,30 @@ fn pin(directory: libc::c_int, name: &std::ffi::CStr, flags: libc::c_int) -> io:
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn pinned_path(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
 impl Stage {
+    fn directory_path(path: &Path, nonce: u64) -> PathBuf {
+        path.with_file_name(format!(".shoes-{nonce:016x}"))
+    }
+
     fn new(path: &Path) -> io::Result<Self> {
-        let path = path.with_file_name(format!(".shoes-{:016x}", rand::random::<u64>()));
+        let path = Self::directory_path(path, rand::random());
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         let created = fs::symlink_metadata(&path)?;
         if !created.is_dir() || created.uid() != unsafe { libc::geteuid() } {
             return Err(conflict(&path));
         }
-        let directory = Self::open_directory(&path, &created).inspect_err(|_| {
-            if fs::symlink_metadata(&path)
-                .is_ok_and(|m| (m.dev(), m.ino()) == (created.dev(), created.ino()))
-            {
-                let _ = fs::remove_dir(&path);
-            }
-        })?;
+        let expected = Node::from_metadata(&created);
+        let directory = Self::open_directory(&path, expected)
+            .inspect_err(|_| Self::remove_directory(&path, expected))?;
         Ok(Self { path, directory })
     }
 
-    fn open_directory(path: &Path, created: &fs::Metadata) -> io::Result<File> {
+    fn open_directory(path: &Path, expected: Node) -> io::Result<File> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let directory = {
             let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
@@ -334,7 +455,7 @@ impl Stage {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(path)?;
         let m = directory.metadata()?;
-        if (m.dev(), m.ino()) != (created.dev(), created.ino()) || m.mode() & 0o077 != 0 {
+        if Node::from_metadata(&m) != expected || m.mode() & 0o077 != 0 {
             return Err(conflict(path));
         }
         // A restrictive umask may clear even owner access. Only the private
@@ -343,37 +464,57 @@ impl Stage {
         if m.mode() & 0o700 != 0o700 {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(
-                format!("/proc/self/fd/{}", directory.as_raw_fd()),
+                pinned_path(&directory),
                 fs::Permissions::from_mode((m.mode() & 0o7000) | 0o700),
             )?;
         }
         Ok(directory)
     }
 
-    fn child(&self, name: &str) -> PathBuf {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        return PathBuf::from(format!(
-            "/proc/self/fd/{}/{name}",
-            self.directory.as_raw_fd()
-        ));
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        self.path.join(name)
-    }
-
-    fn owns_directory(&self) -> bool {
-        let Ok(owned) = self.directory.metadata() else {
-            return false;
-        };
-        fs::symlink_metadata(&self.path)
-            .is_ok_and(|m| (m.dev(), m.ino()) == (owned.dev(), owned.ino()))
-    }
-
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn socket(&self) -> PathBuf {
-        self.child("socket")
+        pinned_path(&self.directory).join("socket")
     }
 
-    fn backup(&self) -> PathBuf {
-        self.child("previous")
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn socket(&self) -> PathBuf {
+        self.path.join("socket")
+    }
+
+    fn remove_directory(path: &Path, expected: Node) {
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| Node::from_metadata(&m) == expected)
+        {
+            let _ = fs::remove_dir(path);
+        }
+    }
+
+    fn address(path: &Path) -> io::Result<SockAddr> {
+        SockAddr::unix(path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "Unix socket staging path does not fit, use a shorter parent directory: {error}"
+                ),
+            )
+        })
+    }
+
+    fn bind(path: &Path, policy: PathPermissions<u32>) -> io::Result<(UnixListener, Node)> {
+        let stage = Self::new(path)?;
+        let staged = stage.socket();
+        let address = Self::address(&staged)?;
+        let socket = stream_socket()?;
+        socket.bind(&address)?;
+        let node = Node::require(&staged)?;
+        stage
+            .apply(node, policy)
+            .map_err(|e| io::Error::new(e.kind(), format!("path_permissions: {e}")))?;
+        let listener = listen(socket)?;
+        node.require_match(&staged)?;
+        stage.publish(path)?;
+        Ok((listener, node))
     }
 
     fn publish(&self, path: &Path) -> io::Result<()> {
@@ -410,10 +551,10 @@ impl Stage {
         // Pins the filesystem inode, which differs from the listening descriptor's inode.
         let socket = pin(self.directory.as_raw_fd(), c"socket", 0)?;
         let m = socket.metadata()?;
-        if !m.file_type().is_socket() || Node(m.dev(), m.ino()) != node {
+        if !m.file_type().is_socket() || Node::from_metadata(&m) != node {
             return Err(conflict(&self.socket()));
         }
-        let pinned = format!("/proc/self/fd/{}", socket.as_raw_fd());
+        let pinned = pinned_path(&socket);
         if let Some(mode) = policy.mode {
             fs::set_permissions(&pinned, fs::Permissions::from_mode(mode.0))?;
         }
@@ -471,74 +612,89 @@ impl Stage {
 
 impl Drop for Stage {
     fn drop(&mut self) {
-        // These private entries may exist even when validation failed before
-        // their identities could be recorded. Never follows either entry.
-        for name in [c"socket", c"previous"] {
-            unsafe { libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0) };
-        }
-        if self.owns_directory() {
-            let _ = fs::remove_dir(&self.path);
+        // A failed bind may have created the socket before recording its identity.
+        unsafe { libc::unlinkat(self.directory.as_raw_fd(), c"socket".as_ptr(), 0) };
+        if let Ok(owned) = self.directory.metadata() {
+            Self::remove_directory(&self.path, Node::from_metadata(&owned));
         }
     }
+}
+
+#[cfg(test)]
+fn owner_only_policy() -> Policy {
+    Some(serde_yaml::from_str("mode: '0600'").unwrap())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn unix_listener_permissions_refuse_replaced_node() {
-        let directory = tempfile::tempdir().unwrap();
-        let stage = Stage::new(&directory.path().join("proxy.sock")).unwrap();
-        let socket = stage.socket();
-        let _listener = UnixListener::bind(&socket).unwrap();
-        let node = Node::at(&socket).unwrap().unwrap();
-        fs::remove_file(&socket).unwrap();
-        let target = directory.path().join("other");
-        fs::write(&target, b"unrelated").unwrap();
-        let mode = fs::metadata(&target).unwrap().mode();
-        std::os::unix::fs::symlink(&target, &socket).unwrap();
-        let policy = serde_yaml::from_str("mode: '0000'").unwrap();
-        assert!(stage.apply(node, policy).is_err());
-        assert_eq!(fs::metadata(&target).unwrap().mode(), mode);
-        assert!(socket.is_symlink());
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[test]
+    fn unix_listener_prepares_space_for_the_staging_socket() {
+        let path = (1..256)
+            .map(|n| PathBuf::from("a".repeat(n)).join("s"))
+            .take_while(|path| SockAddr::unix(path).is_ok())
+            .last()
+            .unwrap();
+        let policy = owner_only_policy();
+        let previous = Listeners::default();
+        assert!(Listeners::prepare(&previous, [(path.as_path(), None)]).is_ok());
+        let error = Listeners::prepare(&previous, [(path.as_path(), policy)])
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("staging path"), "{error}");
     }
 
     #[tokio::test]
-    async fn unix_listener_stage_cleans_unverified_entries_after_backup_race() {
-        let directory = tempfile::tempdir().unwrap();
+    async fn unix_listener_permissions_refuse_replaced_node() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let stage = Stage::new(&directory.path().join("proxy.sock"))?;
+        let socket = stage.socket();
+        let _listener = UnixListener::bind(&socket)?;
+        let node = Node::require(&socket)?;
+        fs::remove_file(&socket)?;
+        let target = directory.path().join("other");
+        fs::write(&target, b"unrelated")?;
+        let mode = fs::metadata(&target)?.mode();
+        std::os::unix::fs::symlink(&target, &socket)?;
+        let policy = serde_yaml::from_str("mode: '0000'").unwrap();
+        assert!(stage.apply(node, policy).is_err());
+        assert_eq!(fs::metadata(&target)?.mode(), mode);
+        assert!(socket.is_symlink());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unix_listener_publish_leaves_competing_entry_alone() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
         let path = directory.path().join("public.sock");
-        let _old = UnixListener::bind(&path).unwrap();
-        let original = Node::at(&path).unwrap().unwrap();
-        let stage = Stage::new(&path).unwrap();
-        let _candidate = UnixListener::bind(stage.socket()).unwrap();
-        fs::remove_file(&path).unwrap();
-        fs::write(&path, b"replacement").unwrap();
+        let stage = Stage::new(&path)?;
+        let _candidate = UnixListener::bind(stage.socket())?;
+        fs::write(&path, b"replacement")?;
         assert_eq!(
             stage.publish(&path).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
-        fs::hard_link(&path, stage.backup()).unwrap();
-        assert!(original.check(&stage.backup()).is_err());
         drop(stage);
-        assert_eq!(fs::read(&path).unwrap(), b"replacement");
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        assert_eq!(fs::read(&path)?, b"replacement");
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn unix_listener_chown_failure_preserves_original() {
+    async fn unix_listener_chown_failure_cleans_new_socket() -> io::Result<()> {
         if unsafe { libc::geteuid() } == 0 {
-            return;
+            return Ok(());
         }
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir()?;
         let path = directory.path().join("proxy.sock");
         let mut listeners = Listeners::default();
-        let original = listeners.bind(&path, None).unwrap();
         let policy = serde_yaml::from_str("user: 0\nmode: '0777'").unwrap();
         let error = listeners.bind(&path, Some(policy)).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert!(original.node.unwrap().check(&path).unwrap());
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(directory.path())?.count(), 0);
+        Ok(())
     }
 }
 
@@ -547,75 +703,185 @@ mod recovery_tests {
     use super::*;
 
     #[tokio::test]
-    async fn unix_listener_lost_candidate_rejects_retry_and_restores_other_paths() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = ["occupied", "lost", "healthy"].map(|name| directory.path().join(name));
+    async fn unix_listener_retirement_rolls_back_with_queued_client() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let removed = directory.path().join("removed");
+        let added = directory.path().join("added");
         let mut previous = Listeners::default();
-        let mut candidate = Listeners::default();
-        for path in &paths {
-            previous
-                .bind(path, Some(serde_yaml::from_str("mode: '0600'").unwrap()))
-                .unwrap();
-            candidate
-                .inherit(&previous, path, key(path).ok().as_deref())
-                .unwrap();
-            candidate
-                .bind(path, Some(serde_yaml::from_str("mode: '0660'").unwrap()))
-                .unwrap();
+        let bound = previous.bind(&removed, None)?;
+        let original = Node::require(&removed)?;
+        let _queued = tokio::net::UnixStream::connect(&removed).await?;
+        let mut next = Listeners::prepare(&previous, [(added.as_path(), None)])?;
+        next.bind(&added, None)?;
+        fs::remove_file(&added)?;
+        assert!(next.prepare_activation().is_err());
+        assert!(!removed.try_exists()?);
+        next.rollback()?;
+        original.require_match(&removed)?;
+        tokio::time::timeout(std::time::Duration::from_secs(1), bound.listener.accept()).await??;
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unix_listener_collision_does_not_queue_a_client() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("live");
+        let owner = std::os::unix::net::UnixListener::bind(&path)?;
+        owner.set_nonblocking(true)?;
+        assert!(Listeners::default().bind(&path, None).is_err());
+        assert_eq!(
+            owner.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unix_listener_rollback_restores_other_retirements_after_conflict() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut previous = Listeners::default();
+        for name in ["first", "second"] {
+            previous.bind(&directory.path().join(name), None)?;
         }
-        candidate.verify().unwrap();
-        fs::remove_file(&paths[1]).unwrap();
-        assert!(candidate.verify().is_err());
-        let changed = serde_yaml::from_str("mode: '0660'").unwrap();
-        assert!(candidate.bind(&paths[1], Some(changed)).is_err());
-        fs::remove_file(&paths[0]).unwrap();
-        fs::write(&paths[0], "replacement").unwrap();
+        let mut candidate = Listeners::prepare(&previous, [])?;
+        candidate.prepare_activation()?;
+        let occupied = candidate.retiring[0].path.clone();
+        let healthy = candidate.retiring[1].path.clone();
+        let original = candidate.retiring[1].node;
+        fs::write(&occupied, "replacement")?;
         assert!(candidate.rollback().is_err());
-        drop(candidate);
-        assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "replacement");
-        for path in &paths[1..] {
-            assert!(previous.bound[path].node.unwrap().check(path).unwrap());
-            assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(occupied)?, "replacement");
+        original.require_match(&healthy)?;
+        assert_eq!(fs::read_dir(directory.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unix_listener_retirement_skips_missing_and_foreign_entries() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let [lost, foreign] = ["lost", "foreign"].map(|name| directory.path().join(name));
+        let mut previous = Listeners::default();
+        previous.bind(&lost, None)?;
+        previous.bind(&foreign, None)?;
+        let mut candidate = Listeners::prepare(&previous, [])?;
+        fs::remove_file(&lost)?;
+        fs::remove_file(&foreign)?;
+        fs::write(&foreign, "other")?;
+        candidate.prepare_activation()?;
+        candidate.commit();
+        drop(previous);
+        assert!(!lost.try_exists()?);
+        assert_eq!(fs::read_to_string(foreign)?, "other");
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unix_listener_partial_retirement_restores_only_moved_paths() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut previous = Listeners::default();
+        for name in ["one", "two"] {
+            let parent = directory.path().join(name);
+            fs::create_dir(&parent)?;
+            previous.bind(&parent.join("live"), None)?;
         }
+        let mut candidate = Listeners::prepare(&previous, [])?;
+        let first = candidate.retiring[0].path.clone();
+        let node = candidate.retiring[0].node;
+        let second = candidate.retiring[1].path.clone();
+        let parent = second.parent().unwrap();
+        let moved = directory.path().join("moved");
+        fs::rename(parent, &moved)?;
+        fs::write(parent, "other")?;
+        assert!(candidate.prepare_activation().is_err());
+        assert!(!first.try_exists()?);
+        candidate.rollback()?;
+        node.require_match(&first)?;
+        assert_eq!(fs::read_to_string(parent)?, "other");
+        assert!(moved.join("live").try_exists()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unix_listener_new_alias_cannot_take_over_a_missing_path() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()?;
+        let live = directory.path().join("live");
+        let other = directory.path().join("other");
+        let alias = directory.path().join("alias");
+        fs::create_dir(&other)?;
+        symlink(&other, &alias)?;
+        let new = alias.join("live");
+        let mut previous = Listeners::default();
+        let policy = owner_only_policy();
+        previous.bind(&live, policy)?;
+        fs::remove_file(&live)?;
+        let mut candidate = Listeners::prepare(&previous, [(new.as_path(), None)])?;
+        fs::remove_file(&alias)?;
+        symlink(directory.path(), &alias)?;
+        assert!(candidate.bind(&new, None).is_err());
+        assert!(!live.try_exists()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unix_listener_missing_path_keeps_its_policy_until_restart() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("live.sock");
+        let policy = owner_only_policy();
+        let mut previous = Listeners::default();
+        let old = previous.bind(&path, policy)?;
+        fs::remove_file(&path)?;
+        assert!(Listeners::prepare(&previous, [(path.as_path(), None)]).is_err());
+        assert!(previous.bind(&path, None).is_err());
+        assert!(!path.try_exists()?);
+        let mut next = Listeners::prepare(&previous, [(path.as_path(), policy)])?;
+        let fresh = next.bind(&path, policy)?;
+        assert!(!Arc::ptr_eq(&old, &fresh));
+        assert_eq!(path.symlink_metadata()?.mode() & 0o777, 0o600);
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn unix_listener_distinguishes_bound_from_stale() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory
-            .path()
-            .join(format!("{}.sock", rand::random::<u64>()));
-        let owner =
-            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
-        owner
-            .bind(&socket2::SockAddr::unix(&path).unwrap())
-            .unwrap();
-        let node = Node::at(&path).unwrap().unwrap();
+    async fn unix_listener_distinguishes_bound_from_stale() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let socket_path = || {
+            directory
+                .path()
+                .join(format!("{}.sock", rand::random::<u64>()))
+        };
+        let path = socket_path();
+        let owner = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        owner.bind(&SockAddr::unix(&path)?)?;
+        let node = Node::require(&path)?;
         let mut listeners = Listeners::default();
         assert!(listeners.bind(&path, None).is_err());
-        assert!(node.check(&path).unwrap());
-        let renamed = directory
-            .path()
-            .join(format!("{}.sock", rand::random::<u64>()));
-        fs::rename(&path, &renamed).unwrap();
+        node.require_match(&path)?;
+
+        let renamed = socket_path();
+        fs::rename(&path, &renamed)?;
         assert!(listeners.bind(&renamed, None).is_err());
-        assert!(node.check(&renamed).unwrap());
+        node.require_match(&renamed)?;
+
         drop(owner);
-        fs::hard_link(&renamed, &path).unwrap();
+        fs::hard_link(&renamed, &path)?;
         assert!(listeners.bind(&renamed, None).is_err());
-        fs::remove_file(&path).unwrap();
+        fs::remove_file(&path)?;
         if diag::appears_stale(&renamed) == Some(true) {
-            listeners.bind(&renamed, None).unwrap();
+            listeners.bind(&renamed, None)?;
         } else {
             assert!(listeners.bind(&renamed, None).is_err());
-            assert!(node.check(&renamed).unwrap());
+            node.require_match(&renamed)?;
         }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn unix_listener_restrictive_umask_keeps_staging_private_and_usable() {
+    async fn unix_listener_restrictive_umask_keeps_staging_private_and_usable() -> io::Result<()> {
         const CHILD: &str = "SHOES_SOCKET_UMASK_TEST";
         if std::env::var_os(CHILD).is_none() {
             shoes_test_support::isolated::run_isolated(
@@ -623,16 +889,16 @@ mod recovery_tests {
                 CHILD,
                 "1",
             );
-            return;
+            return Ok(());
         }
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir()?;
         let path = directory.path().join("test.sock");
         unsafe { libc::umask(0o777) };
         let mut listeners = Listeners::default();
-        let policy = serde_yaml::from_str("mode: '0600'").unwrap();
-        listeners.bind(&path, Some(policy)).unwrap();
-        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        listeners.bind(&path, owner_only_policy())?;
+        assert_eq!(fs::metadata(&path)?.mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
         assert_eq!(unsafe { libc::umask(0o777) }, 0o777);
+        Ok(())
     }
 }

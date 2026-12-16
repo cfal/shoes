@@ -359,6 +359,11 @@ async fn prepare_tracking(
     })
 }
 
+enum Activation {
+    Publish,
+    Resume,
+}
+
 #[derive(Default)]
 struct RunningServers {
     ntp: Option<crate::ntp::Running>,
@@ -608,35 +613,20 @@ impl RunningServers {
         }
     }
 
-    async fn commit_activation(
+    async fn activate(
         &self,
-        prepared: &PreparedServers,
+        prepared: &mut PreparedServers,
         control: Option<&crate::control::runtime::ControlService>,
+        activation: Activation,
     ) -> io::Result<()> {
-        #[cfg(unix)]
-        prepared.tcp.verify_unix()?;
-        if let (Some(control), Some(generation)) = (control, &prepared.generation) {
-            control.runtime.publish(generation.clone()).await?;
-        }
-        self.finish_after_verify(prepared, control).await
-    }
-
-    async fn finish_activation(
-        &self,
-        prepared: &PreparedServers,
-        control: Option<&crate::control::runtime::ControlService>,
-    ) -> io::Result<()> {
-        #[cfg(unix)]
-        prepared.tcp.verify_unix()?;
-        self.finish_after_verify(prepared, control).await
-    }
-
-    async fn finish_after_verify(
-        &self,
-        prepared: &PreparedServers,
-        control: Option<&crate::control::runtime::ControlService>,
-    ) -> io::Result<()> {
+        prepared.tcp.prepare_activation()?;
         if let Some(control) = control {
+            // Startup and network recovery already have a published generation.
+            if let Activation::Publish = activation
+                && let Some(generation) = &prepared.generation
+            {
+                control.runtime.publish(generation.clone()).await?;
+            }
             control.runtime.resume().await?;
         }
         // Workers can update durable ACME state, so activation starts them last.
@@ -656,10 +646,7 @@ impl RunningServers {
             .retire_unused(&previous.certificates)
             .await;
         candidate.certificates.shutdown().await;
-        // Candidate-only sockets can overlap addresses the previous listeners rebind.
-        #[cfg(unix)]
-        candidate.tcp.rollback_unix()?;
-        candidate.tcp = TcpListeners::default();
+        candidate.tcp.discard_candidate()?;
         // Rejected reloads retain inherited descriptors for a corrected configuration.
         #[cfg(unix)]
         for (fd, descriptor) in candidate.tun_fds.drain() {
@@ -953,7 +940,7 @@ async fn run_inner(
     tokio::select! {
         biased;
         _ = shutdown.recv() => return running.shutdown_network(&[&prepared], network).await,
-        result = lifetime.scope(running.finish_activation(&prepared, control.as_ref())) => if let Err(error) = result {
+        result = lifetime.scope(running.activate(&mut prepared, control.as_ref(), Activation::Resume)) => if let Err(error) = result {
             let cleanup = running.shutdown_network(&[&prepared], network).await;
             return Err(io::Error::other(format!(
                 "controller activation failed: {error}; shutdown: {cleanup:?}"
@@ -1075,7 +1062,7 @@ async fn run_inner(
                         tokio::select! {
                             biased;
                             _ = shutdown.recv() => return running.shutdown_network(&[&prepared], network).await,
-                            result = lifetime.scope(running.finish_activation(&prepared, control.as_ref())) => if let Err(error) = result {
+                            result = lifetime.scope(running.activate(&mut prepared, control.as_ref(), Activation::Resume)) => if let Err(error) = result {
                                 let _ = running.shutdown_network(&[&prepared], network).await;
                                 return Err(error);
                             },
@@ -1243,7 +1230,7 @@ async fn run_inner(
             result = tokio::select! {
                 biased;
                 _ = shutdown.recv() => return running.shutdown_network(&[&prepared, &candidate], network).await,
-                result = lifetime.scope(running.commit_activation(&candidate, control.as_ref())) => result,
+                result = lifetime.scope(running.activate(&mut candidate, control.as_ref(), Activation::Publish)) => result,
             };
         }
         if let Err(error) = result {
@@ -1257,7 +1244,9 @@ async fn run_inner(
                         .await
                 } else {
                     running.start_retry(&mut prepared).await?;
-                    running.commit_activation(&prepared, control.as_ref()).await
+                    running
+                        .activate(&mut prepared, control.as_ref(), Activation::Publish)
+                        .await
                 }
             };
             let fallback_result = tokio::select! {
@@ -1295,6 +1284,7 @@ async fn run_inner(
         watches.activated(&candidate.validated.reload_files);
         let mut retired = std::mem::replace(&mut prepared, candidate);
         retired.certificates.shutdown().await;
+        // Releases retired listener descriptors before announcing readiness.
         drop(retired.tcp);
         if reconnecting {
             reconnecting = false;

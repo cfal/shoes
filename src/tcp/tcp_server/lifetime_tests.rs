@@ -1461,127 +1461,143 @@ async fn session_outlives_setup_deadline_but_not_its_owner() {
 }
 
 #[cfg(unix)]
+fn unix_configs(servers: serde_json::Value) -> Vec<ResolvedConfig> {
+    let configs = serde_yaml::from_str(&servers.to_string()).unwrap();
+    crate::config::create_server_configs(configs)
+        .unwrap()
+        .configs
+}
+
+#[cfg(unix)]
+fn unix_socks_servers(paths: &[impl AsRef<std::path::Path>]) -> Vec<ResolvedConfig> {
+    let servers = paths
+        .iter()
+        .map(|path| serde_json::json!({"path": path.as_ref(), "protocol": {"type": "socks"}}))
+        .collect();
+    unix_configs(serde_json::Value::Array(servers))
+}
+
+#[cfg(unix)]
+fn unix_preparation_error(configs: &[ResolvedConfig], previous: &TcpListeners) -> io::Error {
+    TcpListeners::prepare(configs, previous, &[])
+        .err()
+        .expect("expected Unix listener preparation to fail")
+}
+
+#[cfg(unix)]
 #[tokio::test]
-async fn unix_listener_permissions_change_queue_and_rollback() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+async fn unix_listener_permission_changes_require_restart_across_aliases() -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use tokio::net::UnixStream;
 
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir()?;
     let path = directory.path().join("policy.sock");
-    let configs = |mode: &str| {
-        let data = serde_json::json!([{"path": path, "protocol":{"type":"socks"},
-            "path_permissions":{"user":unsafe {libc::geteuid()}, "group":unsafe {libc::getegid()}, "mode":mode}}]);
-        crate::config::create_server_configs(serde_yaml::from_str(&data.to_string()).unwrap())
-            .unwrap()
-            .configs
+    let alias = directory.path().join("alias");
+    symlink(directory.path(), &alias)?;
+    let alternate = alias.join("policy.sock");
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    let configured = |permissions| {
+        unix_configs(serde_json::json!([{
+            "path": alternate,
+            "protocol": {"type": "socks"},
+            "path_permissions": permissions,
+        }]))
     };
-    let bind = |listeners: &mut TcpListeners, configs: &[ResolvedConfig]| {
-        let ResolvedConfig::Server(server) = &configs[0] else {
-            panic!()
-        };
-        listeners.unix.bind(&path, server.path_permissions).unwrap()
+    let same =
+        configured(serde_json::json!({"user": uid.to_string(), "group": gid, "mode": "600"}));
+    let ResolvedConfig::Server(server) = &same[0] else {
+        panic!()
     };
-    let metadata = || {
-        let m = std::fs::symlink_metadata(&path).unwrap();
-        (m.ino(), m.mode() & 0o777)
-    };
-    let first = configs("600");
+    let policy = server.path_permissions;
     let mut previous = TcpListeners::default();
-    let original = bind(&mut previous, &first);
-    let (inode, mode) = metadata();
-    assert_eq!(mode, 0o600);
-    let mut same = TcpListeners::prepare(&first, &previous, &[]).unwrap();
-    assert!(Arc::ptr_eq(&original, &bind(&mut same, &first)));
-    drop(same);
+    let original = previous.unix.bind(&path, policy)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o620))?;
+    let before = path.symlink_metadata()?;
+    let _queued = UnixStream::connect(&path).await?;
 
-    let changed = configs("0660");
-    let mut next = TcpListeners::prepare(&changed, &previous, &[]).unwrap();
-    previous.retain_shared(&next);
-    let _queued = UnixStream::connect(&path).await.unwrap();
-    let replacement = bind(&mut next, &changed);
-    assert_ne!(metadata().0, inode);
-    assert_eq!(metadata().1, 0o660);
-    assert!(
-        timeout(Duration::from_millis(50), replacement.listener.accept())
-            .await
-            .is_err()
-    );
-    next.rollback_unix().unwrap();
-    assert_eq!(metadata(), (inode, 0o600));
-    assert!(Arc::ptr_eq(&original, &bind(&mut previous, &first)));
-
-    let mut next = TcpListeners::prepare(&changed, &previous, &[]).unwrap();
-    let replacement = bind(&mut next, &changed);
-    next.activate();
-    assert_eq!(metadata().1, 0o660);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o620)).unwrap();
-    let mut removed = TcpListeners::prepare(&first, &next, &[]).unwrap();
-    let defaults = removed.unix.bind(&path, None).unwrap();
-    assert!(!Arc::ptr_eq(&replacement, &defaults));
-    removed.activate();
-    let reference = directory.path().join("default.sock");
-    let _reference = tokio::net::UnixListener::bind(&reference).unwrap();
-    assert_eq!(
-        metadata().1,
-        std::fs::metadata(reference).unwrap().mode() & 0o777
-    );
-    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+    for configs in [
+        configured(serde_json::json!({"user": uid, "group": gid, "mode": "0660"})),
+        configured(serde_json::json!({"user": uid, "mode": "0600"})),
+        configured(serde_json::json!({"group": gid, "mode": "0600"})),
+        configured(serde_json::json!({})),
+        unix_socks_servers(&[&alternate]),
+    ] {
+        let error = unix_preparation_error(&configs, &previous);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("requires a restart"), "{error}");
+        assert!(error.to_string().contains(alternate.to_str().unwrap()));
+    }
+    let mut next = TcpListeners::prepare(&same, &previous, &[])?;
+    let inherited = next.unix.bind(&alternate, policy)?;
+    assert!(Arc::ptr_eq(&original, &inherited));
+    timeout(Duration::from_secs(1), inherited.listener.accept()).await??;
+    let after = path.symlink_metadata()?;
+    assert_eq!((after.ino(), after.mode()), (before.ino(), before.mode()));
+    Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn unix_listener_rechecks_paths_and_rejects_duplicates() {
+async fn unix_listener_rechecks_paths_and_rejects_duplicates() -> io::Result<()> {
     use std::os::unix::fs::symlink;
 
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir()?;
     let path = directory.path().join("live.sock");
     let alias = directory.path().join("alias");
-    symlink(directory.path(), &alias).unwrap();
+    symlink(directory.path(), &alias)?;
     let mut previous = TcpListeners::default();
-    let live = previous.unix.bind(&path, None).unwrap();
-    let server =
-        |path: &std::path::Path| serde_json::json!({"path":path, "protocol":{"type":"socks"}});
+    let live = previous.unix.bind(&path, None)?;
+
+    let long_alias = directory.path().join("a".repeat(130));
+    symlink(directory.path(), &long_alias)?;
+    let overlong = unix_socks_servers(&[long_alias.join("live.sock")]);
+    for listeners in [&TcpListeners::default(), &previous] {
+        let error = unix_preparation_error(&overlong, listeners);
+        assert!(
+            error.to_string().contains(long_alias.to_str().unwrap()),
+            "{error}"
+        );
+    }
     for duplicate in [&path, &alias.join("live.sock")] {
-        let data = serde_json::json!([server(&path), server(duplicate)]);
-        let configs =
-            crate::config::create_server_configs(serde_yaml::from_str(&data.to_string()).unwrap())
-                .unwrap();
-        let error = TcpListeners::prepare(&configs.configs, &previous, &[])
-            .err()
-            .unwrap();
+        let configs = unix_socks_servers(&[&path, duplicate]);
+        let error = unix_preparation_error(&configs, &previous);
         assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
     }
-    std::fs::remove_file(&path).unwrap();
-    let fresh = previous.unix.bind(&path, None).unwrap();
+
+    std::fs::remove_file(&path)?;
+    let fresh = previous.unix.bind(&path, None)?;
     assert!(!Arc::ptr_eq(&live, &fresh));
-    std::fs::remove_file(&path).unwrap();
-    let other = tokio::net::UnixListener::bind(&path).unwrap();
+
+    std::fs::remove_file(&path)?;
+    let other = tokio::net::UnixListener::bind(&path)?;
     assert!(previous.unix.bind(&path, None).is_err());
-    let _peer = tokio::net::UnixStream::connect(&path).await.unwrap();
-    timeout(Duration::from_secs(1), other.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    std::fs::remove_file(&path).unwrap();
+    let _peer = tokio::net::UnixStream::connect(&path).await?;
+    timeout(Duration::from_secs(1), other.accept()).await??;
+
+    std::fs::remove_file(&path)?;
     let file = directory.path().join("file");
-    std::fs::write(&file, b"unrelated").unwrap();
-    symlink(&file, &path).unwrap();
+    std::fs::write(&file, b"unrelated")?;
+    symlink(&file, &path)?;
     assert!(previous.unix.bind(&path, None).is_err());
     assert!(path.is_symlink());
-    assert_eq!(std::fs::read(&file).unwrap(), b"unrelated");
+    assert_eq!(std::fs::read(&file)?, b"unrelated");
+    Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn unix_listener_inherits_alias_and_rejects_renamed_parent_before_retirement() {
+async fn unix_listener_inherits_alias_and_rejects_renamed_parent_before_retirement()
+-> io::Result<()> {
     use std::os::unix::fs::symlink;
+
     for via_alias in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir()?;
         let parent = directory.path().join("parent");
         let alias = directory.path().join("alias");
-        std::fs::create_dir(&parent).unwrap();
-        symlink(&parent, &alias).unwrap();
-        let original = parent.canonicalize().unwrap().join("proxy.sock");
+        std::fs::create_dir(&parent)?;
+        symlink(&parent, &alias)?;
+        let original = parent.canonicalize()?.join("proxy.sock");
         let alias_path = alias.join("proxy.sock");
         let (initial, alternate) = if via_alias {
             (&alias_path, &original)
@@ -1589,53 +1605,55 @@ async fn unix_listener_inherits_alias_and_rejects_renamed_parent_before_retireme
             (&original, &alias_path)
         };
         let mut previous = TcpListeners::default();
-        let live = previous.unix.bind(initial, None).unwrap();
+        let live = previous.unix.bind(initial, None)?;
         let prepare = |path: &std::path::Path| {
-            let data = serde_json::json!([{"path":path, "protocol":{"type":"socks"}}]);
-            let configs = crate::config::create_server_configs(
-                serde_yaml::from_str(&data.to_string()).unwrap(),
-            )
-            .unwrap();
-            TcpListeners::prepare(&configs.configs, &previous, &[])
+            TcpListeners::prepare(&unix_socks_servers(&[path]), &previous, &[])
         };
-        let mut next = prepare(alternate).unwrap();
-        assert!(Arc::ptr_eq(
-            &live,
-            &next.unix.bind(alternate, None).unwrap()
-        ));
-        next.verify_unix().unwrap();
+        let mut next = prepare(alternate)?;
+        assert!(Arc::ptr_eq(&live, &next.unix.bind(alternate, None)?));
+        next.prepare_activation()?;
         drop(next);
+
         let renamed = directory.path().join("renamed");
-        std::fs::rename(&parent, &renamed).unwrap();
+        std::fs::rename(&parent, &renamed)?;
         let moved = renamed.join("proxy.sock");
         assert!(prepare(&original).is_err());
         assert!(prepare(&moved).is_err());
-        let _client = tokio::net::UnixStream::connect(&moved).await.unwrap();
-        timeout(Duration::from_secs(1), live.listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        std::fs::create_dir(&parent).unwrap();
-        std::fs::write(&original, "unrelated").unwrap();
+        let _client = tokio::net::UnixStream::connect(&moved).await?;
+        timeout(Duration::from_secs(1), live.listener.accept()).await??;
+
+        std::fs::create_dir(&parent)?;
+        std::fs::write(&original, "unrelated")?;
         drop((live, previous));
-        assert_eq!(std::fs::read_to_string(original).unwrap(), "unrelated");
+        assert_eq!(std::fs::read_to_string(original)?, "unrelated");
     }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn unix_listener_abstract_names_are_not_normalized_as_paths() {
+async fn unix_listener_abstract_names_are_not_normalized_as_paths() -> io::Result<()> {
     let prefix = format!("\0shoes-{}", rand::random::<u64>());
     let names = [format!("{prefix}/a"), format!("{prefix}//a")];
-    let servers = names
-        .each_ref()
-        .map(|path| serde_json::json!({"path":path,"protocol":{"type":"socks"}}));
-    let configs = crate::config::create_server_configs(
-        serde_yaml::from_str(&serde_json::to_string(&servers).unwrap()).unwrap(),
-    )
-    .unwrap();
-    let mut listeners =
-        TcpListeners::prepare(&configs.configs, &TcpListeners::default(), &[]).unwrap();
-    let _first = listeners.unix.bind(names[0].as_ref(), None).unwrap();
-    let _second = listeners.unix.bind(names[1].as_ref(), None).unwrap();
+    let configs = unix_socks_servers(&names);
+    let mut listeners = TcpListeners::prepare(&configs, &TcpListeners::default(), &[])?;
+    let first = listeners.unix.bind(names[0].as_ref(), None)?;
+    let second = listeners.unix.bind(names[1].as_ref(), None)?;
+    assert!(!Arc::ptr_eq(&first, &second));
+    let _queued = tokio::net::UnixStream::connect(&names[0]).await?;
+    let mut next = TcpListeners::prepare(&configs, &listeners, &[])?;
+    let inherited = next.unix.bind(names[0].as_ref(), None)?;
+    assert!(Arc::ptr_eq(&first, &inherited));
+    drop((first, listeners));
+    timeout(Duration::from_secs(1), inherited.listener.accept()).await??;
+
+    let duplicate = [configs[0].clone(), configs[0].clone()];
+    assert_eq!(
+        unix_preparation_error(&duplicate, &next).kind(),
+        io::ErrorKind::AddrInUse
+    );
+    let one = next.unix.bind("".as_ref(), None)?;
+    let two = next.unix.bind("".as_ref(), None)?;
+    assert!(!Arc::ptr_eq(&one, &two));
+    Ok(())
 }
