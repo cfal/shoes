@@ -1063,6 +1063,214 @@ async fn unchanged_tcp_socket_queues_connections_between_generations() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn unix_listener_disappearing_before_commit_blocks_admission() -> io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let directory = tempfile::tempdir()?;
+    let config = directory.path().join("config.json");
+    let first = directory.path().join("first.sock");
+    let second = directory.path().join("second.sock");
+    let state = directory.path().join("state");
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let servers = serde_json::json!([
+        {"certificate_source":"managed", "type":"acme", "domains":["proxy.test"],
+         "directory_url":"http://127.0.0.1:9/directory", "state_dir":state,
+         "challenge":{"type":"http01", "listen":[reservation.local_addr()?.to_string()]}},
+        {"path":first, "protocol":{"type":"socks"}},
+        {"path":second, "protocol":{"type":"socks"}}
+    ]);
+    std::fs::write(&config, serde_json::to_vec(&servers)?)?;
+    drop(reservation);
+    let mut candidate = prepare(&[config.to_str().unwrap().into()], None).await?;
+    candidate.tcp =
+        TcpListeners::prepare(&candidate.validated.configs, &TcpListeners::default(), &[])?;
+    let mut running = RunningServers::default();
+    running.start(&mut candidate).await?;
+    let mut queued = tokio::net::UnixStream::connect(&second).await?;
+    queued.write_all(&[5, 1, 0]).await?;
+    std::fs::remove_file(&first)?;
+    assert!(running.commit_activation(&candidate, None).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), queued.read_u8())
+            .await
+            .is_err()
+    );
+    assert!(
+        !state.join("state.json").try_exists()?,
+        "uncommitted ACME worker persisted state"
+    );
+    running.shutdown(&[&candidate]).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_listener_rejection_keeps_controller_paused_on_previous_generation() -> io::Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let socket = directory.path().join("controller-test.sock");
+    let config = directory.path().join("config.json");
+    let paths = [config.to_str().unwrap().to_owned()];
+    std::fs::write(
+        &config,
+        serde_json::json!([
+            {"path":socket, "protocol":{"type":"socks"}}
+        ])
+        .to_string(),
+    )?;
+    let mut service = Some(crate::control::runtime::ControlService::new(
+        Default::default(),
+    )?);
+    let topology = crate::desktop::NetworkSession::default().topology();
+    let previous = prepare_tracking(
+        &paths,
+        config::load_config_files(&paths).await?,
+        None,
+        None,
+        &mut |_, _, _| {},
+        &mut service,
+        &topology,
+    )
+    .await?;
+    let accepted = previous.generation.clone().unwrap();
+    let runtime = service.as_ref().unwrap().runtime.clone();
+    runtime.publish(accepted.clone()).await?;
+    runtime.resume().await?;
+    let mut candidate = prepare_tracking(
+        &paths,
+        config::load_config_files(&paths).await?,
+        Some(&previous.dns),
+        Some(&previous),
+        &mut |_, _, _| {},
+        &mut service,
+        &topology,
+    )
+    .await?;
+    runtime
+        .begin_activation(candidate.generation.as_ref().unwrap())
+        .await?;
+    candidate.tcp = TcpListeners::prepare(&candidate.validated.configs, &previous.tcp, &[])?;
+    let mut running = RunningServers::default();
+    running.start(&mut candidate).await?;
+    std::fs::remove_file(&socket)?;
+    assert!(
+        running
+            .commit_activation(&candidate, service.as_ref())
+            .await
+            .is_err()
+    );
+    assert!(
+        running
+            .finish_activation(&candidate, service.as_ref())
+            .await
+            .is_err()
+    );
+    assert!(std::sync::Arc::ptr_eq(&accepted, &runtime.generation()?));
+    assert!(
+        runtime
+            .activating
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    running.shutdown(&[&previous, &candidate]).await?;
+    service.unwrap().shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_listener_survives_handler_change_and_activation_rollback() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for reject in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("config.json");
+            let paths = [path.to_str().unwrap().to_owned()];
+            let stable = directory.path().join("stable.sock");
+            let old = directory.path().join("old.sock");
+            let new = directory.path().join("new.sock");
+            let socks =
+                |path: &Path| serde_json::json!({"path": path, "protocol": {"type": "socks"}});
+            let policy = directory.path().join("policy.sock");
+            let initial = [socks(&stable), socks(&old), socks(&policy)];
+            std::fs::write(&path, serde_json::to_vec(&initial).unwrap()).unwrap();
+            let mut previous = prepare(&paths, None).await.unwrap();
+            let mut running = RunningServers::default();
+            running.start(&mut previous).await.unwrap();
+            std::fs::set_permissions(&stable, std::fs::Permissions::from_mode(0o620)).unwrap();
+            std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let identity = |socket: &Path| {
+                let metadata = std::fs::symlink_metadata(socket).unwrap();
+                (metadata.dev(), metadata.ino(), metadata.mode())
+            };
+            let original = identity(&stable);
+            let old_policy = identity(&policy);
+            let old_socket = identity(&old);
+
+            let mut configs = vec![
+                serde_json::json!({"path": stable, "protocol": {
+                    "type": "socks", "username": "user", "password": "pass"
+                }}),
+                socks(&new),
+                serde_json::json!({"path": policy, "protocol": {"type": "socks"},
+                    "path_permissions": {"mode": "0660"}}),
+            ];
+            if reject {
+                configs.push(socks(&directory.path().join("missing/fail.sock")));
+            }
+            std::fs::write(&path, serde_json::to_vec(&configs).unwrap()).unwrap();
+            let mut candidate = prepare(&paths, Some(&previous.dns)).await.unwrap();
+            candidate.tcp =
+                TcpListeners::prepare(&candidate.validated.configs, &previous.tcp, &[]).unwrap();
+            running.stop().await;
+            previous.tcp.retain_shared(&candidate.tcp);
+            let mut queued = UnixStream::connect(&stable).await.unwrap();
+            queued.write_all(&[5, 2, 0, 2]).await.unwrap();
+
+            let result = running.start_retry(&mut candidate).await;
+            let active = if reject {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+                running
+                    .discard_candidate(&mut previous, &mut candidate)
+                    .await
+                    .unwrap();
+                running.start_retry(&mut previous).await.unwrap();
+                previous
+            } else {
+                result.unwrap();
+                drop(previous);
+                candidate
+            };
+            assert_eq!(identity(&stable), original);
+            if reject {
+                assert_eq!(identity(&policy), old_policy);
+                assert_eq!(identity(&old), old_socket);
+            } else {
+                assert_ne!(identity(&policy).1, old_policy.1);
+                assert_eq!(identity(&policy).2 & 0o777, 0o660);
+            }
+            assert_eq!(UnixStream::connect(&old).await.is_ok(), reject);
+            assert_eq!(UnixStream::connect(&new).await.is_ok(), !reject);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), queued.read_u8())
+                    .await
+                    .is_err()
+            );
+            running.commit_activation(&active, None).await.unwrap();
+            let mut reply = [0; 2];
+            queued.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [5, if reject { 0 } else { 2 }]);
+            drop(queued);
+            running.shutdown(&[&active]).await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn wireguard_region_rotation_preserves_live_flows_and_rolls_back() {
     use crate::async_stream::{AsyncMessageStream, AsyncReadMessage, AsyncWriteMessage};
     use crate::resolver::{NativeResolver, Resolver};

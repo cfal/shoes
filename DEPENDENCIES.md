@@ -620,6 +620,13 @@ consumers after re-resolution.
   [8.1.0](https://github.com/advisories/GHSA-4x64-245j-54h4). Recheck the
   docs audit when SVGO updates. Do not force a cross-major override.
 
+## Android compatibility
+
+The Android native libraries now require API level 24 for reentrant group name
+lookups with `getgrnam_r`. Earlier refresh notes record the minimum supported
+at the time. The 32-bit Android API 26–29 restriction on `parking_lot` still
+applies.
+
 ## Validation
 
 Use [the test guide](tests/README.md) and current workflows for exact commands.

@@ -613,13 +613,25 @@ impl RunningServers {
         prepared: &PreparedServers,
         control: Option<&crate::control::runtime::ControlService>,
     ) -> io::Result<()> {
+        #[cfg(unix)]
+        prepared.tcp.verify_unix()?;
         if let (Some(control), Some(generation)) = (control, &prepared.generation) {
             control.runtime.publish(generation.clone()).await?;
         }
-        self.finish_activation(prepared, control).await
+        self.finish_after_verify(prepared, control).await
     }
 
     async fn finish_activation(
+        &self,
+        prepared: &PreparedServers,
+        control: Option<&crate::control::runtime::ControlService>,
+    ) -> io::Result<()> {
+        #[cfg(unix)]
+        prepared.tcp.verify_unix()?;
+        self.finish_after_verify(prepared, control).await
+    }
+
+    async fn finish_after_verify(
         &self,
         prepared: &PreparedServers,
         control: Option<&crate::control::runtime::ControlService>,
@@ -645,6 +657,8 @@ impl RunningServers {
             .await;
         candidate.certificates.shutdown().await;
         // Candidate-only sockets can overlap addresses the previous listeners rebind.
+        #[cfg(unix)]
+        candidate.tcp.rollback_unix()?;
         candidate.tcp = TcpListeners::default();
         // Rejected reloads retain inherited descriptors for a corrected configuration.
         #[cfg(unix)]
@@ -1281,6 +1295,7 @@ async fn run_inner(
         watches.activated(&candidate.validated.reload_files);
         let mut retired = std::mem::replace(&mut prepared, candidate);
         retired.certificates.shutdown().await;
+        drop(retired.tcp);
         if reconnecting {
             reconnecting = false;
             println!("Network reconnected");

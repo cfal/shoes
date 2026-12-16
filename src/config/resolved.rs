@@ -103,7 +103,7 @@ pub type ResolvedWireguardServerConfig = wireguard::WireguardServerRecord<Resolv
 pub type ResolvedRuleConfig = rules::RuleRecord<ResolvedClientChain>;
 pub type ResolvedRuleActionConfig = rules::RuleActionRecord<ResolvedClientChain>;
 pub type ResolvedServerConfig =
-    server::ServerRecord<ResolvedServerProxyConfig, ResolvedRuleConfig, ResolvedDnsConfig>;
+    server::ServerRecord<ResolvedServerProxyConfig, ResolvedRuleConfig, ResolvedDnsConfig, u32>;
 pub type ResolvedTunConfig = tun::TunRecord<ResolvedRuleConfig, ResolvedDnsConfig>;
 pub type ResolvedTlsServerConfig =
     server::TlsServerRecord<ResolvedServerProxyConfig, ResolvedRuleConfig>;

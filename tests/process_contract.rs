@@ -1523,6 +1523,61 @@ async fn hard_link_updates_trigger_reload() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn unix_reload_readiness_excludes_retired_sockets() -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::path::PathBuf;
+
+    let directory = tempfile::tempdir()?;
+    let config = directory.path().join("config.json");
+    let stable = directory.path().join("stable.sock");
+    let batches = [0, 1].map(|batch| {
+        (0..24)
+            .map(|i| directory.path().join(format!("{batch}-{i}.sock")))
+            .collect::<Vec<_>>()
+    });
+    let write_config = |batch: &[PathBuf]| {
+        let servers: Vec<_> = std::iter::once(&stable)
+            .chain(batch)
+            .map(|path| serde_json::json!({"path": path, "protocol": {"type": "socks"}}))
+            .collect();
+        std::fs::write(&config, serde_json::to_vec(&servers)?)
+    };
+    write_config(&batches[0])?;
+    let mut child = Process::start(&config, &["--no-reload"]);
+    child.wait_for("Servers ready").await;
+    let original = stable.symlink_metadata()?;
+    assert!(original.file_type().is_socket());
+    for round in 0..=4 {
+        let current = &batches[round % 2];
+        if round > 0 {
+            write_config(current)?;
+            child.signal(libc::SIGHUP);
+            child.wait_for("Servers ready").await;
+            // Polling here would hide retirement after the readiness notification.
+            for path in &batches[(round - 1) % 2] {
+                assert!(
+                    !path.try_exists()?,
+                    "{} still present at readiness",
+                    path.display()
+                );
+            }
+        }
+        for path in current {
+            assert!(path.symlink_metadata()?.file_type().is_socket());
+        }
+        let retained = stable.symlink_metadata()?;
+        assert_eq!(
+            (retained.dev(), retained.ino()),
+            (original.dev(), original.ino())
+        );
+    }
+    child.signal(libc::SIGTERM);
+    assert!(child.exit().await.success());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn quic_reload_readiness_excludes_retired_sockets() {
     use std::sync::Arc;
     let directory = tempfile::tempdir().unwrap();

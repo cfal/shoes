@@ -11,6 +11,7 @@ use super::common::{
     default_reality_server_short_ids, default_reality_time_diff, default_true, is_false,
 };
 use super::dns::DnsConfig;
+use super::path_permissions::{PathPermissions, Principal};
 use super::rules::{ClientChainHop, RuleConfig};
 use super::selection::ConfigSelection;
 use super::shadowsocks::ShadowsocksConfig;
@@ -157,13 +158,15 @@ pub fn direct_allow_rule() -> NoneOrSome<ConfigSelection<RuleConfig>> {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct ServerRecord<P, R, D> {
+pub struct ServerRecord<P, R, D, I = Principal> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub sniff: bool,
     #[serde(flatten)]
     pub bind_location: BindLocation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_permissions: Option<PathPermissions<I>>,
     pub protocol: P,
     #[serde(
         alias = "transport",
@@ -189,6 +192,27 @@ pub struct ServerRecord<P, R, D> {
 
 pub type ServerConfig = ServerRecord<ServerProxyConfig, ConfigSelection<RuleConfig>, DnsConfig>;
 
+impl ServerConfig {
+    pub(crate) fn check_permission_context(
+        bind: &BindLocation,
+        transport: &Transport,
+        protocol: &ServerProxyConfig,
+    ) -> std::io::Result<()> {
+        if cfg!(unix)
+            && matches!(bind, BindLocation::Path(path)
+                if path.file_name().is_some() && !path.as_os_str().as_encoded_bytes().contains(&0))
+            && *transport == Transport::Tcp
+            && !matches!(protocol, ServerProxyConfig::Wireguard(_))
+        {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path_permissions requires a Unix stream server path",
+        ))
+    }
+}
+
 impl<'de> serde::de::Deserialize<'de> for ServerConfig {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -206,6 +230,7 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
             "address",
             "addresses",
             "path", // BindLocation (flattened)
+            "path_permissions",
             "protocol",
             "transport",
             "tcp_settings",
@@ -286,6 +311,24 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
                 }
             });
 
+        let path_permissions = if let Some(value) = map.get("path_permissions") {
+            Self::check_permission_context(&bind_location, &transport, &protocol)
+                .map_err(Error::custom)?;
+            let fields = value
+                .as_mapping()
+                .ok_or_else(|| Error::custom("path_permissions must be a mapping"))?;
+            if fields.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_yaml::from_value(value.clone())
+                        .map_err(|e| Error::custom(format!("invalid path_permissions: {e}")))?,
+                )
+            }
+        } else {
+            None
+        };
+
         // Parse tcp_settings (optional, skip if null)
         let tcp_settings: Option<TcpConfig> = map
             .get("tcp_settings")
@@ -341,6 +384,7 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
                 .map_err(Error::custom)?,
             sniff,
             bind_location,
+            path_permissions,
             protocol,
             transport,
             tcp_settings,

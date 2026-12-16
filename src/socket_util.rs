@@ -347,6 +347,7 @@ pub fn new_tcp_listener(
 pub fn new_unix_listener<P: AsRef<Path>>(
     path: P,
     backlog: u32,
+    before_listen: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<tokio::net::UnixListener> {
     let path = path.as_ref();
 
@@ -355,6 +356,7 @@ pub fn new_unix_listener<P: AsRef<Path>>(
 
     let addr = SockAddr::unix(path)?;
     socket.bind(&addr)?;
+    before_listen()?;
 
     let backlog = backlog.try_into().unwrap_or(4096);
     socket.listen(backlog)?;

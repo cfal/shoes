@@ -20,6 +20,7 @@ pub mod dns;
 pub mod global;
 pub mod groups;
 pub mod ntp;
+pub mod path_permissions;
 pub mod quic_client;
 pub mod rules;
 pub mod selection;
@@ -47,6 +48,7 @@ pub use groups::{
     UrlTestConfig,
 };
 pub use ntp::NtpConfig;
+pub use path_permissions::PathPermissions;
 pub use rules::{ClientChain, ClientChainHop, RuleActionConfig, RuleConfig};
 pub use selection::ConfigSelection;
 pub use server::{

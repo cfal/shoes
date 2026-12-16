@@ -26,7 +26,11 @@ addresses:
   - "172.17.0.1:22223-22225"
 
 # OR bind to Unix socket (TCP only)
-path: "/tmp/shoes.sock"
+path: "/run/shoes/proxy.sock"
+path_permissions:             # Optional, only for a Unix socket path
+  user: shoes
+  group: proxy
+  mode: "0660"
 
 # Protocol configuration (required)
 protocol: ServerProxyConfig
@@ -59,3 +63,53 @@ rules: string | [RuleConfig]
 Use either `certificate_source` or `cert`/`key`, not both; see
 [certificate sources](/security/certificates/). For supported hybrid and
 classical groups, see [TLS key exchange](/security/tls-key-exchange/).
+
+## Unix socket permissions
+
+A Unix stream server can set `path_permissions` beside `path`. Each field is
+optional. Omitted fields keep the operating system's creation defaults, including
+the effect of the process umask and directory ACLs. An empty mapping (`{}`) is
+equivalent to omitting `path_permissions`.
+
+- `user` and `group` accept system names or numeric IDs (integers or decimal
+  strings). Names are resolved during validation. Unknown names, negative IDs
+  and the reserved ID `4294967295` are rejected.
+- Always quote `mode` as three octal digits with an optional leading zero, such
+  as `"600"`, `"0600"` or `"0660"`. Shoes writes four digits when serializing.
+  Its current YAML parser accepts bare `0600` and `0660` as strings. Other YAML
+  tools may read them as integers, and JSON disallows leading zeros in numbers.
+  Shoes rejects numeric modes such as `660` and `0o660` and special mode bits.
+
+Create a trusted parent directory first. Shoes needs permission to create the
+socket there and, when setting permissions, a private staging directory.
+Replacing a live socket after a policy change requires hard links to socket
+nodes for rollback. Publishing a new staged socket also requires hard links
+except on Linux systems that support a no-replace rename.
+
+Linux and Android use `/proc/self/fd` for staging. If a non-dumpable process
+such as a binary with file capabilities set by `setcap` cannot traverse this
+directory, staging fails. Use ambient capabilities or run as root. On Linux
+with `fs.protected_hardlinks = 1`, replacing a live socket owned by another
+user requires `CAP_FOWNER` alongside `CAP_CHOWN` or root privileges to create
+the backup link.
+
+On other Unix systems the private socket path must also fit the system limit.
+On macOS, allow 31 bytes for staging after the parent directory name. Shoes
+leaves parent permissions unchanged. Clients need search permission on each
+directory in the path. Check your system's Unix socket access rules before
+relying on mode bits alone.
+
+At startup, Shoes refuses to replace a live or inaccessible socket or any
+non-socket entry, including a symbolic link. After a refused connection,
+Linux and Android use `SOCK_DIAG` to check for sockets bound but not yet
+listening. Multiple hard links, a matching inode or even a matching filename
+in another directory can prevent cleanup. The check covers only the current
+network namespace. Avoid sharing socket paths across namespaces. If the check
+is unavailable or inconclusive, including on other Unix systems, confirm the
+old owner has stopped before manually removing a stale socket.
+
+Shoes sets the requested permissions before listening. A process can set the
+mode on its own socket and typically select a group it belongs to. Changing
+the owner normally requires additional privileges. Failure to apply a setting
+prevents activation. See [hot reloading](/operations/reload/) for how changes
+affect queued connections.

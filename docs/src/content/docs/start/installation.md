@@ -40,6 +40,9 @@ corresponding source information.
 Put the built executable on your `PATH`, or replace `shoes` in the following
 guides with `./target/release/shoes` when running from the repository root.
 
+Android native libraries require API level 24 or newer. Use `-P 24` with
+`cargo ndk` and set the consuming app's `minSdk` to at least 24.
+
 ### Build metadata
 
 Local builds include their commit hash even when built with `--release` or from

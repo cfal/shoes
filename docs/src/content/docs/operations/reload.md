@@ -27,9 +27,26 @@ On Linux, if directory permissions prevent watching a readable configuration's p
 During ordinary reloads, replacement configurations, certificates, and DNS resolvers are prepared while
 the current listeners continue serving. A preparation failure leaves the current
 configuration running. Unchanged fixed TCP listen addresses retain their sockets
-across generations. New-generation TCP and Unix listeners accept queued
-connections only after activation completes; connections may wait in the kernel
-backlog during that interval.
+across generations. TCP and Unix connections can queue in the kernel backlog
+during handoff. Only after activation succeeds do the new handlers accept them
+and apply the new rules.
+
+Unix stream servers retain the socket inode, mode and ACLs when the filesystem
+path and resolved [path permissions](/config/server/#unix-socket-permissions)
+stay the same. Relative paths and parent-directory aliases can refer to the
+same socket. If a directory rename moves a live socket to a different canonical
+path, Shoes rejects the reload before retiring the current handlers. Abstract
+and unnamed sockets have no filesystem entry and are outside these guarantees.
+
+Shoes can rebind a missing socket when starting a generation. If a staged
+replacement disappears during a retry, or a socket is missing or replaced at
+the check before controller publication and certificate startup, activation fails.
+
+Changing or removing the permission settings creates a new socket with a
+separate queue. Clients queued on the old socket must reconnect after a
+successful change. If activation fails, rollback restores the original socket
+and its permissions. Removing a listener retires its socket on successful
+reload.
 
 If ordinary reload activation fails, shoes stops the candidate services and restores the previous
 configuration, including control state, resource limits, DNS ownership, and
