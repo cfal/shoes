@@ -45,15 +45,12 @@ impl<'de> Deserialize<'de> for Mode {
         use serde::de::Error;
         // A YAML number has already lost its radix (0o660 and 432 are indistinguishable).
         let value = serde_yaml::Value::deserialize(d)?;
-        let digits = value
-            .as_str()
-            .filter(|s| {
-                (s.len() == 3 || (s.len() == 4 && s.starts_with('0')))
-                    && s.bytes().all(|b| matches!(b, b'0'..=b'7'))
-            })
-            .ok_or_else(|| {
-                D::Error::custom("mode must be a quoted octal string such as \"0660\"")
-            })?;
+        let invalid = || D::Error::custom("mode must be a quoted octal string such as \"0660\"");
+        let digits = value.as_str().ok_or_else(invalid)?;
+        let valid_length = digits.len() == 3 || (digits.len() == 4 && digits.starts_with('0'));
+        if !valid_length || !digits.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return Err(invalid());
+        }
         u32::from_str_radix(digits, 8)
             .map(Self)
             .map_err(D::Error::custom)
@@ -97,24 +94,7 @@ impl Principal {
             Self::Name(name) if name.bytes().all(|b| b.is_ascii_digit()) => name
                 .parse()
                 .map_err(|_| invalid(field, "invalid numeric ID"))?,
-            Self::Name(name) => {
-                #[cfg(unix)]
-                {
-                    let name =
-                        std::ffi::CString::new(name).map_err(|_| invalid(field, "invalid name"))?;
-                    if field == "user" {
-                        lookup(&name, libc::getpwnam_r, |entry| entry.pw_uid)
-                    } else {
-                        lookup(&name, libc::getgrnam_r, |entry| entry.gr_gid)
-                    }
-                    .map_err(|error| invalid(field, format!("cannot resolve {name:?}: {error}")))?
-                }
-                #[cfg(not(unix))]
-                return Err(invalid(
-                    field,
-                    format!("Unix account {name:?} is unsupported"),
-                ));
-            }
+            Self::Name(name) => resolve_name(field, name)?,
         };
         // The all-ones value means "leave unchanged" to chown.
         if id == u32::MAX {
@@ -124,27 +104,44 @@ impl Principal {
     }
 }
 
+#[cfg(not(unix))]
+fn resolve_name(field: &str, name: String) -> io::Result<u32> {
+    Err(invalid(
+        field,
+        format!("Unix account {name:?} is unsupported"),
+    ))
+}
+
 #[cfg(unix)]
-fn lookup<T>(
-    name: &std::ffi::CStr,
-    find: unsafe extern "C" fn(
-        *const libc::c_char,
-        *mut T,
-        *mut libc::c_char,
-        usize,
-        *mut *mut T,
-    ) -> libc::c_int,
-    id: impl Fn(&T) -> u32,
-) -> io::Result<u32> {
+fn resolve_name(field: &str, name: String) -> io::Result<u32> {
+    let name = std::ffi::CString::new(name).map_err(|_| invalid(field, "invalid name"))?;
+    let result = unsafe {
+        if field == "user" {
+            lookup(name.as_ptr(), libc::getpwnam_r, |entry| entry.pw_uid)
+        } else {
+            lookup(name.as_ptr(), libc::getgrnam_r, |entry| entry.gr_gid)
+        }
+    };
+    result
+        .and_then(|id| id.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown name")))
+        .map_err(|error| invalid(field, format!("cannot resolve {name:?}: {error}")))
+}
+
+// SAFETY: The key must remain valid for the reentrant libc lookup. On success
+// with a non-null result, the function must have initialized the entry.
+#[cfg(unix)]
+unsafe fn lookup<K: Copy, T, R>(
+    key: K,
+    find: unsafe extern "C" fn(K, *mut T, *mut libc::c_char, usize, *mut *mut T) -> libc::c_int,
+    read: impl FnOnce(&T) -> R,
+) -> io::Result<Option<R>> {
     let mut buffer = vec![0u8; 1024];
     loop {
         let mut entry = std::mem::MaybeUninit::uninit();
         let mut result = std::ptr::null_mut();
-        // Both reentrant lookup functions initialize entry on success. Only the
-        // numeric ID is copied out before the backing buffer is dropped.
         let status = unsafe {
             find(
-                name.as_ptr(),
+                key,
                 entry.as_mut_ptr(),
                 buffer.as_mut_ptr().cast(),
                 buffer.len(),
@@ -153,12 +150,48 @@ fn lookup<T>(
         };
         if status == libc::ERANGE && buffer.len() < 1024 * 1024 {
             buffer.resize(buffer.len() * 2, 0);
-        } else if status != 0 {
+            continue;
+        }
+        if status != 0 {
             return Err(io::Error::from_raw_os_error(status));
-        } else if result.is_null() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "unknown name"));
-        } else {
-            return Ok(id(unsafe { entry.assume_init_ref() }));
+        }
+        if result.is_null() {
+            return Ok(None);
+        }
+        return Ok(Some(read(unsafe { entry.assume_init_ref() })));
+    }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn path_permissions_resolve_groups_by_id_and_name() {
+    let resolve_group = |group| {
+        PathPermissions {
+            user: None,
+            group: Some(group),
+            mode: None,
+        }
+        .resolve()
+        .unwrap()
+        .group
+    };
+    let egid = unsafe { libc::getegid() };
+    assert_eq!(resolve_group(Principal::Id(egid)), Some(egid));
+
+    // Containers may run with a numeric GID absent from the group database.
+    for gid in [egid, 0] {
+        let name = unsafe {
+            lookup(gid, libc::getgrgid_r, |entry| {
+                std::ffi::CStr::from_ptr(entry.gr_name)
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            })
+        }
+        .unwrap();
+        if let Some(name) = name {
+            assert_eq!(resolve_group(Principal::Name(name)), Some(gid));
+            break;
         }
     }
 }

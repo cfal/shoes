@@ -199,10 +199,11 @@ impl ServerConfig {
         protocol: &ServerProxyConfig,
     ) -> std::io::Result<()> {
         if cfg!(unix)
-            && matches!(bind, BindLocation::Path(path)
-                if path.file_name().is_some() && !path.as_os_str().as_encoded_bytes().contains(&0))
             && *transport == Transport::Tcp
             && !matches!(protocol, ServerProxyConfig::Wireguard(_))
+            && let BindLocation::Path(path) = bind
+            && path.file_name().is_some()
+            && !path.as_os_str().as_encoded_bytes().contains(&0)
         {
             return Ok(());
         }
@@ -314,16 +315,13 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
         let path_permissions = if let Some(value) = map.get("path_permissions") {
             Self::check_permission_context(&bind_location, &transport, &protocol)
                 .map_err(Error::custom)?;
-            let fields = value
-                .as_mapping()
-                .ok_or_else(|| Error::custom("path_permissions must be a mapping"))?;
-            if fields.is_empty() {
-                None
-            } else {
-                Some(
+            match value.as_mapping() {
+                None => return Err(Error::custom("path_permissions must be a mapping")),
+                Some(fields) if fields.is_empty() => None,
+                Some(_) => Some(
                     serde_yaml::from_value(value.clone())
                         .map_err(|e| Error::custom(format!("invalid path_permissions: {e}")))?,
-                )
+                ),
             }
         } else {
             None

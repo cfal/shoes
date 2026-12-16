@@ -1396,7 +1396,7 @@ fn resolve_server_config(
         path_permissions: server_config
             .path_permissions
             .filter(|p| p.user.is_some() || p.group.is_some() || p.mode.is_some())
-            .map(|p| p.resolve())
+            .map(super::PathPermissions::resolve)
             .transpose()?,
         protocol,
         transport: server_config.transport,

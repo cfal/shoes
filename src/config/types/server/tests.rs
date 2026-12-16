@@ -1084,51 +1084,6 @@ fn path_permissions_validate_paths_and_principals() {
         mode: None,
     };
     assert!(bad.resolve().is_err());
-
-    let resolve_group = |group| {
-        PathPermissions {
-            user: None,
-            group: Some(group),
-            mode: None,
-        }
-        .resolve()
-        .unwrap()
-        .group
-    };
-    let egid = unsafe { libc::getegid() };
-    assert_eq!(resolve_group(Principal::Id(egid)), Some(egid));
-
-    // Containers may run with a numeric GID absent from the group database.
-    let mut buffer = vec![0u8; 1024];
-    for gid in [egid, 0] {
-        let mut group = std::mem::MaybeUninit::uninit();
-        let mut result = std::ptr::null_mut();
-        loop {
-            let status = unsafe {
-                libc::getgrgid_r(
-                    gid,
-                    group.as_mut_ptr(),
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                    &mut result,
-                )
-            };
-            if status == libc::ERANGE && buffer.len() < 1024 * 1024 {
-                buffer.resize(buffer.len() * 2, 0);
-                continue;
-            }
-            assert_eq!(status, 0);
-            break;
-        }
-        if result.is_null() {
-            continue;
-        }
-        let name = unsafe { std::ffi::CStr::from_ptr((*result).gr_name) }
-            .to_str()
-            .unwrap();
-        assert_eq!(resolve_group(Principal::Name(name.to_owned())), Some(gid));
-        break;
-    }
 }
 
 #[cfg(not(unix))]
