@@ -583,6 +583,43 @@ consumers after re-resolution.
   and its native bindings. The docs check verifies both locales, copyable
   examples, link targets and the sitemap.
 
+## December 16, 2026 Refresh
+
+- [AWS-LC RS 1.20](https://github.com/aws/aws-lc-rs/releases/tag/v1.20.0)
+  bundles AWS-LC 5.16, fixes AES key schedule setup and reduces unwiped key
+  copies. Its native build now follows cc-rs toolchain precedence.
+  [ML-KEM 0.3.8](https://github.com/RustCrypto/KEMs/blob/9bcd024f0d18641e967ce1e05e86acad31b4ddaf/ml-kem/CHANGELOG.md)
+  changes polynomial arithmetic and key decoding. Shoes uses RustCrypto for
+  seed expansion and public-key validation, then AWS-LC for encapsulation.
+  Disabling the default `alloc` feature avoids computing and caching a 4.5 KiB
+  matrix on each ML-KEM-768 public-key import. Keep `zeroize` enabled.
+- [Hyper 1.13.1](https://github.com/hyperium/hyper/releases/tag/v1.13.1)
+  fixes HTTP/1 upgrade cancellation and response ordering, and reports an
+  HTTP/2 NO_ERROR reset during an incomplete body as an error. XHTTP uses
+  h2 directly for HTTP/2. Tokio 1.54.2 hardens task cleanup after panics.
+  Shoes uses synchronous tun devices with its own readiness loop, so tun
+  0.8.17's async read changes do not replace that loop.
+- Serde 1.0.230 replaces the yanked 1.0.229 release. serde_json 1.0.157
+  addresses RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+  The resolved graph does not enable `raw_value`. No change to JSON ordering
+  or YAML flags. [jemalloc 5.4](https://github.com/tikv/jemallocator/releases/tag/0.8.0)
+  adapts thread caches to demand. Shoes sets none of the retired controls.
+- All 11 packages from the six protected repositories retain their revisions
+  and consumers. Registry rustls 0.23.49, Hickory 0.26.4 and GotaTun 0.11
+  require separate fork updates. Review [rustls 0.23.47's early-data fixes](https://github.com/rustls/rustls/releases/tag/v/0.23.47)
+  and subsequent key-share changes at the next rebase. The macOS Notify,
+  Android parking_lot and curve25519-dalek constraints above still apply.
+  JNI 0.22.5 requires windows-link 0.100 while ipconfig requires 0.101.
+- Go 1.27.5 builds the existing peers with new binary cache keys. Coverage
+  uses cargo-llvm-cov 0.9.4. The Rust toolchain action and action-gh-release
+  3.0.6 retain their inputs and permissions. Rust, Node, mobile and release
+  platform floors are unchanged.
+- Astro 7.5.2 and Vite 8.4.4 require rolldown 1.5 while Astro's Vite plugin
+  requires 1.4. Starlight 0.43.3 retains satteri 0.10 alongside Astro's 0.11.
+  SVGO 4.1.0 and its css-select dependency require css-what 7, excluding
+  [8.1.0](https://github.com/advisories/GHSA-4x64-245j-54h4). Recheck the
+  docs audit when SVGO updates. Do not force a cross-major override.
+
 ## Validation
 
 Use [the test guide](tests/README.md) and current workflows for exact commands.
