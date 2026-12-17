@@ -85,6 +85,18 @@ jobs:
             os: ubuntu-24.04
             use_cross: false
             build_std: true
+            mips_arch: mips
+            mips_endian: MSB
+            openwrt_target: ath79/generic
+            openwrt_sha256: 8f2bbebf20dc4d297f6419291268fbc22d6df0cdc224c0e7b68b42cce37c7492
+          - target: mipsel-unknown-linux-musl
+            os: ubuntu-24.04
+            use_cross: false
+            build_std: true
+            mips_arch: mipsel
+            mips_endian: LSB
+            openwrt_target: ramips/mt7621
+            openwrt_sha256: 0521891369a3f9f8d85b35ef99e84fd533f7e6f1835a96b0f09d2b98d9d08946
           - target: x86_64-apple-darwin
             os: macos-15-intel
             use_cross: false
@@ -108,27 +120,33 @@ jobs:
 
       - name: Install pinned MIPS toolchain and QEMU
         if: matrix.build_std
+        env:
+          MIPS_ARCH: ${{ matrix.mips_arch }}
+          OPENWRT_TARGET: ${{ matrix.openwrt_target }}
+          OPENWRT_SHA256: ${{ matrix.openwrt_sha256 }}
         run: |
           sudo apt-get update
           sudo apt-get install --yes qemu-user-static zstd
-          sdk=openwrt-toolchain-25.12.6-ath79-generic_gcc-14.3.0_musl.Linux-x86_64
+          sdk="openwrt-toolchain-25.12.6-${OPENWRT_TARGET//\//-}_gcc-14.3.0_musl.Linux-x86_64"
           curl --fail --location --retry 3 \
-            "https://downloads.openwrt.org/releases/25.12.6/targets/ath79/generic/$sdk.tar.zst" \
+            "https://downloads.openwrt.org/releases/25.12.6/targets/$OPENWRT_TARGET/$sdk.tar.zst" \
             --output "$RUNNER_TEMP/mips-toolchain.tar.zst"
-          echo "8f2bbebf20dc4d297f6419291268fbc22d6df0cdc224c0e7b68b42cce37c7492  $RUNNER_TEMP/mips-toolchain.tar.zst" | sha256sum --check --strict
+          echo "$OPENWRT_SHA256  $RUNNER_TEMP/mips-toolchain.tar.zst" | sha256sum --check --strict
           tar --zstd -xf "$RUNNER_TEMP/mips-toolchain.tar.zst" -C "$RUNNER_TEMP"
-          staging="$RUNNER_TEMP/$sdk/toolchain-mips_24kc_gcc-14.3.0_musl"
+          staging="$RUNNER_TEMP/$sdk/toolchain-${MIPS_ARCH}_24kc_gcc-14.3.0_musl"
           mkdir -p "$RUNNER_TEMP/mips-native"
           # Rust's musl std requests libunwind; this SDK supplies GCC's unwinder.
           printf 'GROUP(-lgcc_eh -lgcc)\n' > "$RUNNER_TEMP/mips-native/libunwind.a"
           echo "$staging/bin" >> "$GITHUB_PATH"
+          target_env="${TARGET//-/_}"
+          cargo_env="CARGO_TARGET_${target_env^^}"
           {
             echo "STAGING_DIR=$staging"
-            echo "CC_mips_unknown_linux_musl=mips-openwrt-linux-musl-gcc"
-            echo "CXX_mips_unknown_linux_musl=mips-openwrt-linux-musl-g++"
-            echo "AR_mips_unknown_linux_musl=mips-openwrt-linux-musl-ar"
-            echo "CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_LINKER=mips-openwrt-linux-musl-gcc"
-            echo "CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_RUSTFLAGS=-C target-feature=+crt-static -C link-self-contained=no -L native=$RUNNER_TEMP/mips-native -C link-arg=-lgcc"
+            echo "CC_${target_env}=${MIPS_ARCH}-openwrt-linux-musl-gcc"
+            echo "CXX_${target_env}=${MIPS_ARCH}-openwrt-linux-musl-g++"
+            echo "AR_${target_env}=${MIPS_ARCH}-openwrt-linux-musl-ar"
+            echo "${cargo_env}_LINKER=${MIPS_ARCH}-openwrt-linux-musl-gcc"
+            echo "${cargo_env}_RUSTFLAGS=-C target-feature=+crt-static -C link-self-contained=no -L native=$RUNNER_TEMP/mips-native -C link-arg=-lgcc"
           } >> "$GITHUB_ENV"
 
       - name: Test build metadata
@@ -185,8 +203,11 @@ jobs:
       - name: Verify MIPS ABI and smoke-test packaged binary
         if: matrix.build_std
         timeout-minutes: 5
+        env:
+          MIPS_ARCH: ${{ matrix.mips_arch }}
+          MIPS_ENDIAN: ${{ matrix.mips_endian }}
         run: |
-          file smoke/shoes | grep -F 'ELF 32-bit MSB executable, MIPS, MIPS32 rel2'
+          file smoke/shoes | grep -F "ELF 32-bit $MIPS_ENDIAN executable, MIPS, MIPS32 rel2"
           readelf -h smoke/shoes | grep -E 'Flags:.*o32, mips32r2'
           readelf -A smoke/shoes | grep -F 'Tag_GNU_MIPS_ABI_FP: Soft float'
           readelf -l -d smoke/shoes > "$RUNNER_TEMP/mips-elf.txt"
@@ -194,7 +215,7 @@ jobs:
             echo "MIPS executable must be fully static" >&2
             exit 1
           fi
-          python3 scripts/smoke-release.py qemu-mips-static -cpu 24Kc ./smoke/shoes
+          python3 scripts/smoke-release.py "qemu-$MIPS_ARCH-static" -cpu 24Kc ./smoke/shoes
 
       - name: Smoke-test packaged binary (cross/QEMU)
         if: matrix.use_cross
@@ -257,7 +278,7 @@ jobs:
       - name: Verify notices and checksum final archives
         run: |
           archives=(release-artifacts/shoes-*.tar.gz)
-          test "${#archives[@]}" -eq 9
+          test "${#archives[@]}" -eq 10
           for archive in "${archives[@]}"; do
             python3 scripts/check-release-notices.py "$archive"
           done
