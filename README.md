@@ -112,6 +112,11 @@ The Tier 3 build uses Rust 1.100.1 with matching `rust-src`, `RUSTC_BOOTSTRAP=1`
 and `-Z build-std`, plus the pinned OpenWrt 25.12.6 GCC 14.3.0/musl 1.2.5
 toolchain and GCC unwinder adapter in [the release workflow](.github/workflows/build.yml).
 
+Releases also include `mipsel-unknown-linux-musl`, the little-endian counterpart
+for MIPS32r2 routers such as MediaTek MT7621 and MT7628. It is built and checked
+the same way, with OpenWrt's `ramips/mt7621` toolchain, and carries the same
+limits.
+
 Since v0.3.7, releases provide a separate `SHA256SUMS` asset
 and GitHub build-provenance attestations. From the directory containing the
 downloaded archives and checksum file:
