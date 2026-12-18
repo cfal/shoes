@@ -788,7 +788,7 @@ async fn reality_certificate_errors_match_across_read_modes() {
         .unwrap();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let server_config = Arc::new(
-        rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        shoes_test_support::tls::server_builder(&[&rustls::version::TLS13])
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.cert.der().clone()],
@@ -922,14 +922,14 @@ fn ordinary_connections() -> (TlsConnection, TlsConnection) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let server_config = rustls::ServerConfig::builder()
+    let server_config = shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.cert.der().clone()],
             rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
         )
         .unwrap();
-    let client_config = rustls::ClientConfig::builder()
+    let client_config = shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
         .with_root_certificates(roots)
         .with_no_client_auth();
     let server =

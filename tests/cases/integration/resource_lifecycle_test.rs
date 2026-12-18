@@ -205,7 +205,7 @@ async fn hysteria2_control_streams_survive_small_application_caps()
     for cert in CertificateDer::pem_file_iter(&cert)? {
         roots.add(cert?)?;
     }
-    let mut tls = rustls::ClientConfig::builder()
+    let mut tls = shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
@@ -316,7 +316,7 @@ async fn quic_reload_disconnects_old_connections_and_allows_reconnect()
     for cert in CertificateDer::pem_file_iter(&cert)? {
         roots.add(cert?)?;
     }
-    let mut tls = rustls::ClientConfig::builder()
+    let mut tls = shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"reload-test".to_vec()];

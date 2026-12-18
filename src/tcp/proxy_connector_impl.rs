@@ -291,7 +291,7 @@ mod tests {
 
     fn wrapper_handlers(open_transport: bool) -> Vec<(&'static str, Box<dyn TcpClientHandler>)> {
         let tls = Arc::new(
-            rustls::ClientConfig::builder()
+            shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
                 .with_root_certificates(rustls::RootCertStore::empty())
                 .with_no_client_auth(),
         );
@@ -467,7 +467,7 @@ mod tests {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let server_config = rustls::ServerConfig::builder()
+        let server_config = shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.cert.der().clone()],
@@ -476,7 +476,7 @@ mod tests {
             )
             .unwrap();
         let client_config = Arc::new(
-            rustls::ClientConfig::builder()
+            shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );

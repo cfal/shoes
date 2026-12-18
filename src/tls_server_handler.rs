@@ -272,7 +272,7 @@ mod tests {
     use crate::port_forward_handler::PortForwardServerHandler;
 
     fn server_config(cert: &rcgen::CertifiedKey<rcgen::KeyPair>) -> rustls::ServerConfig {
-        rustls::ServerConfig::builder()
+        shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.cert.der().clone()],
@@ -366,11 +366,10 @@ mod tests {
                     None,
                     Arc::new(crate::resolver::NativeResolver::new()),
                 );
-                let mut config = rustls::ClientConfig::builder_with_protocol_versions(&[
-                    &rustls::version::TLS12,
-                ])
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth();
+                let mut config =
+                    shoes_test_support::tls::client_builder(&[&rustls::version::TLS12])
+                        .with_root_certificates(rustls::RootCertStore::empty())
+                        .with_no_client_auth();
                 config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
                 if !uppercase {
                     config.alpn_protocols.push(b"h2".to_vec());
@@ -427,7 +426,7 @@ mod tests {
         );
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let mut client_config = rustls::ClientConfig::builder()
+        let mut client_config = shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
             .with_root_certificates(roots)
             .with_no_client_auth();
         // The smallest fragment rustls allows splits the ClientHello across many records.

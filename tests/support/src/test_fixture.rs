@@ -6104,7 +6104,7 @@ impl BuiltFixture {
                 }
             }
 
-            let tls_config = rustls::ClientConfig::builder()
+            let tls_config = crate::tls::client_builder(rustls::DEFAULT_VERSIONS)
                 .dangerous()
                 .with_custom_certificate_verifier(std::sync::Arc::new(InsecureCertVerifier))
                 .with_no_client_auth();

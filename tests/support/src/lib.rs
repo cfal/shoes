@@ -9,6 +9,7 @@ pub mod process;
 pub mod socks5;
 pub mod test_fixture;
 pub mod test_servers;
+pub mod tls;
 pub mod vless;
 pub mod wireguard;
 pub mod xray;

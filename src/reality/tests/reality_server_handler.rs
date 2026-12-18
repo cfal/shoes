@@ -439,15 +439,13 @@ async fn authenticated_non_vision_oversized_preread_returns_error_without_panick
             .collect::<Vec<_>>(),
     )
     .unwrap();
-    let decoy_config =
-        rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.cert.der().clone()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
-                    .into(),
-            )
-            .unwrap();
+    let decoy_config = shoes_test_support::tls::server_builder(&[&rustls::version::TLS13])
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
     let mut decoy =
         TlsConnection::new(rustls::ServerConnection::new(Arc::new(decoy_config)).unwrap());
     decoy.feed(&hello).unwrap();
