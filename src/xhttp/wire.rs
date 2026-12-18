@@ -56,42 +56,25 @@ impl Path {
             base,
             query: query.into(),
         };
-        let _: http::uri::PathAndQuery =
-            path.request("", None).parse().map_err(io::Error::other)?;
+        let mut uri = path.encoded_base().to_string();
+        path.append_query(&mut uri, Vec::new());
+        uri.parse::<http::uri::PathAndQuery>()
+            .map_err(io::Error::other)?;
         Ok(path)
     }
 
-    pub fn request(&self, session: &str, sequence: Option<u64>) -> String {
-        let mut path = self.segments(session, sequence);
-        if !self.query.is_empty() {
-            path.push('?');
-            path.push_str(&self.query);
-        }
-        path
+    fn encoded_base(&self) -> percent_encoding::PercentEncode<'_> {
+        percent_encoding::utf8_percent_encode(&self.base, PATH_ESCAPE)
     }
 
-    /// The base, then a nonempty session ID and the sequence number, each as one segment.
-    fn segments(&self, session: &str, sequence: Option<u64>) -> String {
-        let mut path = percent_encoding::utf8_percent_encode(&self.base, PATH_ESCAPE).to_string();
-        let sequence = sequence.map(|sequence| sequence.to_string());
-        for segment in [Some(session), sequence.as_deref()]
-            .into_iter()
-            .flatten()
-            .filter(|segment| !segment.is_empty())
-        {
-            if !path.ends_with('/') {
-                path.push('/');
-            }
-            path.push_str(segment);
-        }
-        path
-    }
-
-    /// The configured query with `items` set, re-encoded with sorted keys as
-    /// Go's `url.Values` encodes it; unchanged when there are none.
-    fn query(&self, items: &[(&str, String)]) -> String {
+    // Preserves the raw query unless adding fields requires Go's sorted url.Values encoding.
+    fn append_query(&self, uri: &mut String, items: Vec<(&str, String)>) {
         if items.is_empty() {
-            return self.query.clone();
+            if !self.query.is_empty() {
+                uri.push('?');
+                uri.push_str(&self.query);
+            }
+            return;
         }
         let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(self.query.as_bytes())
             .into_owned()
@@ -99,11 +82,12 @@ impl Path {
             .collect();
         pairs.extend(
             items
-                .iter()
-                .map(|(key, value)| ((*key).to_owned(), value.clone())),
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value)),
         );
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        encode_query(pairs)
+        uri.push('?');
+        uri.push_str(&encode_query(pairs));
     }
 }
 
@@ -155,7 +139,7 @@ pub fn request(
     let mut cookies = Vec::new();
     let mut query = Vec::new();
     let bounds = config.x_padding_bytes.bounds((100, 1000), false)?;
-    let base = percent_encoding::utf8_percent_encode(&path.base, PATH_ESCAPE);
+    let mut uri = format!("{scheme}://{authority}{}", path.encoded_base());
     if config.x_padding_obfs_mode {
         let padding = padding::generate(
             config.x_padding_method,
@@ -164,60 +148,53 @@ pub fn request(
         match config.x_padding_placement {
             XhttpPaddingPlacement::QueryInHeader => headers.push((
                 config.padding_header(),
-                format!(
-                    "{scheme}://{authority}{base}?{}",
-                    encode_query([(config.padding_key(), padding)])
-                ),
+                format!("{uri}?{}", encode_query([(config.padding_key(), padding)])),
             )),
             XhttpPaddingPlacement::Header => headers.push((config.padding_header(), padding)),
             XhttpPaddingPlacement::Query => query.push((config.padding_key(), padding)),
-            XhttpPaddingPlacement::Cookie => cookies.push((config.padding_key(), padding)),
+            XhttpPaddingPlacement::Cookie => {
+                cookies.push(format!("{}={padding}", config.padding_key()))
+            }
         }
     } else {
         headers.push((
             "referer",
             format!(
-                "{scheme}://{authority}{base}?x_padding={}",
+                "{uri}?x_padding={}",
                 "X".repeat(sample(bounds).max(1) as usize)
             ),
         ));
     }
+
+    let seq = sequence.map(|n| n.to_string());
     for (placement, key, value) in [
         (
             config.session_id_placement,
             config.session_id_key(),
-            Some(session)
-                .filter(|session| !session.is_empty())
-                .map(str::to_owned),
+            session,
         ),
         (
             config.seq_placement,
             config.seq_key(),
-            sequence.map(|sequence| sequence.to_string()),
+            seq.as_deref().unwrap_or_default(),
         ),
     ] {
-        let Some(value) = value else { continue };
+        if value.is_empty() {
+            continue;
+        }
         match placement {
-            XhttpPlacement::Path => {}
-            XhttpPlacement::Query => query.push((key, value)),
-            XhttpPlacement::Header => headers.push((key, value)),
-            XhttpPlacement::Cookie => cookies.push((key, value)),
+            XhttpPlacement::Path => {
+                if !uri.ends_with('/') {
+                    uri.push('/');
+                }
+                uri.push_str(value);
+            }
+            XhttpPlacement::Query => query.push((key, value.to_owned())),
+            XhttpPlacement::Header => headers.push((key, value.to_owned())),
+            XhttpPlacement::Cookie => cookies.push(format!("{key}={value}")),
         }
     }
-    let path_session = match config.session_id_placement {
-        XhttpPlacement::Path => session,
-        _ => "",
-    };
-    let path_sequence = sequence.filter(|_| config.seq_placement == XhttpPlacement::Path);
-    let mut uri = format!(
-        "{scheme}://{authority}{}",
-        path.segments(path_session, path_sequence)
-    );
-    let query = path.query(&query);
-    if !query.is_empty() {
-        uri.push('?');
-        uri.push_str(&query);
-    }
+    path.append_query(&mut uri, query);
     let mut request = Request::builder()
         .method(if upload {
             config.uplink_method()?
@@ -232,7 +209,7 @@ pub fn request(
         request = request.header(name, value);
     }
     if !cookies.is_empty() {
-        request = request.header(http::header::COOKIE, cookie_header(&cookies));
+        request = request.header(http::header::COOKIE, cookies.join("; "));
     }
     let mut request = request.body(()).map_err(io::Error::other)?;
     if upload && sequence.is_none() && !config.no_grpc_header {
@@ -242,14 +219,6 @@ pub fn request(
         );
     }
     Ok(request)
-}
-
-fn cookie_header(cookies: &[(&str, String)]) -> String {
-    cookies
-        .iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 /// Puts a packet in `<key>-<n>` headers or `<key>_<n>` cookies, as Xray's
@@ -263,19 +232,26 @@ pub fn inline_payload(
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
     let bounds = config.uplink_chunk_bounds()?;
     let key = config.uplink_data_key();
+    let in_cookie = config.uplink_data_placement == XhttpDataPlacement::Cookie;
+    let mut cookies = Vec::new();
     let mut rest = encoded.as_str();
-    let mut chunks = Vec::new();
+    let mut index = 0usize;
     while !rest.is_empty() {
-        let (chunk, tail) = rest.split_at((sample_layout(bounds) as usize).min(rest.len()));
-        chunks.push(chunk);
+        let size = (sample_layout(bounds) as usize).min(rest.len());
+        let (chunk, tail) = rest.split_at(size);
+        if in_cookie {
+            cookies.push(format!("{key}_{index}={chunk}"));
+        } else {
+            let name =
+                http::HeaderName::try_from(format!("{key}-{index}")).map_err(io::Error::other)?;
+            headers
+                .try_insert(name, chunk.parse().map_err(io::Error::other)?)
+                .map_err(io::Error::other)?;
+        }
+        index += 1;
         rest = tail;
     }
-    if config.uplink_data_placement == XhttpDataPlacement::Cookie {
-        let mut cookies: Vec<_> = chunks
-            .iter()
-            .enumerate()
-            .map(|(i, chunk)| format!("{key}_{i}={chunk}"))
-            .collect();
+    if in_cookie {
         if let Some(existing) = headers.get(http::header::COOKIE) {
             cookies.push(existing.to_str().map_err(io::Error::other)?.to_owned());
         }
@@ -285,15 +261,6 @@ pub fn inline_payload(
                 cookies.join("; ").parse().map_err(io::Error::other)?,
             )
             .map_err(io::Error::other)?;
-    } else {
-        for (i, chunk) in chunks.into_iter().enumerate() {
-            headers
-                .try_insert(
-                    http::HeaderName::try_from(format!("{key}-{i}")).map_err(io::Error::other)?,
-                    chunk.parse().map_err(io::Error::other)?,
-                )
-                .map_err(io::Error::other)?;
-        }
     }
     Ok(())
 }
@@ -692,12 +659,18 @@ mod tests {
     }
     #[test]
     fn path_query_and_escaping_preserved() {
-        assert_eq!(
-            Path::new("a%2Fb?q=a%2Bb")
-                .unwrap()
-                .request("session", Some(12)),
-            "/a%252Fb/session/12?q=a%2Bb"
-        );
+        let (config, path) = layout(serde_json::json!({"path": "a%2Fb?q=a%2Bb"}));
+        let packet = request(
+            &config,
+            &path,
+            "front.test",
+            true,
+            "session",
+            Some(12),
+            true,
+        )
+        .unwrap();
+        assert_eq!(uri(&packet), "/a%252Fb/session/12?q=a%2Bb");
     }
     #[test]
     fn referer_padding_replaces_query_and_accepts_relative_references() {
@@ -770,14 +743,7 @@ mod tests {
     }
 
     fn layout(fields: serde_json::Value) -> (ResolvedXhttpClientConfig, Path) {
-        let mut value = serde_json::json!({"protocol": {"type": "socks"}});
-        value
-            .as_object_mut()
-            .unwrap()
-            .extend(fields.as_object().unwrap().clone());
-        let config: ResolvedXhttpClientConfig =
-            crate::config::test_support::from_json(value).unwrap();
-        config.validate().unwrap();
+        let config = crate::config::test_support::xhttp_layout(fields).unwrap();
         let path = Path::client(&config).unwrap();
         (config, path)
     }
@@ -862,7 +828,7 @@ mod tests {
                 cookie,
                 "{fields}"
             );
-            let referer = request.headers()["referer"].to_str().unwrap().to_owned();
+            let referer = request.headers()["referer"].to_str().unwrap();
             assert!(
                 referer.starts_with(&format!("https://front.test{}?x_padding=X", path.base)),
                 "{referer}"
@@ -919,10 +885,10 @@ mod tests {
     #[test]
     fn inline_packets_decode_as_the_server_reads_them() {
         let payload: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 256) as u8).collect();
-        for (placement, key) in [("header", "X-Data"), ("cookie", "X-Data")] {
+        for placement in ["header", "cookie"] {
             let (config, path) = layout(serde_json::json!({
                 "mode": "packet-up", "uplink_data_placement": placement,
-                "uplink_data_key": key, "uplink_chunk_size": 64,
+                "uplink_data_key": "X-Data", "uplink_chunk_size": 64,
                 "session_id_placement": "cookie",
             }));
             let mut request =

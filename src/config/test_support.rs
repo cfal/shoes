@@ -414,38 +414,17 @@ impl Inline for ResolvedRealityServerConfig {
 impl Inline for ResolvedXhttpClientConfig {
     type Source = super::xhttp::XhttpClientConfig;
     fn inline(source: Self::Source) -> Self {
-        Self {
-            path: source.path,
-            host: source.host,
-            mode: source.mode,
-            http_version: source.http_version,
-            x_padding_bytes: source.x_padding_bytes,
-            sc_max_each_post_bytes: source.sc_max_each_post_bytes,
-            sc_min_posts_interval_ms: source.sc_min_posts_interval_ms,
-            no_grpc_header: source.no_grpc_header,
-            x_padding_obfs_mode: source.x_padding_obfs_mode,
-            x_padding_key: source.x_padding_key,
-            x_padding_header: source.x_padding_header,
-            x_padding_placement: source.x_padding_placement,
-            x_padding_method: source.x_padding_method,
-            uplink_http_method: source.uplink_http_method,
-            session_id_placement: source.session_id_placement,
-            session_id_key: source.session_id_key,
-            session_id_table: source.session_id_table,
-            session_id_length: source.session_id_length,
-            seq_placement: source.seq_placement,
-            seq_key: source.seq_key,
-            uplink_data_placement: source.uplink_data_placement,
-            uplink_data_key: source.uplink_data_key,
-            uplink_chunk_size: source.uplink_chunk_size,
-            download_idle_timeout_secs: source.download_idle_timeout_secs,
-            packet_pipeline_depth: source.packet_pipeline_depth,
-            headers: source.headers,
-            limits: source.limits,
-            pool: source.pool,
-            protocol: Box::new(ResolvedClientProxyConfig::inline(*source.protocol)),
-        }
+        super::lower::xhttp_client(source, ResolvedClientProxyConfig::inline)
     }
+}
+
+pub(crate) fn xhttp_layout(
+    mut fields: serde_json::Value,
+) -> std::io::Result<ResolvedXhttpClientConfig> {
+    fields["protocol"] = serde_json::json!({"type": "socks"});
+    let config: ResolvedXhttpClientConfig = from_json(fields).map_err(std::io::Error::other)?;
+    config.validate()?;
+    Ok(config)
 }
 
 impl Inline for ResolvedXhttpServerConfig {

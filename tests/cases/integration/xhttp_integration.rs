@@ -1097,7 +1097,7 @@ async fn shoes_client_xray_server_request_layouts() -> fixture::Result {
         for &(version, mode) in cases {
             for matching in [true, false] {
                 eprintln!("XHTTP request layout {name}: {version} {mode}, matching={matching}");
-                let fields = shoes_fields.clone();
+                let fields = shoes_fields.as_object().unwrap();
                 let pair = fixture
                     .start_with_client_patch(
                         fixture::Case {
@@ -1107,12 +1107,12 @@ async fn shoes_client_xray_server_request_layouts() -> fixture::Result {
                             version,
                             mode,
                         },
-                        move |endpoint| {
+                        |endpoint| {
                             let xhttp = fixture::shoes_xhttp(endpoint).as_object_mut().unwrap();
-                            if fields.get("uplink_data_placement").is_some() {
+                            if fields.contains_key("uplink_data_placement") {
                                 xhttp.remove("sc_max_each_post_bytes");
                             }
-                            xhttp.extend(fields.as_object().unwrap().clone());
+                            xhttp.extend(fields.clone());
                             if !matching {
                                 xhttp.insert(mismatch_key.to_owned(), json!("wrong"));
                             }

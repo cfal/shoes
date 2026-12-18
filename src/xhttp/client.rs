@@ -781,15 +781,17 @@ impl Client {
                             done = inflight.next(), if !inflight.is_empty() => window.acknowledge(done.unwrap()?),
                         }
                     };
-                    let chunks: std::collections::VecDeque<_> =
-                        chunks.into_iter().map(|chunk| chunk.into_bytes()).collect();
                     let mut request = if self.config.inline_uplink_data() {
-                        let payload: Vec<u8> = chunks.iter().flatten().copied().collect();
+                        let mut payload = Vec::with_capacity(size);
+                        for chunk in &chunks {
+                            payload.extend_from_slice(chunk.as_ref());
+                        }
                         let mut request =
                             self.request(session, Some(sequence), true, Body::Empty)?;
                         wire::inline_payload(&self.config, request.headers_mut(), &payload)?;
                         request
                     } else {
+                        let chunks = chunks.into_iter().map(|chunk| chunk.into_bytes()).collect();
                         let mut request =
                             self.request(session, Some(sequence), true, Body::Chunks(chunks))?;
                         request
