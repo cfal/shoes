@@ -15,7 +15,9 @@ use super::{
 };
 use crate::{
     address::NetLocation,
-    config::xhttp::{MAX_PADDING_BYTES, ResolvedXhttpClientConfig, XhttpMode, XhttpVersion},
+    config::xhttp::{
+        MAX_PADDING_BYTES, ResolvedXhttpClientConfig, XhttpMode, XhttpPaddingMethod, XhttpVersion,
+    },
     resources::Budget,
     tcp::carrier_dialer::{CarrierDialer, RouteKey},
 };
@@ -207,7 +209,15 @@ impl Client {
     }
 
     async fn dial(&self, dialer: &Arc<dyn CarrierDialer>) -> io::Result<Arc<Carrier>> {
-        let header_limit = 8192 + MAX_PADDING_BYTES as usize;
+        // Header limits count decoded bytes. The shortest base62 HPACK code is five bits.
+        let padding_limit = if self.config.x_padding_obfs_mode
+            && self.config.x_padding_method == XhttpPaddingMethod::Tokenish
+        {
+            (MAX_PADDING_BYTES as usize * 8).div_ceil(5)
+        } else {
+            MAX_PADDING_BYTES as usize
+        };
+        let header_limit = 8192 + padding_limit;
         let carrier = tokio::time::timeout(
             Duration::from_secs(self.config.limits.setup_timeout_secs),
             async {
@@ -632,11 +642,7 @@ impl Client {
         memory: Memory,
         tasks: &Tasks,
     ) -> io::Result<()> {
-        let max_packet_bytes = wire::sample(
-            self.config
-                .sc_max_each_post_bytes
-                .bounds((1_000_000, 1_000_000), false)?,
-        ) as usize;
+        let max_packet_bytes = wire::sample(self.config.packet_bounds()?) as usize;
         // With a shared byte cap, staging can consume space needed by a download before its ACK.
         let h1_lookahead =
             self.version == XhttpVersion::H1 && self.config.limits.session_byte_limit().is_none();

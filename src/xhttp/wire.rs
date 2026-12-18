@@ -103,14 +103,30 @@ impl Path {
                 .map(|(key, value)| ((*key).to_owned(), value.clone())),
         );
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        url::form_urlencoded::Serializer::new(String::new())
-            .extend_pairs(pairs)
-            .finish()
+        encode_query(pairs)
     }
+}
+
+fn encode_query<K: AsRef<str>, V: AsRef<str>>(pairs: impl IntoIterator<Item = (K, V)>) -> String {
+    // Go's url.QueryEscape and form encoding disagree on these two characters.
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs)
+        .finish()
+        .replace('*', "%2A")
+        .replace("%7E", "~")
 }
 
 pub fn sample(range: (u32, u32)) -> u32 {
     rand::random_range(range.0..=range.1)
+}
+
+// Xray's RandBetween excludes the upper endpoint of nonconstant ranges.
+fn sample_layout((min, max): (u32, u32)) -> u32 {
+    if min == max {
+        min
+    } else {
+        rand::random_range(min..max)
+    }
 }
 
 /// A new session ID: from `session_id_table` when one is set, a UUID otherwise.
@@ -119,7 +135,7 @@ pub fn session_id(config: &ResolvedXhttpClientConfig) -> io::Result<String> {
         return Ok(crate::uuid_util::generate_uuid());
     };
     let table = table.as_bytes();
-    let length = sample(config.session_id_length.bounds((0, 0), false)?) as usize;
+    let length = sample_layout(config.session_id_length.bounds((0, 0), false)?) as usize;
     Ok((0..length)
         .map(|_| table[rand::random_range(0..table.len())] as char)
         .collect())
@@ -138,16 +154,19 @@ pub fn request(
     let mut headers = Vec::new();
     let mut cookies = Vec::new();
     let mut query = Vec::new();
-    let length = sample(config.x_padding_bytes.bounds((100, 1000), false)?).max(1) as usize;
+    let bounds = config.x_padding_bytes.bounds((100, 1000), false)?;
     let base = percent_encoding::utf8_percent_encode(&path.base, PATH_ESCAPE);
     if config.x_padding_obfs_mode {
-        let padding = padding::generate(config.x_padding_method, length);
+        let padding = padding::generate(
+            config.x_padding_method,
+            sample_layout(bounds).max(1) as usize,
+        );
         match config.x_padding_placement {
             XhttpPaddingPlacement::QueryInHeader => headers.push((
                 config.padding_header(),
                 format!(
-                    "{scheme}://{authority}{base}?{}={padding}",
-                    config.padding_key()
+                    "{scheme}://{authority}{base}?{}",
+                    encode_query([(config.padding_key(), padding)])
                 ),
             )),
             XhttpPaddingPlacement::Header => headers.push((config.padding_header(), padding)),
@@ -159,7 +178,7 @@ pub fn request(
             "referer",
             format!(
                 "{scheme}://{authority}{base}?x_padding={}",
-                "X".repeat(length)
+                "X".repeat(sample(bounds).max(1) as usize)
             ),
         ));
     }
@@ -247,7 +266,7 @@ pub fn inline_payload(
     let mut rest = encoded.as_str();
     let mut chunks = Vec::new();
     while !rest.is_empty() {
-        let (chunk, tail) = rest.split_at((sample(bounds) as usize).min(rest.len()));
+        let (chunk, tail) = rest.split_at((sample_layout(bounds) as usize).min(rest.len()));
         chunks.push(chunk);
         rest = tail;
     }
@@ -260,16 +279,20 @@ pub fn inline_payload(
         if let Some(existing) = headers.get(http::header::COOKIE) {
             cookies.push(existing.to_str().map_err(io::Error::other)?.to_owned());
         }
-        headers.insert(
-            http::header::COOKIE,
-            cookies.join("; ").parse().map_err(io::Error::other)?,
-        );
+        headers
+            .try_insert(
+                http::header::COOKIE,
+                cookies.join("; ").parse().map_err(io::Error::other)?,
+            )
+            .map_err(io::Error::other)?;
     } else {
         for (i, chunk) in chunks.into_iter().enumerate() {
-            headers.insert(
-                http::HeaderName::try_from(format!("{key}-{i}")).map_err(io::Error::other)?,
-                chunk.parse().map_err(io::Error::other)?,
-            );
+            headers
+                .try_insert(
+                    http::HeaderName::try_from(format!("{key}-{i}")).map_err(io::Error::other)?,
+                    chunk.parse().map_err(io::Error::other)?,
+                )
+                .map_err(io::Error::other)?;
         }
     }
     Ok(())
@@ -929,6 +952,44 @@ mod tests {
     }
 
     #[test]
+    fn query_keys_round_trip_and_ranges_follow_xray() {
+        let (config, path) = layout(serde_json::json!({
+            "path":"/t?t=~*&a=1&a=2", "mode":"packet-up",
+            "session_id_table":"hex", "session_id_length":"8-9",
+            "session_id_placement":"query", "session_id_key":"a",
+            "seq_placement":"query", "seq_key":"p+q",
+            "x_padding_obfs_mode":true, "x_padding_key":"test+key&more", "x_padding_bytes":"100-101",
+            "uplink_http_method":"PUT","uplink_data_placement":"header","uplink_chunk_size":"64-65",
+        }));
+        let id = session_id(&config).unwrap();
+        assert_eq!(id.len(), 8);
+        let mut packet = request(&config, &path, "front.test", true, &id, Some(7), true).unwrap();
+        assert_eq!(packet.method(), Method::PUT);
+        assert_eq!(uri(&packet), format!("/t?a={id}&p%2Bq=7&t=~%2A"));
+        assert_eq!(
+            packet.headers()["x-padding"],
+            format!("https://front.test/t?test%2Bkey%26more={}", "X".repeat(100))
+        );
+        inline_payload(&config, packet.headers_mut(), &[42; 480]).unwrap();
+        for i in 0..10 {
+            assert_eq!(packet.headers()[format!("x-data-{i}")].len(), 64);
+        }
+        assert!(!packet.headers().contains_key("content-length"));
+        let download = request(&config, &path, "front.test", true, &id, None, false).unwrap();
+        assert_eq!(download.method(), Method::GET);
+        assert_eq!(uri(&download), format!("/t?a={id}&t=~%2A"));
+    }
+
+    #[test]
+    fn too_many_inline_headers_returns_an_error() {
+        let (config, _) = layout(serde_json::json!({
+            "mode":"packet-up", "uplink_data_placement":"header", "uplink_chunk_size":64,
+            "sc_max_each_post_bytes":2_000_000,
+        }));
+        assert!(inline_payload(&config, &mut HeaderMap::new(), &vec![0; 2_000_000]).is_err());
+    }
+
+    #[test]
     fn session_ids_come_from_the_table() {
         let (config, _) = layout(serde_json::json!({}));
         assert_eq!(session_id(&config).unwrap().len(), 36);
@@ -937,7 +998,7 @@ mod tests {
         }));
         for _ in 0..50 {
             let id = session_id(&config).unwrap();
-            assert!((8..=12).contains(&id.len()), "{id}");
+            assert!((8..12).contains(&id.len()), "{id}");
             assert!(id.bytes().all(|b| b"0123456789abcdef".contains(&b)), "{id}");
         }
     }

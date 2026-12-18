@@ -985,12 +985,27 @@ struct Layout {
     cases: &'static [(&'static str, &'static str)],
     xray_extra: Value,
     shoes_fields: Value,
+    mismatch_key: &'static str,
 }
 
 fn request_layouts() -> Vec<Layout> {
     vec![
         Layout {
+            name: "maximum tokenish padding",
+            mismatch_key: "x_padding_header",
+            cases: &[
+                ("h2", "stream-one"),
+                ("h1", "stream-one"),
+                ("h3", "stream-one"),
+            ],
+            xray_extra: json!({"xPaddingObfsMode":true,"xPaddingPlacement":"header","xPaddingMethod":"tokenish",
+                "xPaddingBytes":65536,"serverMaxHeaderBytes":131072}),
+            shoes_fields: json!({"x_padding_obfs_mode":true,"x_padding_placement":"header",
+                "x_padding_method":"tokenish","x_padding_bytes":65536}),
+        },
+        Layout {
             name: "share link",
+            mismatch_key: "session_id_key",
             cases: &[
                 ("h1", "packet-up"),
                 ("h2", "packet-up"),
@@ -1009,29 +1024,40 @@ fn request_layouts() -> Vec<Layout> {
         },
         Layout {
             name: "headers",
-            cases: &[("h1", "packet-up"), ("h2", "packet-up")],
+            mismatch_key: "seq_key",
+            cases: &[
+                ("h1", "packet-up"),
+                ("h2", "packet-up"),
+                ("h3", "packet-up"),
+            ],
             xray_extra: json!({"xPaddingObfsMode":true,"xPaddingHeader":"X-Pad","xPaddingPlacement":"header",
                 "uplinkHTTPMethod":"PUT","sessionIDPlacement":"header","sessionIDKey":"X-Sid",
-                "seqPlacement":"cookie","uplinkDataPlacement":"header","uplinkDataKey":"X-Up",
-                "serverMaxHeaderBytes":65536}),
+                "seqPlacement":"cookie","uplinkDataPlacement":"header","uplinkDataKey":"X-Up"}),
             shoes_fields: json!({"x_padding_obfs_mode":true,"x_padding_header":"X-Pad","x_padding_placement":"header",
                 "uplink_http_method":"PUT","session_id_placement":"header","session_id_key":"X-Sid",
-                "seq_placement":"cookie","uplink_data_placement":"header","uplink_data_key":"X-Up"}),
+                "seq_placement":"cookie","uplink_data_placement":"header","uplink_data_key":"X-Up",
+                "uplink_chunk_size":1024}),
         },
         Layout {
             name: "cookies",
-            cases: &[("h2", "packet-up")],
+            mismatch_key: "seq_key",
+            cases: &[
+                ("h1", "packet-up"),
+                ("h2", "packet-up"),
+                ("h3", "packet-up"),
+            ],
             xray_extra: json!({"xPaddingObfsMode":true,"xPaddingKey":"pad","xPaddingPlacement":"cookie",
                 "xPaddingMethod":"tokenish","sessionIDPlacement":"cookie","seqPlacement":"header",
                 "sessionIDTable":"Base62","sessionIDLength":"20-24",
-                "uplinkDataPlacement":"cookie","serverMaxHeaderBytes":65536}),
+                "uplinkDataPlacement":"cookie","uplinkHTTPMethod":"HEAD"}),
             shoes_fields: json!({"x_padding_obfs_mode":true,"x_padding_key":"pad","x_padding_placement":"cookie",
                 "x_padding_method":"tokenish","session_id_placement":"cookie","seq_placement":"header",
                 "session_id_table":"Base62","session_id_length":"20-24",
-                "uplink_data_placement":"cookie"}),
+                "uplink_data_placement":"cookie","uplink_http_method":"HEAD"}),
         },
         Layout {
             name: "streams",
+            mismatch_key: "x_padding_key",
             cases: &[
                 ("h2", "stream-up"),
                 ("h2", "stream-one"),
@@ -1041,6 +1067,15 @@ fn request_layouts() -> Vec<Layout> {
                 "uplinkHTTPMethod":"PUT","sessionIDPlacement":"query"}),
             shoes_fields: json!({"x_padding_obfs_mode":true,"x_padding_key":"pad","x_padding_placement":"query",
                 "uplink_http_method":"PUT","session_id_placement":"query"}),
+        },
+        Layout {
+            name: "escaped padding key",
+            mismatch_key: "x_padding_key",
+            cases: &[("h2", "packet-up")],
+            xray_extra: json!({"xPaddingObfsMode":true,"xPaddingKey":"test+key","xPaddingBytes":100,
+                "uplinkHTTPMethod":"OPTIONS"}),
+            shoes_fields: json!({"x_padding_obfs_mode":true,"x_padding_key":"test+key","x_padding_bytes":100,
+                "uplink_http_method":"OPTIONS"}),
         },
     ]
 }
@@ -1054,13 +1089,10 @@ async fn shoes_client_xray_server_request_layouts() -> fixture::Result {
         cases,
         xray_extra,
         shoes_fields,
+        mismatch_key,
     } in request_layouts()
     {
         let mut fixture = Fixture::new(Peer::Xray).await?;
-        // Packets in headers or cookies must fit the server's header limit.
-        if shoes_fields.get("uplink_data_placement").is_some() {
-            fixture.post_bytes = 8192;
-        }
         fixture.xray_extra = Some(xray_extra);
         for &(version, mode) in cases {
             for matching in [true, false] {
@@ -1076,11 +1108,13 @@ async fn shoes_client_xray_server_request_layouts() -> fixture::Result {
                             mode,
                         },
                         move |endpoint| {
-                            if matching {
-                                let xhttp = fixture::shoes_xhttp(endpoint);
-                                for (key, value) in fields.as_object().unwrap() {
-                                    xhttp[key] = value.clone();
-                                }
+                            let xhttp = fixture::shoes_xhttp(endpoint).as_object_mut().unwrap();
+                            if fields.get("uplink_data_placement").is_some() {
+                                xhttp.remove("sc_max_each_post_bytes");
+                            }
+                            xhttp.extend(fields.as_object().unwrap().clone());
+                            if !matching {
+                                xhttp.insert(mismatch_key.to_owned(), json!("wrong"));
                             }
                         },
                     )
@@ -1098,7 +1132,6 @@ async fn shoes_client_xray_server_request_layouts() -> fixture::Result {
                     .map_err(|error| format!("{context}: {error}"))?
                     .map_err(|error| format!("{context}: {error}"))?;
                 } else {
-                    // Xray must hold the client to the layout, or the cases above prove nothing.
                     assert_rejected(pair.socks, target)
                         .await
                         .map_err(|error| format!("{context}: {error}"))?;

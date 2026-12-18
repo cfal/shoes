@@ -44,11 +44,12 @@ while its download waits for the old reader to consume or release those bytes.
 
 ## Request layout
 
-These client settings reproduce Xray's options for where a request carries its
-session ID, packet sequence number, padding and packet data, and which method
-uploads use. Set them only to match an Xray server configured with the same
-options. A Shoes server has none of them and reads only the default layout: the
-session ID and sequence number in the path, `x_padding` in a Referer URL, and
+Match the Xray server's session and sequence locations, padding settings and
+accepted packet sources. The upload method and session alphabet can also match
+an intermediary's requirements. Xray distinguishes GET uploads by the presence
+of a sequence number and does not enforce an exact method or alphabet.
+A Shoes server expects the session ID and sequence number in the path,
+`x_padding` in a Referer URL or the request query, and
 packets in POST or GET bodies, `X-Data-<n>` headers or `X-Data_<n>` cookies.
 
 The fields take Xray's names in snake case, and Xray's values. This sketch matches
@@ -80,12 +81,14 @@ protocol:
 - `session_id_placement` and `seq_placement`: `path` (default), `query`, `header`
   or `cookie`. `session_id_key` and `seq_key` name the query parameter, header or
   cookie: `x_session` and `x_seq` by default, `X-Session` and `X-Seq` in a header.
-  As in Xray, the path ends with `/` only while one of the two is in the path.
+  The client adds a trailing `/` when either ID uses the path.
 - `session_id_table` and `session_id_length`: session IDs of `session_id_length`
   characters (a number or a `min-max` range from 1 to 256) drawn from the table,
   instead of UUIDs. The table is a string of letters, digits, `-` and `_`, or one
   of Xray's names: `ALPHABET`, `Alphabet`, `alphabet`, `BASE36`, `base36`,
-  `Base62`, `HEX`, `hex` or `number`. As in Xray, it must allow at least 2^31 IDs.
+  `Base62`, `HEX`, `hex` or `number`. Shoes requires distinct characters and
+  at least 2^31 possible IDs at the shortest length. For example, use at least
+  10 digits with `number` or 8 characters with `hex`.
 - `x_padding_obfs_mode: true` uses the padding settings below instead of the
   `x_padding` query in a Referer URL; without it they are ignored.
   `x_padding_placement` is `queryInHeader` (default: a URL in `x_padding_header`
@@ -96,22 +99,33 @@ protocol:
   digits whose HPACK Huffman length is within two bytes of the `x_padding_bytes`
   sample.
 - `uplink_http_method`: the method of upload requests, `POST` by default and
-  case-insensitive. `GET` requires `mode: packet-up`; `CONNECT` is refused.
-  Downloads always use GET.
-- `uplink_data_placement`: `auto` or `body` (default; both send packets as the
+  case-insensitive. `GET` and `HEAD` require `mode: packet-up`. Shoes rejects `CONNECT`.
+  Omit `Access-Control-Request-Method` for OPTIONS uploads because Xray treats
+  that combination as a CORS preflight. Downloads always use GET.
+- `uplink_data_placement`: `auto` (default) or `body` (both send packets as the
   body), `header` or `cookie`, the last two only with `mode: packet-up`. Packets
   are then sent as unpadded URL-safe base64 split into `<uplink_data_key>-0`,
   `-1`, … headers or `<uplink_data_key>_0`, `_1`, … cookies of
   `uplink_chunk_size` characters (default 3000-4000 for headers and 2048-3072 for
   cookies, at least 64). `uplink_data_key` defaults to `X-Data` for headers and
-  `x_data` for cookies. A packet is still up to `sc_max_each_post_bytes`; keep it
-  small enough for the server's header limit, which in Xray is
-  `serverMaxHeaderBytes` (8192 by default).
+  `x_data` for cookies. Shoes defaults `sc_max_each_post_bytes` to 2048 for these
+  two placements and 1000000 for body uploads. All chunks share one request.
+  Allow room for base64 expansion, padding and other headers when overriding the
+  packet size. Xray's H1/H2 `serverMaxHeaderBytes` defaults to 8192. Its H3 listener
+  uses the HTTP/3 library's limit instead.
+
+For `session_id_length`, `uplink_chunk_size` and obfuscated `x_padding_bytes`,
+Shoes follows Xray and samples below the upper endpoint. For example, `20-24`
+selects 20 through 23. Use a single number for a fixed value.
 
 The names a client sets must differ from each other and from `headers`, and be
 valid where they go: a header name other than Host, Cookie or a framing header
 (Referer only for padding), or an RFC 6265 cookie name. `headers` cannot include
-Cookie while the client sets cookies.
+Cookie while the client sets cookies. Keep the sequence key out of the configured
+query and leave `Content-Type` free for streaming uploads unless `no_grpc_header`
+is enabled. Xray looks for obfuscated padding in a cookie first, then a header,
+then the query. Avoid other fields that would shadow it. In `auto`, Xray also
+reads numbered data headers and cookies before the body.
 
 ## Modes and transport
 
@@ -306,9 +320,9 @@ Cookie while the client sets cookies.
   when Go GC discards pooled connections with unread responses. Sustained uploads
   to slow destinations can therefore fail despite bounded server backpressure.
   Prefer H2/H3 or a streaming mode for these clients; disabling GC is not a production fix.
-- Advanced placement/padding obfuscation, custom session IDs, separate downloads,
-  full XMUX policy, and legacy Vision over XHTTP are not supported. Unsupported
-  options are rejected rather than silently ignored. Public CDN compatibility is not implied.
+- Only clients can configure request layout, padding obfuscation and session ID
+  generation. Shoes does not support separate downloads, full XMUX policy or
+  legacy Vision over XHTTP. Public CDN compatibility is not implied.
 - REALITY XHTTP interoperates with Xray 26.10.29 in both directions over H2,
   including all three modes and `auto`. REALITY prefers X25519MLKEM768 with
   X25519 fallback according to the cover target. Optional `mldsa65_seed` and
