@@ -350,7 +350,7 @@ async fn fake_dns_raw_forwarding_over_verified_tls_preserves_and_guards_answers(
         let cert = rcgen::generate_simple_self_signed(vec!["dns.example".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let mut server_tls = rustls::ServerConfig::builder()
+        let mut server_tls = shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.cert.der().clone()],
@@ -370,7 +370,7 @@ async fn fake_dns_raw_forwarding_over_verified_tls_preserves_and_guards_answers(
         raw.context = PoolContext::new(
             ResolverOpts::default(),
             TlsConfig {
-                config: rustls::ClientConfig::builder()
+                config: shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
                     .with_root_certificates(roots)
                     .with_no_client_auth(),
             },

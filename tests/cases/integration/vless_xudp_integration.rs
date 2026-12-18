@@ -16,7 +16,7 @@ use shoes_test_support as common;
 
 use common::test_fixture::{start_shoes_server, start_singbox_server};
 use common::test_servers::{
-    TestServer, TlsVersion, start_tls_stream_echo_server, start_udp_echo_server,
+    TestServer, start_reality_tls_template, start_udp_echo_server,
     start_udp_echo_server_with_suffix,
 };
 use common::vless::{VlessDestination, VlessUdpClient, parse_uuid};
@@ -46,14 +46,7 @@ async fn connect_vless_udp(
 
 // Bind the wildcard decoy before allocating proxy ports so it cannot steal their reservations.
 async fn start_reality_decoy() -> std::io::Result<(TestServer, String)> {
-    let (certificate, key, ca) = common::certs::generate_ca_signed_cert_bundle_files("test.local")?;
-    let mut certificate_chain = std::fs::read(&certificate)?;
-    certificate_chain.extend_from_slice(&std::fs::read(&ca)?);
-    std::fs::write(&certificate, certificate_chain)?;
-
-    let server =
-        start_tls_stream_echo_server("0.0.0.0", 0, &certificate, &key, TlsVersion::Tls13Only)
-            .await?;
+    let server = start_reality_tls_template().await?;
     let destination = format!("localhost:{}", server.local_addr().port());
     Ok((server, destination))
 }

@@ -546,18 +546,14 @@ fn create_tls_config(
 
     // Create server config based on TLS version
     let config = match tls_version {
-        TlsVersion::Tls12Only => {
-            ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
-                .with_no_client_auth()
-                .with_single_cert(certs, key.into())
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
-        }
-        TlsVersion::Tls13Only => {
-            ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                .with_no_client_auth()
-                .with_single_cert(certs, key.into())
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
-        }
+        TlsVersion::Tls12Only => crate::tls::server_builder(&[&rustls::version::TLS12])
+            .with_no_client_auth()
+            .with_single_cert(certs, key.into())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+        TlsVersion::Tls13Only => crate::tls::server_builder(&[&rustls::version::TLS13])
+            .with_no_client_auth()
+            .with_single_cert(certs, key.into())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
     };
 
     Ok(Arc::new(config))

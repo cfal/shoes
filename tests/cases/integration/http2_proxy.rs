@@ -220,7 +220,7 @@ async fn pooled_prefixes_do_not_share_a_subsequent_h2_carrier() -> io::Result<()
 async fn h2_tls_tunnels_share_one_socket_and_handshake() -> io::Result<()> {
     tokio::time::timeout(Duration::from_secs(15), async {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut tls_config = rustls::ServerConfig::builder()
+        let mut tls_config = shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.cert.der().clone()],

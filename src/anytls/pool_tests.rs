@@ -1170,7 +1170,7 @@ async fn chains_reuse_tls_once_per_selected_prefix_for_tcp_and_udp() {
     };
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let server_config = Arc::new(
-        rustls::ServerConfig::builder()
+        shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
             .with_no_client_auth()
             .with_single_cert(
                 vec![certificate.cert.der().clone()],

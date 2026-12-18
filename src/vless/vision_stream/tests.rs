@@ -150,7 +150,7 @@ fn new_connections(backend: Backend) -> (TlsConnection, TlsConnection) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let mut config = rustls::ServerConfig::builder_with_protocol_versions(&[version])
+    let mut config = shoes_test_support::tls::server_builder(&[version])
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.cert.der().clone()],
@@ -158,7 +158,7 @@ fn new_connections(backend: Backend) -> (TlsConnection, TlsConnection) {
         )
         .unwrap();
     config.send_tls13_tickets = 0;
-    let client_config = rustls::ClientConfig::builder_with_protocol_versions(&[version])
+    let client_config = shoes_test_support::tls::client_builder(&[version])
         .with_root_certificates(roots)
         .with_no_client_auth();
     let client = TlsConnection::new(

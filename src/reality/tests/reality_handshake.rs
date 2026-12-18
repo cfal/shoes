@@ -58,7 +58,7 @@ fn interleaved_connections_do_not_share_authentication_state() {
 fn real_target_certificate_never_authenticates_reality() {
     let (cc, _) = configs(CipherSuite::AES_128_GCM_SHA256);
     let cert = rcgen::generate_simple_self_signed(vec!["cover.test".into()]).unwrap();
-    let config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let config = shoes_test_support::tls::server_builder(&[&rustls::version::TLS13])
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.cert.der().clone()],
@@ -128,7 +128,7 @@ fn authenticated_hellos_longer_than_one_record_reach_rustls() {
 #[test]
 fn ordinary_tls_client_hello_is_denied() {
     let (_, sc) = configs(CipherSuite::AES_128_GCM_SHA256);
-    let config = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let config = shoes_test_support::tls::client_builder(&[&rustls::version::TLS13])
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
     let mut client =

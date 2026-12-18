@@ -1876,7 +1876,7 @@ async fn wireguard_dns_tcp_dot_doh_use_the_tunnel_and_fail_closed_after_stop() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let mut server_tls = rustls::ServerConfig::builder()
+        let mut server_tls = shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.cert.der().clone()],
@@ -1952,7 +1952,7 @@ async fn wireguard_dns_tcp_dot_doh_use_the_tunnel_and_fail_closed_after_stop() {
                     vec![connection],
                 )],
             );
-            let tls = rustls::ClientConfig::builder()
+            let tls = shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
                 .with_root_certificates(roots.clone())
                 .with_no_client_auth();
             let resolver =
