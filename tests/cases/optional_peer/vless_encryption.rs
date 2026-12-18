@@ -703,15 +703,27 @@ async fn mixed_and_repeated_key_chains() {
     }
 }
 
-async fn tls_echo(tls12: bool) -> (u16, tokio_rustls::TlsConnector, Task) {
+async fn tls_echo(tls12: bool, transport: Transport) -> (u16, tokio_rustls::TlsConnector, Task) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let versions = if tls12 {
         &[&rustls::version::TLS12][..]
     } else {
         &[&rustls::version::TLS13][..]
     };
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if matches!(
+        transport,
+        Transport::Reality
+            | Transport::XhttpMode {
+                version: "reality",
+                ..
+            }
+    ) {
+        // A P-384 retry would send classical REALITY peers to the cover server.
+        use rustls::crypto::aws_lc_rs::kx_group;
+        provider.kx_groups = vec![kx_group::X25519MLKEM768, kx_group::X25519];
+    }
+    let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(versions)
         .unwrap()
         .with_no_client_auth()
@@ -723,9 +735,7 @@ async fn tls_echo(tls12: bool) -> (u16, tokio_rustls::TlsConnector, Task) {
     server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let client = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(versions)
-        .unwrap()
+    let client = shoes_test_support::tls::client_builder(versions)
         .with_root_certificates(roots)
         .with_no_client_auth();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
@@ -992,7 +1002,7 @@ async fn direct_case(peer: Kind, peer_client: bool, transport: Transport, mode: 
     );
     let (encryption, decryption, _) = credentials(mode, &["mlkem768"]);
     let (server_kind, client_kind) = peer_roles(peer, peer_client);
-    let (target, connector, mut target_task) = tls_echo(tls12).await;
+    let (target, connector, mut target_task) = tls_echo(tls12, transport).await;
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
     let server_port = free_port().await;

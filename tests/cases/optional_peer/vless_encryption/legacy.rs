@@ -158,9 +158,9 @@ async fn decision_case(
         "legacy decisions: {peer:?} client={peer_client} {transport:?} inner_tls12={inner_tls12:?}"
     );
     let (server_kind, client_kind) = peer_roles(peer, peer_client);
-    let (cover, _, mut cover_task) = tls_echo(false).await;
+    let (cover, _, mut cover_task) = tls_echo(false, transport).await;
     let (target, connector, mut target_task) = if let Some(tls12) = inner_tls12 {
-        let (port, connector, task) = tls_echo(tls12).await;
+        let (port, connector, task) = tls_echo(tls12, Transport::Tls).await;
         (port, Some(connector), task)
     } else {
         let (port, _, task) = echo().await;
@@ -287,7 +287,7 @@ async fn exchange_legacy(
     transport: Transport,
     shoes_server: bool,
 ) -> LegacyObservation {
-    let (target, connector, mut target_task) = tls_echo(false).await;
+    let (target, connector, mut target_task) = tls_echo(false, transport).await;
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
     let server_kind = if shoes_server {

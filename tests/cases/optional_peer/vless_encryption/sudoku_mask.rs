@@ -123,7 +123,7 @@ async fn run(case: Case) {
             (enc, dec)
         })
         .unwrap_or_else(|| ("none".into(), "none".into()));
-    let (cover, connector, mut cover_task) = tls_echo(false).await;
+    let (cover, connector, mut cover_task) = tls_echo(false, case.transport).await;
     let (target, _, mut echo_task) = echo().await;
     let udp = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"")
         .await

@@ -191,6 +191,28 @@ fn explicit_order_hello_retry_and_classical_fallback() {
 }
 
 #[test]
+fn ordinary_tls_offers_hybrid_and_p384_before_retrying_x25519() {
+    for (server_groups, group, kind) in [
+        ("", NamedGroup::X25519MLKEM768, HandshakeKind::Full),
+        (
+            "X25519, SecP384r1",
+            NamedGroup::secp384r1,
+            HandshakeKind::Full,
+        ),
+        (
+            "X25519",
+            NamedGroup::X25519,
+            HandshakeKind::FullWithHelloRetryRequest,
+        ),
+    ] {
+        let (client, server) = configs("", server_groups);
+        let (client, server) = handshake(Arc::new(client), Arc::new(server)).unwrap();
+        assert_group(&client, &server, group);
+        assert_eq!(client.handshake_kind(), Some(kind));
+    }
+}
+
+#[test]
 fn provider_selection_is_local_and_ordered() {
     let original: Vec<_> = get_crypto_provider()
         .kx_groups

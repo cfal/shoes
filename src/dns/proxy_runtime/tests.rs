@@ -410,7 +410,7 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let mut tls = rustls::ServerConfig::builder()
+    let mut tls = shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.cert.der().clone()],
@@ -444,7 +444,7 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
         bootstrap,
         Duration::from_secs(5),
     );
-    let tls = rustls::ClientConfig::builder()
+    let tls = shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
         .with_root_certificates(roots)
         .with_no_client_auth();
     let resolver = hickory_resolver::Resolver::builder_with_config(config, provider)

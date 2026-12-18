@@ -106,7 +106,7 @@ async fn wrapped_case(
         ("none".into(), "none".into())
     };
     let (server_kind, client_kind) = peer_roles(peer, peer_client);
-    let (cover, connector, mut cover_task) = tls_echo(false).await;
+    let (cover, connector, mut cover_task) = tls_echo(false, transport).await;
     let (target, _, mut target_task) = echo().await;
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());

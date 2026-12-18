@@ -320,7 +320,7 @@ mod tests {
                         .unwrap();
                         let mut roots = rustls::RootCertStore::empty();
                         roots.add(cert.cert.der().clone()).unwrap();
-                        let mut server = rustls::ServerConfig::builder()
+                        let mut server = shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
                             .with_no_client_auth()
                             .with_single_cert(
                                 vec![cert.cert.der().clone()],
@@ -500,7 +500,7 @@ mod tests {
     async fn only_default_tls_and_reality_handlers_forward_reuse() {
         use crate::reality::RealityClientHandler;
         let config = Arc::new(
-            rustls::ClientConfig::builder()
+            shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
                 .with_root_certificates(rustls::RootCertStore::empty())
                 .with_no_client_auth(),
         );

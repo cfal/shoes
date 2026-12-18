@@ -369,7 +369,7 @@ mod tests {
             let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
             let mut roots = rustls::RootCertStore::empty();
             roots.add(cert.cert.der().clone()).unwrap();
-            let mut tls = rustls::ServerConfig::builder()
+            let mut tls = shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![cert.cert.der().clone()],

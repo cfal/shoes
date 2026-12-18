@@ -37,7 +37,7 @@ async fn prefix(tag: u8, tls: bool) -> Prefix {
     let tls = tls.then(|| {
         let cert = rcgen::generate_simple_self_signed(vec!["naive.invalid".into()]).unwrap();
         Arc::new(
-            rustls::ServerConfig::builder()
+            shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![cert.cert.der().clone()],
