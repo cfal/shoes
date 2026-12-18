@@ -29,6 +29,28 @@ fn deserialize_native_cache_secs<'de, D: serde::Deserializer<'de>>(
     u32::deserialize(deserializer).map(Some)
 }
 
+/// Cache policy for configured upstream resolvers. Does not affect raw DNS exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DnsCacheConfig {
+    /// Maximum number of cached DNS responses. Zero disables caching.
+    pub size: u64,
+    /// Minimum lifetime for successful answers, in seconds.
+    pub min_ttl_secs: u32,
+    /// Optional maximum lifetime for successful answers, in seconds.
+    pub max_ttl_secs: Option<u32>,
+}
+
+impl Default for DnsCacheConfig {
+    fn default() -> Self {
+        Self {
+            size: 8192,
+            min_ttl_secs: 0,
+            max_ttl_secs: None,
+        }
+    }
+}
+
 /// A DNS server specification in config.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -72,10 +94,19 @@ pub enum DnsServerSpec {
             skip_serializing_if = "Option::is_none"
         )]
         native_cache_secs: Option<u32>,
+        #[serde(default)]
+        cache: DnsCacheConfig,
     },
 }
 
 impl DnsServerSpec {
+    pub fn cache(&self) -> DnsCacheConfig {
+        match self {
+            Self::WithOptions { cache, .. } => *cache,
+            Self::Simple(_) => DnsCacheConfig::default(),
+        }
+    }
+
     /// Check if a string looks like a DNS URL (has known scheme) vs a group reference.
     fn is_url_string(s: &str) -> bool {
         s == "system" || s.contains("://")
@@ -249,6 +280,7 @@ pub struct ExpandedDnsSpec {
     pub attempts: usize,
     /// Fixed system lookup memoization window in seconds. 0 disables it.
     pub native_cache_secs: u32,
+    pub cache: DnsCacheConfig,
 }
 
 /// A DNS group with all specs expanded.
@@ -485,6 +517,7 @@ servers: my-dns-group
             connect_timeout_secs: default_connect_timeout_secs(),
             attempts: default_attempts(),
             native_cache_secs: None,
+            cache: Default::default(),
         };
         assert!(!spec.as_group_ref().is_some());
         assert!(spec.as_group_ref().is_none());
