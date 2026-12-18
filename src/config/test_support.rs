@@ -414,23 +414,17 @@ impl Inline for ResolvedRealityServerConfig {
 impl Inline for ResolvedXhttpClientConfig {
     type Source = super::xhttp::XhttpClientConfig;
     fn inline(source: Self::Source) -> Self {
-        Self {
-            path: source.path,
-            host: source.host,
-            mode: source.mode,
-            http_version: source.http_version,
-            x_padding_bytes: source.x_padding_bytes,
-            sc_max_each_post_bytes: source.sc_max_each_post_bytes,
-            sc_min_posts_interval_ms: source.sc_min_posts_interval_ms,
-            no_grpc_header: source.no_grpc_header,
-            download_idle_timeout_secs: source.download_idle_timeout_secs,
-            packet_pipeline_depth: source.packet_pipeline_depth,
-            headers: source.headers,
-            limits: source.limits,
-            pool: source.pool,
-            protocol: Box::new(ResolvedClientProxyConfig::inline(*source.protocol)),
-        }
+        super::lower::xhttp_client(source, ResolvedClientProxyConfig::inline)
     }
+}
+
+pub(crate) fn xhttp_layout(
+    mut fields: serde_json::Value,
+) -> std::io::Result<ResolvedXhttpClientConfig> {
+    fields["protocol"] = serde_json::json!({"type": "socks"});
+    let config: ResolvedXhttpClientConfig = from_json(fields).map_err(std::io::Error::other)?;
+    config.validate()?;
+    Ok(config)
 }
 
 impl Inline for ResolvedXhttpServerConfig {

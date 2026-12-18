@@ -15,7 +15,9 @@ use super::{
 };
 use crate::{
     address::NetLocation,
-    config::xhttp::{MAX_PADDING_BYTES, ResolvedXhttpClientConfig, XhttpMode, XhttpVersion},
+    config::xhttp::{
+        MAX_PADDING_BYTES, ResolvedXhttpClientConfig, XhttpMode, XhttpPaddingMethod, XhttpVersion,
+    },
     resources::Budget,
     tcp::carrier_dialer::{CarrierDialer, RouteKey},
 };
@@ -160,7 +162,7 @@ impl Client {
         mode: XhttpMode,
         security: Security,
     ) -> io::Result<Self> {
-        let path = Path::new(&config.path)?;
+        let path = Path::client(&config)?;
         Ok(Self {
             memory: Arc::new(Budget::new(config.limits.max_buffered_bytes)),
             admission: Arc::new(Budget::new(config.limits.max_sessions)),
@@ -207,7 +209,15 @@ impl Client {
     }
 
     async fn dial(&self, dialer: &Arc<dyn CarrierDialer>) -> io::Result<Arc<Carrier>> {
-        let header_limit = 8192 + MAX_PADDING_BYTES as usize;
+        // Header limits count decoded bytes. The shortest base62 HPACK code is five bits.
+        let padding_limit = if self.config.x_padding_obfs_mode
+            && self.config.x_padding_method == XhttpPaddingMethod::Tokenish
+        {
+            (MAX_PADDING_BYTES as usize * 8).div_ceil(5)
+        } else {
+            MAX_PADDING_BYTES as usize
+        };
+        let header_limit = 8192 + padding_limit;
         let carrier = tokio::time::timeout(
             Duration::from_secs(self.config.limits.setup_timeout_secs),
             async {
@@ -487,7 +497,7 @@ impl Client {
         let session = if self.mode == XhttpMode::StreamOne {
             String::new()
         } else {
-            crate::uuid_util::generate_uuid()
+            wire::session_id(&self.config)?
         };
         let (errors, mut error_receiver) = tokio::sync::mpsc::channel(1);
         let upload_finished = tokio_util::sync::CancellationToken::new();
@@ -632,11 +642,7 @@ impl Client {
         memory: Memory,
         tasks: &Tasks,
     ) -> io::Result<()> {
-        let max_packet_bytes = wire::sample(
-            self.config
-                .sc_max_each_post_bytes
-                .bounds((1_000_000, 1_000_000), false)?,
-        ) as usize;
+        let max_packet_bytes = wire::sample(self.config.packet_bounds()?) as usize;
         // With a shared byte cap, staging can consume space needed by a download before its ACK.
         let h1_lookahead =
             self.version == XhttpVersion::H1 && self.config.limits.session_byte_limit().is_none();
@@ -775,15 +781,24 @@ impl Client {
                             done = inflight.next(), if !inflight.is_empty() => window.acknowledge(done.unwrap()?),
                         }
                     };
-                    let mut request = self.request(
-                        session,
-                        Some(sequence),
-                        true,
-                        Body::Chunks(chunks.into_iter().map(|chunk| chunk.into_bytes()).collect()),
-                    )?;
-                    request
-                        .headers_mut()
-                        .insert(http::header::CONTENT_LENGTH, size.into());
+                    let mut request = if self.config.inline_uplink_data() {
+                        let mut payload = Vec::with_capacity(size);
+                        for chunk in &chunks {
+                            payload.extend_from_slice(chunk.as_ref());
+                        }
+                        let mut request =
+                            self.request(session, Some(sequence), true, Body::Empty)?;
+                        wire::inline_payload(&self.config, request.headers_mut(), &payload)?;
+                        request
+                    } else {
+                        let chunks = chunks.into_iter().map(|chunk| chunk.into_bytes()).collect();
+                        let mut request =
+                            self.request(session, Some(sequence), true, Body::Chunks(chunks))?;
+                        request
+                            .headers_mut()
+                            .insert(http::header::CONTENT_LENGTH, size.into());
+                        request
+                    };
                     let (written, mut uploaded) = UploadSignal::channel();
                     request.extensions_mut().insert(written);
                     next_post_at = tokio::time::Instant::now()

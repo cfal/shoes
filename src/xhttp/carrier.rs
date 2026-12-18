@@ -412,7 +412,8 @@ impl Carrier {
                     .to_string();
                 request
                     .headers_mut()
-                    .insert("host", authority.parse().map_err(io::Error::other)?);
+                    .try_insert("host", authority.parse().map_err(io::Error::other)?)
+                    .map_err(io::Error::other)?;
                 *request.uri_mut() = request
                     .uri()
                     .path_and_query()

@@ -21,6 +21,43 @@ H2 客户端在 45 秒未收到传输数据后发送 PING，并要求在 10 秒�
 
 H2 正常关闭时，已接纳的响应可以继续读取。确认连接失败时，则立即取消被阻塞的会话任务并释放准入名额。已进入应用读取队列的字节仍可在错误之前读取；传输层或中间缓冲区中的字节可能被丢弃，即使已经收到线上的 END_STREAM。已进入应用队列的正常 EOF 不会被后续错误替换。保留的应用字节仍计入字节上限，因此替代会话可以建立连接，但其下载可能需要等待旧读取者消费或释放这些字节。
 
+<a id="request-layout"></a>
+## 请求布局
+
+会话 ID 和序号的位置、填充设置及数据包来源应与 Xray 服务端匹配。上传方法和会话 ID 字符表还可用于满足中间代理的要求。Xray 根据是否有序号判断 GET 是否为上传请求，不强制指定上传方法或字符表。Shoes 服务端要求会话 ID 和序号位于路径中，`x_padding` 位于 Referer URL 或请求查询中，数据包位于 POST 或 GET 请求体、`X-Data-<n>` 标头或 `X-Data_<n>` Cookie 中。
+
+字段采用 Xray 名称的 snake case 形式，取值与 Xray 相同。下面的草图对应 Xray `extra` 中的 `"xPaddingObfsMode": true`、`"xPaddingKey": "_dc"`、`"xPaddingHeader": "Referer"`、`"xPaddingMethod": "tokenish"`、`"uplinkHTTPMethod": "GET"`、`"sessionIDPlacement": "query"`、`"sessionIDKey": "sid"`、`"seqPlacement": "query"` 和 `"seqKey": "page"`：
+
+```yaml
+protocol:
+  type: xhttp
+  path: /tunnel
+  mode: packet-up
+  x_padding_bytes: 100-500
+  x_padding_obfs_mode: true
+  x_padding_key: _dc
+  x_padding_header: Referer
+  x_padding_method: tokenish
+  uplink_http_method: GET
+  session_id_placement: query
+  session_id_key: sid
+  seq_placement: query
+  seq_key: page
+  protocol:
+    type: vless
+    user_id: <uuid>
+```
+
+- `session_id_placement` 和 `seq_placement`：`path`（默认）、`query`、`header` 或 `cookie`。`session_id_key` 和 `seq_key` 指定查询参数、标头或 Cookie 的名称：默认为 `x_session` 和 `x_seq`，放在标头中时为 `X-Session` 和 `X-Seq`。二者之一位于路径中时，客户端会在路径末尾补上 `/`。
+- `session_id_table` 和 `session_id_length`：会话 ID 改为从字符表中抽取 `session_id_length` 个字符（数字或 1 到 256 之间的 `min-max` 范围），而不是 UUID。字符表是由字母、数字、`-` 和 `_` 组成的字符串，或 Xray 的预设名称之一：`ALPHABET`、`Alphabet`、`alphabet`、`BASE36`、`base36`、`Base62`、`HEX`、`hex` 或 `number`。Shoes 要求字符不重复，且最短长度下至少有 2^31 个可能的 ID。例如，`number` 至少需要 10 位，`hex` 至少需要 8 位。
+- `x_padding_obfs_mode: true` 使用下面的填充设置，而不是 Referer URL 中的 `x_padding` 查询参数；未启用时这些设置被忽略。`x_padding_placement` 为 `queryInHeader`（默认：`x_padding_header` 中的 URL，其 `x_padding_key` 查询参数即为填充）、`header`（`x_padding_header` 的值）、`query` 或 `cookie`（二者均以 `x_padding_key` 命名）。`x_padding_header` 默认为 `X-Padding`，`x_padding_key` 默认为 `x_padding`。`x_padding_method` 为 `repeat-x`（默认）或 `tokenish`：随机字母和数字，其 HPACK Huffman 编码长度与 `x_padding_bytes` 的采样值相差不超过两个字节。
+- `uplink_http_method`：上传请求的方法，默认为 `POST`，不区分大小写。`GET` 和 `HEAD` 需要 `mode: packet-up`；`CONNECT` 会被拒绝。使用 OPTIONS 上传时，请省略 `Access-Control-Request-Method`，否则 Xray 会将请求视为 CORS 预检。下载始终使用 GET。
+- `uplink_data_placement`：`auto`（默认）或 `body`（二者都将数据包作为请求体发送）、`header` 或 `cookie`，后两者仅可用于 `mode: packet-up`。此时数据包以不带填充的 URL 安全 base64 编码，拆分为每段 `uplink_chunk_size` 个字符的 `<uplink_data_key>-0`、`-1`…… 标头或 `<uplink_data_key>_0`、`_1`…… Cookie（标头默认 3000-4000，Cookie 默认 2048-3072，至少 64）。`uplink_data_key` 用于标头时默认为 `X-Data`，用于 Cookie 时默认为 `x_data`。使用标头或 Cookie 时，Shoes 的 `sc_max_each_post_bytes` 默认为 2048，使用请求体时默认为 1000000。所有分块都位于同一请求中。调整包大小时需为 base64 编码、填充和其他标头留出空间。Xray 的 H1/H2 `serverMaxHeaderBytes` 默认为 8192，H3 监听器使用 HTTP/3 库的限制。
+
+对于 `session_id_length`、`uplink_chunk_size` 和启用混淆的 `x_padding_bytes`，Shoes 与 Xray 一样，采样时不包含范围上限。例如 `20-24` 取 20 到 23。固定值请使用单个数字。
+
+客户端设置的名称必须彼此不同，也不能与 `headers` 重复，并且在其位置上有效：除 Host、Cookie 和传输帧相关标头之外的标头名称（Referer 仅可用于填充），或符合 RFC 6265 的 Cookie 名称。客户端设置 Cookie 时，`headers` 不能包含 Cookie。请勿在路径查询中预填序号。流式上传时，除非启用 `no_grpc_header`，否则应保留 `Content-Type`。Xray 依次从 Cookie、标头和查询参数中查找混淆填充，应避免同名字段遮蔽填充。在 `auto` 模式下，Xray 还会在读取请求体之前读取带编号的数据标头和 Cookie。
+
 ## 模式与传输
 
 - `http_version: auto`：H1为明文TCP，H2为TLS/REALITY，H3为QUIC。 `http/1.1` 的显式 TLS ALPN 选择 H1。显式明文H2使用h2c先验知识，而不是HTTP升级。
@@ -38,5 +75,5 @@ H2 正常关闭时，已接纳的响应可以继续读取。确认连接失败�
 - H2 接收窗口默认为每个流 4 MiB、客户端每个连接 64 MiB、服务器每个连接 8 MiB，通过 `limits.h2_stream_window_bytes` 和 `limits.h2_connection_window_bytes` 配置。流窗口受有效（配置或派生）会话字节限制和任何配置的全局字节限制的限制。连接窗口受到显式全局字节限制的限制，HTTP/2 的强制最小值为 65535 字节。客户端还将流窗口限制在连接窗口以内。更大的默认连接窗口只能缓解共享额度耗尽，不能保证任意数量的暂停读取者互不影响。客户端可显式启用 `pool.h2_receive_admission: true`，使每个承载连接最多接纳 `floor(connection_window / stream_window)` 个下载，为已接纳的下载保留接收额度，避免其他消费者暂停读取时耗尽共享额度。启用后，在默认窗口下每个连接最多 16 个下载，默认三个连接的池最多 48 个；空的分包确认和持续读取的上传响应不占下载名额。连接已满时，在 `pool.max_connections` 池上限内使用同路由的其他连接；池已满则拒绝新会话。显式设置 8 MiB 连接窗口和 4 MiB 流窗口时，每个连接只接纳两个下载。字节预算对窗口的限制也会降低准入数量：例如，全局字节上限为 1 MiB 且未显式设置会话上限时，每个连接只能接纳一个下载（默认池共三个）。packet-up 的仅下载尾部仍占用名额，直到对等端 EOF、取消或 `download_idle_timeout_secs` 到期；仅本地上传 EOF 不会释放名额。因此该选项默认为 `false`，避免普通 packet-up 连接周转被滞留的下载尾部耗尽名额；启用时建议使用流式模式。应用层全局字节预算耗尽仍可能阻塞其他会话。增加更高带宽延迟产品的窗口和有效字节限制。设置全局字节上限时，4 MiB 以上的流窗口还需要 4 MiB 以上的显式 `limits.max_session_buffered_bytes`。传输缓冲区是应用程序占用字节的附加内容：窗口限制适用于每个承载层，而不是总 RSS。暴露的服务器也需要连接限制。
 - 服务器将初始 TCP HTTP 标头/前言限制为传输设置后的四秒（或更短的配置设置超时）。 H1 保持活动空闲期和后续部分标头没有截止时间。对于暴露的监听器，设置 `global_settings.max_connections` 和 `global_settings.max_connections_per_ip`。
 - 当 Go GC 丢弃具有未读响应的池连接时，Xray 的 H1 packet-up 上传程序（在 26.10.10 版本中观察到）可能会丢失管道请求。因此，尽管服务器背压有限，向慢速目标持续上传仍可能失败。对此类客户端，应优先使用 H2/H3 或流式模式；禁用 GC 不是生产环境中的修复方案。
-- 不支持高级放置/填充混淆、自定义会话 ID、单独下载、完整 XMUX 策略以及 XHTTP 上的旧版 Vision。不支持的选项会被拒绝，而不是默默地忽略。不暗示公共 CDN 兼容性。
+- 仅客户端可配置请求布局、填充混淆和会话 ID 生成方式。Shoes 不支持单独下载、完整 XMUX 策略以及 XHTTP 上的旧版 Vision。公共 CDN 兼容性不作保证。
 - REALITY XHTTP 通过 H2 与 Xray 26.10.29 双向互操作，包括所有三种模式和 `auto`。根据掩护目标，REALITY 优先使用 X25519MLKEM768，并以 X25519 作为后备。可选的 `mldsa65_seed` 和 `mldsa65_verify` 适用于外层 REALITY 配置，与 XHTTP 独立；参见 [REALITY 客户端配置](/zh-cn/protocols/reality/)。
