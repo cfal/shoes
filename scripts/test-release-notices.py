@@ -169,13 +169,13 @@ class ReleaseNoticesTests(unittest.TestCase):
         source = urlsplit(gotatun["source"].removeprefix("git+"))
         self.assertEqual(source.scheme, "https")
         self.assertEqual(source.netloc, "github.com")
-        self.assertEqual(source.path, "/cfal/gotatun")
+        self.assertEqual(source.path, "/AYastrebov/gotatun")
         self.assertRegex(source.fragment, r"^[0-9a-f]{40}$")
         source_notice = (NOTICES.ROOT / "THIRD_PARTY_NOTICES.md").read_text()
         for required in [
             f"GotaTun {gotatun['version']}",
-            f"https://github.com/cfal/gotatun/tree/{source.fragment}",
-            f"https://github.com/cfal/gotatun/archive/{source.fragment}.tar.gz",
+            f"https://github.com/AYastrebov/gotatun/tree/{source.fragment}",
+            f"https://github.com/AYastrebov/gotatun/archive/{source.fragment}.tar.gz",
         ]:
             self.assertIn(required, source_notice)
         gotatun_root = Path(gotatun["manifest_path"]).parent.parent

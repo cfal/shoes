@@ -246,7 +246,7 @@ dependencies = [
  "cc",
  "cfg-if",
  "constant_time_eq 0.6.2",
- "cpufeatures 0.3.2",
+ "cpufeatures",
 ]
 
 [[package]]
@@ -321,7 +321,7 @@ checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
  "cipher",
- "cpufeatures 0.3.2",
+ "cpufeatures",
  "rand_core 0.10.1",
 ]
 
@@ -434,15 +434,6 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "cpufeatures"
-version = "0.2.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "cpufeatures"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
@@ -511,12 +502,12 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "4.1.3"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.2.17",
+ "cpufeatures",
  "curve25519-dalek-derive",
  "fiat-crypto",
  "rustc_version",
@@ -730,9 +721,9 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fiat-crypto"
-version = "0.2.9"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "find-msvc-tools"
@@ -910,22 +901,18 @@ dependencies = [
 
 [[package]]
 name = "gotatun"
-version = "0.10.3"
-source = "git+https://github.com/cfal/gotatun?rev=9e8358258197662ff328854369b881b0dd3c35ef#9e8358258197662ff328854369b881b0dd3c35ef"
+version = "0.11.0"
+source = "git+https://github.com/AYastrebov/gotatun?rev=200be2481276367ce35feae175b04116e824e4bd#200be2481276367ce35feae175b04116e824e4bd"
 dependencies = [
- "aead",
  "base64 0.22.1",
- "blake2",
  "bytes",
- "chacha20poly1305",
- "constant_time_eq 0.4.2",
  "duplicate",
  "either",
  "eyre",
  "futures",
  "gotatun-crypto",
+ "gotatun-noise",
  "gotatun-packet",
- "hmac",
  "ip_network",
  "ip_network_table",
  "ipnetwork",
@@ -933,9 +920,9 @@ dependencies = [
  "nix 0.31.4",
  "parking_lot",
  "portable-atomic",
+ "rand 0.10.5",
  "rand 0.9.5",
  "rand_chacha",
- "rand_core 0.6.4",
  "socket2",
  "thiserror 1.0.69",
  "tokio",
@@ -943,24 +930,49 @@ dependencies = [
  "tracing",
  "typed-builder",
  "windows-sys 0.61.2",
- "x25519-dalek",
  "zerocopy",
- "zeroize",
 ]
 
 [[package]]
 name = "gotatun-crypto"
 version = "0.1.0"
-source = "git+https://github.com/cfal/gotatun?rev=9e8358258197662ff328854369b881b0dd3c35ef#9e8358258197662ff328854369b881b0dd3c35ef"
+source = "git+https://github.com/AYastrebov/gotatun?rev=200be2481276367ce35feae175b04116e824e4bd#200be2481276367ce35feae175b04116e824e4bd"
 dependencies = [
  "aws-lc-rs",
+ "ring",
  "x25519-dalek",
+]
+
+[[package]]
+name = "gotatun-noise"
+version = "0.1.0"
+source = "git+https://github.com/AYastrebov/gotatun?rev=200be2481276367ce35feae175b04116e824e4bd#200be2481276367ce35feae175b04116e824e4bd"
+dependencies = [
+ "aead",
+ "blake2",
+ "bytes",
+ "chacha20",
+ "chacha20poly1305",
+ "constant_time_eq 0.4.2",
+ "gotatun-crypto",
+ "gotatun-packet",
+ "hmac",
+ "libc",
+ "nix 0.31.4",
+ "parking_lot",
+ "portable-atomic",
+ "rand 0.10.5",
+ "thiserror 1.0.69",
+ "tracing",
+ "web-time",
+ "zerocopy",
+ "zeroize",
 ]
 
 [[package]]
 name = "gotatun-packet"
 version = "0.1.0"
-source = "git+https://github.com/cfal/gotatun?rev=9e8358258197662ff328854369b881b0dd3c35ef#9e8358258197662ff328854369b881b0dd3c35ef"
+source = "git+https://github.com/AYastrebov/gotatun?rev=200be2481276367ce35feae175b04116e824e4bd#200be2481276367ce35feae175b04116e824e4bd"
 dependencies = [
  "bitfield-struct",
  "bytes",
@@ -1635,7 +1647,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e02f1e37c90b7e3bbc99980de74d43c7e4c926069ab6265c66237d9b1e90fa8"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.2",
+ "cpufeatures",
  "hybrid-array",
 ]
 
@@ -1824,7 +1836,7 @@ version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9925a4d0a6f32ee14147ecbc92a268e7caf4d763225c7c71241d2bae0ac61d4c"
 dependencies = [
- "cpufeatures 0.3.2",
+ "cpufeatures",
  "hybrid-array",
  "keccak",
  "kem",
@@ -2155,7 +2167,7 @@ version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
 dependencies = [
- "cpufeatures 0.3.2",
+ "cpufeatures",
  "universal-hash",
 ]
 
@@ -2340,15 +2352,6 @@ checksum = "d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb"
 dependencies = [
  "ppv-lite86",
  "rand_core 0.9.5",
-]
-
-[[package]]
-name = "rand_core"
-version = "0.6.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
-dependencies = [
- "getrandom 0.2.17",
 ]
 
 [[package]]
@@ -2791,7 +2794,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.2",
+ "cpufeatures",
  "digest",
 ]
 
@@ -3849,13 +3852,13 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "x25519-dalek"
-version = "2.0.1"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7e468321c81fb07fa7f4c636c3972b9100f0346e5b6a9f2bd0603a52f7ed277"
+checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
 dependencies = [
  "curve25519-dalek",
- "rand_core 0.6.4",
- "serde",
+ "getrandom 0.4.4",
+ "rand_core 0.10.1",
  "zeroize",
 ]
 
@@ -3966,20 +3969,6 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
-dependencies = [
- "zeroize_derive",
-]
-
-[[package]]
-name = "zeroize_derive"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
 
 [[package]]
 name = "zerotrie"

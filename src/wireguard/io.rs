@@ -290,9 +290,19 @@ impl IpRecv for IpSource {
     }
 }
 
+/// Reports once every socket sharing it is closed.
+struct Closed(Option<oneshot::Sender<()>>);
+impl Drop for Closed {
+    fn drop(&mut self) {
+        if let Some(closed) = self.0.take() {
+            let _ = closed.send(());
+        }
+    }
+}
+
 struct Socket {
     socket: Option<tokio::net::UdpSocket>,
-    closed: Option<oneshot::Sender<()>>,
+    closed: Arc<Closed>,
     ipv6: bool,
     gate: Arc<TxGate>,
     receive_errors: AtomicUsize,
@@ -300,11 +310,8 @@ struct Socket {
 }
 impl Drop for Socket {
     fn drop(&mut self) {
-        // Releases the bind before notifying shutdown waiters.
+        // Releases the bind before dropping `closed` notifies shutdown waiters.
         drop(self.socket.take());
-        if let Some(closed) = self.closed.take() {
-            let _ = closed.send(());
-        }
     }
 }
 fn log_rate_limited(counter: &AtomicUsize, action: &str, error: &io::Error) {
@@ -395,7 +402,9 @@ impl Socket {
 }
 #[derive(Clone)]
 pub(super) struct Udp(Arc<Socket>);
-pub(super) struct Factory(Option<(UdpSender, UdpReceiver)>);
+type Transport = (UdpSender, UdpReceiver);
+/// Hands the device the transport opened for it. Each one can be bound once.
+pub(super) struct Factory(Arc<Mutex<Option<Transport>>>);
 
 #[derive(Clone)]
 pub(super) enum UdpSender {
@@ -408,12 +417,14 @@ pub(super) enum UdpReceiver {
     Detour(super::detour::Receiver),
 }
 
-impl Factory {
-    pub fn new(
+impl Udp {
+    fn open(
         listen: Option<SocketAddr>,
         interface: Option<String>,
         buffer_size: usize,
-    ) -> io::Result<(Self, oneshot::Receiver<()>, SocketAddr, Arc<TxGate>)> {
+        gate: Arc<TxGate>,
+        closed: Arc<Closed>,
+    ) -> io::Result<(Self, SocketAddr)> {
         let buffers = UdpBufferSizes {
             recv: buffer_size,
             send: buffer_size.min(WIREGUARD_MAX_SEND_BUFFER_SIZE),
@@ -430,32 +441,98 @@ impl Factory {
             crate::socket_util::new_hostname_udp_socket_with_buffers(interface, Some(buffers))?
         };
         let local = socket.local_addr()?;
-        let (closed, released) = oneshot::channel();
-        let gate = Arc::new(TxGate::new());
-        let udp = Udp(Arc::new(Socket {
+        let udp = Self(Arc::new(Socket {
             socket: Some(socket),
-            closed: Some(closed),
+            closed,
             ipv6: local.is_ipv6(),
-            gate: Arc::clone(&gate),
+            gate,
             receive_errors: AtomicUsize::new(0),
             send_errors: AtomicUsize::new(0),
         }));
-        Ok((
-            Self(Some((
-                UdpSender::Direct(udp.clone()),
-                UdpReceiver::Direct(udp),
-            ))),
-            released,
-            local,
-            gate,
-        ))
+        Ok((udp, local))
+    }
+
+    fn into_transport(self) -> Transport {
+        (UdpSender::Direct(self.clone()), UdpReceiver::Direct(self))
+    }
+}
+
+impl Factory {
+    pub fn new(
+        listen: Option<SocketAddr>,
+        interface: Option<String>,
+        buffer_size: usize,
+    ) -> io::Result<(Self, oneshot::Receiver<()>, SocketAddr, Arc<TxGate>)> {
+        let (closed, released) = oneshot::channel();
+        let gate = Arc::new(TxGate::new());
+        let (udp, local) = Udp::open(
+            listen,
+            interface,
+            buffer_size,
+            Arc::clone(&gate),
+            Arc::new(Closed(Some(closed))),
+        )?;
+        let factory = Self(Arc::new(Mutex::new(Some(udp.into_transport()))));
+        Ok((factory, released, local, gate))
     }
 
     pub fn detour(sender: super::detour::Sender, receiver: super::detour::Receiver) -> Self {
-        Self(Some((
+        Self(Arc::new(Mutex::new(Some((
             UdpSender::Detour(sender),
             UdpReceiver::Detour(receiver),
-        )))
+        )))))
+    }
+
+    /// A way to replace the socket, which must not be bound yet. `None` for a detour, and for a
+    /// port the user chose. The arguments are those the socket was opened with.
+    pub fn port_changer(
+        &self,
+        listen: Option<SocketAddr>,
+        interface: Option<String>,
+        buffer_size: usize,
+    ) -> Option<PortChanger> {
+        if listen.is_some_and(|listen| listen.port() != 0) {
+            return None;
+        }
+        let transport = self.0.lock();
+        let Some((UdpSender::Direct(Udp(socket)), _)) = &*transport else {
+            return None;
+        };
+        Some(PortChanger {
+            next: Arc::clone(&self.0),
+            listen,
+            interface,
+            buffer_size,
+            gate: Arc::clone(&socket.gate),
+            closed: Arc::clone(&socket.closed),
+        })
+    }
+}
+
+/// Opens further sockets for a [`Factory`], each on another port. The endpoint does not count as
+/// released while this exists.
+pub(super) struct PortChanger {
+    next: Arc<Mutex<Option<Transport>>>,
+    listen: Option<SocketAddr>,
+    interface: Option<String>,
+    buffer_size: usize,
+    gate: Arc<TxGate>,
+    closed: Arc<Closed>,
+}
+
+impl PortChanger {
+    /// Opens the socket that the device gets when it binds next. The current one stays open until
+    /// then, so the port differs, and a failure leaves the device as it was.
+    pub fn open(&self) -> io::Result<SocketAddr> {
+        let (udp, local) = Udp::open(
+            self.listen,
+            self.interface.clone(),
+            self.buffer_size,
+            Arc::clone(&self.gate),
+            Arc::clone(&self.closed),
+        )?;
+        *self.next.lock() = Some(udp.into_transport());
+        Ok(local)
     }
 }
 impl UdpTransportFactory for Factory {
@@ -465,7 +542,7 @@ impl UdpTransportFactory for Factory {
         &mut self,
         _: &UdpTransportFactoryParams,
     ) -> io::Result<(UdpSender, UdpReceiver)> {
-        self.0.take().ok_or_else(|| {
+        self.0.lock().take().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
                 "WireGuard socket reconfiguration requires reload",

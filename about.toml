@@ -44,12 +44,15 @@ license = "ISC AND (Apache-2.0 OR ISC)"
 path = "LICENSE"
 checksum = "b50b376e7d24a0598488b730c3034ffcd0b58dd36c0913a24b9903a3cfd04bf7"
 
-# Both BSD notices share one file, which automatic license detection misidentifies.
+# The notices of the Go and Lizard code it contains are in a file of their own.
 [curve25519-dalek.clarify]
 license = "BSD-3-Clause"
 [[curve25519-dalek.clarify.files]]
 path = "LICENSE"
-checksum = "cca0bd3c4fcdba74145ef9d49c62337e2c9fbf9368288f11d0547f1b0273219f"
+checksum = "9a4eec2812a40c48df5d728f1829c7ca081178ff4baad9ba2c5ff424bf656077"
+[[curve25519-dalek.clarify.files]]
+path = "ACKNOWLEDGEMENTS.md"
+checksum = "32e1c1a46afc28f996f7c3d83337f6b15669f56bbd4378f6a8942026563214df"
 
 [ring.clarify]
 license = "Apache-2.0 AND ISC AND MIT"
