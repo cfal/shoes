@@ -44,6 +44,9 @@ respectively. A URL object accepts these options:
 | `timeout_secs` | 5 | Whole lookup timeout; `0` disables it |
 | `connect_timeout_secs` | 5 | Connection setup timeout |
 | `attempts` | 1 | Query retry attempts |
+| `cache.size` | 8192 | Maximum number of cached DNS responses; `0` disables caching |
+| `cache.min_ttl_secs` | 0 | Minimum TTL for successful upstream answers |
+| `cache.max_ttl_secs` | 86400 | Maximum TTL for successful upstream answers |
 | `native_cache_secs` | 0 | System-only application memoization window; see [native DNS](/dns/native/) |
 
 `ip_strategy` also accepts `ipv4_only`, `ipv6_only`, `ipv4_and_ipv6`, and
@@ -51,6 +54,27 @@ respectively. A URL object accepts these options:
 cannot set `native_cache_secs`, even to zero. `bootstrap_url` must not itself
 contain a hostname; named groups may be used for multi-step bootstrap, but
 cycles are rejected.
+
+This example sets a 60-second TTL floor for successful answers:
+
+```yaml
+dns:
+  servers:
+    - url: tcp://1.1.1.1
+      cache:
+        size: 8192
+        min_ttl_secs: 60
+```
+
+Set both TTL bounds to the same value for a fixed lifetime for successful
+answers. The minimum must not exceed the effective maximum, which defaults to
+86400 seconds. The TTL bounds apply only to successful address lookups. System
+DNS uses `native_cache_secs`. Only resolvers with matching cache policies can
+share a pool.
+
+TTL bounds govern entries within the current cache. For DNS groups that contain
+only upstream resolvers, the next lookup after more than 60 seconds of inactivity
+rebuilds the resolver with an empty cache.
 
 TCP and TLS keep processing buffered replies after discarding responses for
 inactive queries. This does not add retries or extend configured deadlines.
