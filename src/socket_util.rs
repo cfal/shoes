@@ -57,7 +57,8 @@ pub fn new_hostname_udp_socket_with_buffers(
         )
     })?;
     crate::socket_policy::apply(socket2::SockRef::from(&socket), bind_interface.as_deref())?;
-    bind_udp_interface(&socket, bind_interface.as_deref())?;
+    let is_ipv6 = socket.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+    bind_udp_interface(&socket, is_ipv6, bind_interface.as_deref())?;
     #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
     crate::tun::protect_socket(socket.as_raw_fd())?;
     into_tokio_udp_socket(socket)
@@ -88,13 +89,48 @@ fn ipv6_unavailable(error: &std::io::Error) -> bool {
         .is_some_and(|code| codes.contains(&code))
 }
 
-fn bind_udp_interface(socket: &Socket, interface: Option<&str>) -> std::io::Result<()> {
+#[cfg(target_os = "macos")]
+fn bind_macos_interface(
+    sock: socket2::SockRef<'_>,
+    interface: &str,
+    is_ipv6: bool,
+) -> std::io::Result<()> {
+    let c_if = std::ffi::CString::new(interface).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid interface name: {interface}"),
+        )
+    })?;
+    let idx = unsafe { libc::if_nametoindex(c_if.as_ptr()) };
+    let idx = std::num::NonZeroU32::new(idx).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("interface not found: {interface}"),
+        )
+    })?;
+    if is_ipv6 {
+        sock.bind_device_by_index_v6(Some(idx))
+    } else {
+        sock.bind_device_by_index_v4(Some(idx))
+    }
+}
+
+fn bind_udp_interface(
+    socket: &Socket,
+    is_ipv6: bool,
+    interface: Option<&str>,
+) -> std::io::Result<()> {
     if let Some(interface) = interface {
         #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
-        socket.bind_device(Some(interface.as_bytes()))?;
-        #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
         {
-            let _ = (socket, interface);
+            let _ = is_ipv6;
+            socket.bind_device(Some(interface.as_bytes()))?;
+        }
+        #[cfg(target_os = "macos")]
+        bind_macos_interface(socket2::SockRef::from(socket), interface, is_ipv6)?;
+        #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (socket, is_ipv6, interface);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "binding UDP sockets to an interface is unsupported",
@@ -181,7 +217,7 @@ fn new_socket2_udp_socket_with_buffers(
         ));
     }
 
-    bind_udp_interface(&socket, bind_interface.as_deref())?;
+    bind_udp_interface(&socket, is_ipv6, bind_interface.as_deref())?;
 
     if let Some(bind_address) = bind_address {
         socket.bind(&SockAddr::from(bind_address))?;
@@ -269,8 +305,11 @@ pub fn new_tcp_socket(
         #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
         tcp_socket.bind_device(Some(_b.as_bytes()))?;
 
+        #[cfg(target_os = "macos")]
+        bind_macos_interface(socket2::SockRef::from(&tcp_socket), &_b, is_ipv6)?;
+
         // This should be handled during config validation.
-        #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
+        #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux", target_os = "macos")))]
         panic!("Could not bind to device, unsupported platform.")
     }
 
@@ -327,8 +366,15 @@ pub fn new_tcp_listener(
         #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
         socket.bind_device(Some(interface.as_bytes()))?;
 
+        #[cfg(target_os = "macos")]
+        bind_macos_interface(
+            socket2::SockRef::from(&socket),
+            interface,
+            bind_address.is_ipv6(),
+        )?;
+
         // This should be handled during config validation.
-        #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
+        #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux", target_os = "macos")))]
         panic!("Could not bind to device, unsupported platform.")
     }
 
