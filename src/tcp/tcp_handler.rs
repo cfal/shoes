@@ -102,9 +102,9 @@ pub trait TcpServerHandler: Send + Sync + Debug {
 
 pub struct TcpClientSetupResult {
     pub client_stream: Box<dyn AsyncStream>,
-    /// Early application data that was buffered during protocol handshake.
-    /// Only expected from the final destination - intermediate hops should not
-    /// return early data (all proxy protocols are client-initiated).
+    /// Bytes buffered during the protocol handshake.
+    /// An intermediate hop's bytes belong to the next hop's handshake and are replayed to it;
+    /// the final hop's bytes go to the client.
     pub early_data: Option<Vec<u8>>,
 }
 
@@ -192,7 +192,7 @@ pub trait TcpClientHandler: Send + Sync + Debug {
     ///
     /// # Returns
     /// * `client_stream` - The wrapped stream ready for application data
-    /// * `early_data` - Any application data received during handshake (from final destination)
+    /// * `early_data` - Bytes received during the handshake for the next hop or the client
     async fn setup_client_tcp_stream(
         &self,
         client_stream: Box<dyn AsyncStream>,

@@ -1064,6 +1064,8 @@ impl SocketConnector for StreamSocket {
     }
 }
 
+type Reads = Arc<Mutex<Vec<(usize, Vec<u8>)>>>;
+
 #[derive(Debug)]
 struct TcpHop {
     index: usize,
@@ -1072,7 +1074,7 @@ struct TcpHop {
     reply: Vec<u8>,
     read_ahead: Vec<u8>,
     calls: Arc<Mutex<Vec<String>>>,
-    reads: Arc<Mutex<Vec<(usize, Vec<u8>)>>>,
+    reads: Reads,
 }
 
 #[async_trait::async_trait]

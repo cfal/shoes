@@ -184,10 +184,7 @@ async fn reuse_respects_selected_entry_target_and_multihop_boundaries() {
         .connect_tcp_pinned(target.clone(), &resolver)
         .await
         .unwrap();
-    assert_eq!(
-        received.lock().unwrap().as_slice(),
-        target.to_string().as_bytes()
-    );
+    assert_eq!(received.lock().unwrap().as_slice(), b"127.0.0.1:1082");
     assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
 
