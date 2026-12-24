@@ -225,16 +225,12 @@ impl<S: AsyncStream> AsyncWriteSourcedMessage for PacketAddrStream<S> {
         let this = self.get_mut();
 
         // If there's pending data to send, flush it first
-        while this.write_buf_sent < this.write_buf_len {
-            let remaining = &this.write_buf[this.write_buf_sent..this.write_buf_len];
-            match Pin::new(&mut this.stream).poll_write(cx, remaining) {
-                Poll::Ready(Ok(n)) => {
-                    this.write_buf_sent += n;
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
+        ready!(crate::drain::poll_drain(
+            &mut this.stream,
+            cx,
+            &this.write_buf[..this.write_buf_len],
+            &mut this.write_buf_sent
+        ))?;
 
         // Reset write buffer
         this.write_buf_len = 0;
@@ -269,16 +265,12 @@ impl<S: AsyncStream> AsyncFlushMessage for PacketAddrStream<S> {
         let this = self.get_mut();
 
         // Flush any pending write data
-        while this.write_buf_sent < this.write_buf_len {
-            let remaining = &this.write_buf[this.write_buf_sent..this.write_buf_len];
-            match Pin::new(&mut this.stream).poll_write(cx, remaining) {
-                Poll::Ready(Ok(n)) => {
-                    this.write_buf_sent += n;
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
+        ready!(crate::drain::poll_drain(
+            &mut this.stream,
+            cx,
+            &this.write_buf[..this.write_buf_len],
+            &mut this.write_buf_sent
+        ))?;
 
         this.write_buf_len = 0;
         this.write_buf_sent = 0;
@@ -544,5 +536,41 @@ mod tests {
         let mut actual = vec![0u8; expected.len()];
         server.read_exact(&mut actual).await.unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn buffered_write_progress() {
+        use crate::drain::ShortWriter;
+        use std::future::poll_fn;
+        let source = NetLocation::from_str("127.0.0.1:53", None).unwrap();
+        for zero in [true, false] {
+            for op in 0..3 {
+                let writer = ShortWriter {
+                    zero,
+                    pending_at: Some(1),
+                    ..Default::default()
+                };
+
+                let mut stream = PacketAddrStream::new_uot(writer);
+                stream.write_buf[..4].copy_from_slice(b"test");
+                stream.write_buf_len = 4;
+
+                let result = poll_fn(|cx| {
+                    let stream = Pin::new(&mut stream);
+                    match op {
+                        0 => stream.poll_write_sourced_message(cx, b"next", &source),
+                        1 => stream.poll_flush_message(cx),
+                        _ => stream.poll_shutdown_message(cx),
+                    }
+                })
+                .await;
+                if zero {
+                    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WriteZero);
+                } else {
+                    result.unwrap();
+                    assert_eq!(*stream.stream.bytes.lock().unwrap(), b"test");
+                }
+            }
+        }
     }
 }

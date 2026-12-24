@@ -256,11 +256,11 @@ impl AsyncFlushMessage for XudpMessageStream {
     fn poll_flush_message(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
 
-        while !this.write_buffer.is_empty() {
-            let n = ready!(Pin::new(&mut this.inner_stream).poll_write(cx, &this.write_buffer))?;
-            this.write_buffer.advance(n);
-        }
-
+        let mut pos = 0;
+        let result =
+            crate::drain::poll_drain(&mut *this.inner_stream, cx, &this.write_buffer, &mut pos);
+        this.write_buffer.advance(pos);
+        ready!(result)?;
         Pin::new(&mut this.inner_stream).poll_flush(cx)
     }
 }
@@ -796,5 +796,44 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn buffered_write_progress() {
+        use crate::drain::ShortWriter;
+        use std::future::poll_fn;
+        let source = NetLocation::from_str("127.0.0.1:53", None).unwrap();
+        for zero in [true, false] {
+            for op in 0..3 {
+                let writer = ShortWriter {
+                    zero,
+                    pending_at: Some(1),
+                    ..Default::default()
+                };
+
+                let output = writer.bytes.clone();
+                let mut stream = XudpMessageStream::new(Box::new(writer));
+                stream.write_buffer.extend_from_slice(b"test");
+                stream.start_wire_session(1, source.clone());
+                let route = stream.get_or_create_route(1, &source).unwrap().unwrap();
+
+                let result = poll_fn(|cx| {
+                    let stream = Pin::new(&mut stream);
+                    match op {
+                        0 => stream.poll_write_session_message(cx, route, b"next", &source),
+                        1 => stream.poll_flush_message(cx),
+                        _ => stream.poll_shutdown_message(cx),
+                    }
+                })
+                .await;
+                if zero {
+                    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WriteZero);
+                } else {
+                    result.unwrap();
+                    assert_eq!(*output.lock().unwrap(), b"test");
+                    assert_eq!(stream.write_buffer.is_empty(), op != 0);
+                }
+            }
+        }
     }
 }

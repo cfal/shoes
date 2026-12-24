@@ -255,6 +255,7 @@ impl H2MuxClientSession {
                     format!("H2MUX stream open timeout to {}", destination),
                 )
             })?
+            .map(|stream| Box::new(stream) as Box<dyn AsyncStream>)
     }
 
     /// Open a new stream with the given destination.
@@ -262,13 +263,13 @@ impl H2MuxClientSession {
     /// Uses lazy stream pattern matching sing-mux's behavior:
     /// - Returns immediately after sending CONNECT request
     /// - Response is resolved asynchronously on first read
-    /// - StreamRequest is prepended to first write
+    /// - The first write carries the request. A TCP read or shutdown can send it first.
     /// - Status response is read on first read
-    async fn open_stream(
+    pub(super) async fn open_stream(
         &mut self,
         destination: &NetLocation,
         is_tcp: bool,
-    ) -> io::Result<Box<dyn AsyncStream>> {
+    ) -> io::Result<H2MuxClientStream> {
         // Create CONNECT request - h2 crate handles proper pseudo-header encoding
         let http_request = Request::builder()
             .method(Method::CONNECT)
@@ -296,7 +297,7 @@ impl H2MuxClientSession {
 
         debug!("H2MuxClientSession: opened stream to {}", destination);
 
-        Ok(Box::new(client_stream))
+        Ok(client_stream)
     }
 }
 

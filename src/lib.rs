@@ -53,6 +53,7 @@ mod copy_bidirectional_message;
 mod crypto;
 mod desktop;
 pub mod dns;
+mod drain;
 mod file_watcher;
 mod h2mux;
 mod http2;
