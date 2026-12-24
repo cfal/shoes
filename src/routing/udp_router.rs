@@ -307,10 +307,11 @@ impl ServerStream {
             Self::Session(stream) => stream.peer_addr(),
         }
     }
-    fn supports_hostname_source(&self) -> bool {
+    fn requires_ip_reply(&self, fake_dns: bool) -> bool {
         match self {
-            Self::Targeted(stream) => stream.supports_hostname_source(),
-            Self::Session(_) => true,
+            Self::Targeted(stream) => !fake_dns || !stream.supports_hostname_source(),
+            // XUDP labels replies from its own route table.
+            Self::Session(_) => false,
         }
     }
 
@@ -1218,8 +1219,7 @@ impl<'a> UdpRouter<'a> {
 
         let selector = Arc::clone(&self.selector);
         let resolver = Arc::clone(&self.resolver);
-        let require_ip_reply =
-            !selector.fake_dns_enabled() || !self.server.supports_hostname_source();
+        let require_ip_reply = self.server.requires_ip_reply(selector.fake_dns_enabled());
 
         let source = self.server.peer_addr();
         let future: SessionCreateFuture = Box::pin(async move {

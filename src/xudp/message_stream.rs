@@ -6,7 +6,6 @@ use bytes::{Buf, BufMut, BytesMut};
 use futures::ready;
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -17,7 +16,6 @@ use crate::async_stream::{
 };
 
 use super::frame::{FrameMetadata, FrameOption, SessionStatus, TargetNetwork};
-use crate::resolver::{NativeResolver, ResolverCache};
 
 pub(crate) const MAX_XUDP_ROUTES: usize = 1024;
 
@@ -44,7 +42,6 @@ pub struct XudpMessageStream {
 
     /// Buffered incoming message that did not fit the caller's buffer.
     incoming_message: Option<(Vec<u8>, NetLocation, u16)>,
-    resolver_cache: Option<ResolverCache>,
 
     /// EOF flag
     is_eof: bool,
@@ -71,28 +68,7 @@ impl XudpMessageStream {
             routes: HashMap::new(),
             closed_routes: VecDeque::new(),
             incoming_message: None,
-            resolver_cache: None,
             is_eof: false,
-        }
-    }
-
-    pub(crate) fn with_legacy_resolution(mut self, enabled: bool) -> Self {
-        if enabled {
-            self.resolver_cache = Some(ResolverCache::new(Arc::new(NativeResolver::new())));
-        }
-        self
-    }
-
-    fn poll_routing_destination(
-        &mut self,
-        cx: &mut Context<'_>,
-        destination: &NetLocation,
-    ) -> Poll<std::io::Result<NetLocation>> {
-        if let Some(resolver) = &mut self.resolver_cache {
-            let address = ready!(resolver.poll_resolve_location(cx, destination))?;
-            Poll::Ready(Ok(NetLocation::from_ip_addr(address.ip(), address.port())))
-        } else {
-            Poll::Ready(Ok(destination.clone()))
         }
     }
 
@@ -330,15 +306,8 @@ impl AsyncReadSessionMessage for XudpMessageStream {
             if let Some(session_id) =
                 this.get_or_create_route(wire_session_id, &original_destination)?
             {
-                let target = match this.poll_routing_destination(cx, &original_destination) {
-                    Poll::Ready(target) => target?,
-                    Poll::Pending => {
-                        this.incoming_message = Some((data, original_destination, wire_session_id));
-                        return Poll::Pending;
-                    }
-                };
                 buf.put_slice(&data);
-                return Poll::Ready(Ok((session_id, target)));
+                return Poll::Ready(Ok((session_id, original_destination)));
             }
         }
 
@@ -363,14 +332,6 @@ impl AsyncReadSessionMessage for XudpMessageStream {
                         continue;
                     };
 
-                    let target = match this.poll_routing_destination(cx, &destination) {
-                        Poll::Ready(target) => target?,
-                        Poll::Pending => {
-                            this.incoming_message = Some((data, destination, wire_session_id));
-                            return Poll::Pending;
-                        }
-                    };
-
                     // Successfully decoded a frame
                     if data.len() > buf.remaining() {
                         // Keep the logical destination for the next read
@@ -388,7 +349,7 @@ impl AsyncReadSessionMessage for XudpMessageStream {
                         session_id,
                         destination
                     );
-                    return Poll::Ready(Ok((session_id, target)));
+                    return Poll::Ready(Ok((session_id, destination)));
                 }
                 None => {
                     // Buffer doesn't have a complete frame, need to read more data
@@ -576,37 +537,103 @@ mod tests {
 
     impl AsyncStream for PendingOnceWriter {}
 
-    #[test]
-    fn disabled_fake_dns_keeps_ip_routing_and_logical_reply_identity() {
-        #[derive(Debug)]
-        struct FixedResolver;
-        impl crate::resolver::Resolver for FixedResolver {
-            fn resolve_location(&self, _: &NetLocation) -> crate::resolver::ResolveFuture {
-                Box::pin(async { Ok(vec!["203.0.113.9:443".parse().unwrap()]) })
-            }
+    fn encoded_frame(
+        session_id: u16,
+        status: SessionStatus,
+        target: &NetLocation,
+        payload: &[u8],
+    ) -> BytesMut {
+        let mut encoded = BytesMut::new();
+        FrameMetadata {
+            session_id,
+            status,
+            option: FrameOption::new().with_data(),
+            target: Some(target.clone()),
+            network: Some(TargetNetwork::Udp),
         }
-        let original = NetLocation::from_str("original.example:443", None).unwrap();
-        let inner = PendingOnceWriter {
-            output: Arc::new(Mutex::new(Vec::new())),
+        .encode(&mut encoded)
+        .unwrap();
+        encoded.put_u16(payload.len() as u16);
+        encoded.extend_from_slice(payload);
+        encoded
+    }
+
+    #[test]
+    fn hostnames_reach_the_router_as_sent_and_label_their_own_replies() {
+        let first = NetLocation::from_str("first.example:443", None).unwrap();
+        let second = NetLocation::from_str("second.example:443", None).unwrap();
+        let mut encoded = encoded_frame(3, SessionStatus::New, &first, b"first");
+        encoded.extend(encoded_frame(3, SessionStatus::Keep, &second, b"second"));
+        encoded.extend(encoded_frame(4, SessionStatus::New, &first, b"elsewhere"));
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let mut stream = XudpMessageStream::new(Box::new(PendingOnceWriter {
+            output: Arc::clone(&output),
             pending: false,
-        };
-        let mut stream = XudpMessageStream::new(Box::new(inner)).with_legacy_resolution(true);
-        stream.resolver_cache = Some(ResolverCache::new(Arc::new(FixedResolver)));
-        stream.start_wire_session(3, original.clone());
-        stream.incoming_message = Some((vec![1], original.clone(), 3));
-        let mut data = [0; 8];
-        let mut buf = ReadBuf::new(&mut data);
+        }));
+        stream.feed_initial_read_data(&encoded).unwrap();
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        let Poll::Ready(Ok((id, target))) =
-            Pin::new(&mut stream).poll_read_session_message(&mut cx, &mut buf)
+
+        // A caller buffer that is too small defers the message and keeps its route.
+        let mut too_small = [0; 0];
+        let Poll::Ready(Err(error)) = Pin::new(&mut stream)
+            .poll_read_session_message(&mut cx, &mut ReadBuf::new(&mut too_small))
         else {
-            panic!()
+            panic!("a message larger than the caller's buffer must be reported")
         };
-        assert_eq!(
-            target,
-            NetLocation::from_str("203.0.113.9:443", None).unwrap()
-        );
-        assert_eq!(stream.routes[&id].original_destination, original);
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+
+        let mut routes = Vec::new();
+        for (payload, destination) in [
+            (b"first".as_slice(), &first),
+            (b"second".as_slice(), &second),
+            (b"elsewhere".as_slice(), &first),
+        ] {
+            let mut storage = [0; 16];
+            let mut buffer = ReadBuf::new(&mut storage);
+            let Poll::Ready(Ok((route, target))) =
+                Pin::new(&mut stream).poll_read_session_message(&mut cx, &mut buffer)
+            else {
+                panic!("a hostname must reach the router without a lookup");
+            };
+            assert_eq!(target, *destination);
+            assert_eq!(buffer.filled(), payload);
+            routes.push(route);
+        }
+        assert_eq!(routes.iter().collect::<HashSet<_>>().len(), 3);
+
+        // Replies arrive out of order, from an address that differs from the wire one.
+        let source = NetLocation::from_str("192.0.2.1:443", None).unwrap();
+        let order = [(2usize, routes[2]), (0, routes[0]), (1, routes[1])];
+        for (index, route) in order {
+            assert!(matches!(
+                Pin::new(&mut stream).poll_write_session_message(
+                    &mut cx,
+                    route,
+                    &[index as u8],
+                    &source
+                ),
+                Poll::Ready(Ok(()))
+            ));
+        }
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush_message(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        let mut wire = BytesMut::from(output.lock().unwrap().as_slice());
+        for (index, _) in order {
+            let (metadata, payload) = crate::xudp::frame::decode_frame(&mut wire)
+                .unwrap()
+                .unwrap();
+            assert_eq!(metadata.session_id, [3u16, 3, 4][index]);
+            assert_eq!(metadata.status, SessionStatus::Keep);
+            assert_eq!(
+                metadata.target.as_ref(),
+                Some([&first, &second, &first][index])
+            );
+            assert_eq!(&payload[..], [index as u8]);
+        }
+        assert!(wire.is_empty());
     }
 
     #[test]
