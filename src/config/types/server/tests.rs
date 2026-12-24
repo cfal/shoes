@@ -670,12 +670,6 @@ protocol:
     );
 }
 
-// Note: This test was for reject unknown fields in Shadowsocks config.
-// After adding udp_enabled with #[serde(flatten)] for ShadowsocksConfig,
-// serde can no longer enforce deny_unknown_fields due to a serde limitation.
-// See: https://github.com/serde-rs/serde/issues/1547
-//
-// The test is kept here but modified to verify that the known fields work correctly.
 #[test]
 fn test_shadowsocks_with_udp_enabled() {
     let yaml = r#"

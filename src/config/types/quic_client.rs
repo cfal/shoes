@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(transparent)]
-pub struct Secret(pub String);
+pub struct Secret(
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")] pub String,
+);
 
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

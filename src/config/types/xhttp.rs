@@ -411,6 +411,7 @@ pub struct XhttpClientRecord<P> {
     #[serde(default = "default_packet_pipeline_depth")]
     pub packet_pipeline_depth: usize,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub limits: XhttpLimits,
@@ -813,6 +814,7 @@ pub struct XhttpServerRecord<P> {
     #[serde(default)]
     pub host: Option<String>,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub matching_headers: BTreeMap<String, OneOrSome<String>>,
     #[serde(default)]
     pub mode: XhttpMode,

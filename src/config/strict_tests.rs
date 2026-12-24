@@ -173,7 +173,9 @@ fn release_unknown_fields() {
 - rule_group: local
   rules: [{mask: example.org}]
 - rule_source_group: sites
-  rules: [sites.txt]
+  rules:
+    - url: https://example.org/rules.json
+      download: {client_chain: direct, bootstrap_url: system}
 - device_name: tun0
   linux: {}
   resource_limits: {}
@@ -225,7 +227,15 @@ fn release_optional_shapes_and_errors() {
     assert!(matches!(nulls.single, NoneOrOne::None) && matches!(nulls.many, NoneOrSome::None));
     let values: Fields = serde_yaml::from_str("{single: {}, many: []}").unwrap();
     assert!(values.single.is_one() && matches!(values.many,NoneOrSome::Some(v) if v.is_empty()));
-    assert!(serde_yaml::from_str::<OneOrSome<TcpConfig>>("[]").is_err());
+    assert!(
+        serde_yaml::from_str::<OneOrSome<TcpConfig>>("[]")
+            .unwrap_err()
+            .to_string()
+            .contains("need at least one element")
+    );
+    assert!(
+        matches!(serde_yaml::from_str::<NoneOrSome<Vec<String>>>("[]").unwrap(), NoneOrSome::Some(items) if items.is_empty())
+    );
     for yaml in [
         "single: {typo: true}",
         "many: {typo: true}",
@@ -233,5 +243,55 @@ fn release_optional_shapes_and_errors() {
     ] {
         let error = serde_yaml::from_str::<Fields>(yaml).err().unwrap();
         assert!(error.to_string().contains("typo"), "{error}");
+    }
+}
+
+#[test]
+fn credential_type_errors_do_not_echo_values() {
+    let mut failures = Vec::new();
+    for protocol in [
+        "{type: anytls, users: {password: 7654321}}",
+        "{type: anytls, users: [{password: 7654321}]}",
+        "{type: naiveproxy, users: [{username: test, password: 7654321}]}",
+        "{type: vmess, cipher: auto, user_id: 7654321}",
+        "{type: tls, default_tls_target: {key: 7654321, protocol: {type: socks}}}",
+        "{type: sudoku_mask, password: 7654321, protocol: {type: socks}}",
+    ] {
+        let yaml = format!("- address: '127.0.0.1:8080'\n  protocol: {protocol}");
+        let error = parse_config_yaml(&yaml).err().unwrap().to_string();
+        if error.contains("7654321") || !error.contains("string") {
+            failures.push(error);
+        }
+    }
+    for protocol in [
+        "{type: socks, password: 7654321}",
+        "{type: trojan, password: 7654321}",
+        "{type: tuic, uuid: 7654321, password: pass}",
+        "{type: vless, user_id: test, encryption: 7654321}",
+    ] {
+        let yaml = format!(
+            "- client_group: test\n  client_chain: [{{protocol: {{type: tls, protocol: {protocol}}}}}]"
+        );
+        let error = parse_config_yaml(&yaml).err().unwrap().to_string();
+        if error.contains("7654321") || !error.contains("string") {
+            failures.push(error);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn user_shape_errors_do_not_echo_passwords() {
+    for kind in ["anytls", "naiveproxy"] {
+        for users in ["hunter2", "[hunter2]"] {
+            let yaml = format!(
+                "- address: '127.0.0.1:8080'\n  protocol: {{type: {kind}, users: {users}}}"
+            );
+            let error = parse_config_yaml(&yaml).err().unwrap().to_string();
+            assert!(
+                !error.contains("hunter2") && error.contains("mapping"),
+                "{error}"
+            );
+        }
     }
 }

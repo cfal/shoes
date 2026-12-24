@@ -185,6 +185,7 @@ impl<'de> serde::de::Deserialize<'de> for ShadowsocksConfig {
         #[serde(deny_unknown_fields)]
         struct ShadowsocksConfigTemp {
             cipher: String,
+            #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
             password: String,
         }
 

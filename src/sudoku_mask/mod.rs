@@ -124,7 +124,9 @@ fn check_transport(present: bool, transport: &Transport) -> io::Result<()> {
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(transparent)]
-pub struct Password(String);
+pub struct Password(
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")] String,
+);
 
 impl fmt::Debug for Password {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

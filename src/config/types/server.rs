@@ -23,7 +23,28 @@ use super::transport::{BindLocation, ServerQuicConfig, TcpConfig, Transport};
 pub struct AnyTlsUserConfig {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub password: String,
+}
+
+fn deserialize_users<'de, D, T>(deserializer: D) -> Result<OneOrSome<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    use serde::de::Error;
+    let value = serde_yaml::Value::deserialize(deserializer)?;
+    // A misplaced password must not appear in a struct type error.
+    if !value.is_mapping()
+        && !value
+            .as_sequence()
+            .is_some_and(|users| users.iter().all(serde_yaml::Value::is_mapping))
+    {
+        return Err(D::Error::custom(
+            "expected a mapping or a list of mappings for users",
+        ));
+    }
+    OneOrSome::deserialize(value).map_err(D::Error::custom)
 }
 
 /// NaiveProxy user configuration
@@ -32,7 +53,9 @@ pub struct AnyTlsUserConfig {
 pub struct NaiveUserConfig {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub username: String,
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub password: String,
 }
 
@@ -86,6 +109,7 @@ where
     #[serde(deny_unknown_fields)]
     struct ShadowsocksServerTemp {
         cipher: String,
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: String,
         #[serde(default = "default_true")]
         udp_enabled: bool,
@@ -361,12 +385,15 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
 #[serde(deny_unknown_fields)]
 pub struct RealityServerRecord<P, R, H> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub mldsa65_seed: Option<String>,
     /// X25519 private key (32 bytes, base64url encoded)
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub private_key: String,
 
     /// List of valid short IDs (hex strings, 0-16 chars each)
     #[serde(alias = "short_id", default = "default_reality_server_short_ids")]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub short_ids: OneOrSome<String>,
 
     /// Fallback destination (e.g., "example.com:443")
@@ -426,8 +453,10 @@ pub struct TlsServerRecord<P, R> {
     )]
     pub key_exchange_groups: super::tls::TlsKeyExchangeGroups,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub cert: String,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub key: String,
     #[serde(alias = "alpn_protocol", default)]
     pub alpn_protocols: NoneOrSome<String>,
@@ -437,6 +466,7 @@ pub struct TlsServerRecord<P, R> {
     // it is validated even if the leaf certificate is not in `client_fingerprints`
     // below.
     #[serde(alias = "client_ca_cert", default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub client_ca_certs: NoneOrSome<String>,
 
     // sha256 fingerprint of allowed client certificates
@@ -453,6 +483,7 @@ pub struct TlsServerRecord<P, R> {
     // Each generated key pair will be unique. Multiple fingerprints can be specified
     // to allow multiple client certificates.
     #[serde(alias = "client_fingerprint", default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub client_fingerprints: NoneOrSome<String>,
 
     /// Enable XTLS-Vision protocol for TLS-in-TLS optimization.
@@ -473,6 +504,7 @@ pub type TlsServerConfig = TlsServerRecord<ServerProxyConfig, ConfigSelection<Ru
 #[serde(deny_unknown_fields)]
 #[serde(bound(deserialize = "P: Deserialize<'de>, R: Deserialize<'de>, H: Deserialize<'de>"))]
 pub struct ShadowTlsServerRecord<P, R, H> {
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub password: String,
     pub handshake: H,
     pub protocol: P,
@@ -489,7 +521,9 @@ pub type ShadowTlsServerConfig = ShadowTlsServerRecord<
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowTlsLocalHandshake {
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub cert: String,
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub key: String,
     #[serde(
         alias = "alpn_protocol",
@@ -502,12 +536,14 @@ pub struct ShadowTlsLocalHandshake {
         default,
         skip_serializing_if = "NoneOrSome::is_unspecified"
     )]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub client_ca_certs: NoneOrSome<String>,
     #[serde(
         alias = "client_fingerprint",
         default,
         skip_serializing_if = "NoneOrSome::is_unspecified"
     )]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub client_fingerprints: NoneOrSome<String>,
 }
 
@@ -660,6 +696,7 @@ pub struct WebsocketServerRecord<P, R> {
     #[serde(default)]
     pub matching_path: Option<String>,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub matching_headers: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing_if = "crate::websocket::is_zero")]
     pub max_early_data: usize,
@@ -708,15 +745,19 @@ pub enum ServerProxyConfig {
     Xhttp(super::xhttp::XhttpServerConfig),
     Http {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         username: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: Option<String>,
     },
     #[serde(alias = "socks5")]
     Socks {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         username: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: Option<String>,
         /// Enable UDP functionality (UDP ASSOCIATE and UDP-over-TCP).
         /// When false (default), UDP ASSOCIATE returns "command not supported".
@@ -735,11 +776,13 @@ pub enum ServerProxyConfig {
     },
     Snell {
         cipher: String,
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: String,
         #[serde(default = "default_true")]
         udp_enabled: bool,
     },
     Vless {
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         user_id: String,
         #[serde(
             default,
@@ -765,6 +808,7 @@ pub enum ServerProxyConfig {
         fallback: Option<NetLocation>,
     },
     Trojan {
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shadowsocks: Option<ShadowsocksConfig>,
@@ -790,6 +834,7 @@ pub enum ServerProxyConfig {
     },
     Vmess {
         cipher: String,
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         user_id: String,
         #[serde(default = "default_true")]
         udp_enabled: bool,
@@ -797,7 +842,7 @@ pub enum ServerProxyConfig {
     /// AnyTLS inner protocol handler
     /// Used as inner protocol within TLS/Reality/etc.
     Anytls {
-        #[serde(alias = "user")]
+        #[serde(alias = "user", deserialize_with = "deserialize_users")]
         users: OneOrSome<AnyTlsUserConfig>,
         #[serde(alias = "padding")]
         padding_scheme: Option<Vec<String>>,
@@ -819,13 +864,16 @@ pub enum ServerProxyConfig {
         targets: OneOrSome<NetLocation>,
     },
     Hysteria2 {
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: String,
         #[serde(default = "default_true")]
         udp_enabled: bool,
     },
     #[serde(alias = "tuic")]
     TuicV5 {
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         uuid: String,
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: String,
         /// Enable 0-RTT (0.5-RTT for server) handshake for faster connection establishment.
         /// Default is false for security - 0-RTT data is vulnerable to replay attacks.
@@ -838,8 +886,10 @@ pub enum ServerProxyConfig {
     #[serde(alias = "http+socks", alias = "socks+http")]
     Mixed {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         username: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: Option<String>,
         /// Enable UDP functionality for SOCKS5 (UDP ASSOCIATE and UDP-over-TCP)
         #[serde(default = "default_true")]
@@ -850,7 +900,7 @@ pub enum ServerProxyConfig {
     #[serde(alias = "naive")]
     Naiveproxy {
         /// List of authorized users
-        #[serde(alias = "user")]
+        #[serde(alias = "user", deserialize_with = "deserialize_users")]
         users: OneOrSome<NaiveUserConfig>,
         /// Enable padding protocol (default: true)
         #[serde(default = "default_true")]

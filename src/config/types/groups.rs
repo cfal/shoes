@@ -589,7 +589,10 @@ impl<'de> Deserialize<'de> for NamedPem {
                             if data.is_some() {
                                 return Err(Error::duplicate_field("data"));
                             }
-                            data = Some(map.next_value()?);
+                            data = Some(
+                                map.next_value()
+                                    .map_err(|_| Error::custom("expected a PEM data string"))?,
+                            );
                         }
                         _ => {
                             return Err(Error::unknown_field(&key, &["pem", "path", "data"]));

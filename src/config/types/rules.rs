@@ -172,7 +172,8 @@ impl<'de> Deserialize<'de> for ClientChain {
                 if let Some(chain_value) = mapping.get(&chain_key) {
                     if let Some(extra) = mapping.keys().find(|key| *key != &chain_key) {
                         return Err(Error::custom(format!(
-                            "unknown field {extra:?} beside chain"
+                            "unknown field `{}` beside chain",
+                            extra.as_str().unwrap_or("<non-string key>")
                         )));
                     }
                     // { chain: [...] } syntax
@@ -486,7 +487,8 @@ impl<'de> serde::de::Deserialize<'de> for ClientChainHop {
                 if let Some(pool_value) = map.get(&pool_key) {
                     if let Some(extra) = map.keys().find(|key| *key != &pool_key) {
                         return Err(Error::custom(format!(
-                            "unknown field {extra:?} beside pool"
+                            "unknown field `{}` beside pool",
+                            extra.as_str().unwrap_or("<non-string key>")
                         )));
                     }
                     // pool: [...] syntax - can contain group refs and/or inline configs

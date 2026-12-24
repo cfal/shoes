@@ -79,14 +79,18 @@ pub struct ServerQuicConfig {
     )]
     pub key_exchange_groups: super::tls::TlsKeyExchangeGroups,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub cert: String,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub key: String,
     #[serde(alias = "alpn_protocol", default)]
     pub alpn_protocols: NoneOrSome<String>,
     #[serde(alias = "client_ca_cert", default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub client_ca_certs: NoneOrSome<String>,
     #[serde(alias = "client_fingerprint", default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub client_fingerprints: NoneOrSome<String>,
     // num_endpoints of 0 will use the number of threads as the default value.
     #[serde(default)]
@@ -104,14 +108,17 @@ pub struct ClientQuicConfig {
     #[serde(default = "default_true")]
     pub verify: bool,
     #[serde(alias = "server_fingerprint", default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub server_fingerprints: NoneOrSome<String>,
     #[serde(default)]
     pub sni_hostname: NoneOrOne<String>,
     #[serde(alias = "alpn_protocol", default)]
     pub alpn_protocols: NoneOrSome<String>,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub key: Option<String>,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub cert: Option<String>,
 }
 

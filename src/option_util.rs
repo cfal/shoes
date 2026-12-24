@@ -1,5 +1,15 @@
 use serde::{Deserialize, Serialize};
 
+/// Keeps credential values out of type errors, including inside lists and header maps.
+pub(crate) fn deserialize_credential<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer)
+        .map_err(|_| serde::de::Error::custom("expected a credential string"))
+}
+
 #[derive(Default, Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum NoneOrOne<T> {
@@ -167,6 +177,9 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for NoneOrSome<T> {
             return T::deserialize(value)
                 .map(Self::One)
                 .map_err(D::Error::custom);
+        }
+        if value.as_sequence().is_some_and(Vec::is_empty) {
+            return Ok(Self::Some(Vec::new()));
         }
         // A sequence may itself be one value, such as a multi-hop chain.
         match T::deserialize(value.clone()) {
