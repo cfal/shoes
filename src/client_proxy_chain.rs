@@ -19,10 +19,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use log::debug;
 
 use crate::address::{NetLocation, ResolvedLocation};
-use crate::async_stream::AsyncMessageStream;
+use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::control::catalog::{MemberOrigin, RuleDescription};
 use crate::control::connection_notes::{self, Phase};
 use crate::control::flows::{FlowContext, FlowGuard, FlowInfo};
+use crate::prepend_stream::PrependStream;
 use crate::resolver::Resolver;
 use crate::tcp::carrier_dialer::{CarrierDialer, QuicCarrier, RouteKey};
 use crate::tcp::proxy_connector::ProxyConnector;
@@ -359,6 +360,17 @@ async fn local_target(
     Ok(target)
 }
 
+/// Replays bytes read ahead with a hop's reply so the next hop reads them before the stream.
+fn into_next_hop_stream(result: TcpClientSetupResult) -> Box<dyn AsyncStream> {
+    match result.early_data {
+        Some(data) if !data.is_empty() => Box::new(PrependStream::new(
+            result.client_stream,
+            Some(data.into_boxed_slice()),
+        )) as Box<dyn AsyncStream>,
+        _ => result.client_stream,
+    }
+}
+
 impl SelectedPath {
     async fn final_target(
         &self,
@@ -516,19 +528,9 @@ impl SelectedPath {
                 proxy.proxy_location(),
                 next.location()
             );
-            result = proxy.setup_tcp_stream(result.client_stream, &next).await?;
-            if let Some(data) = &result.early_data
-                && index + 1 < self.subsequent.len()
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "Unexpected early data ({} bytes) from intermediate hop {}",
-                        data.len(),
-                        index + 1
-                    ),
-                ));
-            }
+            result = proxy
+                .setup_tcp_stream(into_next_hop_stream(result), &next)
+                .await?;
         }
         debug!(
             "Chain TCP complete: {} total hop(s) to {}",
@@ -606,10 +608,8 @@ impl SelectedPath {
                 let stream = socket
                     .connect(resolver, &proxy.proxy_location().into())
                     .await?;
-                proxy
-                    .setup_tcp_stream(stream, &first_target)
-                    .await?
-                    .client_stream
+                let result = proxy.setup_tcp_stream(stream, &first_target).await?;
+                into_next_hop_stream(result)
             }
         };
         for (index, (proxy, next)) in intermediate.iter().zip(hops).enumerate() {
@@ -621,7 +621,8 @@ impl SelectedPath {
                 proxy.proxy_location(),
                 next.location()
             );
-            stream = proxy.setup_tcp_stream(stream, &next).await?.client_stream;
+            let result = proxy.setup_tcp_stream(stream, &next).await?;
+            stream = into_next_hop_stream(result);
         }
         debug!(
             "Chain UDP final hop: {} (UDP)",
@@ -722,7 +723,7 @@ impl CarrierDialer for PrefixDialer {
         &self.key
     }
 
-    async fn open_stream(&self) -> std::io::Result<Box<dyn crate::async_stream::AsyncStream>> {
+    async fn open_stream(&self) -> std::io::Result<Box<dyn AsyncStream>> {
         let result = if self.route.last_proxy().is_none() {
             self.route.connect(self.target.clone()).await?
         } else if let Some(pinned) = &self.route.pinned_proxies
@@ -743,17 +744,7 @@ impl CarrierDialer for PrefixDialer {
             let target = local_target(self.target.clone(), &self.route.resolver).await?;
             self.route.connect(target).await?
         };
-        if result
-            .early_data
-            .as_ref()
-            .is_some_and(|data| !data.is_empty())
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "unexpected early data from intermediate proxy",
-            ));
-        }
-        Ok(result.client_stream)
+        Ok(into_next_hop_stream(result))
     }
 
     async fn open_quic(&self) -> std::io::Result<QuicCarrier> {

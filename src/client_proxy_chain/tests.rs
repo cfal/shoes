@@ -6,6 +6,7 @@ use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::tcp::proxy_connector::ProxyConnector;
 use crate::tcp::socket_connector::SocketConnector;
+use tokio::io::AsyncReadExt;
 
 /// Mock SocketConnector that fails on connect (for unit testing structure).
 #[derive(Debug)]
@@ -97,6 +98,45 @@ impl ProxyConnector for ReusableProxy {
     }
 }
 
+#[derive(Debug)]
+struct RecordingProxy {
+    location: NetLocation,
+    received: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+#[async_trait]
+impl ProxyConnector for RecordingProxy {
+    fn proxy_location(&self) -> &NetLocation {
+        &self.location
+    }
+
+    fn supports_udp(&self) -> bool {
+        false
+    }
+
+    async fn setup_tcp_stream(
+        &self,
+        mut stream: Box<dyn AsyncStream>,
+        _: &ResolvedLocation,
+    ) -> std::io::Result<TcpClientSetupResult> {
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await?;
+        *self.received.lock().unwrap() = bytes;
+        Ok(TcpClientSetupResult {
+            client_stream: stream,
+            early_data: None,
+        })
+    }
+
+    async fn setup_udp_bidirectional(
+        &self,
+        _: Box<dyn AsyncStream>,
+        _: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        unreachable!()
+    }
+}
+
 #[tokio::test]
 async fn reuse_respects_selected_entry_target_and_multihop_boundaries() {
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
@@ -130,18 +170,23 @@ async fn reuse_respects_selected_entry_target_and_multihop_boundaries() {
             .is_err()
     );
     assert_eq!(calls.load(Ordering::Relaxed), 2);
-    let chain = ClientProxyChain::new(vec![warm()], vec![vec![mock_proxy(1082, false)]]);
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let chain = ClientProxyChain::new(
+        vec![warm()],
+        vec![vec![Box::new(RecordingProxy {
+            location: NetLocation::from_str("127.0.0.1:1082", None).unwrap(),
+            received: received.clone(),
+        }) as Box<dyn ProxyConnector>]],
+    );
     assert!(chain.connect_tcp(target.clone(), &resolver).await.is_err());
     assert_eq!(calls.load(Ordering::Relaxed), 2);
-    let error = chain
-        .connect_tcp_pinned(target, &resolver)
+    chain
+        .connect_tcp_pinned(target.clone(), &resolver)
         .await
-        .err()
         .unwrap();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert_eq!(
-        error.to_string(),
-        "unexpected early data from intermediate proxy"
+        received.lock().unwrap().as_slice(),
+        target.to_string().as_bytes()
     );
     assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
