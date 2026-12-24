@@ -18,13 +18,22 @@ use super::shadowsocks::ShadowsocksConfig;
 use super::transport::{BindLocation, ServerQuicConfig, TcpConfig, Transport};
 
 /// AnyTLS user configuration
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnyTlsUserConfig {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub password: String,
+}
+
+impl std::fmt::Debug for AnyTlsUserConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnyTlsUserConfig")
+            .field("name", &self.name)
+            .field("password", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 fn deserialize_users<'de, D, T>(deserializer: D) -> Result<OneOrSome<T>, D::Error>
@@ -48,7 +57,7 @@ where
 }
 
 /// NaiveProxy user configuration
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NaiveUserConfig {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -57,6 +66,16 @@ pub struct NaiveUserConfig {
     pub username: String,
     #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub password: String,
+}
+
+impl std::fmt::Debug for NaiveUserConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NaiveUserConfig")
+            .field("name", &self.name)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 /// NaiveProxy fallback configuration for probe resistance
@@ -380,7 +399,7 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(bound(deserialize = "P: Deserialize<'de>, R: Deserialize<'de>, H: Deserialize<'de>"))]
 #[serde(deny_unknown_fields)]
 pub struct RealityServerRecord<P, R, H> {
@@ -436,10 +455,22 @@ pub struct RealityServerRecord<P, R, H> {
     pub override_rules: NoneOrSome<R>,
 }
 
+impl<P, R, H> std::fmt::Debug for RealityServerRecord<P, R, H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RealityServerRecord")
+            .field("dest", &self.dest)
+            .field("vision", &self.vision)
+            .field("mldsa65_seed", &"<redacted>")
+            .field("private_key", &"<redacted>")
+            .field("short_ids", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
 pub type RealityServerConfig =
     RealityServerRecord<ServerProxyConfig, ConfigSelection<RuleConfig>, ClientChainHop>;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(bound(deserialize = "P: Deserialize<'de>, R: Deserialize<'de>"))]
 #[serde(deny_unknown_fields)]
 pub struct TlsServerRecord<P, R> {
@@ -498,9 +529,20 @@ pub struct TlsServerRecord<P, R> {
     pub override_rules: NoneOrSome<R>,
 }
 
+impl<P, R> std::fmt::Debug for TlsServerRecord<P, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsServerRecord")
+            .field("vision", &self.vision)
+            .field("alpn_protocols", &self.alpn_protocols)
+            .field("key", &"<redacted>")
+            .field("cert", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
 pub type TlsServerConfig = TlsServerRecord<ServerProxyConfig, ConfigSelection<RuleConfig>>;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 #[serde(bound(deserialize = "P: Deserialize<'de>, R: Deserialize<'de>, H: Deserialize<'de>"))]
 pub struct ShadowTlsServerRecord<P, R, H> {
@@ -512,13 +554,21 @@ pub struct ShadowTlsServerRecord<P, R, H> {
     pub override_rules: NoneOrSome<R>,
 }
 
+impl<P, R, H> std::fmt::Debug for ShadowTlsServerRecord<P, R, H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShadowTlsServerRecord")
+            .field("password", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
 pub type ShadowTlsServerConfig = ShadowTlsServerRecord<
     ServerProxyConfig,
     ConfigSelection<RuleConfig>,
     ShadowTlsServerHandshakeConfig,
 >;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowTlsLocalHandshake {
     #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
@@ -545,6 +595,16 @@ pub struct ShadowTlsLocalHandshake {
     )]
     #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub client_fingerprints: NoneOrSome<String>,
+}
+
+impl std::fmt::Debug for ShadowTlsLocalHandshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShadowTlsLocalHandshake")
+            .field("alpn_protocols", &self.alpn_protocols)
+            .field("key", &"<redacted>")
+            .field("cert", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -689,7 +749,7 @@ impl serde::ser::Serialize for ShadowTlsServerHandshakeConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(bound(deserialize = "P: Deserialize<'de>, R: Deserialize<'de>"))]
 #[serde(deny_unknown_fields)]
 pub struct WebsocketServerRecord<P, R> {
@@ -708,6 +768,16 @@ pub struct WebsocketServerRecord<P, R> {
 
     #[serde(alias = "override_rule", default)]
     pub override_rules: NoneOrSome<R>,
+}
+
+impl<P, R> std::fmt::Debug for WebsocketServerRecord<P, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebsocketServerRecord")
+            .field("matching_path", &self.matching_path)
+            .field("ping_type", &self.ping_type)
+            .field("matching_headers", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 pub type WebsocketServerConfig =
@@ -735,7 +805,7 @@ impl WebsocketPingType {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ServerProxyConfig {
     #[serde(rename = "sudoku_mask")]
@@ -915,6 +985,12 @@ pub enum ServerProxyConfig {
     },
 }
 
+impl std::fmt::Debug for ServerProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ServerProxyConfig({} <redacted>)", self)
+    }
+}
+
 impl std::fmt::Display for ServerProxyConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -967,7 +1043,7 @@ impl std::fmt::Display for ServerProxyConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ResolvedServerProxyConfig {
     #[serde(rename = "sudoku_mask")]
@@ -1067,6 +1143,12 @@ pub enum ResolvedServerProxyConfig {
         fallback: Option<NaiveFallbackConfig>,
         udp_enabled: bool,
     },
+}
+
+impl std::fmt::Debug for ResolvedServerProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ResolvedServerProxyConfig({} <redacted>)", self)
+    }
 }
 
 impl std::fmt::Display for ResolvedServerProxyConfig {

@@ -53,10 +53,19 @@ const SNELL_ARGON2_CONFIG: Argon2Config<'static> = Argon2Config {
     hash_length: 32,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct SnellKey {
     password_bytes: Box<[u8]>,
     key_len: usize,
+}
+
+impl std::fmt::Debug for SnellKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnellKey")
+            .field("key_len", &self.key_len)
+            .field("password_bytes", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl SnellKey {

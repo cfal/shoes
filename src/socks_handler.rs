@@ -41,7 +41,6 @@ pub const REPLY_SUCCESS: u8 = 0x00;
 pub const REPLY_GENERAL_FAILURE: u8 = 0x01;
 pub const REPLY_COMMAND_NOT_SUPPORTED: u8 = 0x07;
 
-#[derive(Debug)]
 pub struct SocksTcpServerHandler {
     auth_info: Option<(String, String)>,
     /// Enable UDP functionality (UDP ASSOCIATE and UDP-over-TCP)
@@ -52,6 +51,16 @@ pub struct SocksTcpServerHandler {
     proxy_selector: Arc<ClientProxySelector>,
     /// DNS resolver
     resolver: Arc<dyn Resolver>,
+}
+
+impl std::fmt::Debug for SocksTcpServerHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SocksTcpServerHandler")
+            .field("udp_enabled", &self.udp_enabled)
+            .field("bind_ip", &self.bind_ip)
+            .field("auth_info", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl SocksTcpServerHandler {
@@ -545,10 +554,18 @@ async fn monitor_tcp_close(stream: &mut Box<dyn AsyncStream>) -> std::io::Result
     }
 }
 
-#[derive(Debug)]
 pub struct SocksTcpClientHandler {
     method: u8,
     auth_request: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for SocksTcpClientHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SocksTcpClientHandler")
+            .field("method", &self.method)
+            .field("auth_request", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl SocksTcpClientHandler {

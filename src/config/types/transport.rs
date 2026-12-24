@@ -66,7 +66,7 @@ impl Default for TcpConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerQuicConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,7 +97,18 @@ pub struct ServerQuicConfig {
     pub num_endpoints: usize,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+impl std::fmt::Debug for ServerQuicConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerQuicConfig")
+            .field("num_endpoints", &self.num_endpoints)
+            .field("alpn_protocols", &self.alpn_protocols)
+            .field("key", &"<redacted>")
+            .field("cert", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientQuicConfig {
     #[serde(
@@ -120,6 +131,17 @@ pub struct ClientQuicConfig {
     #[serde(default)]
     #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub cert: Option<String>,
+}
+
+impl std::fmt::Debug for ClientQuicConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientQuicConfig")
+            .field("verify", &self.verify)
+            .field("alpn_protocols", &self.alpn_protocols)
+            .field("key", &"<redacted>")
+            .field("cert", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ClientQuicConfig {

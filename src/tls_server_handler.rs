@@ -19,11 +19,21 @@ use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
 use crate::address::NetLocation;
 
 /// Configuration for Vision VLESS inner protocol
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VisionVlessConfig {
     pub user_id: Box<[u8]>,
     pub udp_enabled: bool,
     pub fallback: Option<NetLocation>,
+}
+
+impl std::fmt::Debug for VisionVlessConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VisionVlessConfig")
+            .field("udp_enabled", &self.udp_enabled)
+            .field("fallback", &self.fallback)
+            .field("user_id", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Configuration for NaiveProxy inner protocol

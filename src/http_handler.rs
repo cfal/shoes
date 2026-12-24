@@ -278,11 +278,18 @@ fn create_http_auth_token(username: &str, password: &str) -> String {
     BASE64.encode(format!("{username}:{password}"))
 }
 
-#[derive(Debug)]
 pub struct HttpTcpServerHandler {
     auth_token: Option<String>,
     proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
+}
+
+impl std::fmt::Debug for HttpTcpServerHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpTcpServerHandler")
+            .field("auth_token", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpTcpServerHandler {

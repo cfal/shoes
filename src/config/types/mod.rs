@@ -63,3 +63,6 @@ pub use shadowsocks::ShadowsocksConfig;
 pub use tls::TlsKeyExchangeGroups;
 pub use transport::{BindLocation, ClientQuicConfig, ServerQuicConfig, TcpConfig, Transport};
 pub use tun::TunConfig;
+
+#[cfg(test)]
+mod credential_debug;

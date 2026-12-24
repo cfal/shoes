@@ -25,13 +25,27 @@ use crate::tcp::tcp_handler::{
     ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
 };
 
-#[derive(Debug)]
 pub struct WebsocketServerTarget {
     pub matching_path: Option<String>,
     pub matching_headers: Option<FxHashMap<String, String>>,
     pub early_data: EarlyData,
     pub ping_type: WebsocketPingType,
     pub handler: Box<dyn TcpServerHandler>,
+}
+
+impl std::fmt::Debug for WebsocketServerTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebsocketServerTarget")
+            .field("matching_path", &self.matching_path)
+            .field(
+                "matching_headers",
+                &self.matching_headers.as_ref().map(|headers| headers.keys()),
+            )
+            .field("early_data", &self.early_data)
+            .field("ping_type", &self.ping_type)
+            .field("handler", &self.handler)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -435,13 +449,28 @@ pub struct WebsocketTcpClientHandler {
     handler: Box<dyn TcpClientHandler>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct ClientHandshake {
     authority: String,
     matching_path: Option<String>,
     matching_headers: Option<FxHashMap<String, String>>,
     pub ping_type: WebsocketPingType,
     pub early_data: EarlyData,
+}
+
+impl std::fmt::Debug for ClientHandshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientHandshake")
+            .field("authority", &self.authority)
+            .field("matching_path", &self.matching_path)
+            .field(
+                "matching_headers",
+                &self.matching_headers.as_ref().map(|headers| headers.keys()),
+            )
+            .field("ping_type", &self.ping_type)
+            .field("early_data", &self.early_data)
+            .finish()
+    }
 }
 
 impl WebsocketTcpClientHandler {

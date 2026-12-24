@@ -28,7 +28,6 @@ use aws_lc_rs::digest::{SHA256, digest};
 /// This handler receives a post-TLS stream and handles AnyTLS protocol.
 /// It authenticates the client, creates a session with routing dependencies,
 /// and runs the session which handles all streams internally.
-#[derive(Debug)]
 pub struct AnyTlsServerHandler {
     /// Authenticated users (password_hash -> user name)
     users: HashMap<[u8; 32], String>,
@@ -46,6 +45,17 @@ pub struct AnyTlsServerHandler {
     udp_enabled: bool,
     /// Fallback destination for failed authentication
     fallback: Option<NetLocation>,
+}
+
+impl std::fmt::Debug for AnyTlsServerHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnyTlsServerHandler")
+            .field("udp_enabled", &self.udp_enabled)
+            .field("fallback", &self.fallback)
+            .field("users", &"<redacted>")
+            .field("hash_prefixes", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl AnyTlsServerHandler {

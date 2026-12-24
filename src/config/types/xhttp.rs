@@ -347,7 +347,7 @@ impl Default for XhttpPool {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct XhttpClientRecord<P> {
     #[serde(default)]
@@ -418,6 +418,16 @@ pub struct XhttpClientRecord<P> {
     #[serde(default)]
     pub pool: XhttpPool,
     pub protocol: Box<P>,
+}
+
+impl<P> std::fmt::Debug for XhttpClientRecord<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XhttpClientRecord")
+            .field("mode", &self.mode)
+            .field("http_version", &self.http_version)
+            .field("headers", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 pub type XhttpClientConfig = XhttpClientRecord<ClientProxyConfig>;
@@ -806,7 +816,7 @@ impl<P> XhttpClientRecord<P> {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct XhttpServerRecord<P> {
     #[serde(default)]
@@ -835,6 +845,16 @@ pub struct XhttpServerRecord<P> {
     #[serde(default)]
     pub limits: XhttpLimits,
     pub protocol: Box<P>,
+}
+
+impl<P> std::fmt::Debug for XhttpServerRecord<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XhttpServerRecord")
+            .field("mode", &self.mode)
+            .field("http_version", &self.http_version)
+            .field("matching_headers", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 pub type XhttpServerConfig = XhttpServerRecord<ServerProxyConfig>;

@@ -25,7 +25,7 @@ pub struct VlessTcpClientHandler {
 impl std::fmt::Debug for VlessTcpClientHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VlessTcpClientHandler")
-            .field("user_id", &self.user_id)
+            .field("user_id", &"<redacted>")
             .field("udp_enabled", &self.udp_enabled)
             .finish()
     }

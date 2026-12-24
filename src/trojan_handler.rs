@@ -102,7 +102,6 @@ struct ShadowsocksData {
     key: Arc<Box<dyn ShadowsocksKey>>,
 }
 
-#[derive(Debug)]
 pub struct TrojanTcpHandler {
     password_hash: Box<[u8]>,
     shadowsocks_data: Option<ShadowsocksData>,
@@ -110,6 +109,15 @@ pub struct TrojanTcpHandler {
     proxy_selector: Option<Arc<ClientProxySelector>>,
     /// DNS resolver for h2mux sessions. None when used as client handler.
     resolver: Option<Arc<dyn Resolver>>,
+}
+
+impl std::fmt::Debug for TrojanTcpHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrojanTcpHandler")
+            .field("shadowsocks_data", &self.shadowsocks_data)
+            .field("password_hash", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl TrojanTcpHandler {

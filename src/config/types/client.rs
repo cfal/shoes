@@ -272,7 +272,7 @@ pub enum HttpVersion {
     H2,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ClientProxyConfig {
     #[serde(rename = "sudoku_mask")]
@@ -454,6 +454,12 @@ pub enum ClientProxyConfig {
     },
 }
 
+impl std::fmt::Debug for ClientProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ClientProxyConfig({} <redacted>)", self.protocol_name())
+    }
+}
+
 fn default_anytls_idle_secs() -> u32 {
     30
 }
@@ -498,7 +504,7 @@ impl ClientProxyConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsClientRecord<P> {
     #[serde(
@@ -541,9 +547,20 @@ pub struct TlsClientRecord<P> {
     pub protocol: Box<P>,
 }
 
+impl<P> std::fmt::Debug for TlsClientRecord<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsClientRecord")
+            .field("verify", &self.verify)
+            .field("vision", &self.vision)
+            .field("key", &"<redacted>")
+            .field("cert", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
 pub type TlsClientConfig = TlsClientRecord<ClientProxyConfig>;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebsocketClientRecord<P> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -561,6 +578,16 @@ pub struct WebsocketClientRecord<P> {
     pub protocol: Box<P>,
 }
 
+impl<P> std::fmt::Debug for WebsocketClientRecord<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebsocketClientRecord")
+            .field("matching_path", &self.matching_path)
+            .field("ping_type", &self.ping_type)
+            .field("matching_headers", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
 // DNS resolver pooling compares serialized chains, including header order.
 fn serialize_headers<S: serde::Serializer>(
     headers: &Option<HashMap<String, String>>,
@@ -574,7 +601,7 @@ fn serialize_headers<S: serde::Serializer>(
 
 pub type WebsocketClientConfig = WebsocketClientRecord<ClientProxyConfig>;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ResolvedClientProxyConfig {
     #[serde(rename = "sudoku_mask")]
@@ -682,6 +709,16 @@ pub enum ResolvedClientProxyConfig {
         #[serde(skip_serializing_if = "is_true")]
         padding: bool,
     },
+}
+
+impl std::fmt::Debug for ResolvedClientProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ResolvedClientProxyConfig({} <redacted>)",
+            self.protocol_name()
+        )
+    }
 }
 
 impl ResolvedClientProxyConfig {

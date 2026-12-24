@@ -21,7 +21,6 @@ use crate::util::{allocate_vec, write_all};
 use super::RealityServerConfig;
 use super::reality_hello::validate_server_key_share;
 
-#[derive(Debug)]
 pub struct RealityServerTarget {
     pub mldsa65_key: Option<Arc<aws_lc_rs::signature::PqdsaKeyPair>>,
     pub private_key: [u8; 32],
@@ -39,6 +38,20 @@ pub struct RealityServerTarget {
     pub inner_protocol: InnerProtocol,
     /// Client chain for connecting to dest server (for fallback connections).
     pub dest_client_chain: ClientProxyChain,
+}
+
+impl std::fmt::Debug for RealityServerTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RealityServerTarget")
+            .field("dest", &self.dest)
+            .field("max_time_diff", &self.max_time_diff)
+            .field("cipher_suites", &self.cipher_suites)
+            .field("inner_protocol", &self.inner_protocol)
+            .field("mldsa65_key", &"<redacted>")
+            .field("private_key", &"<redacted>")
+            .field("short_ids", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Set up REALITY server stream with real-time mirroring for anti-probing.

@@ -8,7 +8,6 @@ use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::crypto::{CryptoTlsStream, TlsReadMode};
 use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupResult};
 
-#[derive(Debug)]
 pub struct RealityClientHandler {
     mldsa65_verify: Option<Mldsa65VerifyKey>,
     public_key: [u8; 32],
@@ -18,10 +17,33 @@ pub struct RealityClientHandler {
     handler: RealityInnerClientHandler,
 }
 
-#[derive(Debug)]
+impl std::fmt::Debug for RealityClientHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RealityClientHandler")
+            .field("server_name", &self.server_name)
+            .field("cipher_suites", &self.cipher_suites)
+            .field("handler", &self.handler)
+            .field("short_id", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
 pub enum RealityInnerClientHandler {
     Default(Box<dyn TcpClientHandler>),
     VisionVless { uuid: Box<[u8]>, udp_enabled: bool },
+}
+
+impl std::fmt::Debug for RealityInnerClientHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Default(handler) => f.debug_tuple("Default").field(handler).finish(),
+            Self::VisionVless { udp_enabled, .. } => f
+                .debug_struct("VisionVless")
+                .field("uuid", &"<redacted>")
+                .field("udp_enabled", udp_enabled)
+                .finish(),
+        }
+    }
 }
 
 impl RealityClientHandler {

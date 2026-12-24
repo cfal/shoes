@@ -16,10 +16,22 @@ pub struct TlsClientHandler {
     pub handler: TlsInnerClientHandler,
 }
 
-#[derive(Debug)]
 pub enum TlsInnerClientHandler {
     Default(Box<dyn TcpClientHandler>),
     VisionVless { uuid: Box<[u8]>, udp_enabled: bool },
+}
+
+impl std::fmt::Debug for TlsInnerClientHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Default(handler) => f.debug_tuple("Default").field(handler).finish(),
+            Self::VisionVless { udp_enabled, .. } => f
+                .debug_struct("VisionVless")
+                .field("uuid", &"<redacted>")
+                .field("udp_enabled", udp_enabled)
+                .finish(),
+        }
+    }
 }
 
 impl TlsClientHandler {

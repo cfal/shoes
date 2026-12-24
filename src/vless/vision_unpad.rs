@@ -30,7 +30,7 @@ pub struct UnpadResult {
     pub command: Option<UnpadCommand>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum UnpadState {
     /// Initial state: expecting UUID (16 bytes) before first command
     Initial { expected_uuid: [u8; 16] },
@@ -64,7 +64,7 @@ enum UnpadState {
     Done,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VisionUnpadder {
     state: UnpadState,
     first_block: bool,

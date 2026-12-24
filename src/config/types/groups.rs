@@ -540,10 +540,19 @@ pub struct NamedPem {
     pub source: PemSource,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum PemSource {
     Path(String),
     Data(String),
+}
+
+impl std::fmt::Debug for PemSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Path(path) => f.debug_tuple("Path").field(path).finish(),
+            Self::Data(_) => f.write_str("Data(<redacted>)"),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for NamedPem {
