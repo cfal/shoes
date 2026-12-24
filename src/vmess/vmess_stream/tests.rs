@@ -59,7 +59,7 @@ async fn full_output_chunk_is_accepted_with_or_without_pending_length() {
     for pending in [false, true] {
         let (transport, _) = tokio::io::duplex(1);
         let mut stream = response_test_stream(Box::new(transport), None, false, false, None);
-        let len = stream.processed_buf.len();
+        let len = stream.processed_buf.remaining_capacity();
         assert!(len <= u16::MAX as usize);
         stream.unprocessed_buf[..2].copy_from_slice(&(len as u16).to_be_bytes());
         stream.unprocessed_buf[2..2 + len].fill(42);
@@ -72,7 +72,7 @@ async fn full_output_chunk_is_accepted_with_or_without_pending_length() {
             stream.try_decrypt().unwrap(),
             DecryptState::Success
         ));
-        assert_eq!(&*stream.processed_buf, vec![42; len]);
+        assert_eq!(stream.processed_buf.as_slice(), vec![42; len]);
     }
 }
 
@@ -457,6 +457,86 @@ fn test_response_header_format() {
     // Response with options set (should still succeed)
     let header_with_opts = [response_v, 0x01, 0x00, 0x00];
     assert!(check_header_response(&header_with_opts, response_v).is_ok());
+}
+
+#[tokio::test]
+async fn maximum_message_survives_partial_flush_and_shutdown() {
+    use std::future::poll_fn;
+    for padding in [false, true] {
+        for encrypted in [false, true] {
+            let (transport, mut peer) = tokio::io::duplex(512);
+            let keys = encrypted.then(|| {
+                (
+                    OpeningKey::new(
+                        UnboundKey::new(&AES_128_GCM, &[42; 16]).unwrap(),
+                        VmessNonceSequence::new(&[23; 16]),
+                    ),
+                    SealingKey::new(
+                        UnboundKey::new(&AES_128_GCM, &[42; 16]).unwrap(),
+                        VmessNonceSequence::new(&[23; 16]),
+                    ),
+                )
+            });
+            let mut writer = VmessStream::new(
+                Box::new(transport),
+                true,
+                keys,
+                None,
+                Some(create_shake128_reader(&[23; 16])),
+                padding,
+                Some(BytesMut::from(&[7; 38][..])),
+                None,
+            );
+            let tag = if encrypted { 16 } else { 0 };
+            let max = 65535 - tag - if padding { 63 } else { 0 };
+            assert!(
+                writer.write_cache.len() + writer.write_packet.len() <= 65537 + 38 + 2 + 64 + tag
+            );
+            let data = vec![5; max + 1];
+            assert_eq!(
+                poll_fn(|cx| Pin::new(&mut writer).poll_write_message(cx, &data))
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            poll_fn(|cx| Pin::new(&mut writer).poll_write_message(cx, &data[..max]))
+                .await
+                .unwrap();
+            assert!(
+                futures::poll!(poll_fn(|cx| Pin::new(&mut writer).poll_flush_message(cx)))
+                    .is_pending()
+            );
+            assert!(writer.write_packet_start_offset > 0);
+            let mut wire = Vec::new();
+            let (closed, read) = tokio::join!(
+                poll_fn(|cx| Pin::new(&mut writer).poll_shutdown_message(cx)),
+                peer.read_to_end(&mut wire)
+            );
+            closed.unwrap();
+            read.unwrap();
+            assert_eq!(&wire[..38], &[7; 38]);
+            let mut masks = LengthMask::new(create_shake128_reader(&[23; 16]), padding);
+            let mut pos = 38;
+            for size in [max, 0] {
+                let (pad, mask) = masks.next_values();
+                let len = (u16::from_be_bytes([wire[pos], wire[pos + 1]]) ^ mask) as usize;
+                assert_eq!(len, size + tag + pad);
+                pos += 2;
+                let frame = &mut wire[pos..pos + len - pad];
+                if let Some(key) = writer.opening_key.as_mut() {
+                    assert_eq!(
+                        key.open_in_place(Aad::empty(), frame).unwrap(),
+                        &data[..size]
+                    );
+                } else {
+                    assert_eq!(frame, &data[..size]);
+                }
+                pos += len;
+            }
+            assert_eq!(pos, wire.len());
+        }
+    }
 }
 
 #[cfg(test)]

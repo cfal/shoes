@@ -130,10 +130,29 @@ impl VmessTcpServerHandler {
 impl TcpServerHandler for VmessTcpServerHandler {
     async fn setup_server_stream(
         &self,
-        mut server_stream: Box<dyn AsyncStream>,
+        server_stream: Box<dyn AsyncStream>,
     ) -> std::io::Result<TcpServerSetupResult> {
         let mut stream_reader = StreamReader::new_with_buffer_size(8192);
 
+        let mut header = self
+            .authenticate_header(server_stream, &mut stream_reader)
+            .await?;
+        let (fixed_header, remote_location) = Self::parse_header(&mut header)?;
+        self.build_stream(
+            header.into_stream(),
+            stream_reader,
+            fixed_header,
+            remote_location,
+        )
+    }
+}
+
+impl VmessTcpServerHandler {
+    async fn authenticate_header(
+        &self,
+        mut server_stream: Box<dyn AsyncStream>,
+        stream_reader: &mut StreamReader,
+    ) -> std::io::Result<AeadHeaderReader> {
         let mut cert_hash = [0u8; 16];
         stream_reader
             .read_slice_into(&mut server_stream, &mut cert_hash)
@@ -234,12 +253,16 @@ impl TcpServerHandler for VmessTcpServerHandler {
         }
 
         encrypted_header.truncate(payload_length as usize);
-        let mut header_reader = AeadHeaderReader {
+        Ok(AeadHeaderReader {
             server_stream,
             decrypted_header: encrypted_header,
             cursor: 0,
-        };
+        })
+    }
 
+    fn parse_header(
+        header_reader: &mut AeadHeaderReader,
+    ) -> std::io::Result<([u8; 38], NetLocation)> {
         let mut fnv_hasher = Fnv1aHasher::new();
 
         // Read fixed 38-byte header first
@@ -362,7 +385,17 @@ impl TcpServerHandler for VmessTcpServerHandler {
             ));
         }
 
-        let server_stream = header_reader.into_stream();
+        Ok((fixed_header, remote_location))
+    }
+
+    fn build_stream(
+        &self,
+        server_stream: Box<dyn AsyncStream>,
+        stream_reader: StreamReader,
+        fixed_header: [u8; 38],
+        remote_location: NetLocation,
+    ) -> std::io::Result<TcpServerSetupResult> {
+        let command = fixed_header[37];
 
         let data_encryption_iv: &[u8] = &fixed_header[1..17];
         let data_encryption_key: &[u8] = &fixed_header[17..33];
@@ -751,9 +784,46 @@ impl VmessTcpClientHandler {
 impl TcpClientHandler for VmessTcpClientHandler {
     async fn setup_client_tcp_stream(
         &self,
-        mut client_stream: Box<dyn AsyncStream>,
+        client_stream: Box<dyn AsyncStream>,
         remote_location: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
+        let client_stream = self
+            .setup_client_stream(
+                client_stream,
+                remote_location.into_location(),
+                COMMAND_TCP,
+                false,
+            )
+            .await?;
+        Ok(TcpClientSetupResult {
+            client_stream,
+            early_data: None,
+        })
+    }
+
+    fn supports_udp_over_tcp(&self) -> bool {
+        self.udp_enabled // VMess supports UDP-over-TCP tunneling when enabled
+    }
+
+    async fn setup_client_udp_bidirectional(
+        &self,
+        client_stream: Box<dyn AsyncStream>,
+        target: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        Ok(self
+            .setup_client_stream(client_stream, target.into_location(), COMMAND_UDP, true)
+            .await?)
+    }
+}
+
+impl VmessTcpClientHandler {
+    async fn setup_client_stream(
+        &self,
+        mut client_stream: Box<dyn AsyncStream>,
+        remote_location: NetLocation,
+        command: u8,
+        message_mode: bool,
+    ) -> std::io::Result<Box<VmessStream>> {
         // AEAD allows 120 second delta from the current time.
         // See authid.go in v2ray-core.
         let time_secs = random_auth_id_timestamp()?;
@@ -874,10 +944,9 @@ impl TcpClientHandler for VmessTcpClientHandler {
         let margin_len: u8 = rand::random::<u8>() & 0xf;
         header_bytes[35] = (margin_len << 4) | encryption_method;
 
-        // specify tcp protocol
-        header_bytes[37] = 1;
+        header_bytes[37] = command;
 
-        let (remote_address, remote_port) = remote_location.into_location().unwrap_components();
+        let (remote_address, remote_port) = remote_location.unwrap_components();
 
         header_bytes[38] = (remote_port >> 8) as u8;
         header_bytes[39] = (remote_port & 0xff) as u8;
@@ -992,281 +1061,16 @@ impl TcpClientHandler for VmessTcpClientHandler {
             response_authentication_v,
         };
 
-        let client_stream = Box::new(VmessStream::new(
+        Ok(Box::new(VmessStream::new(
             client_stream,
-            false,
+            message_mode,
             data_keys,
             read_length_shake_reader,
             write_length_shake_reader,
             false,
             None,
             Some(read_header_info),
-        ));
-
-        Ok(TcpClientSetupResult {
-            client_stream,
-            early_data: None,
-        })
-    }
-
-    fn supports_udp_over_tcp(&self) -> bool {
-        self.udp_enabled // VMess supports UDP-over-TCP tunneling when enabled
-    }
-
-    async fn setup_client_udp_bidirectional(
-        &self,
-        client_stream: Box<dyn AsyncStream>,
-        target: ResolvedLocation,
-    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        // VMess single-target UDP mode: Send VMess header with COMMAND_UDP (2)
-        // and destination address. Uses VmessStream with is_udp=true.
-        self.setup_udp_stream_impl(client_stream, target.into_location())
-            .await
-    }
-}
-
-impl VmessTcpClientHandler {
-    /// Setup UDP stream for VMess single-target bidirectional UDP mode.
-    /// Sends VMess header with COMMAND_UDP (2) and the destination address.
-    async fn setup_udp_stream_impl(
-        &self,
-        mut client_stream: Box<dyn AsyncStream>,
-        remote_location: NetLocation,
-    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        // VMess single-target UDP mode: Send VMess header with COMMAND_UDP (2).
-        // Same as TCP setup but with command=2 and is_udp=true for VmessStream.
-
-        // AEAD allows 120 second delta from the current time.
-        let time_secs = random_auth_id_timestamp()?;
-
-        let mut aead_bytes = [0u8; 16];
-        let time_bytes = time_secs.to_be_bytes();
-        aead_bytes[0..8].copy_from_slice(&time_bytes);
-
-        rand::rng().fill_bytes(&mut aead_bytes[8..12]);
-
-        let checksum_value = super::crc32::crc32c(&aead_bytes[0..12]);
-        let checksum = checksum_value.to_be_bytes();
-        aead_bytes[12..16].copy_from_slice(&checksum);
-
-        self.aead_encrypting_key
-            .less_safe_encrypt(&mut aead_bytes, EncryptionContext::None)
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "AEAD auth ID encryption failed",
-                )
-            })?;
-
-        let cert_hash = aead_bytes;
-
-        // max length of encrypted header (same as TCP):
-        // 41 (instructions up to addr type) + 256 (max domain name length) +
-        // 15 (max margin length) + 4 (fnv1a hash) = 316 + TAG_LEN
-        let mut header_bytes = [0u8; 316 + TAG_LEN];
-
-        header_bytes[0] = 1; // version
-
-        // Fill encryption keys and response auth:
-        // - data encryption iv (16 bytes)
-        // - data encryption key (16 bytes)
-        // - response authentication v (1 byte)
-        rand::rng().fill_bytes(&mut header_bytes[1..34]);
-
-        let data_encryption_iv: &[u8] = &header_bytes[1..17];
-        let data_encryption_key: &[u8] = &header_bytes[17..33];
-        let response_authentication_v = header_bytes[33];
-
-        // AEAD mode only - use SHA256 for response header keys
-        let mut truncated_iv = [0u8; 16];
-        let mut truncated_key = [0u8; 16];
-        truncated_iv.copy_from_slice(&super::sha2::compute_sha256(data_encryption_iv)[0..16]);
-        truncated_key.copy_from_slice(&super::sha2::compute_sha256(data_encryption_key)[0..16]);
-        let response_header_iv = truncated_iv;
-        let response_header_key = truncated_key;
-
-        let (read_length_shake_reader, write_length_shake_reader) = {
-            let mut request_hasher = Shake128::default();
-            request_hasher.update(data_encryption_iv);
-            let request_reader = request_hasher.finalize_xof();
-
-            let mut response_hasher = Shake128::default();
-            response_hasher.update(&response_header_iv);
-            let response_reader = response_hasher.finalize_xof();
-
-            (Some(response_reader), Some(request_reader))
-        };
-
-        let (encryption_method, unbound_keys) = match self.data_cipher {
-            DataCipher::Aes128Gcm => (
-                3u8,
-                Some((
-                    UnboundKey::new(&AES_128_GCM, &response_header_key).unwrap(),
-                    UnboundKey::new(&AES_128_GCM, data_encryption_key).unwrap(),
-                )),
-            ),
-            DataCipher::ChaCha20Poly1305 | DataCipher::Any => (
-                4u8,
-                Some((
-                    UnboundKey::new(&CHACHA20_POLY1305, &create_chacha_key(&response_header_key))
-                        .unwrap(),
-                    UnboundKey::new(&CHACHA20_POLY1305, &create_chacha_key(data_encryption_key))
-                        .unwrap(),
-                )),
-            ),
-            DataCipher::None => (5u8, None),
-        };
-
-        let data_keys = if let Some((unbound_opening_key, unbound_sealing_key)) = unbound_keys {
-            let opening_key = OpeningKey::new(
-                unbound_opening_key,
-                VmessNonceSequence::new(&response_header_iv),
-            );
-            let sealing_key = SealingKey::new(
-                unbound_sealing_key,
-                VmessNonceSequence::new(data_encryption_iv),
-            );
-            Some((opening_key, sealing_key))
-        } else {
-            None
-        };
-
-        // Set options: standard format data stream and metadata obfuscation
-        header_bytes[34] = 0x01 | 0x04;
-
-        // Margin length (4 bits) + encryption method
-        let margin_len: u8 = rand::random::<u8>() & 0xf;
-        header_bytes[35] = (margin_len << 4) | encryption_method;
-
-        // Reserved byte
-        header_bytes[36] = 0;
-
-        // Command = UDP (2) instead of TCP (1)
-        header_bytes[37] = COMMAND_UDP;
-
-        let (remote_address, remote_port) = remote_location.unwrap_components();
-
-        header_bytes[38] = (remote_port >> 8) as u8;
-        header_bytes[39] = (remote_port & 0xff) as u8;
-
-        let mut cursor = match remote_address {
-            Address::Ipv4(v4addr) => {
-                header_bytes[40] = 1;
-                header_bytes[41..45].copy_from_slice(&v4addr.octets());
-                45
-            }
-            Address::Ipv6(v6addr) => {
-                header_bytes[40] = 3;
-                header_bytes[41..57].copy_from_slice(&v6addr.octets());
-                57
-            }
-            Address::Hostname(hostname) => {
-                if hostname.len() > 255 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("Hostname is too long: {hostname}"),
-                    ));
-                }
-                header_bytes[40] = 2;
-                header_bytes[41] = hostname.len() as u8;
-                header_bytes[42..42 + hostname.len()].copy_from_slice(hostname.as_bytes());
-                42 + hostname.len()
-            }
-        };
-
-        if margin_len > 0 {
-            rand::rng().fill_bytes(&mut header_bytes[cursor..cursor + margin_len as usize]);
-            cursor += margin_len as usize;
-        }
-
-        let mut fnv_hasher = Fnv1aHasher::new();
-        fnv_hasher.write(&header_bytes[0..cursor]);
-        let check_bytes = fnv_hasher.finish().to_be_bytes();
-        header_bytes[cursor..cursor + 4].copy_from_slice(&check_bytes);
-        cursor += 4;
-
-        // AEAD encryption of header
-        let mut encrypted_payload_length = [0u8; 18];
-        let mut nonce = [0u8; 8];
-        rand::rng().fill_bytes(&mut nonce);
-
-        let header_length_aead_key = super::sha2::kdf(
-            &self.instruction_key,
-            &[b"VMess Header AEAD Key_Length", &cert_hash, &nonce],
-        );
-
-        let header_length_nonce = super::sha2::kdf(
-            &self.instruction_key,
-            &[b"VMess Header AEAD Nonce_Length", &cert_hash, &nonce],
-        );
-
-        let unbound_key = UnboundKey::new(&AES_128_GCM, &header_length_aead_key[0..16]).unwrap();
-
-        let mut sealing_key = SealingKey::new(
-            unbound_key,
-            SingleUseNonce::new(&header_length_nonce[0..12]),
-        );
-
-        encrypted_payload_length[0] = (cursor >> 8) as u8;
-        encrypted_payload_length[1] = (cursor & 0xff) as u8;
-
-        let tag = sealing_key
-            .seal_in_place_separate_tag(Aad::from(&cert_hash), &mut encrypted_payload_length[0..2])
-            .unwrap();
-
-        encrypted_payload_length[2..].copy_from_slice(tag.as_ref());
-
-        let header_aead_key = super::sha2::kdf(
-            &self.instruction_key,
-            &[b"VMess Header AEAD Key", &cert_hash, &nonce],
-        );
-
-        let header_nonce = super::sha2::kdf(
-            &self.instruction_key,
-            &[b"VMess Header AEAD Nonce", &cert_hash, &nonce],
-        );
-
-        let unbound_key = UnboundKey::new(&AES_128_GCM, &header_aead_key[0..16]).unwrap();
-        let mut sealing_key =
-            SealingKey::new(unbound_key, SingleUseNonce::new(&header_nonce[0..12]));
-        let tag = sealing_key
-            .seal_in_place_separate_tag(Aad::from(&cert_hash), &mut header_bytes[0..cursor])
-            .unwrap();
-
-        header_bytes[cursor..cursor + TAG_LEN].copy_from_slice(tag.as_ref());
-        cursor += TAG_LEN;
-
-        // Build complete AEAD request in a single buffer
-        let total_len = 16 + 18 + 8 + cursor;
-        let mut complete_request = Vec::with_capacity(total_len);
-        complete_request.extend_from_slice(&cert_hash);
-        complete_request.extend_from_slice(&encrypted_payload_length);
-        complete_request.extend_from_slice(&nonce);
-        complete_request.extend_from_slice(&header_bytes[0..cursor]);
-
-        write_all(&mut client_stream, &complete_request).await?;
-        client_stream.flush().await?;
-
-        // Info for reading the server response
-        let read_header_info = ReadHeaderInfo {
-            response_header_key,
-            response_header_iv,
-            response_authentication_v,
-        };
-
-        // Create VmessStream with is_udp=true for bidirectional UDP
-        let vmess_stream = VmessStream::new(
-            client_stream,
-            true, // is_udp = true for bidirectional UDP mode
-            data_keys,
-            read_length_shake_reader,
-            write_length_shake_reader,
-            false,
-            None,
-            Some(read_header_info),
-        );
-
-        Ok(Box::new(vmess_stream))
+        )))
     }
 }
 
