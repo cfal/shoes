@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use crate::private_file as private;
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -164,16 +166,11 @@ fn state_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn open_state_file(path: &Path, lock: bool) -> io::Result<File> {
+    #[cfg(unix)]
+    let mut options = private::options(libc::O_NONBLOCK);
+    #[cfg(not(unix))]
     let mut options = OpenOptions::new();
     options.read(true).write(lock).create(lock);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Prevents a FIFO from blocking before the handle can be checked.
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
     let context =
         |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", path.display()));
     let file = options.open(path).map_err(|error| {
@@ -188,28 +185,19 @@ fn open_state_file(path: &Path, lock: bool) -> io::Result<File> {
         }
     })?;
     #[cfg(unix)]
-    check_metadata(&file.metadata().map_err(context)?, unsafe {
-        libc::geteuid()
-    })
-    .map_err(context)?;
+    check_metadata(&file.metadata().map_err(context)?, private::effective_uid())
+        .map_err(context)?;
     Ok(file)
 }
 
 #[cfg(unix)]
 fn check_metadata(metadata: &std::fs::Metadata, expected_uid: u32) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    if !metadata.is_file() {
-        return Err(invalid("fake DNS state must be a regular file"));
-    }
-    if metadata.uid() != expected_uid {
-        return Err(invalid("fake DNS state must belong to the current user"));
-    }
-    if metadata.mode() & 0o077 != 0 {
-        return Err(invalid(
-            "fake DNS state must have private permissions (0600)",
-        ));
-    }
-    Ok(())
+    use private::Violation;
+    private::check_regular(metadata, expected_uid, 0o077).map_err(|reason| match reason {
+        Violation::Type => invalid("fake DNS state must be a regular file"),
+        Violation::Owner => invalid("fake DNS state must belong to the current user"),
+        Violation::Mode => invalid("fake DNS state must have private permissions (0600)"),
+    })
 }
 
 impl SnapshotStore {

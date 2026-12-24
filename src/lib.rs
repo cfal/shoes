@@ -67,6 +67,8 @@ mod ntp;
 mod option_util;
 mod port_forward_handler;
 mod prepend_stream;
+#[cfg(unix)]
+mod private_file;
 mod process;
 mod quic_client;
 mod quic_endpoint;
