@@ -7,6 +7,8 @@ The field-shape snippets in the reference use placeholders such as `string` and
 `...`; they are not complete runnable configurations. Use [complete
 examples](/start/examples/) for files to copy and adapt.
 
+Shoes rejects unknown configuration fields, including those inside protocol and transport settings. If `shoes check` reports an unknown field, check its spelling and indentation.
+
 A configuration file is a YAML array containing one or more configuration entries. Each entry can be:
 
 - [Server](/config/server/): a proxy listener and its protocol stack.

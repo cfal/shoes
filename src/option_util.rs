@@ -1,9 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Default, Debug, Clone, Deserialize, Serialize)]
+#[derive(Default, Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum NoneOrOne<T> {
-    #[serde(skip_deserializing)]
     #[default]
     Unspecified,
     None,
@@ -29,10 +28,9 @@ impl<T> NoneOrOne<T> {
     }
 }
 
-#[derive(Default, Debug, Clone, Deserialize, Serialize)]
+#[derive(Default, Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum NoneOrSome<T> {
-    #[serde(skip_deserializing)]
     #[default]
     Unspecified,
     None,
@@ -142,27 +140,53 @@ impl<T> NoneOrSome<T> {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum OneOrSome<T> {
     One(T),
-    #[serde(deserialize_with = "validate_non_empty")]
     Some(Vec<T>),
 }
 
-fn validate_non_empty<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
-where
-    D: serde::de::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    let value = Vec::deserialize(d)?;
-    if value.is_empty() {
-        return Err(serde::de::Error::invalid_value(
-            serde::de::Unexpected::Other("empty"),
-            &"need at least one element",
-        ));
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for NoneOrOne<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match Option::<T>::deserialize(deserializer)? {
+            None => Self::None,
+            Some(value) => Self::One(value),
+        })
     }
-    Ok(value)
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for NoneOrSome<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = serde_yaml::Value::deserialize(deserializer)?;
+        if value.is_null() {
+            return Ok(Self::None);
+        }
+        if !value.is_sequence() {
+            return T::deserialize(value)
+                .map(Self::One)
+                .map_err(D::Error::custom);
+        }
+        // A sequence may itself be one value, such as a multi-hop chain.
+        match T::deserialize(value.clone()) {
+            Ok(item) => Ok(Self::One(item)),
+            Err(single) => Vec::<T>::deserialize(value)
+                .map(Self::Some)
+                .map_err(|list| D::Error::custom(format!("{single}; as a list: {list}"))),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for OneOrSome<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        match NoneOrSome::<T>::deserialize(deserializer)? {
+            NoneOrSome::One(value) => Ok(Self::One(value)),
+            NoneOrSome::Some(values) if !values.is_empty() => Ok(Self::Some(values)),
+            _ => Err(D::Error::custom("need at least one element")),
+        }
+    }
 }
 
 impl<T> OneOrSome<T> {

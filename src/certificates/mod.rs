@@ -83,7 +83,7 @@ pub struct AcmeConfig {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChallengeConfig {
     Http01 { listen: Vec<std::net::SocketAddr> },
-    TlsAlpn01,
+    TlsAlpn01 {},
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -768,7 +768,7 @@ pub(crate) fn configure(configs: &mut [Config]) -> io::Result<Vec<Arc<Source>>> 
     })?;
     for source in sources.values() {
         if let Spec::Acme(acme) = &source.spec
-            && acme.challenge == ChallengeConfig::TlsAlpn01
+            && matches!(acme.challenge, ChallengeConfig::TlsAlpn01 {})
             && !acme.domains.iter().all(|domain| {
                 configs.iter().any(|config| {
                     let Config::Server(server) = config else {

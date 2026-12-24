@@ -3304,7 +3304,7 @@ impl ProxyTestFixture {
   rule:
     mask: "0.0.0.0/0"
     action: allow
-    client_proxy: default"#,
+    client_chain: default"#,
                         upstream_ip, upstream_port, TEST_UUID, proxy.ip, proxy.port
                     );
                     self.certs.push((cert, key));
@@ -3334,7 +3334,7 @@ impl ProxyTestFixture {
   rule:
     mask: "0.0.0.0/0"
     action: allow
-    client_proxy: default"#,
+    client_chain: default"#,
                     upstream_ip, upstream_port, TEST_UUID, proxy.ip, proxy.port
                 )),
                 ProxyType::ShoesVlessTlsServer => {
@@ -3380,7 +3380,7 @@ impl ProxyTestFixture {
   rule:
     mask: "0.0.0.0/0"
     action: allow
-    client_proxy: default"#,
+    client_chain: default"#,
                     upstream_ip, upstream_port, TEST_UUID, proxy.ip, proxy.port
                 )),
                 ProxyType::ShoesH2muxVlessClient {
@@ -3397,9 +3397,7 @@ impl ProxyTestFixture {
         protocol:
           type: vless
           user_id: "{}"
-          h2mux:
-            max_connections: 4
-            min_streams: 1
+          h2mux: {{}}
 
 - address: "{}:{}"
   protocol:
@@ -3407,7 +3405,7 @@ impl ProxyTestFixture {
   rule:
     mask: "0.0.0.0/0"
     action: allow
-    client_proxy: default"#,
+    client_chain: default"#,
                     upstream_ip, upstream_port, TEST_UUID, proxy.ip, proxy.port
                 )),
                 ProxyType::ShoesVmessServer { cipher } => Some(format!(
@@ -3464,7 +3462,7 @@ impl ProxyTestFixture {
   rule:
     mask: "0.0.0.0/0"
     action: allow
-    client_proxy: default"#,
+    client_chain: default"#,
                     upstream_ip,
                     upstream_port,
                     TEST_UUID,
@@ -3495,7 +3493,7 @@ impl ProxyTestFixture {
   rule:
     mask: "0.0.0.0/0"
     action: allow
-    client_proxy: default"#,
+    client_chain: default"#,
                     upstream_ip,
                     upstream_port,
                     TEST_UUID,
@@ -3525,7 +3523,7 @@ impl ProxyTestFixture {
   rule:
     mask: "0.0.0.0/0"
     action: allow
-    client_proxy: default"#,
+    client_chain: default"#,
                     upstream_ip, upstream_port, proxy.ip, proxy.port
                 )),
                 ProxyType::ShoesHttpProxy => Some(format!(
@@ -3621,7 +3619,7 @@ impl ProxyTestFixture {
   rule:
     mask: "0.0.0.0/0"
     action: allow
-    client_proxy: default"#,
+    client_chain: default"#,
                         upstream_ip,
                         upstream_port,
                         config.public_key,
@@ -3685,7 +3683,7 @@ impl ProxyTestFixture {
   rule:
     mask: "0.0.0.0/0"
     action: allow
-    client_proxy: default"#,
+    client_chain: default"#,
                         upstream_ip,
                         upstream_port,
                         config.public_key,
@@ -3764,7 +3762,7 @@ impl ProxyTestFixture {
   rule:
     mask: "0.0.0.0/0"
     action: allow
-    client_proxy: default"#,
+    client_chain: default"#,
                     upstream_ip, upstream_port, password, sni, TEST_UUID, proxy.ip, proxy.port
                 )),
                 ProxyType::ShoesShadowsocksServer { cipher, password } => Some(format!(
@@ -3798,7 +3796,7 @@ impl ProxyTestFixture {
   rule:
     mask: "0.0.0.0/0"
     action: allow
-    client_proxy: default"#,
+    client_chain: default"#,
                     upstream_ip,
                     upstream_port,
                     cipher.as_str(),
@@ -3837,7 +3835,7 @@ impl ProxyTestFixture {
   rule:
     mask: "0.0.0.0/0"
     action: allow
-    client_proxy: default"#,
+    client_chain: default"#,
                     upstream_ip,
                     upstream_port,
                     cipher.as_str(),
@@ -3893,7 +3891,7 @@ impl ProxyTestFixture {
   rule:
     mask: "0.0.0.0/0"
     action: allow
-    client_proxy: anytls-client"#,
+    client_chain: anytls-client"#,
                     upstream_ip, upstream_port, sni, password, proxy.ip, proxy.port
                 )),
                 ProxyType::ShoesNaiveProxyServer {
@@ -3968,7 +3966,7 @@ impl ProxyTestFixture {
   rule:
     mask: "0.0.0.0/0"
     action: allow
-    client_proxy: naiveproxy-client"#,
+    client_chain: naiveproxy-client"#,
                     upstream_ip, upstream_port, sni, username, password, proxy.ip, proxy.port
                 )),
 

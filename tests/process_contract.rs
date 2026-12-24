@@ -909,7 +909,7 @@ fn invalid_protocol_configs(address: SocketAddr) -> Vec<String> {
         .map(|protocol| {
             serde_yaml::to_string(&json!([{
                 "address": address.to_string(), "protocol": {"type": "http"},
-                "rules": [{"masks": "0.0.0.0/0", "client_proxy": {
+                "rules": [{"masks": "0.0.0.0/0", "client_chain": {
                     "address": "127.0.0.1:443", "protocol": protocol
                 }}]
             }]))

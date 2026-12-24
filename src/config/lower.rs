@@ -35,7 +35,7 @@ fn client_protocol(
                 protocol: Box::new(client_protocol(*config.protocol, None)),
             })
         }
-        ClientProxyConfig::Direct => ResolvedClientProxyConfig::Direct,
+        ClientProxyConfig::Direct {} => ResolvedClientProxyConfig::Direct,
         ClientProxyConfig::Hysteria2(config) => ResolvedClientProxyConfig::Hysteria2(config),
         ClientProxyConfig::Tuic(config) => ResolvedClientProxyConfig::Tuic(config),
         ClientProxyConfig::Wireguard(config) => {
@@ -172,7 +172,7 @@ fn client_protocol(
                 client_protocol(protocol, None)
             })))
         }
-        ClientProxyConfig::PortForward => ResolvedClientProxyConfig::PortForward,
+        ClientProxyConfig::PortForward {} => ResolvedClientProxyConfig::PortForward,
         ClientProxyConfig::Anytls {
             password,
             udp_enabled,

@@ -214,34 +214,11 @@ client_chain:
     - final-proxy
 ```
 
-### Legacy Proxy Fields
+### Single-hop alternatives
 
-`client_proxy` and `client_proxies` still work in rules, client groups, and
-ShadowTLS remote handshakes, with a deprecation warning. Existing behavior is
-preserved: a legacy list contains alternatives, not sequential hops.
-Use `RUST_LOG=warn` or a more verbose log level to display these warnings.
-
-A single `client_proxy: upstream` can become `client_chain: upstream`.
-For a list, changing only the field name changes behavior. The following
-fragments assume groups `a` and `b` are defined elsewhere:
-
-```yaml
-# Old rule: client_proxies: [a, b]
-# Equivalent rule, retaining one-hop round-robin alternatives:
-client_chain:
-  chain:
-    - pool: [a, b]
-
-# Old group: client_proxies: [a, b]
-# Equivalent group, retaining separate policy members:
-client_group: outbound
-client_chains:
-  - chain: [a]
-  - chain: [b]
-```
-
-For ShadowTLS remote handshakes, use `client_chain: [{pool: [a, b]}]` to replace
-a legacy proxy list. Do not specify legacy and new fields together.
+Use `client_chain: {chain: [{pool: [a, b]}]}` in a rule to rotate between two proxies.
+For a ShadowTLS remote handshake, use `client_chain: [{pool: [a, b]}]`.
+In a client group, `client_chains: [{chain: [a]}, {chain: [b]}]` keeps the two members independently selectable.
 
 ### Mask Syntax
 ```yaml

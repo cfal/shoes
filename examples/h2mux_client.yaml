@@ -18,9 +18,6 @@
           cipher: aes-128-gcm
           user_id: b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4
           h2mux:
-            max_connections: 4     # Max HTTP/2 connections to maintain
-            min_streams: 4         # Min streams before opening new connection
-            max_streams: 0         # Max streams per connection (0 = unlimited)
             padding: true          # Enable padding for traffic obfuscation
 
 # DNS group that uses the same h2mux tunnel.

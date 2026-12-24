@@ -1113,7 +1113,7 @@ impl Scheduler {
             Self::defer_hint(config, state, response)?;
             let kind = match config.challenge {
                 ChallengeConfig::Http01 { .. } => ChallengeType::Http01,
-                ChallengeConfig::TlsAlpn01 => ChallengeType::TlsAlpn01,
+                ChallengeConfig::TlsAlpn01 {} => ChallengeType::TlsAlpn01,
             };
             let mut challenge =
                 authorization

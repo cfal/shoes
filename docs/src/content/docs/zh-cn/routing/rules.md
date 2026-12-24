@@ -119,29 +119,9 @@ client_chain:
     - final-proxy
 ```
 
-<a id="legacy-proxy-fields"></a>
-### 旧版代理字段
+### 单跳备选项
 
-`client_proxy` 和 `client_proxies` 仍可用于规则、客户端组和 ShadowTLS 远程握手，但会产生弃用警告。原有行为保持不变：旧版列表表示备选项，而不是顺序跃点。使用 `RUST_LOG=warn` 或更详细的日志级别可查看这些警告。
-
-单个 `client_proxy: upstream` 可改为 `client_chain: upstream`。对于列表，仅更改字段名会改变行为。以下片段假设组 `a` 和 `b` 已在其他位置定义：
-
-```yaml
-# Old rule: client_proxies: [a, b]
-# Equivalent rule, retaining one-hop round-robin alternatives:
-client_chain:
-  chain:
-    - pool: [a, b]
-
-# Old group: client_proxies: [a, b]
-# Equivalent group, retaining separate policy members:
-client_group: outbound
-client_chains:
-  - chain: [a]
-  - chain: [b]
-```
-
-对于 ShadowTLS 远程握手，使用 `client_chain: [{pool: [a, b]}]` 替换旧版代理列表。不要同时指定旧版和新版字段。
+规则使用 `client_chain: {chain: [{pool: [a, b]}]}` 在两个代理之间轮询。ShadowTLS 远程握手使用 `client_chain: [{pool: [a, b]}]`。客户端组使用 `client_chains: [{chain: [a]}, {chain: [b]}]` 保留两个独立成员。
 
 ### 掩码语法
 ```yaml

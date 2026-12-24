@@ -660,7 +660,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let rule: crate::config::ResolvedRuleConfig = crate::config::test_support::from_yaml(&format!(
-            "masks: '0.0.0.0/0'\nclient_proxy:\n  address: '{}'\n  protocol:\n    type: socks\n",
+            "masks: '0.0.0.0/0'\nclient_chain:\n  address: '{}'\n  protocol:\n    type: socks\n",
             proxy.local_addr().unwrap()
         ))
         .unwrap();

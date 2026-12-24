@@ -46,7 +46,7 @@ Vision direct copy bypasses that layer's encryption. They also cannot be
 combined with TUIC `zero_rtt_handshake: true`. Ordinary outer TLS or QUIC can
 still protect a separate inner Vision connection. The setting does not apply to
 REALITY, VLESS encryption, or ShadowTLS camouflage handshakes; it is rejected on
-ShadowTLS configurations and with deprecated `shadowtls_password`.
+ShadowTLS configurations.
 
 Hybrid key exchange protects session-key establishment, not certificate
 signatures. Certificate verification, fingerprints, and mTLS work as before.

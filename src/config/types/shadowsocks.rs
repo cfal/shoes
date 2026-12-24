@@ -182,6 +182,7 @@ impl<'de> serde::de::Deserialize<'de> for ShadowsocksConfig {
         D: serde::de::Deserializer<'de>,
     {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct ShadowsocksConfigTemp {
             cipher: String,
             password: String,

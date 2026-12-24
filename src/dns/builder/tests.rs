@@ -1617,3 +1617,39 @@ fn tendns_rejects_private_native_settings() {
         assert!(error.to_string().contains(setting), "{error}");
     }
 }
+
+#[tokio::test]
+async fn release_websocket_headers_pool_equal_chains() {
+    let specs = (1..=8)
+        .map(|i| {
+            serde_json::json!({
+                "url":format!("tcp://192.0.2.{i}"),
+                "client_chain":{"address":"192.0.2.20:80","protocol":{"type":"websocket",
+                  "matching_headers":{"a":"1","b":"2","c":"3","d":"4","e":"5","f":"6"},
+                  "protocol":{"type":"socks"}}}
+            })
+        })
+        .collect::<Vec<_>>();
+    let configs =
+        serde_json::from_value(serde_json::json!([{"dns_group":"test","dns_servers":specs}]))
+            .unwrap();
+    let validated = crate::config::create_server_configs(configs).unwrap();
+    let registry = DnsRegistry::new();
+    let mut bootstraps = FxHashMap::default();
+    let mut plans = Vec::new();
+    for spec in &validated.dns_groups[0].specs {
+        plans.push(
+            build_entry_and_plan(spec, &registry, &mut bootstraps)
+                .await
+                .unwrap()
+                .1
+                .unwrap(),
+        );
+    }
+    assert!(
+        try_build_hickory_pool_from_plans(&plans)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

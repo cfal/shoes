@@ -170,6 +170,11 @@ impl<'de> Deserialize<'de> for ClientChain {
                 // Check if this has a 'chain' key
                 let chain_key = Value::String("chain".to_string());
                 if let Some(chain_value) = mapping.get(&chain_key) {
+                    if let Some(extra) = mapping.keys().find(|key| *key != &chain_key) {
+                        return Err(Error::custom(format!(
+                            "unknown field {extra:?} beside chain"
+                        )));
+                    }
                     // { chain: [...] } syntax
                     let hops: OneOrSome<ClientChainHop> =
                         serde_yaml::from_value(chain_value.clone()).map_err(|e| {
@@ -219,39 +224,6 @@ impl Serialize for ClientChain {
     }
 }
 
-fn convert_legacy_proxies(
-    proxies: NoneOrSome<ConfigSelection<ClientConfig>>,
-    chains: NoneOrSome<ClientChain>,
-) -> Result<NoneOrSome<ClientChain>, &'static str> {
-    if proxies.is_empty() {
-        return Ok(if chains.is_empty() {
-            NoneOrSome::Unspecified
-        } else {
-            chains
-        });
-    }
-    if !chains.is_empty() {
-        return Err(
-            "cannot specify both 'client_proxies' and 'client_chains'/'client_chain' in the same rule. \
-             'client_proxies' is deprecated - please use 'client_chains' instead.",
-        );
-    }
-    log::warn!(
-        "client_proxy/client_proxies is deprecated; use client_chain/client_chains. \
-         Preserve a proxy list's alternatives with {{chain: [{{pool: [a, b]}}]}}; \
-         a bare [a, b] specifies sequential hops."
-    );
-    let proxies = proxies.into_vec();
-    let hop = if proxies.len() == 1 {
-        ClientChainHop::Single(proxies.into_iter().next().unwrap())
-    } else {
-        ClientChainHop::Pool(OneOrSome::Some(proxies))
-    };
-    Ok(NoneOrSome::One(ClientChain {
-        hops: OneOrSome::One(hop),
-    }))
-}
-
 impl<'de> Deserialize<'de> for RuleConfig {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -273,11 +245,6 @@ impl<'de> Deserialize<'de> for RuleConfig {
             action: Option<String>,
             #[serde(default)]
             override_address: Option<String>,
-            /// Legacy field - will be converted to client_chains
-            #[serde(alias = "client_proxy", default)]
-            client_proxies: NoneOrSome<ConfigSelection<ClientConfig>>,
-            /// New field: multiple chains for round-robin selection
-            /// Alias: client_chain (singular) for backward compatibility
             #[serde(alias = "client_chain", default)]
             client_chains: NoneOrSome<ClientChain>,
         }
@@ -347,8 +314,11 @@ impl<'de> Deserialize<'de> for RuleConfig {
                     None
                 };
 
-                let client_chains = convert_legacy_proxies(temp.client_proxies, temp.client_chains)
-                    .map_err(D::Error::custom)?;
+                let client_chains = if temp.client_chains.is_empty() {
+                    NoneOrSome::Unspecified
+                } else {
+                    temp.client_chains
+                };
 
                 RuleActionConfig::Allow {
                     override_address,
@@ -514,6 +484,11 @@ impl<'de> serde::de::Deserialize<'de> for ClientChainHop {
                 // Check if this is a pool (has "pool" key)
                 let pool_key = Value::String("pool".to_string());
                 if let Some(pool_value) = map.get(&pool_key) {
+                    if let Some(extra) = map.keys().find(|key| *key != &pool_key) {
+                        return Err(Error::custom(format!(
+                            "unknown field {extra:?} beside pool"
+                        )));
+                    }
                     // pool: [...] syntax - can contain group refs and/or inline configs
                     let selections: OneOrSome<ConfigSelection<ClientConfig>> =
                         serde_yaml::from_value(pool_value.clone()).map_err(|e| {
@@ -597,7 +572,6 @@ impl<'de> Deserialize<'de> for RuleActionConfig {
     {
         use serde::de::Error;
 
-        // Temporary struct to capture all possible fields including deprecated ones
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct RuleActionTemp {
@@ -605,11 +579,6 @@ impl<'de> Deserialize<'de> for RuleActionConfig {
             action: Option<String>,
             #[serde(default)]
             override_address: Option<String>,
-            /// Legacy field - will be converted to client_chains
-            #[serde(alias = "client_proxy", default)]
-            client_proxies: NoneOrSome<ConfigSelection<ClientConfig>>,
-            /// New field: multiple chains for round-robin selection
-            /// Alias: client_chain (singular) for backward compatibility
             #[serde(alias = "client_chain", default)]
             client_chains: NoneOrSome<ClientChain>,
         }
@@ -633,8 +602,11 @@ impl<'de> Deserialize<'de> for RuleActionConfig {
                     None
                 };
 
-                let client_chains = convert_legacy_proxies(temp.client_proxies, temp.client_chains)
-                    .map_err(D::Error::custom)?;
+                let client_chains = if temp.client_chains.is_empty() {
+                    NoneOrSome::Unspecified
+                } else {
+                    temp.client_chains
+                };
 
                 Ok(RuleActionConfig::Allow {
                     override_address,

@@ -2121,9 +2121,9 @@ async fn named_download_chain_is_used_and_failure_never_falls_back_to_direct() {
                 serde_json::from_value(serde_json::json!({"cache_file_path": store})).unwrap(),
             );
         }
-        config.insert(0, serde_json::from_value(serde_json::json!({"client_group": "fetch", "type": "selector", "default": if persisted { "DIRECT" } else { "working" }, "client_proxies": [
-        "direct",
-        {"name": "working", "address": proxy_address.to_string(), "protocol": {"type": "socks"}}
+        config.insert(0, serde_json::from_value(serde_json::json!({"client_group": "fetch", "type": "selector", "default": if persisted { "DIRECT" } else { "working" }, "client_chains": [
+        {"chain":["direct"]},
+        {"chain":[{"name": "working", "address": proxy_address.to_string(), "protocol": {"type": "socks"}}]}
     ]})).unwrap());
         let mut validated = crate::config::compile_configs(config.clone())
             .await
@@ -2172,10 +2172,10 @@ async fn url_test_downloads_stay_background_after_success_and_failure() {
         0,
         serde_json::from_value(serde_json::json!({
             "client_group": "auto", "type": "url-test", "lazy": true, "interval": 60,
-            "url": "http://probe.invalid/", "client_proxies": [{
+            "url": "http://probe.invalid/", "client_chains": [{"chain":[{
                 "name": "working", "address": proxy.local_addr().unwrap().to_string(),
                 "protocol": {"type": "socks"}
-            }]
+            }]}]
         }))
         .unwrap(),
     );

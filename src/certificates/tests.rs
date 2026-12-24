@@ -165,6 +165,11 @@ fn managed_directory_urls_reject_http_uri_normalization() {
 fn managed_schema_references_and_coverage() {
     let dir = tempfile::tempdir().unwrap();
     let good = managed_yaml(dir.path(), "type: tls_alpn01", "certificate_source: public");
+    assert!(
+        compile(&good.replace("type: tls_alpn01", "type: tls_alpn01, typo: true"))
+            .err()
+            .is_some_and(|e| e.to_string().contains("typo"))
+    );
     for bad in [
         good.replace(
             "certificate_source: public\n        protocol",

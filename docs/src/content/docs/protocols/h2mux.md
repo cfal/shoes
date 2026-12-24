@@ -12,9 +12,6 @@ H2MUX multiplexes multiple proxy streams over a single HTTP/2 connection, reduci
 
 ```yaml
 h2mux:
-  max_connections: 4           # Maximum connections to maintain (default: 4)
-  min_streams: 4               # Min streams before opening new connection (default: 4)
-  max_streams: 0               # Max streams per connection, 0 = unlimited (default: 0)
   padding: false               # Enable padding for traffic obfuscation (default: false)
 ```
 

@@ -360,3 +360,110 @@ fn physical_hop_limit_uses_the_longest_alternative_plus_the_suffix() {
         }
     }
 }
+
+#[test]
+fn release_removed_keys() {
+    let mut failures = Vec::new();
+    for (mut entry, path, key, value) in [
+        (json!({}), "", "global_limits", json!({})),
+        (
+            json!({"client_group":"out"}),
+            "",
+            "client_proxies",
+            json!(["direct"]),
+        ),
+        (
+            server(json!("direct")),
+            "/rules/0",
+            "client_proxy",
+            json!("direct"),
+        ),
+        (
+            json!({"client_group":"out","client_chain":{"address":"localhost:80","protocol":{"type":"tls","protocol":{"type":"http"}}}}),
+            "/client_chain/protocol",
+            "shadowtls_password",
+            json!("password"),
+        ),
+        (
+            json!({"address":"localhost:80","protocol":{"type":"vmess","cipher":"auto","user_id":"id"}}),
+            "/protocol",
+            "force_aead",
+            json!(true),
+        ),
+        (
+            json!({"client_group":"out","client_chain":{"address":"localhost:80","protocol":{"type":"vmess","cipher":"auto","user_id":"id"}}}),
+            "/client_chain/protocol",
+            "aead",
+            json!(true),
+        ),
+    ] {
+        let target = entry.pointer_mut(path).unwrap();
+        target.as_object_mut().unwrap().remove("client_chain");
+        target[key] = value;
+        let error = super::parse_config_yaml(&json!([entry]).to_string())
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        if !error.contains(key) {
+            failures.push((key, error));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn release_chain_shapes() {
+    use super::{ResolvedClientHop, ResolvedConfig, ResolvedRuleActionConfig};
+    for (chain, lengths) in [
+        (json!(["a", "b"]), vec![2]),
+        (json!([{"chain":["a"]},{"chain":["b"]}]), vec![1, 1]),
+    ] {
+        let validated = validate(json!([
+            {"client_group":"a","client_chain":proxy("first")},
+            {"client_group":"b","client_chain":proxy("second")},
+            {"client_group":"out","client_chain":chain},
+            server(chain.clone()),
+            {"dns_group":"dns","dns_servers":[
+                {"url":"tcp://192.0.2.53","client_chain":chain},
+                {"url":"tcp://192.0.2.54","client_chain":"out"}
+            ]}
+        ]))
+        .unwrap();
+        let ResolvedConfig::Server(server) = &validated.configs[0] else {
+            panic!()
+        };
+        let ResolvedRuleActionConfig::Allow { client_chains, .. } =
+            &server.rules.iter().next().unwrap().action
+        else {
+            panic!()
+        };
+        assert_eq!(
+            client_chains
+                .iter()
+                .map(|c| c.hops.len())
+                .collect::<Vec<_>>(),
+            lengths
+        );
+        let specs = &validated.dns_groups[0].specs;
+        assert_eq!(
+            specs[0]
+                .client_chains
+                .iter()
+                .map(|c| c.hops.len())
+                .collect::<Vec<_>>(),
+            lengths
+        );
+        let group = &specs[1].client_chains[0];
+        match group.hops.iter().next().unwrap() {
+            ResolvedClientHop::Choice(choice) if choice.name == "out" => assert_eq!(
+                choice
+                    .members
+                    .iter()
+                    .map(|c| c.hops.len())
+                    .collect::<Vec<_>>(),
+                lengths
+            ),
+            _ => assert_eq!(vec![group.hops.len()], lengths),
+        }
+    }
+}

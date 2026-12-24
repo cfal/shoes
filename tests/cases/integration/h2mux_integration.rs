@@ -1395,8 +1395,6 @@ fn test_h2mux_client_config_parsing() {
               type: vless
               user_id: "a3482e88-686a-4a58-8126-99c9034e4b09"
               h2mux:
-                max_connections: 4
-                min_streams: 2
                 padding: true
 "#;
 
@@ -1429,8 +1427,6 @@ fn test_h2mux_client_config_parsing() {
         panic!("expected a VLESS client with H2MUX")
     };
 
-    assert_eq!(h2mux.max_connections, Some(4));
-    assert_eq!(h2mux.min_streams, Some(2));
     assert!(h2mux.padding);
 }
 
@@ -1496,9 +1492,7 @@ async fn test_h2mux_shoes_client_to_shoes_server() -> Result<(), Box<dyn std::er
             protocol:
               type: vless
               user_id: "{}"
-              h2mux:
-                max_connections: 2
-                min_streams: 2
+              h2mux: {}
 "#,
         server_b_ip, server_b_port, server_a_ip, server_a_port, TEST_UUID,
     );
@@ -1585,9 +1579,7 @@ async fn test_h2mux_client_concurrent_streams() -> Result<(), Box<dyn std::error
             protocol:
               type: vless
               user_id: "{}"
-              h2mux:
-                max_connections: 1
-                min_streams: 4
+              h2mux: {}
 "#,
         server_b_ip, server_b_port, server_a_ip, server_a_port, TEST_UUID,
     );

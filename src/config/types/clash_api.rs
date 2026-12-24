@@ -58,6 +58,23 @@ impl<'de> Deserialize<'de> for ClashApiConfig {
                 "specify exactly one of clash_api_address and clash_api_path",
             ));
         }
+        // Reports unknown keys without exposing supplied secret values.
+        for key in map.keys() {
+            let field = key
+                .as_str()
+                .ok_or_else(|| Error::custom("expected a string Clash API field"))?;
+            if !matches!(
+                field,
+                "clash_api_address"
+                    | "clash_api_path"
+                    | "secret"
+                    | "cors_origins"
+                    | "allow_private_network"
+                    | "connection_notes"
+            ) {
+                return Err(Error::custom(format!("unknown Clash API field `{field}`")));
+            }
+        }
         // Serde's value errors can contain the supplied secret.
         let fields: Fields =
             serde_yaml::from_value(value).map_err(|_| Error::custom("invalid Clash API fields"))?;

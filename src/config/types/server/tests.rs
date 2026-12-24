@@ -852,7 +852,7 @@ misspelled: true
 
 #[test]
 fn test_shadowtls_remote_handshake_defaults_to_direct() {
-    // When no client_chain or client_proxies is specified, should default to direct
+    // When no client_chain is specified, should default to direct
     let yaml = r#"
 address: "example.com:443"
 "#;
@@ -887,19 +887,13 @@ client_chain:
 }
 
 #[test]
-fn test_shadowtls_remote_handshake_with_deprecated_client_proxies() {
-    // Should still work with deprecated client_proxies field
-    let yaml = r#"
-address: "example.com:443"
-client_proxies:
-  - address: "proxy.example.com:1080"
-    protocol:
-      type: socks
-"#;
-    let result: Result<ShadowTlsRemoteHandshake, _> = serde_yaml::from_str(yaml);
-    assert!(result.is_ok(), "Should parse: {:?}", result.err());
-    let handshake = result.unwrap();
-    assert_eq!(handshake.client_chain.len(), 1);
+fn test_shadowtls_remote_handshake_with_alternatives() {
+    let handshake: ShadowTlsRemoteHandshake =
+        serde_yaml::from_str("address: 'example.com:443'\nclient_chain: [{pool: [a, b]}]").unwrap();
+    let OneOrSome::One(ClientChainHop::Pool(pool)) = handshake.client_chain else {
+        panic!()
+    };
+    assert_eq!(pool.len(), 2);
 }
 
 #[test]
@@ -918,10 +912,7 @@ client_chain:
     let result: Result<ShadowTlsRemoteHandshake, _> = serde_yaml::from_str(yaml);
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("cannot specify both"),
-        "Error should mention cannot specify both: {err}"
-    );
+    assert!(err.contains("client_proxies"));
 }
 
 #[test]

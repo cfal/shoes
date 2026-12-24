@@ -1,0 +1,155 @@
+use super::parse_config_yaml;
+use serde_yaml::Value;
+
+fn check_fields(entry: &Value, path: &mut Vec<Value>, failures: &mut Vec<String>) {
+    // Predicate maps are expressions with exactly one operator, not config records.
+    if matches!(
+        path.last().and_then(Value::as_str),
+        Some("conditions" | "mask" | "masks")
+    ) {
+        return;
+    }
+    let mut changed = entry.clone();
+    let mut node = &mut changed;
+    for key in path.iter() {
+        node = if let Some(index) = key.as_u64() {
+            &mut node[index as usize]
+        } else {
+            &mut node[key.clone()]
+        };
+    }
+    let keys = match node {
+        Value::Mapping(map) => {
+            let keys = map.keys().cloned().collect::<Vec<_>>();
+            let field = path.last().and_then(Value::as_str);
+            if !matches!(
+                field,
+                Some(
+                    "matching_headers"
+                        | "headers"
+                        | "hosts"
+                        | "tls_targets"
+                        | "sni_targets"
+                        | "shadowtls_targets"
+                        | "reality_targets"
+                )
+            ) {
+                map.insert("misspelled_setting".into(), true.into());
+                let yaml = serde_yaml::to_string(&[changed]).unwrap();
+                let error = parse_config_yaml(&yaml)
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
+                if !error.contains("misspelled_setting") {
+                    failures.push(format!("{path:?}: {error}"));
+                }
+            }
+            keys
+        }
+        Value::Sequence(seq) => (0..seq.len()).map(Value::from).collect(),
+        _ => return,
+    };
+    for key in keys {
+        path.push(key);
+        check_fields(entry, path, failures);
+        path.pop();
+    }
+}
+
+#[test]
+fn release_unknown_fields() {
+    let mut failures = Vec::new();
+    let mut check = |name: &str, yaml: &str| {
+        parse_config_yaml(yaml).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for entry in serde_yaml::from_str::<Vec<Value>>(yaml).unwrap() {
+            let mut errors = Vec::new();
+            check_fields(&entry, &mut vec![], &mut errors);
+            failures.extend(errors.into_iter().map(|e| format!("{name} {e}")));
+        }
+    };
+    for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/examples")).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "yaml") {
+            check(
+                path.to_str().unwrap(),
+                &std::fs::read_to_string(&path).unwrap(),
+            );
+        }
+    }
+    check(
+        "nested",
+        r#"
+- address: '127.0.0.1:80'
+  protocol: {type: trojan, password: p, shadowsocks: {cipher: aes-128-gcm, password: p}}
+  rules: [{mask: '0.0.0.0/0', client_chain: {chain: [{pool: [direct]}]}}]
+- client_group: local
+  client_chain: {protocol: {type: portforward}}
+- dns_group: test
+  fake_ip: {max_entries: 100}
+  dns_servers: [{url: system}]
+- clash_api_address: '127.0.0.1:9090'
+  secret: pass
+- cache_file_path: cache.db
+- rule_group: local
+  rules: [{mask: example.org}]
+- rule_source_group: sites
+  rules: [sites.txt]
+- device_name: tun0
+  linux: {}
+  resource_limits: {}
+- address: '127.0.0.1:80'
+  protocol: {type: portforward, targets: ['127.0.0.1:80']}
+- address: '127.0.0.1:80'
+  tcp_settings: {}
+  protocol: {type: sudoku_mask, protocol: {type: socks}}
+- client_group: variants
+  client_chains:
+    - chain: [{protocol: {type: sudoku_mask, protocol: {type: socks}}}]
+    - chain: [{protocol: {type: snell, cipher: aes-128-gcm, password: pass}}]
+    - chain: [{protocol: {type: shadowtls, password: pass, protocol: {type: socks}}}]
+    - chain: [{protocol: {type: trojan, password: pass, shadowsocks: {cipher: aes-128-gcm, password: pass}}}]
+    - chain: [{protocol: {type: hysteria2, password: pass, hopping: {ports: '8000:8100'}, obfs: {type: salamander, password: pass}}}]
+    - chain: [{protocol: {type: xhttp, path: /, pool: {}, limits: {}, protocol: {type: socks}}}]
+"#,
+    );
+    #[cfg(unix)]
+    check(
+        "permissions",
+        "- {path: /tmp/test.sock, path_permissions: {}, protocol: {type: socks}}",
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn release_non_string_server_key() {
+    assert!(
+        parse_config_yaml("- {address: '127.0.0.1:80', protocol: {type: socks}, 7: true}").is_err()
+    );
+}
+
+#[test]
+fn release_optional_shapes_and_errors() {
+    use super::TcpConfig;
+    use crate::option_util::{NoneOrOne, NoneOrSome, OneOrSome};
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Fields {
+        single: NoneOrOne<TcpConfig>,
+        many: NoneOrSome<TcpConfig>,
+    }
+    let omitted: Fields = serde_yaml::from_str("{}").unwrap();
+    assert!(omitted.single.is_unspecified() && omitted.many.is_unspecified());
+    let nulls: Fields = serde_yaml::from_str("{single: null, many: null}").unwrap();
+    assert!(matches!(nulls.single, NoneOrOne::None) && matches!(nulls.many, NoneOrSome::None));
+    let values: Fields = serde_yaml::from_str("{single: {}, many: []}").unwrap();
+    assert!(values.single.is_one() && matches!(values.many,NoneOrSome::Some(v) if v.is_empty()));
+    assert!(serde_yaml::from_str::<OneOrSome<TcpConfig>>("[]").is_err());
+    for yaml in [
+        "single: {typo: true}",
+        "many: {typo: true}",
+        "many: [{}, {typo: true}]",
+    ] {
+        let error = serde_yaml::from_str::<Fields>(yaml).err().unwrap();
+        assert!(error.to_string().contains("typo"), "{error}");
+    }
+}

@@ -167,3 +167,6 @@ pub fn load_config_str(config_str: &str) -> std::io::Result<Vec<Config>> {
         )
     })
 }
+
+#[cfg(test)]
+mod strict_tests;

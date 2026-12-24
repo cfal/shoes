@@ -418,7 +418,7 @@ mod tests {
         let mut config = serde_json::json!([
             {"device_fd": tun.as_raw_fd()},
             {"address": occupied.local_addr().unwrap().to_string(), "protocol": {"type": "socks"}},
-            {"client_group": "removed", "type": "fallback", "client_proxies": ["direct"]}
+            {"client_group": "removed", "type": "fallback", "client_chains": [{"chain":["direct"]}]}
         ]);
         for check in [
             None,

@@ -24,11 +24,6 @@ Its path is relative to the declaring configuration file. See
 [remote rule sources](/routing/remote-sources/) for ownership, permissions,
 bootstrap, and restart requirements.
 
-`global_limits` remains a compatibility alias, but logs a warning and will be
-deprecated. Rename it to `global_settings`. Both names count toward the same
-single-entry limit, even for empty entries. Serialization always uses
-`global_settings`.
-
 ## Default DNS
 
 `default_dns` accepts the same object as a listener's `dns`: a `servers` group

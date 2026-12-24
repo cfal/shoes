@@ -366,7 +366,7 @@ impl Fixture {
             contacts: vec!["mailto:test@example.invalid".into()],
             ca_cert: Some(ca),
             challenge: if tls_alpn {
-                ChallengeConfig::TlsAlpn01
+                ChallengeConfig::TlsAlpn01 {}
             } else {
                 ChallengeConfig::Http01 {
                     listen: vec![state.challenge_address],
@@ -2015,7 +2015,7 @@ async fn tls_challenge_selection_never_dispatches_or_changes_normal_certificate(
             state_dir: "unused".into(),
             terms_of_service: None,
             contacts: vec![],
-            challenge: ChallengeConfig::TlsAlpn01,
+            challenge: ChallengeConfig::TlsAlpn01 {},
             ca_cert: None,
         };
         let source = Source::new("selection".into(), super::super::Spec::Acme(config)).unwrap();
@@ -2243,7 +2243,7 @@ fn durable_state_errors_do_not_disclose_keys() {
         state_dir: directory.path().join("state"),
         terms_of_service: None,
         contacts: vec![],
-        challenge: ChallengeConfig::TlsAlpn01,
+        challenge: ChallengeConfig::TlsAlpn01 {},
         ca_cert: None,
     };
     let _lock = lock_state(&config).unwrap();

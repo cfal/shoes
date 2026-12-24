@@ -67,6 +67,7 @@ impl Default for TcpConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerQuicConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate_source: Option<String>,
@@ -93,6 +94,7 @@ pub struct ServerQuicConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClientQuicConfig {
     #[serde(
         default,
