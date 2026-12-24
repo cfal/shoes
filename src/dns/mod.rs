@@ -86,3 +86,80 @@ pub use builder::{
 pub use parsed::{IpStrategy, ParsedDnsUrl};
 #[cfg(all(test, unix))]
 pub(crate) use proxy_runtime::ProxyRuntimeProvider;
+
+#[cfg(test)]
+mod wrapper_tests {
+    use super::*;
+    use crate::address::NetLocation;
+    use crate::control::connection_notes::Phase;
+    use crate::control::flows::FlowRegistry;
+    use crate::resolver::{ResolveFuture, Resolver};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct Classifier;
+
+    impl Resolver for Classifier {
+        fn resolve_location(&self, _: &NetLocation) -> ResolveFuture {
+            unreachable!()
+        }
+
+        fn is_private_name(&self, host: &str) -> std::io::Result<bool> {
+            match host {
+                "private.test" => Ok(true),
+                "refused.test" => Err(std::io::ErrorKind::PermissionDenied.into()),
+                _ => Ok(false),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn outer_resolver_wrappers_forward_private_name_classification() {
+        let network = crate::network_tasks::NetworkLifetime::default();
+        network
+            .scope(async {
+                let inner: Arc<dyn Resolver> = Arc::new(Classifier);
+                let hosts =
+                    Arc::new(serde_yaml::from_str::<StaticHosts>("other.test: 192.0.2.1").unwrap());
+                let context = Arc::new(DnsContext::new(Default::default(), inner.clone()).unwrap());
+                let notes = FlowRegistry::new(true).start_notes().unwrap();
+                let wrappers: [(&str, Arc<dyn Resolver>); 6] = [
+                    ("hosts", hosts::HostsResolver::wrap(hosts, inner.clone())),
+                    (
+                        "synthetic-address guard",
+                        real_only(inner.clone(), Arc::from(["198.18.0.0/15".parse().unwrap()])),
+                    ),
+                    (
+                        "fake DNS",
+                        Arc::new(FakeDnsResolver::new(inner.clone(), context)),
+                    ),
+                    ("network", network::scoped(inner.clone())),
+                    (
+                        "connection notes",
+                        crate::control::connection_notes::resolver(
+                            &inner,
+                            Some(&notes),
+                            Phase::Dial,
+                        ),
+                    ),
+                    (
+                        "probe",
+                        crate::control::probes::private_name_test_wrapper(inner.clone()),
+                    ),
+                ];
+                for (name, resolver) in wrappers {
+                    assert!(resolver.is_private_name("private.test").unwrap(), "{name}");
+                    assert!(
+                        !resolver.is_private_name("ordinary.test").unwrap(),
+                        "{name}"
+                    );
+                    assert_eq!(
+                        resolver.is_private_name("refused.test").unwrap_err().kind(),
+                        std::io::ErrorKind::PermissionDenied,
+                        "{name}"
+                    );
+                }
+            })
+            .await;
+    }
+}

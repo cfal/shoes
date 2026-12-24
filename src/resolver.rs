@@ -79,6 +79,10 @@ fn bounded_lru<K: Hash + Eq, V>(capacity: usize) -> LruCache<K, V> {
 pub trait Resolver: Send + Sync + Debug {
     fn resolve_location(&self, location: &NetLocation) -> ResolveFuture;
 
+    fn is_private_name(&self, _host: &str) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
     /// Bounds a logical request, including transport attempts and lazy reconstruction.
     fn request_timeout(&self) -> Option<Duration> {
         None
