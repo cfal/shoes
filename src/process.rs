@@ -630,7 +630,7 @@ impl RunningServers {
             control.runtime.resume().await?;
         }
         // Workers can update durable ACME state, so activation starts them last.
-        prepared.certificates.start().await;
+        prepared.certificates.start(&prepared.dns).await;
         prepared.tcp.activate();
         Ok(())
     }
