@@ -177,3 +177,6 @@ impl AsyncPing for UdpConnection {
     }
 }
 impl AsyncMessageStream for UdpConnection {}
+
+#[cfg(test)]
+include!("udp_contract.rs");

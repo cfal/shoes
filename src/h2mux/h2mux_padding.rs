@@ -619,3 +619,12 @@ mod write_tests {
         assert!(stream.inner.bytes.lock().unwrap().is_empty());
     }
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::byte_cases(
+        |a, b| (H2MuxPaddingStream::new(a), H2MuxPaddingStream::new(b)),
+        crate::stream_contract::Close::TruncatedHeader
+    )
+);

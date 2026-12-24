@@ -816,3 +816,6 @@ mod tests {
         assert!(result.is_err());
     }
 }
+
+#[cfg(test)]
+include!("anytls_stream_contract.rs");

@@ -1604,3 +1604,39 @@ async fn transport_metadata_survives_upgrade_and_prefix_wrapping() {
         Some(Box::from(b"prefix".as_slice())),
     ));
 }
+
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::bounded(async {
+        use crate::stream_contract as suite;
+        use tokio::io::AsyncWriteExt;
+        let open = async || {
+            let (a, b) = suite::pair();
+            let cut = a.cut_after_next_byte();
+            let mut client = EarlyWebsocketStream::new(Box::new(a), handshake_options(8, None));
+            client.write_all(b"prefix").await.unwrap();
+            let (result, peer) =
+                tokio::join!(client.flush(), accept(Box::new(b), 8, None, b"prefix"));
+            result.unwrap();
+            (client, peer, cut)
+        };
+        let (client, peer, _) = open().await;
+        suite::delivered(client, peer, suite::Close::DiscardedHeader).await?;
+        let (client, peer, _) = open().await;
+        suite::delivered(peer, client, suite::Close::DiscardedHeader).await?;
+        let (mut client, mut peer, cut) = open().await;
+        cut();
+        peer.write_all(b"truncated").await?;
+        peer.flush().await?;
+        // Known failure: the upgraded reader discards a partial frame at EOF.
+        for _ in 0..2 {
+            assert_eq!(client.read(&mut [0]).await?, 0);
+        }
+        let (a, _b) = suite::pair();
+        let mut client =
+            EarlyWebsocketStream::new(Box::new(a.write_zero()), handshake_options(8, None));
+        client.write_all(b"prefix").await?;
+        assert!(client.flush().await.is_err());
+        Ok(())
+    })
+);

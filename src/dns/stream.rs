@@ -233,6 +233,20 @@ impl AsyncPing for TcpDnsStream {
 impl AsyncStream for TcpDnsStream {}
 
 #[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::bounded(async {
+        use crate::stream_contract as suite;
+        let context = Arc::new(DnsContext::real(Arc::new(crate::resolver::NativeResolver)));
+        suite::dns(
+            TcpDnsStream::new(context.clone()),
+            UdpDnsStream::new(context),
+        )
+        .await
+    })
+);
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

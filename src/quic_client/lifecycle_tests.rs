@@ -394,3 +394,6 @@ async fn last_retired_tcp_lease_drains_fin_and_unacknowledged_tail() {
 
 #[cfg(test)]
 mod wire_vectors;
+
+#[cfg(test)]
+include!("lifecycle_tests_contract.rs");

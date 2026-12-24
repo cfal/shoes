@@ -1042,6 +1042,9 @@ async fn handle_naive_stream<S: AsyncStream + 'static>(
 }
 
 #[cfg(test)]
+include!("naive_hyper_service_contract.rs");
+
+#[cfg(test)]
 pub(crate) async fn contract_server(
     server: tokio::io::DuplexStream,
     proxy_selector: Arc<ClientProxySelector>,

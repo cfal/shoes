@@ -95,6 +95,8 @@ mod socks5_udp_relay;
 mod socks_handler;
 #[cfg(target_os = "linux")]
 mod splice;
+#[cfg(test)]
+mod stream_contract;
 mod stream_reader;
 mod sudoku_mask;
 mod sync_adapter;

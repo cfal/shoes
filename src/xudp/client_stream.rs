@@ -309,3 +309,6 @@ mod tests {
         assert_eq!(stream.write[4], SessionStatus::New as u8);
     }
 }
+
+#[cfg(test)]
+include!("client_stream_contract.rs");

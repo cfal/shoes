@@ -908,3 +908,18 @@ mod tests {
         assert!(stream.peer_addr().is_some());
     }
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::byte_cases(
+        |a, b| {
+            let config = super::tests::config(serde_json::json!({}));
+            (
+                SudokuStream::new(Box::new(a), config.clone(), Role::Client),
+                SudokuStream::new(Box::new(b), config, Role::Server),
+            )
+        },
+        crate::stream_contract::Close::DiscardedHeader
+    )
+);

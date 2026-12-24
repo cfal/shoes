@@ -293,3 +293,9 @@ mod tests {
         assert_sync::<H2MultiStream>();
     }
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::h2_pair(H2MultiStream::new)
+);

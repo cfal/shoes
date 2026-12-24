@@ -374,3 +374,9 @@ mod tests {
         assert_eq!(&bytes, b"\0\x03abc\0\x04defg");
     }
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::messages(|s| H2MuxUdpMessageStream::new(Box::new(s)), 65535)
+);

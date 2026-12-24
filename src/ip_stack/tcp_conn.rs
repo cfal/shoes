@@ -423,3 +423,6 @@ mod tests {
         assert_eq!(control.recv_state(), TcpSocketState::Closed);
     }
 }
+
+#[cfg(test)]
+include!("tcp_conn_contract.rs");

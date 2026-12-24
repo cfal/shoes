@@ -958,3 +958,6 @@ mod write_tests {
         .expect("writer lost its wakeup");
     }
 }
+
+#[cfg(test)]
+include!("h2mux_client_stream_contract.rs");

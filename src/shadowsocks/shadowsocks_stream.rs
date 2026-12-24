@@ -1535,3 +1535,6 @@ mod replay_tests {
         }
     }
 }
+
+#[cfg(test)]
+include!("shadowsocks_stream_contract.rs");

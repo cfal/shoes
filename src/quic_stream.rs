@@ -121,3 +121,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(stream_contract, crate::stream_contract::quic(b"", |s| s));

@@ -1188,3 +1188,18 @@ fn reality_stream_rejects_write_zero_without_waiting_for_a_wake() {
         Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::WriteZero
     ));
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::byte_cases(
+        |a, b| {
+            let (c, s) = completed_ordinary_connections();
+            (
+                CryptoTlsStream::new(a, c, None),
+                CryptoTlsStream::new(b, s, None),
+            )
+        },
+        crate::stream_contract::Close::TruncatedHeader
+    )
+);

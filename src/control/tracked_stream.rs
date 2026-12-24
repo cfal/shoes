@@ -560,3 +560,24 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::bytes(|a, b| (
+        TrackedStream::new(Box::new(a), super::flows::test_guard()),
+        TrackedStream::new(Box::new(b), super::flows::test_guard())
+    ))
+);
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    message_stream_contract,
+    crate::stream_contract::messages(
+        |s| TrackedMessageStream::new(
+            Box::new(crate::vless::VlessMessageStream::new(s)),
+            super::flows::test_guard()
+        ),
+        65535
+    )
+);

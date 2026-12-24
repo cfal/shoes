@@ -780,3 +780,55 @@ mod tests {
         assert!(matches!(poll_ping(&mut duplex), Poll::Ready(Ok(false))));
     }
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    udp_stream_contract,
+    crate::stream_contract::udp(async |s, addr| {
+        s.connect(addr).await.unwrap();
+        s
+    })
+);
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    tcp_stream_contract,
+    crate::stream_contract::bounded(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let a = TcpStream::connect(listener.local_addr()?).await?;
+        let (b, _) = listener.accept().await?;
+        crate::stream_contract::session(a, b).await
+    })
+);
+
+#[cfg(unix)]
+#[cfg(test)]
+crate::stream_contract::contract!(
+    unix_stream_contract,
+    crate::stream_contract::bounded(async {
+        let (a, b) = UnixStream::pair()?;
+        crate::stream_contract::session(a, b).await
+    })
+);
+
+#[cfg(test)]
+crate::stream_contract::contract!(forwarding_stream_contract, async {
+    use crate::stream_contract as suite;
+    suite::bytes(|a, b| {
+        (
+            Box::new(a) as Box<dyn AsyncStream>,
+            Box::new(b) as Box<dyn AsyncStream>,
+        )
+    })
+    .await;
+    suite::messages(
+        |s| Box::new(crate::vless::VlessMessageStream::new(s)) as Box<dyn AsyncMessageStream>,
+        65535,
+    )
+    .await;
+    suite::bounded(async {
+        let (mut a, mut b) = suite::pair();
+        suite::session(&mut a, &mut b).await
+    })
+    .await
+});

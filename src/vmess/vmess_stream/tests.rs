@@ -458,3 +458,6 @@ fn test_response_header_format() {
     let header_with_opts = [response_v, 0x01, 0x00, 0x00];
     assert!(check_header_response(&header_with_opts, response_v).is_ok());
 }
+
+#[cfg(test)]
+include!("tests_contract.rs");

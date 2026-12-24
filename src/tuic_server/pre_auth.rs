@@ -718,3 +718,12 @@ mod tests {
 
 #[cfg(test)]
 mod wire_vectors;
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::quic(b"head", |inner| BufferedStream {
+        inner,
+        prefix: VecDeque::from([Bytes::from_static(b"he"), Bytes::from_static(b"ad")])
+    })
+);

@@ -413,6 +413,19 @@ mod tests {
         hmac
     }
 
+    crate::stream_contract::contract!(
+        stream_contract,
+        crate::stream_contract::byte_cases(
+            |a, b| {
+                let make = |s, read, write| {
+                    ShadowTlsStream::new(Box::new(s), &[], hmac(read), hmac(write), None).unwrap()
+                };
+                (make(a, b"S", b"C"), make(b, b"C", b"S"))
+            },
+            crate::stream_contract::Close::Deferred
+        )
+    );
+
     fn client_stream(io: DuplexStream) -> ShadowTlsStream {
         ShadowTlsStream::new(Box::new(io), &[], hmac(b"S"), hmac(b"C"), None).unwrap()
     }
