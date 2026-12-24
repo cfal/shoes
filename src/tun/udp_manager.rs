@@ -105,6 +105,9 @@ fn socket_addr_to_net_location(addr: SocketAddr) -> NetLocation {
     NetLocation::new(address, addr.port())
 }
 
+#[cfg(test)]
+type SetupGate = mpsc::UnboundedSender<(u16, tokio::sync::oneshot::Sender<()>)>;
+
 /// TUN UDP Manager - handles all UDP traffic through the TUN.
 ///
 /// Sessions are keyed by the local (app) address, ensuring each app's
@@ -123,6 +126,9 @@ pub struct TunUdpManager {
     destinations_per_session: Option<usize>,
     queued_bytes: Arc<Budget>,
     compact_payloads: bool,
+    total_setup: SetupBudget,
+    #[cfg(test)]
+    setup_gate: Option<SetupGate>,
 }
 
 struct QueuedPacket {
@@ -194,6 +200,9 @@ impl TunUdpManager {
             destination_slots: Arc::new(Budget::new(limits.max_udp_destinations)),
             destinations_per_session: limits.max_udp_destinations_per_session,
             queued_bytes: Arc::new(Budget::new(limits.max_udp_queued_bytes)),
+            total_setup: TOTAL_SETUP.clone(),
+            #[cfg(test)]
+            setup_gate: None,
             compact_payloads: limits.max_udp_queued_bytes.is_some(),
         }
     }
@@ -316,11 +325,19 @@ impl TunUdpManager {
 
         let selector = self.proxy_selector.clone();
         let resolver = self.resolver.clone();
+        #[cfg(test)]
+        let gate = self.setup_gate.clone();
         let handle = crate::network_tasks::spawn(session_task(
             peer_addr,
             rx,
             self.response_tx.clone(),
             move |dest, packet: QueuedPacket| async move {
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    let (release, wait) = tokio::sync::oneshot::channel();
+                    gate.send((dest.port(), release)).unwrap();
+                    wait.await.map_err(io::Error::other)?;
+                }
                 let stream = crate::routing::ingress::connect_udp_packet(
                     &selector,
                     dest,
@@ -333,7 +350,7 @@ impl TunUdpManager {
             },
             self.destination_slots.clone(),
             self.destinations_per_session,
-            TOTAL_SETUP.clone(),
+            self.total_setup.clone(),
         ));
 
         let session = Session {

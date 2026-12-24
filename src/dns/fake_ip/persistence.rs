@@ -188,24 +188,28 @@ fn open_state_file(path: &Path, lock: bool) -> io::Result<File> {
         }
     })?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = file.metadata().map_err(context)?;
-        if !metadata.is_file() {
-            return Err(context(invalid("fake DNS state must be a regular file")));
-        }
-        if metadata.uid() != unsafe { libc::geteuid() } {
-            return Err(context(invalid(
-                "fake DNS state must belong to the current user",
-            )));
-        }
-        if metadata.mode() & 0o077 != 0 {
-            return Err(context(invalid(
-                "fake DNS state must have private permissions (0600)",
-            )));
-        }
-    }
+    check_metadata(&file.metadata().map_err(context)?, unsafe {
+        libc::geteuid()
+    })
+    .map_err(context)?;
     Ok(file)
+}
+
+#[cfg(unix)]
+fn check_metadata(metadata: &std::fs::Metadata, expected_uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if !metadata.is_file() {
+        return Err(invalid("fake DNS state must be a regular file"));
+    }
+    if metadata.uid() != expected_uid {
+        return Err(invalid("fake DNS state must belong to the current user"));
+    }
+    if metadata.mode() & 0o077 != 0 {
+        return Err(invalid(
+            "fake DNS state must have private permissions (0600)",
+        ));
+    }
+    Ok(())
 }
 
 impl SnapshotStore {
@@ -777,6 +781,19 @@ mod tests {
     #[test]
     fn lock_directory_is_rejected_as_a_nonregular_file() {
         directory_rejected(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_file_requires_expected_owner() {
+        use std::os::unix::fs::MetadataExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        create_private(&path);
+        let metadata = std::fs::File::open(path).unwrap().metadata().unwrap();
+        check_metadata(&metadata, metadata.uid()).unwrap();
+        let error = check_metadata(&metadata, metadata.uid().wrapping_add(1)).unwrap_err();
+        assert!(error.to_string().contains("belong to the current user"));
     }
 
     #[cfg(unix)]

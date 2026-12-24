@@ -223,6 +223,7 @@ async fn earlier_attempt_retirement_does_not_own_a_later_caller_deadline() {
     raw.exchange(request().to_vec().unwrap()).await.unwrap();
     let original = raw.upstreams[0].connection.lock().as_ref().unwrap().clone();
     raw.context.options.timeout = Duration::from_millis(100);
+    tokio::time::pause();
     reply.store(false, Ordering::Relaxed);
     let error = raw
         .exchange_with_deadline(
@@ -234,6 +235,8 @@ async fn earlier_attempt_retirement_does_not_own_a_later_caller_deadline() {
     assert!(crate::resolver::dns_caller_deadline(&error), "{error:?}");
     let replacement = raw.upstreams[0].connection.lock().as_ref().unwrap().clone();
     assert!(!replacement.ptr_eq(&original));
+    tokio::time::resume();
+    raw.context.options.timeout = Duration::from_secs(2);
     reply.store(true, Ordering::Relaxed);
     raw.exchange(request().to_vec().unwrap()).await.unwrap();
     assert!(
@@ -244,13 +247,15 @@ async fn earlier_attempt_retirement_does_not_own_a_later_caller_deadline() {
             .unwrap()
             .ptr_eq(&replacement)
     );
+    raw.context.options.timeout = Duration::from_millis(100);
+    tokio::time::pause();
     reply.store(false, Ordering::Relaxed);
     let mut late = Box::pin(raw.exchange_with_deadline(
         request().to_vec().unwrap(),
         tokio::time::Instant::now() + Duration::from_millis(150),
     ));
     assert!(futures::poll!(&mut late).is_pending());
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::advance(Duration::from_millis(200)).await;
     let error = late.await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(!crate::resolver::dns_caller_deadline(&error));

@@ -563,24 +563,45 @@ mod decoy_tests {
         winner(first.0.local_addr().unwrap(), false).await;
     }
 
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stalled_candidates_share_setup_deadline() {
-        let first = stalled().await;
-        let second = stalled().await;
-        for vless in [true, false] {
-            let addresses = vec![
-                first.0.local_addr().unwrap(),
-                second.0.local_addr().unwrap(),
-            ];
-            let start = tokio::time::Instant::now();
-            let limit = Duration::from_secs(2);
-            let error = timeout(Duration::from_millis(3500), setup(vless, addresses, limit))
+        #[derive(Debug, Default)]
+        struct PendingCandidates(std::sync::atomic::AtomicUsize);
+        use std::sync::atomic::Ordering;
+
+        #[async_trait]
+        impl TcpServerHandler for PendingCandidates {
+            async fn setup_server_stream(
+                &self,
+                _: Box<dyn AsyncStream>,
+            ) -> std::io::Result<TcpServerSetupResult> {
+                let addresses = vec![
+                    SocketAddr::from(([127, 0, 0, 1], 1)),
+                    SocketAddr::from(([127, 0, 0, 1], 2)),
+                ];
+                crate::tcp::socket_connector_impl::connect_tcp_candidates(addresses, |_| {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(std::future::pending())
+                })
                 .await
-                .unwrap()
-                .unwrap_err();
-            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-            assert!(start.elapsed() >= limit);
+            }
         }
+
+        let handler = Arc::new(PendingCandidates::default());
+        let (io, _peer) = tokio::io::duplex(128);
+        let start = tokio::time::Instant::now();
+        let limit = Duration::from_secs(2);
+        let error = crate::tcp::tcp_server::process_stream_with_permit(
+            io,
+            handler.clone(),
+            Arc::new(Candidates(vec![])),
+            crate::resources::try_stream().unwrap(),
+            limit,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+        assert_eq!(start.elapsed(), limit);
     }
 }

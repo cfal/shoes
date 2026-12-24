@@ -891,6 +891,17 @@ fn test_shadowtls_remote_handshake_with_alternatives() {
 }
 
 #[test]
+fn shadowtls_remote_handshake_rejects_removed_proxy_fields() {
+    for (key, value) in [("client_proxy", "direct"), ("client_proxies", "[direct]")] {
+        let yaml = format!("address: 'example.com:443'\n{key}: {value}");
+        serde_yaml::from_str::<ShadowTlsRemoteHandshake>(&yaml.replace(key, "client_chain"))
+            .unwrap();
+        let error = serde_yaml::from_str::<ShadowTlsRemoteHandshake>(&yaml).unwrap_err();
+        assert!(error.to_string().contains(key), "{error}");
+    }
+}
+
+#[test]
 fn test_shadowtls_remote_handshake_rejects_both_client_proxies_and_chain() {
     let yaml = r#"
 address: "example.com:443"

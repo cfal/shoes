@@ -424,6 +424,60 @@ fn rejected_queue_packets_release_their_payload_permits() {
 }
 
 #[tokio::test]
+async fn manager_shares_setup_limit_across_sockets() {
+    let (_, from_tun) = mpsc::channel(1);
+    let (to_tun, _) = mpsc::channel(1);
+    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
+    let (reader, writer) =
+        super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
+    let mut manager = TunUdpManager::new(
+        reader,
+        writer,
+        Arc::new(ClientProxySelector::new(Vec::new())),
+        Arc::new(crate::resolver::NativeResolver::new()),
+        TunResourceLimits::default(),
+    );
+    manager.total_setup.destinations = Arc::new(Budget::new(Some(1)));
+    let budget = manager.total_setup.destinations.clone();
+    let (started, mut attempts) = mpsc::unbounded_channel();
+    manager.setup_gate = Some(started);
+    let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
+    let send = |manager: &mut TunUdpManager, source, target| {
+        manager.handle_packet(
+            addr(source),
+            addr(target),
+            PacketBuffer::copy_from_slice(b"x"),
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        send(&mut manager, 1000, 1);
+        let (port, first) = attempts.recv().await.unwrap();
+        assert_eq!(port, 1);
+        assert_eq!(budget.snapshot().active, 1);
+        send(&mut manager, 2000, 2);
+        let (port, _exempt) = attempts.recv().await.unwrap();
+        assert_eq!(port, 2);
+        assert_eq!(budget.snapshot().rejected, 1);
+        send(&mut manager, 2000, 3);
+        while budget.snapshot().rejected < 2 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(manager.destination_slots.snapshot().active, 2);
+        assert!(attempts.is_empty());
+        drop(first);
+        while budget.snapshot().active != 0 {
+            tokio::task::yield_now().await;
+        }
+        send(&mut manager, 2000, 3);
+        let (port, _retry) = attempts.recv().await.unwrap();
+        assert_eq!(port, 3);
+        assert_eq!(budget.snapshot().active, 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn default_session_admission_does_not_evict_at_the_old_limit() {
     let (_, from_tun) = mpsc::channel(1);
     let (to_tun, _) = mpsc::channel(1);

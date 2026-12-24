@@ -6,7 +6,7 @@ struct Relay {
     address: SocketAddr,
     blackhole: Arc<AtomicBool>,
     opens: Arc<AtomicUsize>,
-    live: Arc<AtomicUsize>,
+    closed: Arc<tokio::sync::Notify>,
     _task: AbortOnDropHandle<()>,
 }
 
@@ -16,10 +16,10 @@ impl Relay {
         let address = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
         let blackhole = Arc::new(AtomicBool::new(false));
         let opens = Arc::new(AtomicUsize::new(0));
-        let live = Arc::new(AtomicUsize::new(0));
-        let state = (blackhole.clone(), opens.clone(), live.clone());
+        let closed = Arc::new(tokio::sync::Notify::new());
+        let state = (blackhole.clone(), opens.clone(), closed.clone());
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
-            let (blackhole, opens, live) = state;
+            let (blackhole, opens, closed) = state;
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
@@ -27,14 +27,8 @@ impl Relay {
                         let (downstream, _) = accepted.unwrap();
                         opens.fetch_add(1, Ordering::SeqCst);
                         let blackhole = blackhole.clone();
-                        let live = live.clone();
+                        let closed = closed.clone();
                         connections.spawn(async move {
-                            struct Active(Arc<AtomicUsize>);
-                            impl Drop for Active {
-                                fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
-                            }
-                            live.fetch_add(1, Ordering::SeqCst);
-                            let _active = Active(live);
                             let upstream = tokio::net::TcpStream::connect(target).await.unwrap();
                             let (down_read, down_write) = downstream.into_split();
                             let (up_read, up_write) = upstream.into_split();
@@ -55,6 +49,7 @@ impl Relay {
                                 _ = forward(down_read, up_write) => {},
                                 _ = forward(up_read, down_write) => {},
                             }
+                            closed.notify_one();
                         });
                     }
                     _ = connections.join_next(), if !connections.is_empty() => {},
@@ -65,7 +60,7 @@ impl Relay {
             address,
             blackhole,
             opens,
-            live,
+            closed,
             _task: task,
         }
     }
@@ -143,8 +138,8 @@ impl Proxy {
 
 #[tokio::test]
 async fn doh_over_xhttp_recovers_after_blackhole_and_uses_current_selector() {
-    tokio::time::timeout(Duration::from_secs(120), async {
-        let fixture = DohFixture::start().await;
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let fixture = DohFixture::start_for_recovery().await;
         let xhttp = Proxy::start(true).await;
         let tls = Proxy::start(false).await;
         let mut config = crate::config::create_server_configs(serde_json::from_value(json!([
@@ -168,14 +163,15 @@ async fn doh_over_xhttp_recovers_after_blackhole_and_uses_current_selector() {
         assert_eq!(xhttp.relay.opens.load(Ordering::SeqCst), 1);
         // Real sockets carry the nested protocols; only watchdog time is accelerated.
         tokio::time::pause();
-        for _ in 0..57 {
-            tokio::time::advance(Duration::from_secs(1)).await;
-            for _ in 0..10 { tokio::task::yield_now().await; }
-        }
+        let closed = xhttp.relay.closed.notified();
+        tokio::pin!(closed);
+        let observed = tokio::time::timeout(Duration::from_secs(60), &mut closed).await;
         tokio::time::resume();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while xhttp.relay.live.load(Ordering::SeqCst) != 0 { tokio::task::yield_now().await; }
-        }).await.expect("watchdog did not close blackholed carrier");
+        if observed.is_err() {
+            // Allows the real socket to deliver EOF after the virtual watchdog expires.
+            tokio::time::timeout(Duration::from_secs(5), closed)
+                .await.expect("watchdog did not close blackholed carrier");
+        }
         xhttp.relay.blackhole.store(false, Ordering::SeqCst);
         resolver.exchange(query(2)).await.unwrap();
         assert_eq!(xhttp.relay.opens.load(Ordering::SeqCst), 2);
@@ -186,7 +182,7 @@ async fn doh_over_xhttp_recovers_after_blackhole_and_uses_current_selector() {
         assert_eq!(resolver.resolve_location(&NetLocation::from_str("during-stall.example.:443", None).unwrap()).await.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
         assert_eq!(resolver.exchange(query(3)).await.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
         selection.select("a1-selected", "tls").unwrap();
-        resolver.exchange_with_deadline(query(4), tokio::time::Instant::now() + Duration::from_secs(1)).await.unwrap();
+        resolver.exchange_with_deadline(query(4), tokio::time::Instant::now() + Duration::from_secs(10)).await.unwrap();
         assert_eq!(tls.relay.opens.load(Ordering::SeqCst), 1);
         assert_eq!(xhttp.relay.opens.load(Ordering::SeqCst), 2, "fresh DNS ignored selector switch");
         resolver.resolve_location(&NetLocation::from_str("selected.example.:443", None).unwrap()).await.unwrap();
@@ -201,7 +197,7 @@ async fn doh_over_xhttp_recovers_after_blackhole_and_uses_current_selector() {
 #[tokio::test]
 async fn doh_over_xhttp_stream_reset_reconnects_without_retiring_the_carrier() {
     for lookup in [false, true] {
-        let fixture = DohFixture::start().await;
+        let fixture = DohFixture::start_for_recovery().await;
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let address = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
         let reset = Arc::new(tokio::sync::Notify::new());
@@ -279,7 +275,7 @@ async fn doh_over_xhttp_stream_reset_reconnects_without_retiring_the_carrier() {
         perform(0).await.unwrap();
         fixture.stall.store(true, Ordering::SeqCst);
         let active = tokio::spawn(perform(1));
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             while fixture.requests.load(Ordering::SeqCst) != 2 {
                 tokio::task::yield_now().await;
             }

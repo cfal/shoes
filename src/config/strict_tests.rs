@@ -264,6 +264,8 @@ fn credential_type_errors_do_not_echo_values() {
         }
     }
     for protocol in [
+        "{type: websocket, matching_headers: {Authorization: 7654321}, protocol: {type: socks}}",
+        "{type: xhttp, path: /, headers: {Authorization: 7654321}, protocol: {type: socks}}",
         "{type: socks, password: 7654321}",
         "{type: trojan, password: 7654321}",
         "{type: tuic, uuid: 7654321, password: pass}",
@@ -276,6 +278,13 @@ fn credential_type_errors_do_not_echo_values() {
         if error.contains("7654321") || !error.contains("string") {
             failures.push(error);
         }
+    }
+    let error = parse_config_yaml("- clash_api_address: '127.0.0.1:9090'\n  secret: 7654321")
+        .err()
+        .unwrap()
+        .to_string();
+    if error.contains("7654321") || !error.contains("string") {
+        failures.push(error);
     }
     assert!(failures.is_empty(), "{failures:?}");
 }
