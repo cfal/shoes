@@ -93,12 +93,15 @@ async fn vless_fallback_to_dest<S: AsyncStream + 'static>(
     debug!("VLESS FALLBACK: Connecting to fallback: {}", fallback);
 
     let unconsumed_data = reader.unparsed_data();
-    let dest_addr = crate::resolver::resolve_single_address(resolver, fallback).await?;
-
-    debug!("VLESS FALLBACK: Resolved {} to {}", fallback, dest_addr);
-
-    let socket = crate::socket_util::new_tcp_socket(None, dest_addr.is_ipv6())?;
-    let mut dest_stream: Box<dyn AsyncStream> = Box::new(socket.connect(dest_addr).await?);
+    let addresses = crate::resolver::resolve_addresses(resolver, fallback).await?;
+    let stream = crate::tcp::socket_connector_impl::connect_tcp_candidates(addresses, |address| {
+        Ok(async move {
+            let socket = crate::socket_util::new_tcp_socket(None, address.is_ipv6())?;
+            socket.connect(address).await
+        })
+    })
+    .await?;
+    let mut dest_stream: Box<dyn AsyncStream> = Box::new(stream);
 
     debug!(
         "VLESS FALLBACK: Connected to fallback, forwarding {} bytes",

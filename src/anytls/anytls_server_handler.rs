@@ -196,12 +196,16 @@ impl AnyTlsServerHandler {
         let unconsumed_data = reader.unparsed_data();
 
         // Resolve and connect to the fallback destination
-        let dest_addr = crate::resolver::resolve_single_address(&self.resolver, fallback).await?;
-
-        log::debug!("AnyTLS FALLBACK: Resolved {} to {}", fallback, dest_addr);
-
-        let socket = crate::socket_util::new_tcp_socket(None, dest_addr.is_ipv6())?;
-        let mut dest_stream: Box<dyn AsyncStream> = Box::new(socket.connect(dest_addr).await?);
+        let addresses = crate::resolver::resolve_addresses(&self.resolver, fallback).await?;
+        let stream =
+            crate::tcp::socket_connector_impl::connect_tcp_candidates(addresses, |address| {
+                Ok(async move {
+                    let socket = crate::socket_util::new_tcp_socket(None, address.is_ipv6())?;
+                    socket.connect(address).await
+                })
+            })
+            .await?;
+        let mut dest_stream: Box<dyn AsyncStream> = Box::new(stream);
 
         log::debug!(
             "AnyTLS FALLBACK: Connected to fallback, forwarding {} bytes",
@@ -399,5 +403,166 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod decoy_tests {
+    use super::*;
+    use crate::address::Address;
+    use crate::vless::vless_server_handler::VlessTcpServerHandler;
+    use std::net::SocketAddr;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpSocket;
+    use tokio::time::{Duration, timeout};
+
+    #[derive(Debug)]
+    struct Candidates(Vec<SocketAddr>);
+    impl Resolver for Candidates {
+        fn resolve_location(&self, _: &NetLocation) -> crate::resolver::ResolveFuture {
+            Box::pin(std::future::ready(Ok(self.0.clone())))
+        }
+    }
+
+    const FLIGHT: &[u8] = b"invalid authentication";
+
+    async fn setup(
+        vless: bool,
+        addresses: Vec<SocketAddr>,
+        limit: Duration,
+    ) -> std::io::Result<()> {
+        let resolver: Arc<dyn Resolver> = Arc::new(Candidates(addresses));
+        let fallback = Some(NetLocation::new(
+            Address::Hostname("decoy.test".into()),
+            443,
+        ));
+        let selector = Arc::new(ClientProxySelector::new(Vec::new()));
+        let handler: Arc<dyn TcpServerHandler> = if vless {
+            Arc::new(VlessTcpServerHandler::new(
+                "12345678-1234-4234-8234-123456789abc",
+                false,
+                selector,
+                resolver.clone(),
+                fallback,
+                None,
+                false,
+            )?)
+        } else {
+            Arc::new(AnyTlsServerHandler::new(
+                vec![("alice".into(), "secret".into())],
+                PaddingFactory::default_factory(),
+                resolver.clone(),
+                selector,
+                false,
+                fallback,
+            ))
+        };
+        let (io, mut peer) = tokio::io::duplex(128);
+        peer.write_all(FLIGHT).await?;
+        peer.shutdown().await?;
+        crate::tcp::tcp_server::process_stream_with_permit(
+            io,
+            handler,
+            resolver,
+            crate::resources::try_stream().unwrap(),
+            limit,
+        )
+        .await
+    }
+
+    fn bound() -> TcpSocket {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        socket
+    }
+
+    async fn winner(other: SocketAddr, first: bool) {
+        for vless in [true, false] {
+            let listener = bound().listen(1).unwrap();
+            let winner = listener.local_addr().unwrap();
+            let addresses = if first {
+                vec![winner, other]
+            } else {
+                vec![other, winner]
+            };
+            let receive = async {
+                let (mut stream, _) = listener.accept().await?;
+                stream.shutdown().await?;
+                let mut bytes = Vec::new();
+                stream.read_to_end(&mut bytes).await?;
+                assert_eq!(bytes, FLIGHT);
+                Ok::<_, std::io::Error>(())
+            };
+            timeout(Duration::from_secs(4), async {
+                tokio::try_join!(setup(vless, addresses, Duration::from_secs(2)), receive)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_then_connected() {
+        let refused = bound();
+        winner(refused.local_addr().unwrap(), false).await;
+    }
+
+    #[tokio::test]
+    async fn only_first_reachable_candidate_receives_bytes() {
+        use futures::FutureExt;
+        let second = bound().listen(2).unwrap();
+        winner(second.local_addr().unwrap(), true).await;
+        assert!(second.accept().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn all_refused() {
+        let sockets = [bound(), bound()];
+        for vless in [true, false] {
+            let addresses = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
+            let error = setup(vless, addresses, Duration::from_secs(3))
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn stalled() -> (tokio::net::TcpListener, tokio::net::TcpStream) {
+        // Fills Linux's single accept slot at backlog zero so further SYNs wait.
+        let listener = bound().listen(0).unwrap();
+        let filler = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        (listener, filler)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stalled_then_connected() {
+        let first = stalled().await;
+        winner(first.0.local_addr().unwrap(), false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stalled_candidates_share_setup_deadline() {
+        let first = stalled().await;
+        let second = stalled().await;
+        for vless in [true, false] {
+            let addresses = vec![
+                first.0.local_addr().unwrap(),
+                second.0.local_addr().unwrap(),
+            ];
+            let start = tokio::time::Instant::now();
+            let limit = Duration::from_secs(2);
+            let error = timeout(Duration::from_millis(3500), setup(vless, addresses, limit))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            assert!(start.elapsed() >= limit);
+        }
     }
 }
