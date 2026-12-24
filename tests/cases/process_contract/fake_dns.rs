@@ -126,3 +126,62 @@ async fn fake_dns_reload_checkpoint_failure_keeps_the_service_available() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn shutdown_during_reload_checkpoints_both_fake_ip_states() {
+    for fail_candidate in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.yaml");
+        let current = directory.path().join("current.json");
+        let candidate = directory.path().join("candidate.json");
+        let ntp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut config = json!([
+            {"global_settings": {"ntp": null}},
+            {"dns_group":"current", "dns_servers":"system", "fake_ip":{
+                "state_file":current, "ipv4_range":"198.18.0.0/24", "max_entries":16
+            }},
+            {"address":available_address().to_string(), "protocol":{"type":"socks"},
+             "dns":{"servers":"current"}}
+        ]);
+        std::fs::write(&path, config.to_string()).unwrap();
+        let mut process = Process::start(&path, &["--no-reload"]);
+        process.wait_for("Servers ready").await;
+
+        config[0]["global_settings"]["ntp"] = json!({
+            "server":ntp.local_addr().unwrap().to_string(), "timeout_secs":30
+        });
+        config.as_array_mut().unwrap().push(json!({
+            "dns_group":"candidate", "dns_servers":"system", "fake_ip":{
+                "state_file":candidate, "ipv4_range":"198.19.0.0/24",
+                "ipv6_range":"2001:2:1::/64", "max_entries":16
+            }
+        }));
+        std::fs::write(&path, config.to_string()).unwrap();
+        process.signal(libc::SIGHUP);
+        let mut request = [0; 48];
+        let size = tokio::time::timeout(Duration::from_secs(5), ntp.recv(&mut request))
+            .await
+            .expect("candidate did not start NTP synchronization")
+            .unwrap();
+        assert_eq!(size, request.len());
+
+        // Removes earlier checkpoints so only shutdown can satisfy the assertions.
+        for state in [&current, &candidate] {
+            if state.try_exists().unwrap() {
+                std::fs::remove_file(state).unwrap();
+            }
+        }
+        if fail_candidate {
+            std::fs::create_dir(&candidate).unwrap();
+        }
+        process.signal(libc::SIGTERM);
+        let status = tokio::time::timeout(Duration::from_secs(5), process.exit())
+            .await
+            .expect("shutdown waited for the NTP timeout");
+        assert_eq!(status.code(), Some(i32::from(fail_candidate)));
+        assert!(current.is_file());
+        if !fail_candidate {
+            assert!(candidate.is_file());
+        }
+    }
+}

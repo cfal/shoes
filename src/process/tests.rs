@@ -1931,9 +1931,15 @@ async fn fake_dns_terminal_shutdown_closes_all_registries_after_checkpoint_error
         let _owned = owned;
         std::future::pending::<()>().await;
     }));
+    let candidate = registries.pop().unwrap();
+    let current = registries.pop().unwrap();
+    let mut live = LiveServers {
+        running,
+        current,
+        candidate: Some(candidate),
+    };
     assert!(
-        running
-            .shutdown(&[&registries[0], &registries[1]])
+        live.shutdown(&mut crate::desktop::NetworkSession::default())
             .await
             .is_err()
     );
@@ -1983,4 +1989,35 @@ async fn preparation_preserves_ipv6_scope_ids_and_port_ranges() {
             "[fe80::1%2]:8081".parse().unwrap()
         ]
     );
+}
+
+#[test]
+fn supervisor_preserves_shutdown_error_precedence() {
+    let failed = || Err(io::Error::other("cleanup"));
+    assert!(finish_supervision(Ok(()), Ok(())).is_ok());
+    assert_eq!(
+        finish_supervision(Ok(()), failed())
+            .unwrap_err()
+            .to_string(),
+        "cleanup"
+    );
+    for cleanup in [Ok(()), failed()] {
+        let error = io::Error::from(io::ErrorKind::Interrupted);
+        assert_eq!(
+            finish_supervision(Err(error.into()), cleanup)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+    for cleanup in [Ok(()), failed()] {
+        let expected = format!("controller activation failed: refused; shutdown: {cleanup:?}");
+        let reason = SupervisorError::WithCleanup("controller activation failed: refused".into());
+        assert_eq!(
+            finish_supervision(Err(reason), cleanup)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+    }
 }
