@@ -2208,3 +2208,6 @@ mod auth_tests {
             });
     }
 }
+
+#[cfg(test)]
+mod wire_vectors;

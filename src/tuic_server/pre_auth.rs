@@ -715,3 +715,6 @@ mod tests {
         .unwrap();
     }
 }
+
+#[cfg(test)]
+mod wire_vectors;

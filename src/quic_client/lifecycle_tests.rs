@@ -391,3 +391,6 @@ async fn last_retired_tcp_lease_drains_fin_and_unacknowledged_tail() {
     .await
     .unwrap();
 }
+
+#[cfg(test)]
+mod wire_vectors;

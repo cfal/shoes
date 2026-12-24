@@ -1294,3 +1294,6 @@ mod auth_tests {
         .unwrap();
     }
 }
+
+#[cfg(test)]
+mod wire_vectors;

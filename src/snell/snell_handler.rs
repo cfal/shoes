@@ -399,3 +399,6 @@ impl TcpClientHandler for SnellClientHandler {
         Ok(Box::new(fixed_target_stream))
     }
 }
+
+#[cfg(test)]
+mod wire_vectors;

@@ -382,3 +382,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod wire_vectors;

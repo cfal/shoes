@@ -563,3 +563,6 @@ mod tests {
         assert_eq!(decode(&packet).unwrap().index, 0);
     }
 }
+
+#[cfg(test)]
+mod wire_vectors;

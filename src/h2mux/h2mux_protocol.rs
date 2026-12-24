@@ -687,3 +687,6 @@ mod tests {
         assert_eq!(loc.port(), 80);
     }
 }
+
+#[cfg(test)]
+mod wire_vectors;

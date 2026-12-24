@@ -408,3 +408,6 @@ fn decode_address(buf: &mut BytesMut) -> std::io::Result<Address> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wire_vectors;

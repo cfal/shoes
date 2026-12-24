@@ -322,3 +322,6 @@ async fn write_vless_header<S: AsyncWriteExt + Unpin>(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod wire_vectors;

@@ -596,3 +596,6 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("reserved"));
     }
 }
+
+#[cfg(test)]
+mod wire_vectors;

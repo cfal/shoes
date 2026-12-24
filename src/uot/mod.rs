@@ -52,3 +52,6 @@ pub const UOT_V1_MAGIC_ADDRESS: &str = "sp.udp-over-tcp.arpa";
 
 /// Magic address used to signal UoT V2 mode (optional connect mode)
 pub const UOT_V2_MAGIC_ADDRESS: &str = "sp.v2.udp-over-tcp.arpa";
+
+#[cfg(test)]
+mod wire_vectors;
