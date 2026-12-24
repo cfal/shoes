@@ -189,7 +189,13 @@ impl<'de> serde::de::Deserialize<'de> for ShadowsocksConfig {
             password: String,
         }
 
-        let temp = ShadowsocksConfigTemp::deserialize(deserializer)?;
+        let value = serde_yaml::Value::deserialize(deserializer)?;
+        if !value.is_mapping() {
+            return Err(serde::de::Error::custom(
+                "expected a mapping for shadowsocks",
+            ));
+        }
+        let temp = ShadowsocksConfigTemp::deserialize(value).map_err(serde::de::Error::custom)?;
         Self::from_fields(&temp.cipher, &temp.password).map_err(serde::de::Error::custom)
     }
 }

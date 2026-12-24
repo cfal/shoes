@@ -295,3 +295,24 @@ fn user_shape_errors_do_not_echo_passwords() {
         }
     }
 }
+
+#[test]
+fn trojan_shadowsocks_shape_errors_do_not_echo_passwords() {
+    for prefix in [
+        "- address: '127.0.0.1:8080'\n  protocol:",
+        "- client_group: test\n  client_chain:\n    protocol:",
+    ] {
+        let yaml = format!("{prefix} {{type: trojan, password: test, shadowsocks: hunter2}}");
+        let error = parse_config_yaml(&yaml).err().unwrap().to_string();
+        assert!(
+            !error.contains("hunter2") && error.contains("mapping"),
+            "{error}"
+        );
+        let bad_key = yaml.replace(
+            "hunter2",
+            "{cipher: aes-128-gcm, password: test, typo: true}",
+        );
+        let error = parse_config_yaml(&bad_key).err().unwrap().to_string();
+        assert!(error.contains("typo"), "{error}");
+    }
+}
