@@ -503,7 +503,7 @@ async fn run_udp_local_to_remote_loop(
     }
 }
 
-async fn run_tcp_loop(
+pub(crate) async fn run_tcp_loop(
     connection: quinn::Connection,
     client_proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
@@ -700,7 +700,7 @@ async fn process_tcp_stream(
     .await
 }
 
-async fn relay_tcp_stream(
+pub(crate) async fn relay_tcp_stream(
     mut server_stream: Box<dyn AsyncStream>,
     remote_location: NetLocation,
     initial_data: Vec<u8>,

@@ -1040,3 +1040,37 @@ async fn handle_naive_stream<S: AsyncStream + 'static>(
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) async fn contract_server(
+    server: tokio::io::DuplexStream,
+    proxy_selector: Arc<ClientProxySelector>,
+    resolver: Arc<dyn Resolver>,
+) {
+    let tasks = Arc::new(Mutex::new(JoinSet::new()));
+    let config = Arc::new(NaiveServiceConfig {
+        peer: None,
+        users: Arc::new(UserLookup::new(vec![(
+            "test".into(),
+            "user".into(),
+            "pass".into(),
+        )])),
+        fallback_path: None,
+        resolver,
+        proxy_selector,
+        udp_enabled: false,
+        padding_enabled: false,
+        executor: ConnectionExecutor(Arc::downgrade(&tasks)),
+        slots: Arc::new(crate::resources::Budget::new(None)),
+    });
+    let service = hyper::service::service_fn(move |req| naive_service(req, config.clone()));
+    hyper::server::conn::http1::Builder::new()
+        .serve_connection(TokioIo::new(server), service)
+        .with_upgrades()
+        .await
+        .unwrap();
+    let mut pending = std::mem::take(&mut *tasks.lock());
+    while let Some(result) = pending.join_next().await {
+        result.unwrap();
+    }
+}

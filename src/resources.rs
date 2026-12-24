@@ -181,6 +181,10 @@ pub(crate) fn try_connection(peer: Option<IpAddr>) -> Option<ConnectionPermit> {
 }
 
 pub(crate) fn try_stream() -> Option<BudgetPermit> {
+    #[cfg(test)]
+    if let Some(budget) = crate::relay_contract::stream_budget() {
+        return budget.acquire(1);
+    }
     STREAMS.acquire(1)
 }
 

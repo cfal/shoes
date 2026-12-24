@@ -136,3 +136,6 @@ mod xhttp;
 
 #[cfg(test)]
 mod wire_vectors;
+
+#[cfg(test)]
+mod relay_contract;

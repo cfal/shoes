@@ -402,7 +402,7 @@ async fn process_tcp_stream(
     .await
 }
 
-async fn relay_tcp_stream(
+pub(crate) async fn relay_tcp_stream(
     mut server_stream: Box<dyn AsyncStream>,
     remote_location: NetLocation,
     initial_data: Vec<u8>,
@@ -2211,3 +2211,12 @@ mod auth_tests {
 
 #[cfg(test)]
 mod wire_vectors;
+
+#[cfg(test)]
+pub(crate) async fn contract_loop(
+    connection: quinn::Connection,
+    selector: Arc<ClientProxySelector>,
+    resolver: Arc<dyn Resolver>,
+) -> std::io::Result<()> {
+    run_bidirectional_loop(connection, selector, resolver, Vec::new()).await
+}
