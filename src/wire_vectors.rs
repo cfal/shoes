@@ -136,6 +136,12 @@ pub async fn server_datagrams<F>(
             }
             actual.sort_by_key(|packet| packet[if tuic { 7 } else { 6 }]);
             assert_eq!(actual, expected);
+
+            socket.send_to(b"abc", peer).await.unwrap();
+            let (_, tuic_wire, hy2_wire) = DATAGRAMS[1];
+            let mut single = if tuic { tuic_wire } else { hy2_wire }.to_vec();
+            single[4..6].copy_from_slice(&1u16.to_be_bytes());
+            assert_eq!(&client_conn.read_datagram().await.unwrap()[..], single);
             cancel.cancel();
         });
         result.unwrap();
