@@ -291,10 +291,12 @@ fn doh_resolver(
     connect_timeout: Duration,
 ) -> HickoryResolver {
     crate::rustls_config_util::with_test_roots(roots, || {
-        HickoryResolver::https(
-            address,
-            "localhost".into(),
-            "/dns-query".into(),
+        HickoryResolver::from_server(
+            super::parsed::ParsedDnsServer::Https {
+                addr: address,
+                server_name: "localhost".into(),
+                path: "/dns-query".into(),
+            },
             chain,
             bootstrap,
             HickoryResolverOptions {
@@ -675,10 +677,12 @@ async fn doh_lookup_preserves_connection_refused_instead_of_no_connections() {
     let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
         bootstrap.clone(),
     ));
-    let resolver = HickoryResolver::https(
-        address,
-        "localhost".into(),
-        "/dns-query".into(),
+    let resolver = HickoryResolver::from_server(
+        super::parsed::ParsedDnsServer::Https {
+            addr: address,
+            server_name: "localhost".into(),
+            path: "/dns-query".into(),
+        },
         chain,
         bootstrap,
         HickoryResolverOptions {

@@ -48,7 +48,10 @@ mod udp_tests;
 #[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
 #[cfg_attr(
     all(feature = "ffi", not(any(target_os = "android", target_os = "ios"))),
-    allow(dead_code)
+    allow(
+        dead_code,
+        reason = "Desktop FFI builds omit mobile socket protection callers"
+    )
 )]
 mod platform;
 #[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
@@ -57,8 +60,7 @@ mod platform;
     allow(unused_imports)
 )]
 pub use platform::{
-    FnSocketProtector, NoOpPlatformCallbacks, NoOpSocketProtector, PlatformCallbacks,
-    PlatformInterface, SocketProtector, clear_global_socket_protector,
+    FnSocketProtector, NoOpSocketProtector, SocketProtector, clear_global_socket_protector,
     clear_global_socket_protector_if_current, get_global_socket_protector, protect_socket,
     set_global_socket_protector,
 };
@@ -98,7 +100,7 @@ struct RetainedIngress {
 /// 3. The stack thread reads packets directly from TUN using poll()
 /// 4. Handles TCP connections through the proxy chain
 /// 5. Handles UDP packets through tokio (forwarded from stack thread)
-#[allow(dead_code)]
+#[cfg(test)]
 pub async fn run_tun_server(
     config: TunServerConfig,
     proxy_selector: Arc<ClientProxySelector>,
@@ -486,7 +488,6 @@ async fn start_tun(
 }
 
 /// Run TUN server from config with external shutdown control.
-#[allow(dead_code)]
 pub async fn run_tun_from_config(
     config: ResolvedTunConfig,
     shutdown_rx: tokio::sync::oneshot::Receiver<()>,

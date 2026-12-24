@@ -4,7 +4,7 @@
 //! handling framing, multiplexing, padding, and stream routing.
 
 use crate::address::{Address, NetLocation};
-use crate::anytls::anytls_padding::{CHECK_MARK, PaddingFactory, append_padding};
+use crate::anytls::anytls_padding::PaddingFactory;
 use crate::anytls::anytls_stream::{AnyTlsStream, STREAM_CHANNEL_BUFFER};
 use crate::anytls::anytls_types::{Command, FRAME_HEADER_SIZE, Frame, FrameCodec, StringMap};
 use crate::async_stream::AsyncTargetedMessageStream;
@@ -21,7 +21,7 @@ use parking_lot::{Mutex as SyncMutex, RwLock};
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc};
@@ -75,17 +75,6 @@ pub struct AnyTlsSession {
 
     /// Padding configuration
     padding: Arc<PaddingFactory>,
-
-    /// Client/Server mode
-    is_client: bool,
-
-    /// Padding state (client only)
-    send_padding: AtomicBool,
-    pkt_counter: AtomicU32,
-
-    /// Buffering state (for initial settings+SYN coalescing)
-    buffering: AtomicBool,
-    buffer: Mutex<Vec<u8>>,
 
     /// Reusable write buffer to avoid allocations in hot path
     write_buf: Mutex<BytesMut>,
@@ -148,11 +137,6 @@ impl AnyTlsSession {
             is_closed: Arc::new(AtomicBool::new(false)),
             cancel: CancellationToken::new(),
             padding,
-            is_client: false,
-            send_padding: AtomicBool::new(false), // Server doesn't pad by default
-            pkt_counter: AtomicU32::new(0),
-            buffering: AtomicBool::new(false),
-            buffer: Mutex::new(Vec::new()),
             // Pre-allocate write buffer for max frame size (64KB + header + some margin)
             write_buf: Mutex::new(BytesMut::with_capacity(65536 + FRAME_HEADER_SIZE + 64)),
             peer_version: AtomicU8::new(0),
@@ -199,11 +183,6 @@ impl AnyTlsSession {
             is_closed: Arc::new(AtomicBool::new(false)),
             cancel: CancellationToken::new(),
             padding,
-            is_client: false,
-            send_padding: AtomicBool::new(false),
-            pkt_counter: AtomicU32::new(0),
-            buffering: AtomicBool::new(false),
-            buffer: Mutex::new(Vec::new()),
             write_buf: Mutex::new(BytesMut::with_capacity(65536 + FRAME_HEADER_SIZE + 64)),
             peer_version: AtomicU8::new(0),
             received_client_settings: AtomicBool::new(false),
@@ -366,12 +345,6 @@ impl AnyTlsSession {
             }
 
             Command::Syn => {
-                // Stream open request (server side)
-                if self.is_client {
-                    log::warn!("Received SYN on client side");
-                    return Ok(());
-                }
-
                 // Check if we've received client settings
                 if !self.received_client_settings.load(Ordering::Relaxed) {
                     // Send alert - client must send settings first
@@ -453,23 +426,7 @@ impl AnyTlsSession {
             }
 
             Command::SynAck => {
-                // Server acknowledges stream (client side)
-                if !self.is_client {
-                    log::warn!("Received SYNACK on server side");
-                    return Ok(());
-                }
-
-                // Handle SYNACK - for now just log
-                if !frame.data.is_empty() {
-                    let error_msg = String::from_utf8_lossy(&frame.data);
-                    log::warn!(
-                        "Stream {} error from server: {}",
-                        frame.stream_id,
-                        error_msg
-                    );
-                } else {
-                    log::debug!("Stream {} acknowledged", frame.stream_id);
-                }
+                log::warn!("Received SYNACK on server side");
             }
 
             Command::Fin => {
@@ -494,11 +451,6 @@ impl AnyTlsSession {
             }
 
             Command::Settings => {
-                // Client settings (server side)
-                if self.is_client {
-                    return Ok(());
-                }
-
                 self.received_client_settings.store(true, Ordering::Relaxed);
 
                 let settings = StringMap::from_bytes(&frame.data);
@@ -538,26 +490,7 @@ impl AnyTlsSession {
                 }
             }
 
-            Command::ServerSettings => {
-                // Server settings (client side)
-                if !self.is_client {
-                    return Ok(());
-                }
-
-                let settings = StringMap::from_bytes(&frame.data);
-                if let Some(v) = settings.get("v").and_then(|s| s.parse::<u8>().ok()) {
-                    self.peer_version.store(v, Ordering::Relaxed);
-                }
-            }
-
-            Command::UpdatePaddingScheme => {
-                // Server updates padding scheme (client side)
-                if !self.is_client {
-                    return Ok(());
-                }
-                log::info!("Received padding scheme update from server");
-                // Note: In a full implementation, we'd update the padding factory here
-            }
+            Command::ServerSettings | Command::UpdatePaddingScheme => {}
 
             Command::Alert => {
                 // Alert - fatal error
@@ -581,89 +514,14 @@ impl AnyTlsSession {
         Ok(())
     }
 
-    /// Write a frame to the connection with padding applied
     async fn write_frame(&self, frame: &Frame) -> io::Result<()> {
         // Use reusable write buffer to avoid allocation
         let mut write_buf = self.write_buf.lock().await;
         write_buf.clear();
         frame.encode_into(&mut write_buf)?;
 
-        // Handle buffering
-        if self.buffering.load(Ordering::Relaxed) {
-            let mut buffer = self.buffer.lock().await;
-            buffer.extend_from_slice(&write_buf);
-            return Ok(());
-        }
-
-        // Flush any buffered data
-        {
-            let mut buffer = self.buffer.lock().await;
-            if !buffer.is_empty() {
-                // Prepend buffered data
-                let mut combined = BytesMut::from(&buffer[..]);
-                combined.extend_from_slice(&write_buf);
-                write_buf.clear();
-                write_buf.extend_from_slice(&combined);
-                buffer.clear();
-            }
-        }
-
-        // Apply padding if enabled
-        if self.send_padding.load(Ordering::Relaxed) {
-            // Use fetch_add + 1 to match Go's Add() semantics (returns new value)
-            // This ensures packets 1-7 get padded (not 0-7), matching reference implementations
-            let pkt = self.pkt_counter.fetch_add(1, Ordering::SeqCst) + 1;
-
-            if pkt < self.padding.stop() {
-                // Need to take ownership for padding function
-                let data = write_buf.split();
-                return self.write_with_padding(data, pkt).await;
-            } else {
-                self.send_padding.store(false, Ordering::Relaxed);
-            }
-        }
-
-        // Write directly
         let mut writer = self.writer.lock().await;
         writer.write_all(&write_buf).await?;
-        writer.flush().await
-    }
-
-    /// Write data with padding applied according to scheme
-    async fn write_with_padding(&self, mut data: BytesMut, pkt: u32) -> io::Result<()> {
-        let pkt_sizes = self.padding.generate_record_payload_sizes(pkt);
-
-        let mut writer = self.writer.lock().await;
-
-        for size in pkt_sizes {
-            if size == CHECK_MARK {
-                if data.is_empty() {
-                    break;
-                }
-                continue;
-            }
-
-            let size = size as usize;
-
-            if data.len() > size {
-                writer.write_all(&data[..size]).await?;
-                data = data.split_off(size);
-            } else {
-                let payload_len = data.len();
-                if data.is_empty() {
-                    append_padding(&mut data, size, false);
-                } else {
-                    append_padding(&mut data, size - payload_len, true);
-                }
-                writer.write_all(&data).await?;
-                data.clear();
-            }
-        }
-
-        if !data.is_empty() {
-            writer.write_all(&data).await?;
-        }
-
         writer.flush().await
     }
 

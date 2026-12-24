@@ -170,7 +170,6 @@ percent-encoding = "2"
 quinn = { version = "0.11", default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs"] }
 quinn-proto = { version = "0.11", default-features = false }
 rand = "0.10"
-rand_core = "0.10"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rust-argon2 = "3"
 rustc-hash = "2"
@@ -235,7 +234,6 @@ hickory-resolver = { version = "0.26", default-features = false, features = ["sy
 tikv-jemallocator = "0.8"
 
 [target.'cfg(target_os = "android")'.dependencies]
-android_logger = "0.15"
 jni = "0.22"
 ndk-sys = "0.6"
 

@@ -57,7 +57,6 @@ pub struct H2MuxServerSession {
     /// Receiver for incoming streams
     inbound_rx: mpsc::Receiver<InboundStream>,
     /// Session closed flag (shared with accept loop)
-    #[allow(dead_code)]
     is_closed: Arc<AtomicBool>,
     /// Session protocol
     protocol: MuxProtocol,
@@ -325,14 +324,7 @@ impl H2MuxServerSession {
         self.inbound_rx.recv().await
     }
 
-    /// Check if the session is closed.
-    #[allow(dead_code)]
-    pub fn is_closed(&self) -> bool {
-        self.is_closed.load(Ordering::Relaxed)
-    }
-
     /// Close the session.
-    #[allow(dead_code)]
     pub fn close(&self) {
         self.is_closed.store(true, Ordering::Relaxed);
         self.driver.abort();
@@ -347,34 +339,6 @@ impl H2MuxServerSession {
     pub fn padding_enabled(&self) -> bool {
         self.padding_enabled
     }
-}
-
-/// Run an H2MUX server session, forwarding each stream to a handler.
-#[allow(dead_code)]
-pub async fn run_h2mux_server<IO, F, Fut>(conn: IO, handler: F) -> io::Result<()>
-where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    F: Fn(InboundStream) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = io::Result<()>> + Send + 'static,
-{
-    let mut session = timeout(Duration::from_secs(30), H2MuxServerSession::new(conn)).await??;
-    let mut tasks = JoinSet::new();
-
-    loop {
-        let inbound = tokio::select! {
-            inbound = session.accept() => inbound,
-            _ = tasks.join_next(), if !tasks.is_empty() => continue,
-        };
-        let Some(inbound) = inbound else { break };
-        let fut = handler(inbound);
-        crate::network_tasks::spawn_in(&mut tasks, async move {
-            if let Err(e) = fut.await {
-                debug!("H2MUX stream handler error: {}", e);
-            }
-        });
-    }
-
-    Ok(())
 }
 
 /// Handle an H2MUX session on a stream.

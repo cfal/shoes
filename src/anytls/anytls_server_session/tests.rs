@@ -20,7 +20,7 @@ async fn read_frame(stream: &mut tokio::io::DuplexStream) -> Frame {
 }
 
 #[tokio::test]
-async fn padding_segments_preserve_empty_mixed_and_payload_only_writes() {
+async fn server_flushes_each_frame_without_applying_client_padding() {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
@@ -62,10 +62,10 @@ async fn padding_segments_preserve_empty_mixed_and_payload_only_writes() {
             let session = AnyTlsSession::new_server_test(transport, padding);
             let events = Arc::new(SyncMutex::new(Vec::new()));
             *session.writer.lock().await = Box::new(RecordingWriter(events.clone()));
-            let mut expected_events: Vec<_> =
-                case.writes.into_iter().map(WriteEvent::Data).collect();
-            expected_events.push(WriteEvent::Flush);
-            session.write_with_padding(case.payload, 1).await.unwrap();
+            let frame = Frame::data(1, case.payload.freeze());
+            let expected_events =
+                vec![WriteEvent::Data(frame.encode().to_vec()), WriteEvent::Flush];
+            session.write_frame(&frame).await.unwrap();
             assert_eq!(
                 *events.lock(),
                 expected_events,
@@ -1105,7 +1105,7 @@ async fn test_session_creation() {
     let session = AnyTlsSession::new_server_test(client, padding);
 
     assert!(!session.is_closed());
-    assert!(!session.is_client);
+    assert!(!session.received_client_settings.load(Ordering::Relaxed));
 }
 
 #[tokio::test]

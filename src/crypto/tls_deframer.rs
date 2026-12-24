@@ -21,7 +21,6 @@ use crate::tls::wire::TLS_HEADER_LEN;
 ///   Ciphertext limit = 16,384 + 2,048 = 18,432 bytes
 ///
 /// We use the TLS 1.2 limit for maximum compatibility with both protocol versions.
-/// See /shoes/VISION_TLS_RECORD_SIZE.md for detailed analysis and RFC references.
 const MAX_TLS_CIPHERTEXT_LEN: usize = 16384 + 2048; // 18,432 bytes (TLS 1.2 limit)
 
 /// Maximum TLS record size (ciphertext + header)

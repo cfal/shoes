@@ -211,7 +211,7 @@ fn duplicate_server_identities_reject_with_or_without_fake_dns() {
 
 #[tokio::test]
 async fn server_private_dns_ownership_survives_reordering_clients_and_key_rotation() {
-    use crate::dns::{build_dns_registry, build_dns_registry_reusing};
+    use crate::dns::{build_dns_registry, build_dns_registry_for_runtime};
 
     let mut first = server();
     first["protocol"]["wireguard_name"] = json!("first");
@@ -289,10 +289,12 @@ async fn server_private_dns_ownership_survives_reordering_clients_and_key_rotati
             assert_eq!(group, group_names[index]);
             assert_eq!(group, format!("__inline_fake_dns:wireguard:{}", device.id));
         }
-        let next = build_dns_registry_reusing(
+        let next = build_dns_registry_for_runtime(
             validated.dns_groups,
             crate::resources::limits(),
             Some(&registry),
+            &[],
+            false,
         )
         .await
         .unwrap();

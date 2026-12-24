@@ -69,16 +69,6 @@ impl MuxProtocol {
             _ => None,
         }
     }
-
-    #[allow(dead_code)]
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
-            "" | "h2mux" => Some(Self::H2Mux),
-            "smux" => Some(Self::Smux),
-            "yamux" => Some(Self::Yamux),
-            _ => None,
-        }
-    }
 }
 
 /// Configuration options for h2mux.

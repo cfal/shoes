@@ -4,14 +4,12 @@
 //! - [`types`]: All configuration types (server, client, rules, etc.)
 //! - [`pem`]: PEM file handling and certificate loading
 //! - [`validate`]: Configuration validation and server config creation
-//! - [`singbox`]: Sing-box JSON configuration conversion
-//! - [`convert_util`]: Utilities for preprocessing JSON-like configs
 //!
 //! The main entry points are:
 //! - [`load_configs`]: Load config files from disk
 //! - [`convert_cert_paths`]: Convert PEM file paths to inline data
 //! - [`create_server_configs`]: Validate and create final server configs
-//! - [`singbox::convert_singbox_config`]: Convert sing-box configs to shoes format
+//! - [`compile_configs`]: Compile parsed configurations
 
 pub(crate) mod client_visit;
 mod compiler;
@@ -155,10 +153,6 @@ pub(crate) async fn blocking_compile<T: Send + 'static>(
 
 /// Load config from a string (used by FFI targets)
 #[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
-#[cfg_attr(
-    all(feature = "ffi", not(any(target_os = "android", target_os = "ios"))),
-    allow(dead_code)
-)]
 pub fn load_config_str(config_str: &str) -> std::io::Result<Vec<Config>> {
     parse_config_yaml(config_str).map_err(|e| {
         std::io::Error::new(

@@ -32,7 +32,7 @@ use crate::tcp::tcp_handler::TcpClientSetupResult;
 ///
 /// ## Implementations
 ///
-/// - `TcpClientConnector`: For all proxy protocols (SOCKS5, HTTP, VMess, VLESS, etc.)
+/// - `ProxyConnectorImpl`: For all proxy protocols (SOCKS5, HTTP, VMess, VLESS, etc.)
 #[async_trait]
 #[allow(
     clippy::double_must_use,
