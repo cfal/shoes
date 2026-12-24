@@ -685,38 +685,24 @@ impl VmessStream {
         Ok(())
     }
 
-    fn poll_initial_read(
-        &mut self,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<bool>> {
-        if self.read_header_state != ReadHeaderState::Done && !self.is_eof {
-            loop {
-                let mut read_buf =
-                    ReadBuf::new(&mut self.unprocessed_buf[self.unprocessed_end_offset..]);
-                ready!(Pin::new(&mut self.stream).poll_read(cx, &mut read_buf))?;
-                let len = read_buf.filled().len();
-                if len == 0 {
-                    self.is_eof = true;
-                    return Poll::Ready(Ok(true));
-                }
-                self.unprocessed_end_offset += len;
-                self.process_read_header()?;
-                if self.read_header_state == ReadHeaderState::Done {
-                    break;
-                }
+    fn poll_response_header(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        loop {
+            let mut read_buf =
+                ReadBuf::new(&mut self.unprocessed_buf[self.unprocessed_end_offset..]);
+            ready!(Pin::new(&mut self.stream).poll_read(cx, &mut read_buf))?;
+            let len = read_buf.filled().len();
+            if len == 0 {
+                self.is_eof = true;
+                return Poll::Ready(Ok(()));
             }
-
-            // We probably already have some user data ready to be processed, so we need
-            // to do so immediately since we go straight to a poll_read below.
-            self.decrypt_available()?;
+            self.unprocessed_end_offset += len;
+            self.process_read_header()?;
+            if self.read_header_state == ReadHeaderState::Done {
+                break;
+            }
         }
 
-        if self.processed_buf.len() > 0 {
-            self.read_processed(buf);
-            return Poll::Ready(Ok(true));
-        }
-        Poll::Ready(Ok(false))
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -728,7 +714,17 @@ impl AsyncRead for VmessStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
 
-        if ready!(this.poll_initial_read(cx, buf))? || this.is_eof {
+        if this.read_header_state != ReadHeaderState::Done && !this.is_eof {
+            ready!(this.poll_response_header(cx))?;
+            if !this.is_eof {
+                this.decrypt_available()?;
+            }
+        }
+        if this.processed_buf.len() > 0 {
+            this.read_processed(buf);
+            return Poll::Ready(Ok(()));
+        }
+        if this.is_eof {
             return Poll::Ready(Ok(()));
         }
 
@@ -916,7 +912,14 @@ impl AsyncReadMessage for VmessStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
 
-        if ready!(this.poll_initial_read(cx, buf))? {
+        if this.read_header_state != ReadHeaderState::Done && !this.is_eof {
+            ready!(this.poll_response_header(cx))?;
+            if this.is_eof {
+                return Poll::Ready(Ok(()));
+            }
+        }
+        if this.processed_buf.len() > 0 {
+            this.read_processed(buf);
             return Poll::Ready(Ok(()));
         }
 

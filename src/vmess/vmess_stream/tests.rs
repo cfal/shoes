@@ -539,5 +539,61 @@ async fn maximum_message_survives_partial_flush_and_shutdown() {
     }
 }
 
+#[tokio::test]
+async fn response_header_and_two_replies_preserve_datagram_boundaries() {
+    use tokio::io::AsyncWriteExt;
+    let info = ReadHeaderInfo {
+        response_header_key: [3; 16],
+        response_header_iv: [5; 16],
+        response_authentication_v: 7,
+    };
+    let mut wire = Vec::new();
+    for (key_label, iv_label, payload) in [
+        (
+            b"AEAD Resp Header Len Key".as_slice(),
+            b"AEAD Resp Header Len IV".as_slice(),
+            &[0, 4][..],
+        ),
+        (
+            b"AEAD Resp Header Key",
+            b"AEAD Resp Header IV",
+            &[7, 0, 0, 0],
+        ),
+    ] {
+        let key = super::super::sha2::kdf(&info.response_header_key, &[key_label]);
+        let iv = super::super::sha2::kdf(&info.response_header_iv, &[iv_label]);
+        let mut seal = SealingKey::new(
+            UnboundKey::new(&AES_128_GCM, &key[..16]).unwrap(),
+            SingleUseNonce::new(&iv[..12]),
+        );
+        let mut block = payload.to_vec();
+        seal.seal_in_place_append_tag(Aad::empty(), &mut block)
+            .unwrap();
+        wire.extend_from_slice(&block);
+    }
+    wire.extend_from_slice(b"\x00\x01A\x00\x04AAAA");
+    let (transport, mut peer) = tokio::io::duplex(128);
+    peer.write_all(&wire).await.unwrap();
+    drop(peer);
+    let mut client = VmessStream::new(
+        Box::new(transport),
+        true,
+        None,
+        None,
+        None,
+        false,
+        None,
+        Some(info),
+    );
+    for expected in [b"A".as_slice(), b"AAAA"] {
+        let mut data = [0; 32];
+        let mut buf = ReadBuf::new(&mut data);
+        std::future::poll_fn(|cx| Pin::new(&mut client).poll_read_message(cx, &mut buf))
+            .await
+            .unwrap();
+        assert_eq!(buf.filled(), expected);
+    }
+}
+
 #[cfg(test)]
 include!("tests_contract.rs");
