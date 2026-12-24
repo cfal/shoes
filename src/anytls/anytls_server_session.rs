@@ -959,7 +959,7 @@ impl AnyTlsSession {
         }
         let mut server_stream =
             crate::routing::ingress::PeekMessageStream::new(VlessMessageStream::new(&mut stream));
-        // Only routing permission errors are policy blocks; dial errors retain their kind.
+        // A resolver or dial can also be denied, so only the routing cause marks a block.
         let setup = match setup_timeout(prepared.route(
             &mut server_stream,
             &self.proxy_provider,
@@ -968,7 +968,7 @@ impl AnyTlsSession {
         .await
         {
             Ok(route) => setup_timeout(route.with_source(self.peer).connect(&self.resolver)).await,
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            Err(error) if crate::routing::ingress::is_policy_block(&error) => {
                 drop(server_stream);
                 self.fail_udp(&mut stream, optimistic, "UDP blocked by rules")
                     .await;

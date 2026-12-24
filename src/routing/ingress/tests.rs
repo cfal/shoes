@@ -300,6 +300,38 @@ async fn policy_block_is_distinct_from_transport_permission_denial() {
 }
 
 #[derive(Debug)]
+pub(crate) struct DeniedResolver;
+
+impl Resolver for DeniedResolver {
+    fn resolve_location(&self, _: &NetLocation) -> ResolveFuture {
+        Box::pin(async { Err(io::ErrorKind::PermissionDenied.into()) })
+    }
+}
+
+pub(crate) fn ip_rule_selector() -> Arc<ClientProxySelector> {
+    udp_failure_selector(
+        Expression::IpCidr(vec!["192.0.2.0/24".into()]),
+        io::ErrorKind::ConnectionRefused,
+    )
+}
+
+#[tokio::test]
+async fn resolver_denial_is_not_a_policy_block() {
+    let resolver: Arc<dyn Resolver> = Arc::new(DeniedResolver);
+    let selector = ip_rule_selector();
+    let error = route_udp(
+        &selector,
+        NetLocation::from_str("target.test:443", None).unwrap(),
+        &resolver,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(!is_policy_block(&error));
+}
+
+#[derive(Debug)]
 struct RealDns;
 
 impl Resolver for RealDns {

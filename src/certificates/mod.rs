@@ -692,7 +692,7 @@ pub(crate) fn configure(configs: &mut [Config]) -> io::Result<Vec<Arc<Source>>> 
     for (i, address) in http_addresses.iter().enumerate() {
         if http_addresses[..i]
             .iter()
-            .any(|other| addresses_overlap(address, other))
+            .any(|other| crate::address::listeners_overlap(*address, *other))
         {
             return Err(invalid("HTTP-01 listen addresses overlap"));
         }
@@ -811,8 +811,4 @@ pub(crate) fn configure(configs: &mut [Config]) -> io::Result<Vec<Arc<Source>>> 
         }
     }
     Ok(sources.into_values().collect())
-}
-
-fn addresses_overlap(a: &std::net::SocketAddr, b: &std::net::SocketAddr) -> bool {
-    a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
 }

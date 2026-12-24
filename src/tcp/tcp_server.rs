@@ -20,19 +20,21 @@ use crate::quic_server::start_quic_servers;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
 use crate::socket_util::{new_tcp_listener, set_tcp_keepalive};
-use crate::tcp::tcp_handler::{TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult};
+use crate::tcp::tcp_handler::{
+    ConnectFailure, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
+};
 #[cfg(unix)]
 use crate::tun::start_tun_server;
 use crate::util::write_all;
 
 async fn send_connect_failure(
     stream: &mut Box<dyn AsyncStream>,
-    response: Option<fn(std::io::ErrorKind) -> Vec<u8>>,
-    kind: std::io::ErrorKind,
+    response: Option<fn(ConnectFailure) -> Vec<u8>>,
+    failure: ConnectFailure,
 ) {
     let _ = timeout(crate::util::SHUTDOWN_TIMEOUT, async {
         if let Some(response) = response
-            && stream.write_all(&response(kind)).await.is_ok()
+            && stream.write_all(&response(failure)).await.is_ok()
         {
             let _ = stream.flush().await;
         }
@@ -235,8 +237,12 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
             let routed = match setup_client_stream_future.await {
                 Ok(Ok(routed)) => routed,
                 Ok(Err(e)) => {
-                    send_connect_failure(&mut server_stream, connection_failure_response, e.kind())
-                        .await;
+                    send_connect_failure(
+                        &mut server_stream,
+                        connection_failure_response,
+                        e.kind().into(),
+                    )
+                    .await;
                     return Err(std::io::Error::new(
                         e.kind(),
                         format!("failed to setup client stream to {remote_location}: {e}"),
@@ -246,7 +252,7 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
                     send_connect_failure(
                         &mut server_stream,
                         connection_failure_response,
-                        std::io::ErrorKind::TimedOut,
+                        ConnectFailure::Timeout,
                     )
                     .await;
                     return Err(std::io::Error::new(
@@ -265,7 +271,7 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
                 send_connect_failure(
                     &mut server_stream,
                     connection_failure_response,
-                    std::io::ErrorKind::PermissionDenied,
+                    ConnectFailure::Blocked,
                 )
                 .await;
                 return Ok(());
@@ -509,14 +515,7 @@ impl TcpListeners {
                         .filter_map(|listener| listener.local_addr().ok())
                         .chain(automatic_addresses)
                         .chain(retiring_http.iter().copied())
-                        .any(|bound| {
-                            let bound_ip = bound.ip().to_canonical();
-                            let requested_ip = address.ip().to_canonical();
-                            bound.port() == address.port()
-                                && (bound_ip == requested_ip
-                                    || bound_ip.is_unspecified()
-                                    || requested_ip.is_unspecified())
-                        });
+                        .any(|bound| crate::address::listeners_overlap(bound, address));
                     // SO_REUSEADDR may permit overlapping binds before the old socket retires.
                     if overlaps_retiring_listener {
                         continue;

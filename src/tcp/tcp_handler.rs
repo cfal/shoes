@@ -9,6 +9,22 @@ use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream, AsyncTargetedMessageStream};
 use crate::client_proxy_selector::ClientProxySelector;
 
+#[derive(Debug, Clone, Copy)]
+pub enum ConnectFailure {
+    Blocked,
+    Timeout,
+    Dial(std::io::ErrorKind),
+}
+
+impl From<std::io::ErrorKind> for ConnectFailure {
+    fn from(kind: std::io::ErrorKind) -> Self {
+        match kind {
+            std::io::ErrorKind::TimedOut => Self::Timeout,
+            kind => Self::Dial(kind),
+        }
+    }
+}
+
 pub enum TcpServerSetupResult {
     TcpForward {
         remote_location: NetLocation,
@@ -16,7 +32,7 @@ pub enum TcpServerSetupResult {
         need_initial_flush: bool,
         /// Response to write to the server stream after connection to remote location succeeds
         connection_success_response: Option<Box<[u8]>>,
-        connection_failure_response: Option<fn(std::io::ErrorKind) -> Vec<u8>>,
+        connection_failure_response: Option<fn(ConnectFailure) -> Vec<u8>>,
         /// Initial data to send to the remote location
         initial_remote_data: Option<Box<[u8]>>,
         /// The proxy selector to use for routing this connection

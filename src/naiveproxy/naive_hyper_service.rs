@@ -671,6 +671,29 @@ mod sniff_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
+    async fn udp_resolver_denial_is_not_a_policy_block() {
+        use crate::routing::ingress::tests::{DeniedResolver, ip_rule_selector};
+        let (mut peer, stream) = tokio::io::duplex(1024);
+        let target = NetLocation::from_str("target.test:443", None).unwrap();
+        let mut header = vec![1];
+        header.extend(crate::socks_handler::write_location_to_vec(&target).unwrap());
+        peer.write_all(&header).await.unwrap();
+        peer.shutdown().await.unwrap();
+        let error = handle_naive_stream(
+            stream,
+            NetLocation::from_str(UOT_V2_MAGIC_ADDRESS, Some(0)).unwrap(),
+            None,
+            Arc::new(DeniedResolver),
+            ip_rule_selector(),
+            true,
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
     async fn fake_dns_udp_modes() {
         use crate::routing::ingress::tests::{PacketMode, UdpCase, UdpFixture};
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -926,7 +949,7 @@ async fn handle_naive_stream<S: AsyncStream + 'static>(
                 ))
                 .await
                 .map_err(|error| {
-                    if error.kind() == io::ErrorKind::PermissionDenied {
+                    if crate::routing::ingress::is_policy_block(&error) {
                         io::Error::new(io::ErrorKind::ConnectionRefused, "UDP blocked by rules")
                     } else {
                         error

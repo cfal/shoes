@@ -32,7 +32,7 @@ use crate::resolver::Resolver;
 use crate::routing::udp_relay::UdpRelay;
 use crate::stream_reader::StreamReader;
 use crate::tcp::ingress::PreparedTcp;
-use crate::tcp::tcp_handler::TcpClientSetupResult;
+use crate::tcp::tcp_handler::{ConnectFailure, TcpClientSetupResult};
 use crate::udp_fragments::UdpFragments;
 use crate::util::{timeout_stream_setup, write_all};
 
@@ -652,15 +652,14 @@ async fn finish_tcp_setup(
             Ok(Some(client_stream))
         }
         result => {
-            let message = match &result {
-                Ok(None) => "connection blocked",
-                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                    "connection blocked"
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                    "connection timed out"
-                }
-                _ => "connection failed",
+            let failure = match &result {
+                Ok(_) => ConnectFailure::Blocked,
+                Err(error) => error.kind().into(),
+            };
+            let message = match failure {
+                ConnectFailure::Blocked => "connection blocked",
+                ConnectFailure::Timeout => "connection timed out",
+                ConnectFailure::Dial(_) => "connection failed",
             };
             if !success_sent {
                 let _ = timeout(crate::util::SHUTDOWN_TIMEOUT, async {
@@ -1030,7 +1029,11 @@ mod tcp_tests {
 
     #[tokio::test]
     async fn optimistic_success_is_not_followed_by_a_failure_status() {
-        for failure in [Ok(None), Err(std::io::ErrorKind::ConnectionRefused.into())] {
+        for failure in [
+            Ok(None),
+            Err(std::io::ErrorKind::ConnectionRefused.into()),
+            Err(std::io::ErrorKind::PermissionDenied.into()),
+        ] {
             let (server, mut peer) = tokio::io::duplex(512);
             let mut server: Box<dyn AsyncStream> = Box::new(server);
             server.write_all(&tcp_response(true, "")).await.unwrap();
@@ -1075,11 +1078,24 @@ mod tcp_tests {
 
     #[tokio::test(start_paused = true)]
     async fn failed_dials_report_failure_without_exposing_internal_errors() {
-        for (kind, blocked) in [
-            (std::io::ErrorKind::PermissionDenied, true),
-            (std::io::ErrorKind::PermissionDenied, false),
-            (std::io::ErrorKind::ConnectionRefused, false),
-            (std::io::ErrorKind::TimedOut, false),
+        for (kind, blocked, message) in [
+            (
+                std::io::ErrorKind::PermissionDenied,
+                true,
+                "connection blocked",
+            ),
+            // A rejected Hysteria2 login can deny a dial independently of routing.
+            (
+                std::io::ErrorKind::PermissionDenied,
+                false,
+                "connection failed",
+            ),
+            (
+                std::io::ErrorKind::ConnectionRefused,
+                false,
+                "connection failed",
+            ),
+            (std::io::ErrorKind::TimedOut, false, "connection timed out"),
         ] {
             let (server, mut peer) = tokio::io::duplex(512);
             let mut server: Box<dyn AsyncStream> = Box::new(server);
@@ -1102,7 +1118,7 @@ mod tcp_tests {
             peer.read_to_end(&mut wire).await.unwrap();
             assert_eq!(wire[0], 1);
             let message_len = wire[1] as usize;
-            assert!(message_len > 0);
+            assert_eq!(&wire[2..2 + message_len], message.as_bytes());
             assert!(!String::from_utf8_lossy(&wire).contains("private target details"));
             assert_eq!(wire.len(), 3 + message_len + wire[2 + message_len] as usize);
         }

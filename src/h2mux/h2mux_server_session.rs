@@ -564,7 +564,7 @@ async fn handle_h2mux_udp(
             .await
         {
             Ok(route) => route.with_source(peer),
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            Err(error) if crate::routing::ingress::is_policy_block(&error) => {
                 drop(server_stream);
                 if optimistic {
                     shutdown_stream(&mut stream).await;
@@ -687,6 +687,33 @@ mod tests {
                     }
                 }
             }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_resolver_denial_is_not_a_policy_block() {
+        use crate::routing::ingress::tests::{DeniedResolver, ip_rule_selector};
+        timeout(Duration::from_secs(5), async {
+            let target = NetLocation::from_str("target.test:443", None).unwrap();
+            let (client, server) = tokio::io::duplex(8192);
+            let options = H2MuxOptions::default();
+            let (client, server) = tokio::join!(
+                H2MuxClientSession::new(client, &options),
+                H2MuxServerSession::new(server)
+            );
+            let mut client = client.unwrap();
+            let mut server = server.unwrap();
+            let mut stream = client.open_udp(&target, false).await.unwrap();
+            stream.write_all(&[0, 1, 42]).await.unwrap();
+            stream.flush().await.unwrap();
+            let inbound = server.accept().await.unwrap();
+            let error =
+                handle_h2mux_stream(inbound, true, ip_rule_selector(), Arc::new(DeniedResolver))
+                    .await
+                    .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         })
         .await
         .unwrap();

@@ -14,7 +14,7 @@ use crate::routing::{ServerStream, run_udp_routing};
 use crate::socks5_udp_relay::Socks5UdpRelayStream;
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{
-    TcpClientHandler, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
+    ConnectFailure, TcpClientHandler, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
 };
 use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS, UotV1ServerStream, UotV2Stream};
 use crate::util::write_all;
@@ -469,13 +469,15 @@ fn build_error_response(reply_code: u8) -> Vec<u8> {
     ]
 }
 
-fn connect_failure_response(kind: std::io::ErrorKind) -> Vec<u8> {
+fn connect_failure_response(failure: ConnectFailure) -> Vec<u8> {
     use std::io::ErrorKind;
-    build_error_response(match kind {
-        ErrorKind::PermissionDenied => 2,
-        ErrorKind::NetworkUnreachable => 3,
-        ErrorKind::HostUnreachable | ErrorKind::NotFound | ErrorKind::AddrNotAvailable => 4,
-        ErrorKind::ConnectionRefused => 5,
+    build_error_response(match failure {
+        ConnectFailure::Blocked => 2,
+        ConnectFailure::Dial(ErrorKind::NetworkUnreachable) => 3,
+        ConnectFailure::Dial(
+            ErrorKind::HostUnreachable | ErrorKind::NotFound | ErrorKind::AddrNotAvailable,
+        ) => 4,
+        ConnectFailure::Dial(ErrorKind::ConnectionRefused) => 5,
         _ => REPLY_GENERAL_FAILURE,
     })
 }

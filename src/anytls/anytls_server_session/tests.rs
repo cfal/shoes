@@ -422,6 +422,41 @@ async fn sniff_failures_send_one_synack_then_fin() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn udp_resolver_denial_is_not_a_policy_block() {
+    use crate::routing::ingress::tests::{DeniedResolver, ip_rule_selector};
+    let (transport, mut peer) = duplex(8192);
+    let session = AnyTlsSession::new_server_with_initial_data(
+        transport,
+        PaddingFactory::default_factory(),
+        Arc::new(DeniedResolver),
+        ip_rule_selector(),
+        true,
+        "test".into(),
+        None,
+    );
+    session.peer_version.store(2, Ordering::Relaxed);
+    let (_sender, receiver) = mpsc::channel(1);
+    let stream = AnyTlsStream::new(
+        1,
+        receiver,
+        session.outgoing_tx.clone(),
+        session.is_closed.clone(),
+    );
+    let target = NetLocation::from_str("target.test:443", None).unwrap();
+    let error = session
+        .handle_uot_v2_connect(stream, target)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    let status = read_frame(&mut peer).await;
+    assert_eq!(status.cmd, Command::SynAck);
+    assert_eq!(
+        status.data.as_ref(),
+        format!("UDP connect failed: {error}").as_bytes()
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn udp_failures_without_sniffing_distinguish_policy_blocks_from_dial_errors() {
     use crate::rules::Expression;
     for (condition, kind, message) in [
