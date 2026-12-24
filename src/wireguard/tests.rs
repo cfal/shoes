@@ -1,6 +1,7 @@
 use super::test_support as config;
 use super::*;
 use crate::async_stream::{AsyncReadMessage, AsyncWriteMessage};
+use crate::resolver::NativeResolver;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{pin::Pin, time::Duration};
 use tokio::{
@@ -203,6 +204,65 @@ async fn stale_hostname_refresh_preserves_healthy_roaming() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn private_peer_rejects_fake_ip() {
+    let mut raw: serde_json::Value = serde_yaml::from_str(&pair_config(51820)).unwrap();
+    raw[1]["client_chains"][0]["address"] = serde_json::json!("c6120005.hex.test:51820");
+    raw.as_array_mut().unwrap().extend([
+        serde_json::json!({"global_settings":{"tendns":{"hex_zones":["hex.test"]}}}),
+        serde_json::json!({"dns_group":"fake","dns_servers":"system","fake_ip":true}),
+    ]);
+    let mut configs = validate(&raw.to_string()).unwrap();
+    let error = Prepared::new(&mut configs).await.err().unwrap();
+    assert_eq!(error.kind(), stdio::ErrorKind::InvalidData);
+}
+
+#[tokio::test]
+async fn private_peer_refresh_and_reload() {
+    let prepare = |key: Option<u8>, hostname: bool| async move {
+        let mut configs = validate(&pair_config(51820)).unwrap();
+        if hostname {
+            configs.wireguard_endpoints[CLIENT].peers[0].endpoint =
+                Some("c0000205.hex.test:51820".into());
+        }
+        configs.dns_groups.private = key.map(|byte| {
+            let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([byte; 32]);
+            let settings: crate::config::TendnsSettings = serde_yaml::from_str(&format!(
+                "hex_zones: [hex.test]\ndiscovery: [{{domain: private.test, key: '{key}'}}]"
+            ))
+            .unwrap();
+            Arc::new(settings.compile().unwrap())
+        });
+        Prepared::new(&mut configs).await.unwrap()
+    };
+    let first = prepare(Some(1), true).await;
+    let old = &first.endpoints[CLIENT];
+    let refresh = StalePeerRefresh::new(old, "0.0.0.0:1234".parse().unwrap()).unwrap();
+    let updates = refresh
+        .resolve_updates(
+            "client",
+            &[DuePeer {
+                index: 0,
+                previous: Some("192.0.2.4:51820".parse().unwrap()),
+                last_handshake_at: None,
+            }],
+        )
+        .await;
+    assert_eq!(updates[0].address, "192.0.2.5:51820".parse().unwrap());
+
+    for hostname in [true, false] {
+        let first = prepare(Some(1), hostname).await;
+        let mut next = prepare(Some(2), hostname).await;
+        let old = &first.endpoints[CLIENT];
+        let candidate = &mut next.endpoints[CLIENT];
+        assert_eq!(old.can_reuse(candidate), !hostname);
+        candidate.private = None;
+        assert_eq!(candidate.can_reuse(old), !hostname);
+        let rollback = prepare(Some(1), hostname).await;
+        assert!(old.can_reuse(&rollback.endpoints[CLIENT]));
+    }
 }
 
 #[test]
@@ -2089,4 +2149,95 @@ async fn wireguard_dns_registry_prepares_inactive_generation_handles() {
     })
     .await
     .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn recovery_discards_cached_private_publications() {
+    use tendns::hickory_proto::{
+        op::Message,
+        rr::{RData, Record, rdata::TXT},
+    };
+    use tendns::protocol::{Entry, Publication, Secret, Value, encrypt};
+
+    const CHILD: &str = "SHOES_PRIVATE_RECOVERY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        shoes_test_support::isolated::run_isolated(
+            "wireguard::tests::recovery_discards_cached_private_publications",
+            CHILD,
+            "1",
+        );
+        return;
+    }
+
+    #[derive(Debug)]
+    struct Bootstrap(Mutex<String>);
+    impl Resolver for Bootstrap {
+        fn resolve_location(&self, _: &NetLocation) -> crate::resolver::ResolveFuture {
+            panic!("unexpected ordinary lookup")
+        }
+
+        fn exchange(&self, request: Vec<u8>) -> crate::resolver::DnsExchangeFuture {
+            let mut response = Message::from_vec(&request).unwrap().into_response();
+            let name = response.queries[0].name().clone();
+            response.answers.push(Record::from_rdata(
+                name,
+                60,
+                RData::TXT(TXT::new(vec![self.0.lock().clone()])),
+            ));
+            Box::pin(async move { response.to_vec().map_err(stdio::Error::other) })
+        }
+    }
+
+    let key = Secret::generate().unwrap();
+    let publish = |last| {
+        let now = crate::clock::unix_seconds().unwrap();
+        encrypt(
+            &Publication {
+                issued_at: now,
+                expires_at: now + 600,
+                entries: vec![Entry {
+                    subdomain: "peer".into(),
+                    value: Value::A([192, 0, 2, last].into()),
+                }],
+            },
+            &Secret::decode(&key).unwrap(),
+            &tendns::names::canonical_name("private.test").unwrap(),
+        )
+        .unwrap()
+    };
+    let bootstrap = Arc::new(Bootstrap(Mutex::new(publish(1))));
+    let _policy = crate::socket_policy::SocketPolicy::install(
+        "test0".into(),
+        0x40000000,
+        0x60000000,
+        vec![],
+        bootstrap.clone(),
+        vec![],
+    )
+    .unwrap();
+    let mut configs = validate(&pair_config(51820)).unwrap();
+    configs.wireguard_endpoints[CLIENT].peers[0].endpoint = Some("peer.private.test:51820".into());
+    let settings: crate::config::TendnsSettings = serde_yaml::from_str(&format!(
+        "discovery: [{{domain: private.test, key: '{key}'}}]"
+    ))
+    .unwrap();
+    configs.dns_groups.private = Some(Arc::new(settings.compile().unwrap()));
+    let mut prepared = Prepared::new(&mut configs).await.unwrap();
+    let old = prepared.endpoints[CLIENT].outer_resolver.clone();
+    *bootstrap.0.lock() = publish(2);
+    let peer = NetLocation::from_str("peer.private.test:51820", None).unwrap();
+    assert_eq!(
+        old.resolve_location(&peer).await.unwrap(),
+        ["192.0.2.1:51820".parse::<SocketAddr>().unwrap()]
+    );
+    prepared.refresh_peers().await.unwrap();
+    assert_eq!(
+        prepared.endpoints[CLIENT].peers[0].endpoints,
+        ["192.0.2.2:51820".parse::<SocketAddr>().unwrap()]
+    );
+    assert!(Arc::ptr_eq(
+        &prepared.endpoints[CLIENT].outer_resolver,
+        &prepared.endpoints[SERVER].outer_resolver
+    ));
 }
