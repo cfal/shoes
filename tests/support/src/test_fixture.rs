@@ -799,6 +799,12 @@ pub struct BuiltFixture {
     tun_virtual_server_ip: Option<String>,
 }
 
+enum PortKind {
+    Tcp,
+    /// Allocates a UDP listener for QUIC-based servers.
+    Quic,
+}
+
 impl ProxyTestFixture {
     /// Create a new test fixture builder
     pub fn new() -> Self {
@@ -810,9 +816,12 @@ impl ProxyTestFixture {
         }
     }
 
-    /// Add a shoes VLESS+Vision server (TLS with vision flag on tls_targets)
-    pub fn with_shoes_vision_server(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
+    /// Appends a proxy, assigning the entry role to the first hop.
+    fn add_proxy(mut self, proxy_type: ProxyType, port_kind: PortKind) -> Self {
+        let (ip, port) = match port_kind {
+            PortKind::Tcp => self.ports.get_listener_port(),
+            PortKind::Quic => self.ports.get_quic_listener_port(),
+        };
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
         } else {
@@ -820,332 +829,163 @@ impl ProxyTestFixture {
         };
         self.proxies.push(ProxyConfig {
             ip,
-            proxy_type: ProxyType::ShoesTlsVisionServer,
+            proxy_type,
             port,
             role,
         });
         self
+    }
+
+    /// Add a shoes VLESS+Vision server (TLS with vision flag on tls_targets)
+    pub fn with_shoes_vision_server(self) -> Self {
+        self.add_proxy(ProxyType::ShoesTlsVisionServer, PortKind::Tcp)
     }
 
     /// Add a shoes VLESS+Vision client (connects to next proxy in chain automatically)
-    pub fn with_shoes_vision_client(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesTlsVisionClient {
+    pub fn with_shoes_vision_client(self) -> Self {
+        self.add_proxy(
+            ProxyType::ShoesTlsVisionClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes VLESS server (no TLS, no Vision)
-    pub fn with_shoes_vless_server(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesVlessServer,
-            port,
-            role,
-        });
-        self
+    pub fn with_shoes_vless_server(self) -> Self {
+        self.add_proxy(ProxyType::ShoesVlessServer, PortKind::Tcp)
     }
 
     /// Add a shoes VLESS client (no TLS, no Vision)
-    pub fn with_shoes_vless_client(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesVlessClient {
+    pub fn with_shoes_vless_client(self) -> Self {
+        self.add_proxy(
+            ProxyType::ShoesVlessClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box VLESS server (no TLS, no Vision)
-    pub fn with_singbox_vless_server(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxVlessServer,
-            port,
-            role,
-        });
-        self
+    pub fn with_singbox_vless_server(self) -> Self {
+        self.add_proxy(ProxyType::SingboxVlessServer, PortKind::Tcp)
     }
 
     /// Add a sing-box VLESS client (no TLS, no Vision)
-    pub fn with_singbox_vless_client(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxVlessClient {
+    pub fn with_singbox_vless_client(self) -> Self {
+        self.add_proxy(
+            ProxyType::SingboxVlessClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes VLESS+TLS server (TLS with sni_targets, no Vision)
-    pub fn with_shoes_vless_tls_server(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesVlessTlsServer,
-            port,
-            role,
-        });
-        self
+    pub fn with_shoes_vless_tls_server(self) -> Self {
+        self.add_proxy(ProxyType::ShoesVlessTlsServer, PortKind::Tcp)
     }
 
     /// Add a shoes VLESS+TLS client (TLS with sni_hostname, no Vision)
-    pub fn with_shoes_vless_tls_client(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesVlessTlsClient {
+    pub fn with_shoes_vless_tls_client(self) -> Self {
+        self.add_proxy(
+            ProxyType::ShoesVlessTlsClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box VLESS+TLS server (TLS without Vision)
-    pub fn with_singbox_vless_tls_server(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxVlessTlsServer,
-            port,
-            role,
-        });
-        self
+    pub fn with_singbox_vless_tls_server(self) -> Self {
+        self.add_proxy(ProxyType::SingboxVlessTlsServer, PortKind::Tcp)
     }
 
     /// Add a sing-box VLESS+TLS client (TLS without Vision)
-    pub fn with_singbox_vless_tls_client(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxVlessTlsClient {
+    pub fn with_singbox_vless_tls_client(self) -> Self {
+        self.add_proxy(
+            ProxyType::SingboxVlessTlsClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box VLESS+TLS client with h2mux multiplexing enabled
-    pub fn with_singbox_h2mux_vless_client(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxH2muxVlessClient {
+    pub fn with_singbox_h2mux_vless_client(self) -> Self {
+        self.add_proxy(
+            ProxyType::SingboxH2muxVlessClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes VLESS+TLS client with h2mux multiplexing enabled
-    pub fn with_shoes_h2mux_vless_client(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesH2muxVlessClient {
+    pub fn with_shoes_h2mux_vless_client(self) -> Self {
+        self.add_proxy(
+            ProxyType::ShoesH2muxVlessClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes VMess server (no TLS)
-    pub fn with_shoes_vmess_server(mut self, cipher: VmessCipher) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesVmessServer { cipher },
-            port,
-            role,
-        });
-        self
+    pub fn with_shoes_vmess_server(self, cipher: VmessCipher) -> Self {
+        self.add_proxy(ProxyType::ShoesVmessServer { cipher }, PortKind::Tcp)
     }
 
     /// Add a shoes VMess+TLS server
-    pub fn with_shoes_vmess_tls_server(mut self, cipher: VmessCipher) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesVmessTlsServer { cipher },
-            port,
-            role,
-        });
-        self
+    pub fn with_shoes_vmess_tls_server(self, cipher: VmessCipher) -> Self {
+        self.add_proxy(ProxyType::ShoesVmessTlsServer { cipher }, PortKind::Tcp)
     }
 
     /// Add a shoes VMess client (no TLS)
-    pub fn with_shoes_vmess_client(mut self, cipher: VmessCipher) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesVmessClient {
+    pub fn with_shoes_vmess_client(self, cipher: VmessCipher) -> Self {
+        self.add_proxy(
+            ProxyType::ShoesVmessClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 cipher,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes VMess+TLS client
-    pub fn with_shoes_vmess_tls_client(mut self, cipher: VmessCipher) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesVmessTlsClient {
+    pub fn with_shoes_vmess_tls_client(self, cipher: VmessCipher) -> Self {
+        self.add_proxy(
+            ProxyType::ShoesVmessTlsClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 cipher,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes SOCKS server
-    pub fn with_shoes_socks_server(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesSocksServer,
-            port,
-            role,
-        });
-        self
+    pub fn with_shoes_socks_server(self) -> Self {
+        self.add_proxy(ProxyType::ShoesSocksServer, PortKind::Tcp)
     }
 
     /// Add a shoes SOCKS client
-    pub fn with_shoes_socks_client(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesSocksClient {
+    pub fn with_shoes_socks_client(self) -> Self {
+        self.add_proxy(
+            ProxyType::ShoesSocksClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a TUN entry point (uses TUN device + netstack-smoltcp).
@@ -1194,190 +1034,107 @@ impl ProxyTestFixture {
     }
 
     /// Add a shoes HTTP proxy
-    pub fn with_shoes_http_proxy(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesHttpProxy,
-            port,
-            role,
-        });
-        self
+    pub fn with_shoes_http_proxy(self) -> Self {
+        self.add_proxy(ProxyType::ShoesHttpProxy, PortKind::Tcp)
     }
 
     /// Add a shoes Shadowsocks server
-    pub fn with_shoes_shadowsocks_server(
-        mut self,
-        cipher: ShadowsocksCipher,
-        password: &str,
-    ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesShadowsocksServer {
+    pub fn with_shoes_shadowsocks_server(self, cipher: ShadowsocksCipher, password: &str) -> Self {
+        self.add_proxy(
+            ProxyType::ShoesShadowsocksServer {
                 cipher,
                 password: password.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes Shadowsocks client
-    pub fn with_shoes_shadowsocks_client(
-        mut self,
-        cipher: ShadowsocksCipher,
-        password: &str,
-    ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesShadowsocksClient {
+    pub fn with_shoes_shadowsocks_client(self, cipher: ShadowsocksCipher, password: &str) -> Self {
+        self.add_proxy(
+            ProxyType::ShoesShadowsocksClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 cipher,
                 password: password.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box Shadowsocks server
     pub fn with_singbox_shadowsocks_server(
-        mut self,
+        self,
         cipher: ShadowsocksCipher,
         password: &str,
     ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxShadowsocksServer {
+        self.add_proxy(
+            ProxyType::SingboxShadowsocksServer {
                 cipher,
                 password: password.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box Shadowsocks client
     pub fn with_singbox_shadowsocks_client(
-        mut self,
+        self,
         cipher: ShadowsocksCipher,
         password: &str,
     ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxShadowsocksClient {
+        self.add_proxy(
+            ProxyType::SingboxShadowsocksClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 cipher,
                 password: password.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box Shadowsocks client with UDP-over-TCP enabled
     pub fn with_singbox_shadowsocks_uot_client(
-        mut self,
+        self,
         cipher: ShadowsocksCipher,
         password: &str,
         uot_version: u8,
     ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxShadowsocksUotClient {
+        self.add_proxy(
+            ProxyType::SingboxShadowsocksUotClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 cipher,
                 password: password.to_string(),
                 uot_version,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes Snell server
-    pub fn with_shoes_snell_server(mut self, cipher: ShadowsocksCipher, password: &str) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesSnellServer {
+    pub fn with_shoes_snell_server(self, cipher: ShadowsocksCipher, password: &str) -> Self {
+        self.add_proxy(
+            ProxyType::ShoesSnellServer {
                 cipher,
                 password: password.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes Snell client
-    pub fn with_shoes_snell_client(mut self, cipher: ShadowsocksCipher, password: &str) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesSnellClient {
+    pub fn with_shoes_snell_client(self, cipher: ShadowsocksCipher, password: &str) -> Self {
+        self.add_proxy(
+            ProxyType::ShoesSnellClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 cipher,
                 password: password.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes AnyTLS server
@@ -1386,23 +1143,14 @@ impl ProxyTestFixture {
     }
 
     /// Add a shoes AnyTLS server with custom password and SNI
-    pub fn with_shoes_anytls_server_with_params(mut self, password: &str, sni: &str) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesAnyTlsServer {
+    pub fn with_shoes_anytls_server_with_params(self, password: &str, sni: &str) -> Self {
+        self.add_proxy(
+            ProxyType::ShoesAnyTlsServer {
                 password: password.to_string(),
                 sni: sni.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box AnyTLS client (connects to next proxy in chain automatically)
@@ -1411,25 +1159,16 @@ impl ProxyTestFixture {
     }
 
     /// Add a sing-box AnyTLS client with custom password and SNI
-    pub fn with_singbox_anytls_client_with_params(mut self, password: &str, sni: &str) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxAnyTlsClient {
+    pub fn with_singbox_anytls_client_with_params(self, password: &str, sni: &str) -> Self {
+        self.add_proxy(
+            ProxyType::SingboxAnyTlsClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 password: password.to_string(),
                 sni: sni.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes AnyTLS client (connects to next proxy in chain automatically)
@@ -1438,25 +1177,16 @@ impl ProxyTestFixture {
     }
 
     /// Add a shoes AnyTLS client with custom password and SNI
-    pub fn with_shoes_anytls_client_with_params(mut self, password: &str, sni: &str) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesAnyTlsClient {
+    pub fn with_shoes_anytls_client_with_params(self, password: &str, sni: &str) -> Self {
+        self.add_proxy(
+            ProxyType::ShoesAnyTlsClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 password: password.to_string(),
                 sni: sni.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box AnyTLS server with default password/sni (matches with_shoes_anytls_client)
@@ -1465,23 +1195,14 @@ impl ProxyTestFixture {
     }
 
     /// Add a sing-box AnyTLS server with custom password/sni
-    pub fn with_singbox_anytls_server_with_params(mut self, password: &str, sni: &str) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxAnyTlsServer {
+    pub fn with_singbox_anytls_server_with_params(self, password: &str, sni: &str) -> Self {
+        self.add_proxy(
+            ProxyType::SingboxAnyTlsServer {
                 password: password.to_string(),
                 sni: sni.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     // ========================================================================
@@ -1499,30 +1220,21 @@ impl ProxyTestFixture {
 
     /// Add a shoes NaiveProxy server with custom credentials
     pub fn with_shoes_naiveproxy_server_with_params(
-        mut self,
+        self,
         username: &str,
         password: &str,
         sni: &str,
     ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesNaiveProxyServer {
+        self.add_proxy(
+            ProxyType::ShoesNaiveProxyServer {
                 username: username.to_string(),
                 password: password.to_string(),
                 sni: sni.to_string(),
                 use_system_ca: false,
                 fallback: None,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes NaiveProxy server with fallback for probe resistance
@@ -1530,31 +1242,22 @@ impl ProxyTestFixture {
     /// The fallback must be an absolute path like "/var/www/html" for static file serving.
     /// URL-based fallback (HTTP reverse proxy) is not supported.
     pub fn with_shoes_naiveproxy_server_with_fallback(
-        mut self,
+        self,
         username: &str,
         password: &str,
         sni: &str,
         fallback: &str,
     ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesNaiveProxyServer {
+        self.add_proxy(
+            ProxyType::ShoesNaiveProxyServer {
                 username: username.to_string(),
                 password: password.to_string(),
                 sni: sni.to_string(),
                 use_system_ca: false,
                 fallback: Some(fallback.to_string()),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes NaiveProxy server with system CA (for native naive client tests)
@@ -1572,30 +1275,21 @@ impl ProxyTestFixture {
 
     /// Add a shoes NaiveProxy server with system CA and custom credentials
     pub fn with_shoes_naiveproxy_server_system_ca_with_params(
-        mut self,
+        self,
         username: &str,
         password: &str,
         sni: &str,
     ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesNaiveProxyServer {
+        self.add_proxy(
+            ProxyType::ShoesNaiveProxyServer {
                 username: username.to_string(),
                 password: password.to_string(),
                 sni: sni.to_string(),
                 use_system_ca: true,
                 fallback: None,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes NaiveProxy client with default credentials
@@ -1609,30 +1303,21 @@ impl ProxyTestFixture {
 
     /// Add a shoes NaiveProxy client with custom credentials
     pub fn with_shoes_naiveproxy_client_with_params(
-        mut self,
+        self,
         username: &str,
         password: &str,
         sni: &str,
     ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesNaiveProxyClient {
+        self.add_proxy(
+            ProxyType::ShoesNaiveProxyClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 username: username.to_string(),
                 password: password.to_string(),
                 sni: sni.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box Naive server with default credentials
@@ -1642,28 +1327,19 @@ impl ProxyTestFixture {
 
     /// Add a sing-box Naive server with custom credentials
     pub fn with_singbox_naive_server_with_params(
-        mut self,
+        self,
         username: &str,
         password: &str,
         sni: &str,
     ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxNaiveServer {
+        self.add_proxy(
+            ProxyType::SingboxNaiveServer {
                 username: username.to_string(),
                 password: password.to_string(),
                 sni: sni.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box Naive client with default credentials
@@ -1673,30 +1349,21 @@ impl ProxyTestFixture {
 
     /// Add a sing-box Naive client with custom credentials
     pub fn with_singbox_naive_client_with_params(
-        mut self,
+        self,
         username: &str,
         password: &str,
         sni: &str,
     ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxNaiveClient {
+        self.add_proxy(
+            ProxyType::SingboxNaiveClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 username: username.to_string(),
                 password: password.to_string(),
                 sni: sni.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a native NaiveProxy caddy server (forwardproxy) with default credentials
@@ -1706,28 +1373,19 @@ impl ProxyTestFixture {
 
     /// Add a native NaiveProxy caddy server (forwardproxy) with custom credentials
     pub fn with_naive_caddy_server_with_params(
-        mut self,
+        self,
         username: &str,
         password: &str,
         sni: &str,
     ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::NaiveProxyCaddyServer {
+        self.add_proxy(
+            ProxyType::NaiveProxyCaddyServer {
                 username: username.to_string(),
                 password: password.to_string(),
                 sni: sni.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a native NaiveProxy client with default credentials
@@ -1736,201 +1394,94 @@ impl ProxyTestFixture {
     }
 
     /// Add a native NaiveProxy client with custom credentials
-    pub fn with_naive_client_with_params(
-        mut self,
-        username: &str,
-        password: &str,
-        sni: &str,
-    ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::NaiveProxyClient {
+    pub fn with_naive_client_with_params(self, username: &str, password: &str, sni: &str) -> Self {
+        self.add_proxy(
+            ProxyType::NaiveProxyClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 username: username.to_string(),
                 password: password.to_string(),
                 sni: sni.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box HTTP proxy (routes to next proxy in chain automatically)
-    pub fn with_singbox_http_proxy(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxHttpProxy {
+    pub fn with_singbox_http_proxy(self) -> Self {
+        self.add_proxy(
+            ProxyType::SingboxHttpProxy {
                 upstream_ip: String::new(),
                 upstream_port: 0,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box VLESS+Vision client (connects to next proxy in chain automatically)
-    pub fn with_singbox_vision_client(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxVisionClient {
+    pub fn with_singbox_vision_client(self) -> Self {
+        self.add_proxy(
+            ProxyType::SingboxVisionClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box VLESS+Vision server
-    pub fn with_singbox_vision_server(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxVisionServer,
-            port,
-            role,
-        });
-        self
+    pub fn with_singbox_vision_server(self) -> Self {
+        self.add_proxy(ProxyType::SingboxVisionServer, PortKind::Tcp)
     }
 
     /// Add a sing-box VMess server (no TLS)
-    pub fn with_singbox_vmess_server(mut self, cipher: VmessCipher) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxVmessServer { cipher },
-            port,
-            role,
-        });
-        self
+    pub fn with_singbox_vmess_server(self, cipher: VmessCipher) -> Self {
+        self.add_proxy(ProxyType::SingboxVmessServer { cipher }, PortKind::Tcp)
     }
 
     /// Add a sing-box VMess+TLS server
-    pub fn with_singbox_vmess_tls_server(mut self, cipher: VmessCipher) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxVmessTlsServer { cipher },
-            port,
-            role,
-        });
-        self
+    pub fn with_singbox_vmess_tls_server(self, cipher: VmessCipher) -> Self {
+        self.add_proxy(ProxyType::SingboxVmessTlsServer { cipher }, PortKind::Tcp)
     }
 
     /// Add a sing-box VMess client (no TLS)
-    pub fn with_singbox_vmess_client(mut self, cipher: VmessCipher) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxVmessClient {
+    pub fn with_singbox_vmess_client(self, cipher: VmessCipher) -> Self {
+        self.add_proxy(
+            ProxyType::SingboxVmessClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 cipher,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box VMess+TLS client
-    pub fn with_singbox_vmess_tls_client(mut self, cipher: VmessCipher) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxVmessTlsClient {
+    pub fn with_singbox_vmess_tls_client(self, cipher: VmessCipher) -> Self {
+        self.add_proxy(
+            ProxyType::SingboxVmessTlsClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 cipher,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box SOCKS server
-    pub fn with_singbox_socks_server(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxSocksServer,
-            port,
-            role,
-        });
-        self
+    pub fn with_singbox_socks_server(self) -> Self {
+        self.add_proxy(ProxyType::SingboxSocksServer, PortKind::Tcp)
     }
 
     /// Add a sing-box SOCKS client
-    pub fn with_singbox_socks_client(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxSocksClient {
+    pub fn with_singbox_socks_client(self) -> Self {
+        self.add_proxy(
+            ProxyType::SingboxSocksClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes REALITY+VLESS server
@@ -1941,12 +1492,7 @@ impl ProxyTestFixture {
         )
     }
 
-    pub fn with_shoes_reality_vless_server_for_dest(
-        mut self,
-        server_name: &str,
-        dest: &str,
-    ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
+    pub fn with_shoes_reality_vless_server_for_dest(self, server_name: &str, dest: &str) -> Self {
         let (private_key, public_key) = generate_reality_keypair();
 
         let config = RealityConfig {
@@ -1957,25 +1503,11 @@ impl ProxyTestFixture {
             dest: dest.to_string(),
             inner_protocol: RealityInnerProtocol::Vless,
         };
-
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesRealityServer { config },
-            port,
-            role,
-        });
-        self
+        self.add_proxy(ProxyType::ShoesRealityServer { config }, PortKind::Tcp)
     }
 
     /// Add a shoes REALITY+Trojan server
-    pub fn with_shoes_reality_trojan_server(mut self, password: &str) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
+    pub fn with_shoes_reality_trojan_server(self, password: &str) -> Self {
         let (private_key, public_key) = generate_reality_keypair();
 
         let config = RealityConfig {
@@ -1988,32 +1520,11 @@ impl ProxyTestFixture {
                 password: password.to_string(),
             },
         };
-
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesRealityServer { config },
-            port,
-            role,
-        });
-        self
+        self.add_proxy(ProxyType::ShoesRealityServer { config }, PortKind::Tcp)
     }
 
     /// Add a sing-box REALITY+VLESS client (connects to next proxy in chain automatically)
-    pub fn with_singbox_reality_vless_client(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-
+    pub fn with_singbox_reality_vless_client(self) -> Self {
         // Placeholder config - will be populated during wire_proxy_chain
         let config = RealityConfig {
             private_key: String::new(),
@@ -2023,30 +1534,18 @@ impl ProxyTestFixture {
             dest: String::new(),
             inner_protocol: RealityInnerProtocol::Vless,
         };
-
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxRealityVlessClient {
+        self.add_proxy(
+            ProxyType::SingboxRealityVlessClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 config,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box REALITY+Trojan client (connects to next proxy in chain automatically)
-    pub fn with_singbox_reality_trojan_client(mut self, password: &str) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-
+    pub fn with_singbox_reality_trojan_client(self, password: &str) -> Self {
         // Placeholder config - will be populated during wire_proxy_chain
         let config = RealityConfig {
             private_key: String::new(),
@@ -2058,23 +1557,18 @@ impl ProxyTestFixture {
                 password: password.to_string(),
             },
         };
-
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxRealityTrojanClient {
+        self.add_proxy(
+            ProxyType::SingboxRealityTrojanClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 config,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box REALITY+VLESS server
-    pub fn with_singbox_reality_vless_server(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
+    pub fn with_singbox_reality_vless_server(self) -> Self {
         let (private_key, public_key) = generate_reality_keypair();
 
         let config = RealityConfig {
@@ -2085,25 +1579,14 @@ impl ProxyTestFixture {
             dest: "www.cloudflare.com:443".to_string(),
             inner_protocol: RealityInnerProtocol::Vless,
         };
-
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxRealityVlessServer { config },
-            port,
-            role,
-        });
-        self
+        self.add_proxy(
+            ProxyType::SingboxRealityVlessServer { config },
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box REALITY+Trojan server
-    pub fn with_singbox_reality_trojan_server(mut self, password: &str) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
+    pub fn with_singbox_reality_trojan_server(self, password: &str) -> Self {
         let (private_key, public_key) = generate_reality_keypair();
 
         let config = RealityConfig {
@@ -2116,32 +1599,14 @@ impl ProxyTestFixture {
                 password: password.to_string(),
             },
         };
-
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxRealityTrojanServer { config },
-            port,
-            role,
-        });
-        self
+        self.add_proxy(
+            ProxyType::SingboxRealityTrojanServer { config },
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes REALITY client (connects to next proxy in chain automatically)
-    pub fn with_shoes_reality_client(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-
+    pub fn with_shoes_reality_client(self) -> Self {
         // Placeholder config - will be populated during wire_proxy_chain
         let config = RealityConfig {
             private_key: String::new(),
@@ -2151,23 +1616,18 @@ impl ProxyTestFixture {
             dest: String::new(),
             inner_protocol: RealityInnerProtocol::Vless,
         };
-
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesRealityClient {
+        self.add_proxy(
+            ProxyType::ShoesRealityClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 config,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes REALITY+Vision server
-    pub fn with_shoes_reality_vision_server(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
+    pub fn with_shoes_reality_vision_server(self) -> Self {
         let (private_key, public_key) = generate_reality_keypair();
 
         let config = RealityConfig {
@@ -2178,32 +1638,14 @@ impl ProxyTestFixture {
             dest: "www.cloudflare.com:443".to_string(),
             inner_protocol: RealityInnerProtocol::VlessVision,
         };
-
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesRealityVisionServer { config },
-            port,
-            role,
-        });
-        self
+        self.add_proxy(
+            ProxyType::ShoesRealityVisionServer { config },
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes REALITY+Vision client (connects to next proxy in chain automatically)
-    pub fn with_shoes_reality_vision_client(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-
+    pub fn with_shoes_reality_vision_client(self) -> Self {
         // Placeholder config - will be populated during wire_proxy_chain
         let config = RealityConfig {
             private_key: String::new(),
@@ -2213,23 +1655,18 @@ impl ProxyTestFixture {
             dest: String::new(),
             inner_protocol: RealityInnerProtocol::VlessVision,
         };
-
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesRealityVisionClient {
+        self.add_proxy(
+            ProxyType::ShoesRealityVisionClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 config,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box REALITY+Vision server
-    pub fn with_singbox_reality_vision_server(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
+    pub fn with_singbox_reality_vision_server(self) -> Self {
         let (private_key, public_key) = generate_reality_keypair();
 
         let config = RealityConfig {
@@ -2240,32 +1677,14 @@ impl ProxyTestFixture {
             dest: "www.cloudflare.com:443".to_string(),
             inner_protocol: RealityInnerProtocol::VlessVision,
         };
-
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxRealityVisionServer { config },
-            port,
-            role,
-        });
-        self
+        self.add_proxy(
+            ProxyType::SingboxRealityVisionServer { config },
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box REALITY+Vision client (connects to next proxy in chain automatically)
-    pub fn with_singbox_reality_vision_client(mut self) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-
+    pub fn with_singbox_reality_vision_client(self) -> Self {
         // Placeholder config - will be populated during wire_proxy_chain
         let config = RealityConfig {
             private_key: String::new(),
@@ -2275,37 +1694,24 @@ impl ProxyTestFixture {
             dest: String::new(),
             inner_protocol: RealityInnerProtocol::VlessVision,
         };
-
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxRealityVisionClient {
+        self.add_proxy(
+            ProxyType::SingboxRealityVisionClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 config,
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes ShadowTLS server with local TLS handshake
-    pub fn with_shoes_shadowtls_local_server(mut self, password: &str) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesShadowTlsLocalServer {
+    pub fn with_shoes_shadowtls_local_server(self, password: &str) -> Self {
+        self.add_proxy(
+            ProxyType::ShoesShadowTlsLocalServer {
                 password: password.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes ShadowTLS server with remote TLS handshake
@@ -2324,50 +1730,32 @@ impl ProxyTestFixture {
     /// Add a shoes ShadowTLS server for `server_name` that relays its handshake to
     /// `handshake_address`
     pub fn with_shoes_shadowtls_remote_server_at(
-        mut self,
+        self,
         password: &str,
         server_name: &str,
         handshake_address: &str,
     ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesShadowTlsRemoteServer {
+        self.add_proxy(
+            ProxyType::ShoesShadowTlsRemoteServer {
                 password: password.to_string(),
                 server_name: server_name.to_string(),
                 handshake_address: handshake_address.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a shoes ShadowTLS client
-    pub fn with_shoes_shadowtls_client(mut self, password: &str, sni: &str) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesShadowTlsClient {
+    pub fn with_shoes_shadowtls_client(self, password: &str, sni: &str) -> Self {
+        self.add_proxy(
+            ProxyType::ShoesShadowTlsClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 password: password.to_string(),
                 sni: sni.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box ShadowTLS server (with VLESS inner protocol) that relays its handshake
@@ -2404,30 +1792,21 @@ impl ProxyTestFixture {
     /// Add a sing-box ShadowTLS client that verifies the handshake against
     /// `certificate_path`
     pub fn with_singbox_shadowtls_client(
-        mut self,
+        self,
         password: &str,
         server_name: &str,
         certificate_path: &Path,
     ) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxShadowTlsClient {
+        self.add_proxy(
+            ProxyType::SingboxShadowTlsClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 password: password.to_string(),
                 server_name: server_name.to_string(),
                 certificate_path: certificate_path.display().to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     // ==================== Hysteria2 (QUIC-based) ====================
@@ -2438,23 +1817,13 @@ impl ProxyTestFixture {
     }
 
     /// Add a shoes Hysteria2 server with custom password
-    pub fn with_shoes_hysteria2_server_with_password(mut self, password: &str) -> Self {
-        // Use get_quic_listener_port() for QUIC-based servers (UDP, not TCP)
-        let (ip, port) = self.ports.get_quic_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesHysteria2Server {
+    pub fn with_shoes_hysteria2_server_with_password(self, password: &str) -> Self {
+        self.add_proxy(
+            ProxyType::ShoesHysteria2Server {
                 password: password.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Quic,
+        )
     }
 
     /// Add a sing-box Hysteria2 client with default password
@@ -2463,24 +1832,15 @@ impl ProxyTestFixture {
     }
 
     /// Add a sing-box Hysteria2 client with custom password
-    pub fn with_singbox_hysteria2_client_with_password(mut self, password: &str) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxHysteria2Client {
+    pub fn with_singbox_hysteria2_client_with_password(self, password: &str) -> Self {
+        self.add_proxy(
+            ProxyType::SingboxHysteria2Client {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 password: password.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box Hysteria2 server with default password
@@ -2489,23 +1849,13 @@ impl ProxyTestFixture {
     }
 
     /// Add a sing-box Hysteria2 server with custom password
-    pub fn with_singbox_hysteria2_server_with_password(mut self, password: &str) -> Self {
-        // Use get_quic_listener_port() for QUIC-based servers (UDP, not TCP)
-        let (ip, port) = self.ports.get_quic_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxHysteria2Server {
+    pub fn with_singbox_hysteria2_server_with_password(self, password: &str) -> Self {
+        self.add_proxy(
+            ProxyType::SingboxHysteria2Server {
                 password: password.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Quic,
+        )
     }
 
     // ==================== TUIC v5 (QUIC-based) ====================
@@ -2516,23 +1866,13 @@ impl ProxyTestFixture {
     }
 
     /// Add a shoes TUIC v5 server with custom password
-    pub fn with_shoes_tuic_server_with_password(mut self, password: &str) -> Self {
-        // Use get_quic_listener_port() for QUIC-based servers (UDP, not TCP)
-        let (ip, port) = self.ports.get_quic_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::ShoesTuicServer {
+    pub fn with_shoes_tuic_server_with_password(self, password: &str) -> Self {
+        self.add_proxy(
+            ProxyType::ShoesTuicServer {
                 password: password.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Quic,
+        )
     }
 
     /// Add a sing-box TUIC v5 client with default password
@@ -2541,24 +1881,15 @@ impl ProxyTestFixture {
     }
 
     /// Add a sing-box TUIC v5 client with custom password
-    pub fn with_singbox_tuic_client_with_password(mut self, password: &str) -> Self {
-        let (ip, port) = self.ports.get_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxTuicClient {
+    pub fn with_singbox_tuic_client_with_password(self, password: &str) -> Self {
+        self.add_proxy(
+            ProxyType::SingboxTuicClient {
                 upstream_ip: String::new(),
                 upstream_port: 0,
                 password: password.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Tcp,
+        )
     }
 
     /// Add a sing-box TUIC v5 server with default password
@@ -2567,23 +1898,13 @@ impl ProxyTestFixture {
     }
 
     /// Add a sing-box TUIC v5 server with custom password
-    pub fn with_singbox_tuic_server_with_password(mut self, password: &str) -> Self {
-        // Use get_quic_listener_port() for QUIC-based servers (UDP, not TCP)
-        let (ip, port) = self.ports.get_quic_listener_port();
-        let role = if self.proxies.is_empty() {
-            ProxyRole::Entry
-        } else {
-            ProxyRole::Intermediate
-        };
-        self.proxies.push(ProxyConfig {
-            ip,
-            proxy_type: ProxyType::SingboxTuicServer {
+    pub fn with_singbox_tuic_server_with_password(self, password: &str) -> Self {
+        self.add_proxy(
+            ProxyType::SingboxTuicServer {
                 password: password.to_string(),
             },
-            port,
-            role,
-        });
-        self
+            PortKind::Quic,
+        )
     }
 
     // ==================== Local Test Servers ====================
