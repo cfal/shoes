@@ -2639,3 +2639,70 @@ async fn test_server_dns_unknown_group_ref() {
         err
     );
 }
+
+#[test]
+fn tun_unknown_dns_group_error_names_tun_config() {
+    use serde_json::json;
+
+    let configs = serde_json::from_value(json!([{
+        "device_fd": 123,
+        "dns": { "servers": "missing-dns-group" }
+    }]))
+    .unwrap();
+    let error = match crate::config::create_server_configs(configs) {
+        Ok(_) => panic!("expected unknown dns_group error"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.to_string(),
+        "unknown dns_group in TUN config: 'missing-dns-group'"
+    );
+}
+
+#[test]
+fn empty_fingerprints_warning_goes_to_stderr() {
+    use serde_json::json;
+
+    const CHILD_ENV: &str = "SHOES_TEST_FINGERPRINT_WARNING_CHILD";
+    const TEST_NAME: &str = "config::validate::tests::empty_fingerprints_warning_goes_to_stderr";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let configs = serde_json::from_value(json!([{
+            "address": "127.0.0.1:0",
+            "protocol": { "type": "socks" },
+            "rules": [{
+                "masks": "0.0.0.0/0",
+                "action": "allow",
+                "client_chain": [{
+                    "address": "127.0.0.1:443",
+                    "protocol": {
+                        "type": "tls",
+                        "server_fingerprints": [],
+                        "protocol": { "type": "socks" }
+                    }
+                }]
+            }]
+        }]))
+        .unwrap();
+        crate::config::create_server_configs(configs).expect("config compiles");
+        return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([TEST_NAME, "--exact", "--nocapture"])
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains("WARNING:"), "warning on stdout: {stdout}");
+    assert!(
+        stderr.contains("WARNING: Server fingerprints provided but empty, defaulting to 'any'"),
+        "warning missing on stderr: {stderr}"
+    );
+}

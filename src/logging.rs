@@ -247,6 +247,27 @@ fn parse_directives(spec: &str) -> Vec<Directive> {
     directives
 }
 
+fn resolve_marker_directives(
+    dir: &std::path::Path,
+    max_level: LevelFilter,
+    stderr: &mut impl std::io::Write,
+) -> Option<Vec<Directive>> {
+    let (marker, requested) = if dir.join(".shoes-trace").exists() {
+        (".shoes-trace", LevelFilter::Trace)
+    } else if dir.join(".shoes-debug").exists() {
+        (".shoes-debug", LevelFilter::Debug)
+    } else {
+        return None;
+    };
+    // STATIC_MAX_LEVEL compiles out DEBUG and TRACE in release builds.
+    let level = requested.min(max_level);
+    let _ = writeln!(
+        stderr,
+        "Found marker file {marker}, setting log level to {level}"
+    );
+    Some(vec![Directive { name: None, level }])
+}
+
 /// Determines filter directives from (in priority order):
 /// 1. `.shoes-trace` / `.shoes-debug` marker files next to the binary
 /// 2. `RUST_LOG` environment variable (supports `target=level` syntax)
@@ -255,21 +276,10 @@ pub fn resolve_directives() -> Vec<Directive> {
     if let Some(dir) = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        && let Some(directives) =
+            resolve_marker_directives(&dir, log::STATIC_MAX_LEVEL, &mut std::io::stderr())
     {
-        if dir.join(".shoes-trace").exists() {
-            eprintln!("Found marker file .shoes-trace, setting log level to TRACE");
-            return vec![Directive {
-                name: None,
-                level: LevelFilter::Trace,
-            }];
-        }
-        if dir.join(".shoes-debug").exists() {
-            eprintln!("Found marker file .shoes-debug, setting log level to DEBUG");
-            return vec![Directive {
-                name: None,
-                level: LevelFilter::Debug,
-            }];
-        }
+        return directives;
     }
 
     if let Ok(val) = std::env::var("RUST_LOG") {
@@ -369,6 +379,60 @@ mod tests {
             writers: vec![],
             directives,
         }
+    }
+
+    #[test]
+    fn marker_files_announce_effective_level() {
+        for (marker, requested) in [
+            (".shoes-trace", LevelFilter::Trace),
+            (".shoes-debug", LevelFilter::Debug),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::write(directory.path().join(marker), b"").unwrap();
+
+            // Release builds cap records at Info through release_max_level_info.
+            let mut stderr = Vec::new();
+            let directives =
+                resolve_marker_directives(directory.path(), LevelFilter::Info, &mut stderr)
+                    .expect("marker directive");
+            let effective = requested.min(LevelFilter::Info);
+            assert_eq!(directives.len(), 1);
+            assert!(directives[0].name.is_none());
+            assert_eq!(directives[0].level, effective);
+            assert_eq!(
+                String::from_utf8(stderr).unwrap(),
+                format!("Found marker file {marker}, setting log level to {effective}\n")
+            );
+
+            let mut stderr = Vec::new();
+            let directives =
+                resolve_marker_directives(directory.path(), LevelFilter::Trace, &mut stderr)
+                    .expect("marker directive");
+            assert_eq!(directives[0].level, requested);
+            assert_eq!(
+                String::from_utf8(stderr).unwrap(),
+                format!("Found marker file {marker}, setting log level to {requested}\n")
+            );
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join(".shoes-trace"), b"").unwrap();
+        std::fs::write(directory.path().join(".shoes-debug"), b"").unwrap();
+        let mut stderr = Vec::new();
+        let directives =
+            resolve_marker_directives(directory.path(), LevelFilter::Info, &mut stderr).unwrap();
+        assert_eq!(directives[0].level, LevelFilter::Info);
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "Found marker file .shoes-trace, setting log level to INFO\n"
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut stderr = Vec::new();
+        assert!(
+            resolve_marker_directives(directory.path(), LevelFilter::Info, &mut stderr).is_none()
+        );
+        assert!(stderr.is_empty());
     }
 
     #[test]

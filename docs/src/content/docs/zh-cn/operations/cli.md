@@ -13,6 +13,7 @@ OPTIONS:
   --no-reload          Disable automatic reloads on file changes
   -V                   Print the short version
   --version            Print version, target, and compiler
+  -h, --help           Print this usage and exit
 
 COMMANDS:
   check <config.yaml>                            Alias for --dry-run

@@ -4,7 +4,7 @@
 # shoes to act as a transparent VPN that captures all IP traffic.
 #
 # IMPORTANT: TUN servers require root privileges on Linux.
-# Run with: sudo shoes -c examples/tun_vpn.yaml
+# Run with: sudo shoes examples/tun_vpn.yaml
 #
 # Platform Support:
 # - Linux: Creates TUN device with specified name/address (requires root)

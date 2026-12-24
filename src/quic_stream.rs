@@ -74,14 +74,50 @@ impl AsyncPing for QuicStream {
     fn supports_ping(&self) -> bool {
         false
     }
-
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
-        unimplemented!();
-    }
 }
 
 impl AsyncStream for QuicStream {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         self.peer
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn quic_stream_without_ping_returns_ok_false() {
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate.cert.der().clone()).unwrap();
+        let server_config = quinn::ServerConfig::with_single_cert(
+            vec![certificate.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der())
+                .into(),
+        )
+        .unwrap();
+        let server =
+            quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(
+            quinn::ClientConfig::with_root_certificates(std::sync::Arc::new(roots)).unwrap(),
+        );
+        let connect = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let (client_conn, server_conn) = tokio::join!(async { connect.await.unwrap() }, async {
+            server.accept().await.unwrap().await.unwrap()
+        },);
+        let (send, recv) = client_conn.open_bi().await.unwrap();
+        drop(server_conn);
+
+        let mut stream = QuicStream::from(send, recv);
+        assert!(!stream.supports_ping());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write_ping(&mut cx),
+            Poll::Ready(Ok(false))
+        ));
     }
 }

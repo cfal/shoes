@@ -17,7 +17,9 @@ pub trait AsyncPing {
     // Write a ping message to the stream, if supported.
     // This should end up calling the highest level stream abstraction that supports
     // pings, and should only result in a single message.
-    fn poll_write_ping(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<bool>>;
+    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
+        Poll::Ready(Ok(false))
+    }
 }
 
 pub trait AsyncReadMessage {
@@ -276,10 +278,6 @@ impl AsyncPing for TcpStream {
     fn supports_ping(&self) -> bool {
         false
     }
-
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
-        unimplemented!();
-    }
 }
 
 impl AsyncStream for TcpStream {
@@ -314,10 +312,6 @@ impl AsyncPing for UnixStream {
     fn supports_ping(&self) -> bool {
         false
     }
-
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
-        unimplemented!();
-    }
 }
 
 #[cfg(target_family = "unix")]
@@ -326,10 +320,6 @@ impl AsyncStream for UnixStream {}
 impl AsyncPing for UdpSocket {
     fn supports_ping(&self) -> bool {
         false
-    }
-
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
-        unimplemented!();
     }
 }
 
@@ -745,4 +735,48 @@ pub mod test_streams {
     }
 
     impl AsyncStream for FlushGatedStream {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn poll_ping<S: AsyncPing + Unpin>(stream: &mut S) -> Poll<std::io::Result<bool>> {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        Pin::new(stream).poll_write_ping(&mut cx)
+    }
+
+    #[tokio::test]
+    async fn streams_without_ping_return_ok_false() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut tcp = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        assert!(!tcp.supports_ping());
+        assert!(matches!(poll_ping(&mut tcp), Poll::Ready(Ok(false))));
+
+        let mut boxed_tcp = Box::new(tcp);
+        assert!(matches!(poll_ping(&mut boxed_tcp), Poll::Ready(Ok(false))));
+
+        let mut borrowed_tcp: &mut TcpStream = &mut boxed_tcp;
+        assert!(matches!(
+            Pin::new(&mut borrowed_tcp)
+                .poll_write_ping(&mut Context::from_waker(std::task::Waker::noop())),
+            Poll::Ready(Ok(false))
+        ));
+
+        let mut udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        assert!(!udp.supports_ping());
+        assert!(matches!(poll_ping(&mut udp), Poll::Ready(Ok(false))));
+
+        #[cfg(target_family = "unix")]
+        {
+            let (mut unix, _peer_unix) = UnixStream::pair().unwrap();
+            assert!(!unix.supports_ping());
+            assert!(matches!(poll_ping(&mut unix), Poll::Ready(Ok(false))));
+        }
+
+        let mut duplex = tokio::io::duplex(64).0;
+        assert!(matches!(poll_ping(&mut duplex), Poll::Ready(Ok(false))));
+    }
 }

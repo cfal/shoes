@@ -435,7 +435,7 @@ pub(super) fn create_server_configs_with_memory(
             &named_pems,
             global_limits,
         )?;
-        validate_dns_group_ref(&dns, &group_names, "server config")?;
+        validate_dns_group_ref(&dns, &group_names, "TUN config")?;
         result.push(ResolvedConfig::TunServer(config));
     }
     crate::desktop::validate_config(&result)?;
@@ -1457,7 +1457,7 @@ fn normalize_fingerprints(
     peer: &str,
 ) -> std::io::Result<()> {
     if !fingerprints.is_unspecified() && fingerprints.is_empty() {
-        println!("WARNING: {peer} fingerprints provided but empty, defaulting to 'any'");
+        eprintln!("WARNING: {peer} fingerprints provided but empty, defaulting to 'any'");
     }
 
     if fingerprints.iter().any(|fp| fp == "any") {

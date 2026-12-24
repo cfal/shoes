@@ -9,6 +9,34 @@ fn diagnostic_contains_path(diagnostic: &str, path: &Path) -> bool {
 }
 
 #[test]
+fn help_prints_usage_to_stdout_and_errors_print_it_to_stderr() {
+    let binary = env!("CARGO_BIN_EXE_shoes");
+    let usage_start = format!("{binary} [OPTIONS] <config.yaml> [config.yaml...]\n");
+    for flag in ["--help", "-h"] {
+        let output = Command::new(binary).arg(flag).output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{flag}: {stderr}");
+        assert!(stdout.starts_with(&usage_start), "{flag}: {stdout}");
+        assert!(stdout.contains("COMMANDS:"), "{flag}: {stdout}");
+        assert!(stdout.contains("-h, --help"), "{flag}: {stdout}");
+        assert!(stderr.is_empty(), "{flag}: {stderr}");
+    }
+
+    let output = Command::new(binary).arg("--bogus").output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.starts_with("Invalid argument: --bogus\n"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&usage_start), "{stderr}");
+    assert!(stderr.contains("COMMANDS:"), "{stderr}");
+}
+
+#[test]
 fn legacy_global_limits_warns_but_canonical_settings_do_not() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("settings.yaml");
