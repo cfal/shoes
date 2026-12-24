@@ -1,4 +1,5 @@
 use super::*;
+use crate::async_stream::test_streams::FlushGatedStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn peer(io: tokio::io::DuplexStream, client: &SnellClientHandler) -> ShadowsocksStream {
@@ -98,4 +99,52 @@ async fn decode(
     }
     drop(remote);
     server.setup_server_stream(Box::new(local)).await
+}
+
+async fn rejected_command(command: u8, expected: &str) -> ShadowsocksStream {
+    let cipher = || ShadowsocksCipher::try_from("aes-128-gcm").unwrap();
+    let client = SnellClientHandler::new(cipher(), "test", true);
+    let server = SnellServerHandler::new(
+        cipher(),
+        "test",
+        false,
+        Arc::new(ClientProxySelector::new(vec![])),
+        Arc::new(crate::resolver::NativeResolver::new()),
+    );
+    let (local, remote) = tokio::io::duplex(2048);
+    let local: Box<dyn AsyncStream> = if command == 0 {
+        Box::new(FlushGatedStream::new(local))
+    } else {
+        Box::new(local)
+    };
+    let mut remote = peer(remote, &client);
+    remote.write_all(&[1, command, 0]).await.unwrap();
+    remote.flush().await.unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        server.setup_server_stream(local),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result.err().expect("expected setup to stop").to_string(),
+        expected
+    );
+    remote
+}
+
+#[tokio::test]
+async fn ping_flushes_reply_before_close() {
+    let mut remote = rejected_command(0, "responded to ping").await;
+    let mut reply = Vec::new();
+    remote.read_to_end(&mut reply).await.unwrap();
+    assert_eq!(reply, [1]);
+}
+
+#[tokio::test]
+async fn disabled_udp_rejects_command_without_ready_reply() {
+    let mut remote = rejected_command(6, "snell UDP requested but not enabled").await;
+    let mut reply = Vec::new();
+    remote.read_to_end(&mut reply).await.unwrap();
+    assert!(reply.is_empty());
 }

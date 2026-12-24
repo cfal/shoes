@@ -231,3 +231,29 @@ impl AsyncPing for TcpDnsStream {
 }
 
 impl AsyncStream for TcpDnsStream {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_invalid_tcp_frames() {
+        let context = Arc::new(DnsContext::real(Arc::new(
+            crate::resolver::NativeResolver::new(),
+        )));
+        for (frame, kind) in [
+            (&[0, 0][..], io::ErrorKind::InvalidData),
+            (&[0, 1, 0], io::ErrorKind::InvalidData),
+            (&[0, 2, 0], io::ErrorKind::UnexpectedEof),
+            (&[0], io::ErrorKind::UnexpectedEof),
+        ] {
+            let (mut client, mut peer) = tokio::io::duplex(64);
+            client.write_all(frame).await.unwrap();
+            client.shutdown().await.unwrap();
+            let error = serve_tcp(&mut peer, context.clone()).await.unwrap_err();
+            assert_eq!(error.kind(), kind, "{frame:?}");
+            drop(peer);
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        }
+    }
+}
