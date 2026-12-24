@@ -79,6 +79,8 @@ fn bounded_lru<K: Hash + Eq, V>(capacity: usize) -> LruCache<K, V> {
 pub trait Resolver: Send + Sync + Debug {
     fn resolve_location(&self, location: &NetLocation) -> ResolveFuture;
 
+    /// Returns whether a hostname must be resolved locally instead of being sent to a proxy.
+    /// An error refuses the hostname altogether.
     fn is_private_name(&self, _host: &str) -> std::io::Result<bool> {
         Ok(false)
     }

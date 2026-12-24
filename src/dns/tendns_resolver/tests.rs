@@ -878,3 +878,75 @@ async fn warnings_are_limited_and_identify_only_the_domain() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn system_paths_keep_both_families_in_native_order() {
+    use serde_json::json;
+    const CHILD: &str = "SHOES_TENDNS_SYSTEM_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        shoes_test_support::isolated::run_isolated(
+            "dns::tendns_resolver::tests::system_paths_keep_both_families_in_native_order",
+            CHILD,
+            "1",
+        );
+        return;
+    }
+    let raw = Arc::new(Mock::default());
+    publish(
+        &raw,
+        crate::clock::unix_seconds().unwrap(),
+        vec![
+            Value::Aaaa("2001:db8::1".parse().unwrap()),
+            Value::A("192.0.2.1".parse().unwrap()),
+        ],
+    );
+    let _policy = crate::socket_policy::SocketPolicy::install(
+        "test0".into(),
+        1,
+        1,
+        vec![],
+        raw.clone(),
+        vec![],
+    )
+    .unwrap();
+    for dns in [
+        json!({}),
+        json!({"servers":{"url":"system","ip_strategy":"ipv6_only"}}),
+        json!({"hosts":{"other.test":"192.0.2.1"}}),
+        json!({"fake_ip":true}),
+    ] {
+        let configs = crate::config::create_server_configs(
+            serde_json::from_value(json!([
+                {"global_settings":{"tendns":{"discovery":[{"domain":"example.com","key":KEY}]}}},
+                {"address":"127.0.0.1:1080","protocol":{"type":"socks"},"dns":dns}
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let name = configs.dns_groups.first().map(|g| g.name.clone());
+        let mut registry = crate::dns::build_dns_registry(configs.dns_groups)
+            .await
+            .unwrap();
+        let resolver = match name {
+            Some(name) => registry.get_by_name(&name).unwrap(),
+            None => registry.get_or_create_default(),
+        };
+        assert_eq!(
+            resolver
+                .resolve_location(&location("nas.example.com"))
+                .await
+                .unwrap(),
+            ["192.0.2.1:443", "[2001:db8::1]:443"].map(|s| s.parse::<SocketAddr>().unwrap())
+        );
+        let calls = std::mem::take(&mut *raw.calls.lock().unwrap());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].0.queries,
+            vec![Query::query(
+                canonical_name("example.com").unwrap(),
+                RecordType::TXT
+            )]
+        );
+    }
+}

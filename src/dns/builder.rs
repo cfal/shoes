@@ -12,7 +12,7 @@ use super::hosts::HostsResolver;
 use super::real_only;
 use super::system::SystemResolver;
 use crate::config::{
-    DnsGroups, ExpandedDnsGroup, ExpandedDnsSpec, GlobalLimits, ResolvedDnsConfig,
+    DnsGroups, ExpandedDnsGroup, ExpandedDnsSpec, GlobalLimits, PrivateDns, ResolvedDnsConfig,
 };
 use crate::dns::composite_resolver::CompositeResolver;
 use crate::dns::hickory_resolver::{HickoryResolver, HickoryResolverOptions};
@@ -89,6 +89,7 @@ impl PoolState {
 
 /// Registry of resolved DNS groups with lazy default resolver.
 pub struct DnsRegistry {
+    pub(crate) private: Option<Arc<PrivateDns>>,
     limits: GlobalLimits,
     groups: FxHashMap<String, Arc<dyn Resolver>>,
     system_groups: std::collections::HashMap<String, bool>,
@@ -112,12 +113,21 @@ impl DnsRegistry {
         limits: GlobalLimits,
     ) -> std::io::Result<Self> {
         let mut forbidden = retained_ranges.to_vec();
+        let mut private = None;
         for config in configs {
             let policy = match config {
-                crate::config::Config::GlobalSettings(settings) => settings
-                    .default_dns
-                    .as_ref()
-                    .and_then(|dns| dns.fake_ip.as_ref()),
+                crate::config::Config::GlobalSettings(settings) => {
+                    private = settings
+                        .tendns
+                        .as_ref()
+                        .map(|s| s.compile())
+                        .transpose()?
+                        .map(Arc::new);
+                    settings
+                        .default_dns
+                        .as_ref()
+                        .and_then(|dns| dns.fake_ip.as_ref())
+                }
                 crate::config::Config::DnsConfigGroup(group) => group.fake_ip.as_ref(),
                 crate::config::Config::Server(server) => {
                     server.dns.as_ref().and_then(|dns| dns.fake_ip.as_ref())
@@ -144,6 +154,7 @@ impl DnsRegistry {
             );
         }
         Ok(Self {
+            private,
             limits,
             forbidden: forbidden.into(),
             ..Self::new()
@@ -187,12 +198,18 @@ impl DnsRegistry {
                 "rule bootstrap endpoint overlaps a synthetic endpoint",
             ));
         }
-        build_native_bootstrap(server, self.limits, &self.forbidden)
+        build_native_bootstrap(
+            server,
+            self.limits,
+            &self.forbidden,
+            self.private.as_deref(),
+        )
     }
 
     /// Creates a new empty registry.
     pub fn new() -> Self {
         Self {
+            private: None,
             limits: crate::resources::limits(),
             groups: FxHashMap::default(),
             system_groups: Default::default(),
@@ -223,11 +240,11 @@ impl DnsRegistry {
         self.default_resolver
             .get_or_insert_with(|| {
                 super::network::scoped(real_only(
-                    Arc::new(SystemResolver::new(
+                    system_resolver(
                         Arc::new(CachingNativeResolver::new()),
                         forbidden.clone(),
-                        Duration::from_secs(5),
-                    )),
+                        self.private.as_deref(),
+                    ),
                     forbidden,
                 ))
             })
@@ -298,10 +315,55 @@ impl DnsRegistry {
     }
 }
 
+fn adapt(
+    raw: Arc<dyn Resolver>,
+    private: Option<&PrivateDns>,
+    strategy: Option<super::IpStrategy>,
+) -> Arc<dyn Resolver> {
+    let Some(private) = private else {
+        return raw;
+    };
+    Arc::new(super::tendns_resolver::TendnsResolver::new(
+        private.policy.clone(),
+        raw,
+        strategy,
+    ))
+}
+
+pub(crate) fn direct_system_resolver(
+    forbidden: Arc<[IpNetwork]>,
+    private: Option<&PrivateDns>,
+) -> Arc<dyn Resolver> {
+    let native: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
+    let resolver = if private.is_some() {
+        system_resolver(native, forbidden.clone(), private)
+    } else {
+        native
+    };
+    real_only(resolver, forbidden)
+}
+
+fn system_resolver(
+    lookup: Arc<dyn Resolver>,
+    forbidden: Arc<[IpNetwork]>,
+    private: Option<&PrivateDns>,
+) -> Arc<dyn Resolver> {
+    adapt(
+        Arc::new(SystemResolver::new(
+            lookup,
+            forbidden,
+            Duration::from_secs(5),
+        )),
+        private,
+        None,
+    )
+}
+
 fn build_native_bootstrap(
     server: ParsedDnsServer,
     limits: GlobalLimits,
     forbidden: &Arc<[IpNetwork]>,
+    private: Option<&PrivateDns>,
 ) -> std::io::Result<Arc<dyn Resolver>> {
     let native = real_only(Arc::new(NativeResolver::new()), forbidden.clone());
     let entry = ParsedDnsServerEntry::new(
@@ -314,7 +376,11 @@ fn build_native_bootstrap(
         2,  // Default attempts for bootstrap
     );
     Ok(real_only(
-        build_resolver_with_limits(vec![entry], limits, forbidden.clone())?,
+        adapt(
+            build_resolver_with_limits(vec![entry], limits, forbidden.clone())?,
+            private,
+            None,
+        ),
         forbidden.clone(),
     ))
 }
@@ -884,6 +950,7 @@ pub async fn build_dns_registry_for_runtime(
         }
     }
     let mut registry = DnsRegistry {
+        private: groups.private.clone(),
         limits,
         forbidden: forbidden.into(),
         pools: previous
@@ -1022,6 +1089,9 @@ async fn build_resolver_from_specs(
         entries.push(entry);
     }
 
+    let strategy =
+        (!matches!(entries[0].server, ParsedDnsServer::System)).then_some(specs[0].ip_strategy);
+
     // Wrap in RefreshingResolver only if we have hickory-backed resolvers
     // and no system resolver (mixed groups stay as-is for simplicity).
     let resolver: Arc<dyn Resolver> = if !plans.is_empty() && !has_system {
@@ -1041,7 +1111,7 @@ async fn build_resolver_from_specs(
     } else {
         build_resolver_with_limits(entries, registry.limits, registry.forbidden.clone())?
     };
-    Ok(resolver)
+    Ok(adapt(resolver, registry.private.as_deref(), strategy))
 }
 
 /// Build a ParsedDnsServerEntry and optionally a HickoryResolverPlan from an expanded spec.
@@ -1079,9 +1149,17 @@ async fn build_entry_and_plan(
                     .to_parsed_server(None)
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-                build_native_bootstrap(bootstrap_server, registry.limits, &registry.forbidden)?
+                build_native_bootstrap(
+                    bootstrap_server,
+                    registry.limits,
+                    &registry.forbidden,
+                    registry.private.as_deref(),
+                )?
             }
-            None => real_only(Arc::new(NativeResolver::new()), registry.forbidden.clone()),
+            None => super::direct_system_resolver(
+                registry.forbidden.clone(),
+                registry.private.as_deref(),
+            ),
         };
         bootstraps.insert(spec.bootstrap_url.clone(), resolver.clone());
         resolver

@@ -1406,6 +1406,190 @@ async fn test_plan_group_falls_back_for_incompatible_specs() {
     );
 }
 
+async fn assert_hex(resolver: Arc<dyn Resolver>) {
+    let location = crate::address::NetLocation::from_str("c0000205.hex.test:443", None).unwrap();
+    assert_eq!(
+        resolver.resolve_location(&location).await.unwrap(),
+        vec!["192.0.2.5:443".parse::<std::net::SocketAddr>().unwrap()]
+    );
+    // Without the adapter's own answer, chains would send private names to proxies.
+    assert!(resolver.is_private_name("nas.hex.test").unwrap());
+    assert!(resolver.is_private_name("-nas.HEX.test.").unwrap());
+    assert!(resolver.is_private_name("a..hex.test").is_err());
+    assert!(!resolver.is_private_name("-edge.lan").unwrap());
+}
+
+#[tokio::test]
+async fn tendns_system_paths_keep_the_policy() {
+    use serde_json::json;
+    for dns in [
+        json!({"hosts":{"other.test":"192.0.2.8"}}),
+        json!({"fake_ip":true}),
+        json!({"servers":"system"}),
+    ] {
+        let configs = crate::config::create_server_configs(
+            serde_json::from_value(json!([
+                {"global_settings": {"tendns": {"hex_zones": ["hex.test"]}}},
+                {"address": "127.0.0.1:1080", "protocol": {"type": "socks"}, "dns": dns}
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let name = configs.dns_groups[0].name.clone();
+        let mut registry = build_dns_registry(configs.dns_groups).await.unwrap();
+        assert_hex(registry.get_or_create_default()).await;
+        assert_hex(registry.get_by_name(&name).unwrap()).await;
+        let (entry, _) = build_entry_and_plan(
+            &make_spec("udp://127.0.0.1:9"),
+            &registry,
+            &mut FxHashMap::default(),
+        )
+        .await
+        .unwrap();
+        if dns["fake_ip"] == true {
+            let target =
+                crate::address::NetLocation::from_str("c6120005.hex.test:443", None).unwrap();
+            for resolver in [
+                registry.get_or_create_default(),
+                entry.bootstrap_resolver.clone(),
+            ] {
+                let error = resolver.resolve_location(&target).await.unwrap_err();
+                assert!(
+                    error
+                        .get_ref()
+                        .unwrap()
+                        .is::<crate::dns::SyntheticDnsAnswer>()
+                );
+            }
+        }
+        assert_hex(entry.bootstrap_resolver).await;
+        registry.retire_network();
+        assert_hex(registry.get_or_create_default()).await;
+    }
+}
+
+#[tokio::test]
+async fn tendns_registry_reads_one_encrypted_owner_per_resolver() {
+    use serde_json::json;
+    use tendns::{
+        hickory_proto::{
+            op::Message,
+            rr::{RData, Record, RecordType, rdata::TXT},
+        },
+        names::canonical_name,
+        protocol::{Entry, Publication, Secret, Value, encrypt},
+    };
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("udp://{}", socket.local_addr().unwrap());
+    let owner = canonical_name("example.test").unwrap();
+    let mut previous = None;
+    for last in [1, 2] {
+        let key = Secret::generate().unwrap();
+        let configs: Vec<crate::config::Config> = serde_json::from_value(json!([
+            {"global_settings": {"tendns": {"discovery": [{"domain": "example.test", "key": key}]}}},
+            {"dns_group": "single", "dns_servers": url},
+            {"dns_group": "bootstrap", "dns_servers": url},
+            {"dns_group": "pooled", "dns_servers": ["single", url]},
+            {"dns_group": "mixed", "dns_servers": [
+                {"url": url, "ip_strategy": "ipv6_only"},
+                {"url": url, "ip_strategy": "ipv4_only"}
+            ]},
+            {"dns_group": "via_url", "dns_servers": {"url": url, "bootstrap_url": url}},
+            {"dns_group": "via_group", "dns_servers": {"url": url, "bootstrap_url": "bootstrap"}}
+        ])).unwrap();
+        let groups = crate::config::create_server_configs(configs.clone())
+            .unwrap()
+            .dns_groups;
+        let mut resolvers = Vec::new();
+        #[cfg(unix)]
+        {
+            let startup =
+                DnsRegistry::for_rule_bootstrap(&configs, &[], crate::resources::limits()).unwrap();
+            resolvers.push(("startup", startup.rule_bootstrap(&url).await.unwrap()));
+        }
+        let registry = build_dns_registry_reusing(
+            groups.clone(),
+            crate::resources::limits(),
+            previous.as_ref(),
+        )
+        .await
+        .unwrap();
+        for name in ["via_url", "via_group"] {
+            let spec = &groups.iter().find(|g| g.name == name).unwrap().specs[0];
+            let (entry, _) = build_entry_and_plan(spec, &registry, &mut FxHashMap::default())
+                .await
+                .unwrap();
+            resolvers.push((name, entry.bootstrap_resolver));
+        }
+        for name in ["single", "pooled", "mixed"] {
+            resolvers.push((name, registry.get_by_name(name).unwrap()));
+        }
+        let now = crate::clock::unix_seconds().unwrap();
+        let ip = std::net::Ipv4Addr::new(192, 0, 2, last);
+        let v6 = std::net::Ipv6Addr::LOCALHOST;
+        let publication = Publication {
+            issued_at: now,
+            expires_at: now + 600,
+            entries: [Value::A(ip), Value::Aaaa(v6)]
+                .into_iter()
+                .map(|value| Entry {
+                    subdomain: "nas".into(),
+                    value,
+                })
+                .collect(),
+        };
+        let encrypted = encrypt(&publication, &Secret::decode(&key).unwrap(), &owner).unwrap();
+        for (name, resolver) in resolvers {
+            let location =
+                crate::address::NetLocation::from_str("nas.example.test:443", None).unwrap();
+            // Pooled servers race. Waits for both requests before answering either one.
+            let queries = if name == "pooled" { 2 } else { 1 };
+            let mut lookup = resolver.resolve_location(&location);
+            let mut seen = Vec::new();
+            let mut pending = Vec::new();
+            let mut buf = [0; 4096];
+            let result = loop {
+                let (len, peer) = tokio::select! {
+                    result = &mut lookup => break result.unwrap(),
+                    received = socket.recv_from(&mut buf) => received.unwrap(),
+                };
+                let mut reply = Message::from_vec(&buf[..len]).unwrap().into_response();
+                for q in &reply.queries {
+                    seen.push((q.name().to_lowercase(), q.query_type()));
+                }
+                reply.answers.push(Record::from_rdata(
+                    owner.clone(),
+                    60,
+                    RData::TXT(TXT::new(vec![encrypted.clone()])),
+                ));
+                pending.push((reply, peer));
+                if pending.len() == queries {
+                    for (reply, peer) in pending.drain(..) {
+                        socket
+                            .send_to(&reply.to_vec().unwrap(), peer)
+                            .await
+                            .unwrap();
+                    }
+                }
+            };
+            let mut expected = vec![std::net::SocketAddr::new(ip.into(), 443)];
+            let second = std::net::SocketAddr::new(v6.into(), 443);
+            match name {
+                "mixed" => expected = vec![second],
+                "startup" | "via_url" => expected.push(second),
+                _ => {}
+            }
+            assert_eq!(result, expected, "{name}");
+            assert_eq!(
+                seen,
+                vec![(owner.clone(), RecordType::TXT); queries],
+                "{name}"
+            );
+        }
+        previous = Some(registry);
+    }
+}
+
 #[test]
 fn tendns_rejects_private_native_settings() {
     for (extra, setting) in [

@@ -119,11 +119,6 @@ impl TendnsResolver {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn is_private_name(&self, host: &str) -> io::Result<bool> {
-        classify(self.private.policy(), host).map(|name| name.is_some())
-    }
-
     fn exchange_inner(&self, bytes: Vec<u8>, deadline: Option<Instant>) -> DnsExchangeFuture {
         let private = self.private.clone();
         let raw = self.raw.clone();
@@ -171,6 +166,10 @@ impl TendnsResolver {
 }
 
 impl Resolver for TendnsResolver {
+    fn is_private_name(&self, host: &str) -> io::Result<bool> {
+        classify(self.private.policy(), host).map(|name| name.is_some())
+    }
+
     fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
         let Address::Hostname(host) = location.address() else {
             return self.raw.resolve_location(location);

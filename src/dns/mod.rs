@@ -13,6 +13,7 @@
 #[cfg(target_os = "linux")]
 mod bootstrap;
 mod builder;
+pub(crate) use builder::direct_system_resolver;
 mod composite_resolver;
 mod context;
 mod exchange;
@@ -28,10 +29,6 @@ mod proxy_runtime;
 mod recovery_tests;
 mod stream;
 mod system;
-#[allow(
-    dead_code,
-    reason = "staged adapter; global tendns policy is not activated yet"
-)]
 pub(crate) mod tendns_resolver;
 
 #[cfg(target_os = "linux")]
