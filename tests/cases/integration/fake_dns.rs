@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use hickory_resolver::proto::op::{Message, Query, ResponseCode};
-use hickory_resolver::proto::rr::{Name, RData, RecordType};
+use hickory_resolver::proto::rr::{Name, RData, Record, RecordType, rdata::A};
 use serde_json::json;
 use shoes_test_support::certs::generate_test_cert_files;
 use shoes_test_support::port_helper::PortHelper;
@@ -47,6 +47,47 @@ async fn send(
         "reply identity differs from wire destination {target:?}"
     );
     Ok(bytes[header.len()..len].to_vec())
+}
+
+fn singbox_config(protocol: &str, ingress_port: u16, client_port: u16) -> serde_json::Value {
+    let mut outbound = json!({
+        "type": if protocol.starts_with("uot") { "socks" } else if protocol == "h2mux" { "vless" } else { protocol },
+        "tag":"out", "server":"127.0.0.1", "server_port":ingress_port
+    });
+    match protocol {
+        "uot1" | "uot2" => {
+            outbound["udp_over_tcp"] =
+                json!({"enabled":true, "version":if protocol == "uot1" {1} else {2}})
+        }
+        "vless" | "vmess" | "h2mux" => {
+            outbound["uuid"] = UUID.into();
+            if protocol == "h2mux" {
+                outbound["multiplex"] = json!({"enabled":true, "protocol":"h2mux", "max_connections":1, "padding":true});
+            } else {
+                outbound["packet_encoding"] = "xudp".into();
+            }
+            if protocol == "vmess" {
+                outbound["security"] = "chacha20-poly1305".into();
+            }
+        }
+        "hysteria2" | "tuic" | "anytls" => {
+            outbound["password"] = "fake-dns-test".into();
+            outbound["tls"] = if protocol == "anytls" {
+                json!({"enabled":true, "insecure":true, "server_name":"test.local"})
+            } else {
+                json!({"enabled":true, "insecure":true, "alpn":["h3"]})
+            };
+            if protocol == "tuic" {
+                outbound["uuid"] = UUID.into();
+            }
+        }
+        _ => unreachable!(),
+    }
+    json!({
+        "log":{"level":"warn"},
+        "inbounds":[{"type":"socks", "listen":"0.0.0.0", "listen_port":client_port}],
+        "outbounds":[outbound], "route":{"final":"out"}
+    })
 }
 
 async fn udp_case(protocol: &str) -> Result<()> {
@@ -126,44 +167,7 @@ async fn udp_case(protocol: &str) -> Result<()> {
     if protocol != "native" {
         let (_, port) = ports.get_localhost_listener_port();
         client_port = port;
-        let mut outbound = json!({
-            "type": if protocol.starts_with("uot") { "socks" } else if protocol == "h2mux" { "vless" } else { protocol },
-            "tag":"out", "server":"127.0.0.1", "server_port":ingress_port
-        });
-        match protocol {
-            "uot1" | "uot2" => {
-                outbound["udp_over_tcp"] =
-                    json!({"enabled":true, "version":if protocol == "uot1" {1} else {2}})
-            }
-            "vless" | "vmess" | "h2mux" => {
-                outbound["uuid"] = UUID.into();
-                if protocol == "h2mux" {
-                    outbound["multiplex"] = json!({"enabled":true, "protocol":"h2mux", "max_connections":1, "padding":true});
-                } else {
-                    outbound["packet_encoding"] = "xudp".into();
-                }
-                if protocol == "vmess" {
-                    outbound["security"] = "chacha20-poly1305".into();
-                }
-            }
-            "hysteria2" | "tuic" | "anytls" => {
-                outbound["password"] = "fake-dns-test".into();
-                outbound["tls"] = if protocol == "anytls" {
-                    json!({"enabled":true, "insecure":true, "server_name":"test.local"})
-                } else {
-                    json!({"enabled":true, "insecure":true, "alpn":["h3"]})
-                };
-                if protocol == "tuic" {
-                    outbound["uuid"] = UUID.into();
-                }
-            }
-            _ => unreachable!(),
-        }
-        let config = json!({
-            "log":{"level":"warn"},
-            "inbounds":[{"type":"socks", "listen":"0.0.0.0", "listen_port":client_port}],
-            "outbounds":[outbound], "route":{"final":"out"}
-        });
+        let config = singbox_config(protocol, ingress_port, client_port);
         client_guard = Some(start_singbox_server(&config.to_string())?);
     }
     ports.wait_for_all_ports().await?;
@@ -244,6 +248,88 @@ async fn udp_case(protocol: &str) -> Result<()> {
     Ok(())
 }
 
+async fn xudp_hostname_case(protocol: &str) -> Result<()> {
+    let mut ports = PortHelper::new();
+    let (_, ingress_port) = ports.get_localhost_listener_port();
+    let (_, client_port) = ports.get_localhost_listener_port();
+    let echo = start_udp_echo_server_with_suffix("127.0.0.1", 0, b" [ECHO]").await?;
+    let echo_port = echo.local_addr().port();
+    let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let server_protocol = match protocol {
+        "vless" => json!({"type":"vless", "user_id":UUID, "udp_enabled":true}),
+        "vmess" => {
+            json!({"type":"vmess", "user_id":UUID, "cipher":"chacha20-poly1305", "udp_enabled":true})
+        }
+        _ => unreachable!(),
+    };
+    let config = json!([{
+        "address":format!("0.0.0.0:{ingress_port}"),
+        "protocol":server_protocol,
+        "dns":{
+            "servers":[{"url":format!("udp://127.0.0.1:{}", dns.local_addr()?.port()),"ip_strategy":"ipv4_only"}],
+            "hosts":{"localhost":"127.0.0.1", "hosts-only.invalid":"127.0.0.1"}
+        },
+        "rules":[
+            {"mask":"localhost", "action":"block"},
+            {"masks":{"ip_cidr":["127.0.0.0/8"]}, "no_resolve":true, "action":"block"},
+            {"masks":{"ip_cidr":["127.0.0.0/8"]}, "action":"allow"},
+            {"mask":"0.0.0.0/0", "action":"block"}
+        ]
+    }]);
+    let (_shoes, _config) = start_shoes_server(&config.to_string())?;
+    let config = singbox_config(protocol, ingress_port, client_port);
+    let (_client, _client_config) = start_singbox_server(&config.to_string())?;
+    ports.wait_for_all_ports().await?;
+    let association = Socks5UdpAssociation::connect("127.0.0.1", client_port).await?;
+
+    let allowed = SocksDestination::Hostname("hosts-only.invalid".into(), echo_port);
+    for blocked in [
+        SocksDestination::Hostname("localhost".into(), echo_port),
+        SocksDestination::Ip(echo.local_addr()),
+    ] {
+        assert_eq!(
+            send(&association, allowed.clone(), b"allowed").await?,
+            b"allowed [ECHO]"
+        );
+        let error = association
+            .send_to_with_timeout(blocked, b"blocked", Duration::from_millis(500))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+    assert_eq!(
+        dns.try_recv(&mut [0; 512]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "static hosts should answer without an upstream query"
+    );
+    let target = SocksDestination::Hostname("dns-only.example.com".into(), echo_port);
+    let reply = send(&association, target, b"upstream");
+    tokio::pin!(reply);
+    let mut answered = false;
+    let mut bytes = [0; 4096];
+    loop {
+        tokio::select! {
+            result = &mut reply => {
+                assert_eq!(result?, b"upstream [ECHO]");
+                assert!(answered);
+                break;
+            }
+            packet = dns.recv_from(&mut bytes) => {
+                let (len, peer) = packet?;
+                let mut response = Message::from_vec(&bytes[..len])?.into_response();
+                let query = &response.queries[0];
+                assert_eq!(query.name(), &Name::from_ascii("dns-only.example.com.")?);
+                if query.query_type() == RecordType::A {
+                    response.add_answer(Record::from_rdata(query.name().clone(), 60, RData::A(A::new(127,0,0,1))));
+                    answered = true;
+                }
+                dns.send_to(&response.to_vec()?, peer).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn native_udp_fake_dns() -> Result<()> {
     udp_case("native").await
@@ -263,6 +349,14 @@ async fn vless_xudp_fake_dns() -> Result<()> {
 #[tokio::test]
 async fn vmess_xudp_fake_dns() -> Result<()> {
     udp_case("vmess").await
+}
+#[tokio::test]
+async fn vless_xudp_hostnames_without_fake_dns() -> Result<()> {
+    xudp_hostname_case("vless").await
+}
+#[tokio::test]
+async fn vmess_xudp_hostnames_without_fake_dns() -> Result<()> {
+    xudp_hostname_case("vmess").await
 }
 #[tokio::test]
 async fn hysteria2_udp_fake_dns() -> Result<()> {
