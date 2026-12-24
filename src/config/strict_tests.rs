@@ -1,7 +1,23 @@
 use super::parse_config_yaml;
 use serde_yaml::Value;
 
-fn check_fields(entry: &Value, path: &mut Vec<Value>, failures: &mut Vec<String>) {
+// Exhaustive matches require a fixture for each newly added protocol.
+macro_rules! protocol_coverage {
+    ($config:ident, $($variant:ident),+ $(,)?) => {{
+        use super::$config;
+        let identify = |value: $config| match value {
+            $($config::$variant { .. } => stringify!($variant)),+
+        };
+        (identify, std::collections::BTreeSet::from([$(stringify!($variant)),+]))
+    }};
+}
+
+fn check_fields(
+    entry: &Value,
+    path: &mut Vec<Value>,
+    failures: &mut Vec<String>,
+    visit: &mut impl FnMut(&Value, bool),
+) {
     // Predicate maps are expressions with exactly one operator, not config records.
     if matches!(
         path.last().and_then(Value::as_str),
@@ -22,6 +38,20 @@ fn check_fields(entry: &Value, path: &mut Vec<Value>, failures: &mut Vec<String>
         Value::Mapping(map) => {
             let keys = map.keys().cloned().collect::<Vec<_>>();
             let field = path.last().and_then(Value::as_str);
+            if field == Some("protocol") {
+                let client = path.iter().any(|key| {
+                    matches!(
+                        key.as_str(),
+                        Some(
+                            "client_chain"
+                                | "client_chains"
+                                | "peer_client_chain"
+                                | "dest_client_chain"
+                        )
+                    )
+                });
+                visit(&Value::Mapping(map.clone()), client);
+            }
             if !matches!(
                 field,
                 Some(
@@ -51,7 +81,7 @@ fn check_fields(entry: &Value, path: &mut Vec<Value>, failures: &mut Vec<String>
     };
     for key in keys {
         path.push(key);
-        check_fields(entry, path, failures);
+        check_fields(entry, path, failures, visit);
         path.pop();
     }
 }
@@ -59,11 +89,61 @@ fn check_fields(entry: &Value, path: &mut Vec<Value>, failures: &mut Vec<String>
 #[test]
 fn release_unknown_fields() {
     let mut failures = Vec::new();
+    let (client, mut clients) = protocol_coverage!(
+        ClientProxyConfig,
+        SudokuMask,
+        Direct,
+        Wireguard,
+        Hysteria2,
+        Tuic,
+        Http,
+        Socks,
+        Shadowsocks,
+        Snell,
+        Vless,
+        Trojan,
+        Reality,
+        ShadowTls,
+        Tls,
+        Vmess,
+        Websocket,
+        Xhttp,
+        PortForward,
+        Anytls,
+        Naiveproxy
+    );
+    let (server, mut servers) = protocol_coverage!(
+        ServerProxyConfig,
+        SudokuMask,
+        Wireguard,
+        Xhttp,
+        Http,
+        Socks,
+        Shadowsocks,
+        Snell,
+        Vless,
+        Trojan,
+        Tls,
+        Vmess,
+        Anytls,
+        Websocket,
+        PortForward,
+        Hysteria2,
+        TuicV5,
+        Mixed,
+        Naiveproxy
+    );
     let mut check = |name: &str, yaml: &str| {
         parse_config_yaml(yaml).unwrap_or_else(|e| panic!("{name}: {e}"));
         for entry in serde_yaml::from_str::<Vec<Value>>(yaml).unwrap() {
             let mut errors = Vec::new();
-            check_fields(&entry, &mut vec![], &mut errors);
+            check_fields(&entry, &mut vec![], &mut errors, &mut |value, is_client| {
+                if is_client {
+                    clients.remove(client(serde_yaml::from_value(value.clone()).unwrap()));
+                } else {
+                    servers.remove(server(serde_yaml::from_value(value.clone()).unwrap()));
+                }
+            });
             failures.extend(errors.into_iter().map(|e| format!("{name} {e}")));
         }
     };
@@ -117,6 +197,8 @@ fn release_unknown_fields() {
         "permissions",
         "- {path: /tmp/test.sock, path_permissions: {}, protocol: {type: socks}}",
     );
+    assert!(clients.is_empty(), "missing client fixtures: {clients:?}");
+    assert!(servers.is_empty(), "missing server fixtures: {servers:?}");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

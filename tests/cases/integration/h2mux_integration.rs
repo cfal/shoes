@@ -1492,7 +1492,7 @@ async fn test_h2mux_shoes_client_to_shoes_server() -> Result<(), Box<dyn std::er
             protocol:
               type: vless
               user_id: "{}"
-              h2mux: {}
+              h2mux: {{}}
 "#,
         server_b_ip, server_b_port, server_a_ip, server_a_port, TEST_UUID,
     );
@@ -1579,7 +1579,7 @@ async fn test_h2mux_client_concurrent_streams() -> Result<(), Box<dyn std::error
             protocol:
               type: vless
               user_id: "{}"
-              h2mux: {}
+              h2mux: {{}}
 "#,
         server_b_ip, server_b_port, server_a_ip, server_a_port, TEST_UUID,
     );
