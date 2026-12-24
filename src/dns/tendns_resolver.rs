@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -209,9 +210,22 @@ impl Resolver for TendnsResolver {
 }
 
 fn is_ip_literal(host: &str) -> bool {
-    host.parse::<IpAddr>().is_ok()
-        || (host.starts_with('[') && format!("{host}:0").parse::<SocketAddrV6>().is_ok())
-        || (host.contains('%') && format!("[{host}]:0").parse::<SocketAddrV6>().is_ok())
+    if host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let ip = match host.split_once('%') {
+        Some((ip, scope))
+            if scope.bytes().all(|b| b.is_ascii_digit()) && scope.parse::<u32>().is_ok() =>
+        {
+            ip
+        }
+        _ => host,
+    };
+    ip.parse::<Ipv6Addr>().is_ok()
 }
 
 fn check_deadline(deadline: Instant) -> io::Result<()> {
@@ -236,6 +250,55 @@ fn map_error(error: anyhow::Error) -> io::Error {
         Ok(error) => error,
         Err(error) => io::Error::other(error.into_boxed_dyn_error()),
     }
+}
+
+pub(crate) enum PrivateName<'a> {
+    Ascii(Cow<'a, str>),
+    Parsed(Name),
+}
+
+pub(crate) fn classify<'a>(
+    policy: &tendns::Policy,
+    host: &'a str,
+) -> io::Result<Option<PrivateName<'a>>> {
+    if is_ip_literal(host) {
+        return Ok(None);
+    }
+    let normalized = if host.is_ascii() {
+        Cow::Borrowed(host)
+    } else {
+        Cow::Owned(host.replace(['。', '．', '｡'], "."))
+    };
+    let host = normalized.strip_suffix('.').unwrap_or(&normalized);
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid hostname");
+    if host.contains('\\') || host.split('.').any(str::is_empty) {
+        return Err(invalid());
+    }
+    if host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        // Native resolvers accept labels outside the DNS parser's grammar.
+        let private = policy
+            .discovery()
+            .iter()
+            .map(|d| &d.domain)
+            .chain(policy.hex_zones())
+            .any(|zone| {
+                let mut labels = host.rsplit('.');
+                zone.iter().rev().all(|label| {
+                    labels
+                        .next()
+                        .is_some_and(|s| s.as_bytes().eq_ignore_ascii_case(label))
+                })
+            });
+        return Ok(private.then_some(PrivateName::Ascii(normalized)));
+    }
+    let name = Name::from_utf8(host).map_err(|_| invalid())?;
+    if name.iter().any(|l| l.contains(&b'.')) || name.iter().count() != host.split('.').count() {
+        return Err(invalid());
+    }
+    Ok(policy.claims(&name).then_some(PrivateName::Parsed(name)))
 }
 
 #[cfg(test)]

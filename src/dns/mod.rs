@@ -32,7 +32,7 @@ mod system;
     dead_code,
     reason = "staged adapter; global tendns policy is not activated yet"
 )]
-mod tendns_resolver;
+pub(crate) mod tendns_resolver;
 
 #[cfg(target_os = "linux")]
 pub(crate) use bootstrap::controlled as controlled_bootstrap;

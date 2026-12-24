@@ -37,7 +37,7 @@ pub struct ValidatedConfigs {
     pub ntp: Option<super::NtpConfig>,
     pub configs: Vec<ResolvedConfig>,
     /// Expanded DNS groups in topological order (bootstrap deps first).
-    pub dns_groups: Vec<ExpandedDnsGroup>,
+    pub dns_groups: super::DnsGroups,
     pub wireguard_endpoints: Vec<super::types::wireguard::WireguardDeviceConfig>,
     pub(crate) remote_rules: Vec<crate::rule_set::ResolvedRuleSource>,
     pub(crate) rule_cache_dir: Option<std::path::PathBuf>,
@@ -104,6 +104,7 @@ pub(super) fn create_server_configs_with_memory(
     let mut global_limits = None;
     let mut global_default_dns = None;
     let mut ntp = None;
+    let mut private = None;
     // First pass: collect raw groups with unresolved references
     let mut raw_client_groups: HashMap<
         String,
@@ -171,6 +172,12 @@ pub(super) fn create_server_configs_with_memory(
                 if let Some(config) = &settings.ntp {
                     config.validate()?;
                 }
+                private = settings
+                    .tendns
+                    .as_ref()
+                    .map(super::TendnsSettings::compile)
+                    .transpose()?
+                    .map(std::sync::Arc::new);
                 ntp = settings.ntp;
                 global_default_dns = settings.default_dns;
             }
@@ -455,6 +462,46 @@ pub(super) fn create_server_configs_with_memory(
         }
     }
 
+    if let Some(dns) = &private {
+        let check = |host: Option<&str>, setting: &str| {
+            if let Some(host) = host
+                && !matches!(
+                    crate::dns::tendns_resolver::classify(&dns.policy, host),
+                    Ok(None)
+                )
+            {
+                return Err(crate::rules::invalid(format!(
+                    "{setting} requires an ordinary name or IP address"
+                )));
+            }
+            Ok(())
+        };
+        if let Some(ntp) = &ntp {
+            check(
+                ntp.server.address().hostname(),
+                "global_settings.ntp.server",
+            )?;
+        }
+        for (bind, setting) in result
+            .iter()
+            .filter_map(|c| match c {
+                ResolvedConfig::Server(s) => Some((&s.bind_location, "server address")),
+                _ => None,
+            })
+            .chain(
+                control
+                    .listeners
+                    .iter()
+                    .map(|l| (&l.bind, "clash_api controller")),
+            )
+        {
+            if let BindLocation::Address(addresses) = bind {
+                for a in addresses.iter() {
+                    check(a.address().hostname(), setting)?;
+                }
+            }
+        }
+    }
     let mut evaluation_work = 0usize;
     for rule in super::resolved_visit::rules(&result) {
         let predicate = rule
@@ -478,7 +525,10 @@ pub(super) fn create_server_configs_with_memory(
         reload_files,
         global_limits,
         configs: result,
-        dns_groups: final_dns_groups,
+        dns_groups: super::DnsGroups {
+            groups: final_dns_groups,
+            private,
+        },
         wireguard_endpoints: Vec::new(),
         remote_rules,
         rule_cache_dir,

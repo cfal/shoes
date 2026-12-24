@@ -205,14 +205,17 @@ async fn dns_whole_path_choices_pin_connections_and_reselect_on_reconnect() {
     }).await.unwrap();
 }
 
-fn fake_groups(enabled: bool) -> Vec<ExpandedDnsGroup> {
-    vec![ExpandedDnsGroup {
-        hosts: Default::default(),
-        name: "fake".into(),
-        specs: vec![make_spec("system")],
-        fake_ip: enabled.then(FakeIpOptions::default),
-        use_default_resolver: false,
-    }]
+fn fake_groups(enabled: bool) -> DnsGroups {
+    DnsGroups {
+        private: None,
+        groups: vec![ExpandedDnsGroup {
+            hosts: Default::default(),
+            name: "fake".into(),
+            specs: vec![make_spec("system")],
+            fake_ip: enabled.then(FakeIpOptions::default),
+            use_default_resolver: false,
+        }],
+    }
 }
 
 #[tokio::test]
@@ -353,7 +356,7 @@ async fn omitted_servers_keeps_default_cache_and_retired_pools_freeze_on_shutdow
         .fake_dns_context()
         .unwrap();
     old.allocate("before.test", false).unwrap();
-    let removed = build_dns_registry_reusing(Vec::new(), initial.limits, Some(&initial))
+    let removed = build_dns_registry_reusing(DnsGroups::default(), initial.limits, Some(&initial))
         .await
         .unwrap();
     assert_eq!(removed.pools.len(), 1);
@@ -411,9 +414,10 @@ async fn disabling_and_removing_contexts_retains_real_only_guards() {
     let disabled = build_dns_registry_reusing(fake_groups(false), initial.limits, Some(&initial))
         .await
         .unwrap();
-    let mut removed = build_dns_registry_reusing(Vec::new(), initial.limits, Some(&disabled))
-        .await
-        .unwrap();
+    let mut removed =
+        build_dns_registry_reusing(DnsGroups::default(), initial.limits, Some(&disabled))
+            .await
+            .unwrap();
     assert_eq!(initial.forbidden_ranges(), removed.forbidden_ranges());
     let resolver = removed.get_or_create_default();
     for address in ["198.18.0.5:443", "10.99.0.1:443"] {
@@ -1400,4 +1404,29 @@ async fn test_plan_group_falls_back_for_incompatible_specs() {
         "incompatible specs should fall back to CompositeResolver, got: {}",
         debug
     );
+}
+
+#[test]
+fn tendns_rejects_private_native_settings() {
+    for (extra, setting) in [
+        (
+            "- address: 'nas.hex.test:1080'\n  protocol: {type: socks}",
+            "server address",
+        ),
+        (
+            "- clash_api_address: 'nas.hex.test:9090'\n  secret: test",
+            "clash_api",
+        ),
+        (
+            "    ntp: {server: 'nas.hex.test:123'}",
+            "global_settings.ntp.server",
+        ),
+    ] {
+        let yaml = format!(
+            "- global_settings:\n    tendns: {{hex_zones: [hex.test]}}\n{extra}\n- address: '127.0.0.1:1081'\n  protocol: {{type: socks}}"
+        );
+        let configs = serde_yaml::from_str(&yaml).unwrap();
+        let error = crate::config::create_server_configs(configs).err().unwrap();
+        assert!(error.to_string().contains(setting), "{error}");
+    }
 }

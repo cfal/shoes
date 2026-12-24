@@ -1,6 +1,7 @@
 use super::*;
 use crate::atomic::AtomicU64;
 use std::collections::HashMap;
+use std::net::SocketAddrV6;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tendns::hickory_proto::{

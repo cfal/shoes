@@ -201,7 +201,7 @@ async fn hosts_exchange_answers_both_families_and_nodata_without_fallback() {
     assert_eq!(fallback.deadlines.load(Ordering::SeqCst), 3);
 }
 
-fn groups(config: serde_json::Value) -> Vec<crate::config::ExpandedDnsGroup> {
+fn groups(config: serde_json::Value) -> crate::config::DnsGroups {
     crate::config::create_server_configs(serde_json::from_value(config).unwrap())
         .unwrap()
         .dns_groups

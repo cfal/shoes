@@ -9,21 +9,29 @@ pub struct GlobalSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_dns: Option<super::dns::DnsConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub tendns: Option<super::TendnsSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ntp: Option<super::ntp::NtpConfig>,
 }
 
 impl<'de> Deserialize<'de> for GlobalSettings {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
-        use serde_yaml::{Mapping, Value};
+        use serde_yaml::Value;
 
         // Splitting the map preserves strict limit validation without flatten + deny_unknown_fields.
-        let mut fields = Mapping::deserialize(deserializer)?;
+        let Value::Mapping(mut fields) = Value::deserialize(deserializer)? else {
+            return Err(Error::custom("global_settings must be a mapping"));
+        };
         let rule_cache_dir = match fields.remove("rule_cache_dir") {
             Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
             None => None,
         };
         let default_dns = match fields.remove("default_dns") {
+            Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
+            None => None,
+        };
+        let tendns = match fields.remove("tendns") {
             Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
             None => None,
         };
@@ -36,6 +44,7 @@ impl<'de> Deserialize<'de> for GlobalSettings {
             limits,
             rule_cache_dir,
             default_dns,
+            tendns,
             ntp,
         })
     }

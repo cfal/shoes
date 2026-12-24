@@ -11,7 +11,9 @@ use super::fake_ip::{FakeIpOptions, FakeIpPool};
 use super::hosts::HostsResolver;
 use super::real_only;
 use super::system::SystemResolver;
-use crate::config::{ExpandedDnsGroup, ExpandedDnsSpec, GlobalLimits, ResolvedDnsConfig};
+use crate::config::{
+    DnsGroups, ExpandedDnsGroup, ExpandedDnsSpec, GlobalLimits, ResolvedDnsConfig,
+};
 use crate::dns::composite_resolver::CompositeResolver;
 use crate::dns::hickory_resolver::{HickoryResolver, HickoryResolverOptions};
 use crate::dns::parsed::{ParsedDnsServer, ParsedDnsServerEntry, ParsedDnsUrl};
@@ -827,19 +829,19 @@ fn try_build_hickory_pool(
 /// - Resolves hostnames in DNS URLs using bootstrap resolvers
 /// - Creates HickoryResolver instances
 #[allow(dead_code)] // Public library entry point; the binary prepares with explicit limits.
-pub async fn build_dns_registry(groups: Vec<ExpandedDnsGroup>) -> std::io::Result<DnsRegistry> {
+pub async fn build_dns_registry(groups: DnsGroups) -> std::io::Result<DnsRegistry> {
     build_dns_registry_with_limits(groups, crate::resources::limits()).await
 }
 
 pub async fn build_dns_registry_with_limits(
-    groups: Vec<ExpandedDnsGroup>,
+    groups: DnsGroups,
     limits: GlobalLimits,
 ) -> std::io::Result<DnsRegistry> {
     build_dns_registry_reusing(groups, limits, None).await
 }
 
 pub async fn build_dns_registry_reusing(
-    groups: Vec<ExpandedDnsGroup>,
+    groups: DnsGroups,
     limits: GlobalLimits,
     previous: Option<&DnsRegistry>,
 ) -> std::io::Result<DnsRegistry> {
@@ -847,7 +849,7 @@ pub async fn build_dns_registry_reusing(
 }
 
 pub async fn build_dns_registry_for_runtime(
-    groups: Vec<ExpandedDnsGroup>,
+    groups: DnsGroups,
     limits: GlobalLimits,
     previous: Option<&DnsRegistry>,
     synthetic_endpoints: &[std::net::IpAddr],
