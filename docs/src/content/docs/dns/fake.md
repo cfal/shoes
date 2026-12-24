@@ -114,7 +114,9 @@ carrier resolution, and configured forwarding/override targets until restart,
 including after a context is removed.
 With a state file, snapshots are private, atomically replaced, locked against
 multiple writers, and checked for pool and context identity compatibility. Create its parent directory
-before startup; protect it because the file records queried domains. On Unix, the state file and its `.lock` file must be regular files owned by the user running Shoes with mode `0600`, and symbolic links are rejected. State filenames
+before startup; protect it because the file records queried domains. On Unix, the state file and its `.lock` file must be regular files owned by the user running Shoes.
+Neither file may grant any permissions to the group or others. Shoes creates both
+with mode `0600` and rejects symbolic links. State filenames
 must not end in `.lock` (case-insensitive); that suffix is reserved for ownership locks. Cursor
 reservations are persisted before issuance; a crash can lose recent mappings,
 which then fail closed rather than restoring an obsolete owner. Back up or

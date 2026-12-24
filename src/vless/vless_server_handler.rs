@@ -95,6 +95,7 @@ async fn vless_fallback_to_dest<S: AsyncStream + 'static>(
     let unconsumed_data = reader.unparsed_data();
     let addresses = crate::resolver::resolve_addresses(resolver, fallback).await?;
     let stream = crate::tcp::socket_connector_impl::connect_tcp_candidates(addresses, |address| {
+        // Keeps socket creation errors local to this attempt so other addresses can still succeed.
         Ok(async move {
             let socket = crate::socket_util::new_tcp_socket(None, address.is_ipv6())?;
             socket.connect(address).await

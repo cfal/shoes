@@ -199,6 +199,7 @@ impl AnyTlsServerHandler {
         let addresses = crate::resolver::resolve_addresses(&self.resolver, fallback).await?;
         let stream =
             crate::tcp::socket_connector_impl::connect_tcp_candidates(addresses, |address| {
+                // Keeps socket creation errors local to this attempt so other addresses can still succeed.
                 Ok(async move {
                     let socket = crate::socket_util::new_tcp_socket(None, address.is_ipv6())?;
                     socket.connect(address).await
@@ -510,10 +511,17 @@ mod decoy_tests {
 
     #[tokio::test]
     async fn only_first_reachable_candidate_receives_bytes() {
-        use futures::FutureExt;
         let second = bound().listen(2).unwrap();
         winner(second.local_addr().unwrap(), true).await;
-        assert!(second.accept().now_or_never().is_none());
+        while let Ok(connection) = timeout(Duration::from_millis(100), second.accept()).await {
+            let (mut stream, _) = connection.unwrap();
+            let mut byte = [0];
+            let count = timeout(Duration::from_secs(2), stream.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(count, 0);
+        }
     }
 
     #[tokio::test]
