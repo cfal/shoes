@@ -119,8 +119,9 @@ mod wrapper_tests {
         network
             .scope(async {
                 let inner: Arc<dyn Resolver> = Arc::new(Classifier);
-                let hosts =
-                    Arc::new(serde_yaml::from_str::<StaticHosts>("other.test: 192.0.2.1").unwrap());
+                let hosts = Arc::new(
+                    serde_yaml::from_str::<StaticHosts>("private.test: 192.0.2.1").unwrap(),
+                );
                 let context = Arc::new(DnsContext::new(Default::default(), inner.clone()).unwrap());
                 let notes = FlowRegistry::new(true).start_notes().unwrap();
                 let wrappers: [(&str, Arc<dyn Resolver>); 6] = [

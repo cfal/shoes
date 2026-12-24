@@ -365,6 +365,7 @@ struct Proxy {
     location: NetLocation,
     lazy: bool,
     early_data: Option<Vec<u8>>,
+    reusable: bool,
     calls: Arc<Mutex<Vec<String>>>,
 }
 #[async_trait::async_trait]
@@ -383,17 +384,36 @@ impl ProxyConnector for Proxy {
         target: ResolvedLocation,
         _: &Arc<dyn Resolver>,
     ) -> std::io::Result<ResolvedLocation> {
+        private_targets::assert_public(&target);
         self.calls
             .lock()
             .unwrap()
             .push(format!("prepare {} -> {}", self.location, target));
         Ok(target)
     }
+    async fn try_reuse_tcp_stream(
+        &self,
+        target: &ResolvedLocation,
+    ) -> std::io::Result<Option<TcpClientSetupResult>> {
+        private_targets::assert_public(target);
+        if !self.reusable {
+            return Ok(None);
+        }
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("reuse {} -> {}", self.location, target));
+        Ok(Some(TcpClientSetupResult {
+            client_stream: Box::new(tokio::io::duplex(64).0),
+            early_data: None,
+        }))
+    }
     async fn setup_tcp_stream(
         &self,
         stream: Box<dyn AsyncStream>,
         target: &ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
+        private_targets::assert_public(target);
         self.calls
             .lock()
             .unwrap()
@@ -408,6 +428,12 @@ impl ProxyConnector for Proxy {
         dialer: Arc<dyn CarrierDialer>,
         target: &ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
+        private_targets::assert_public(target);
+        if self.lazy
+            && let Some(stream) = self.try_reuse_tcp_stream(target).await?
+        {
+            return Ok(stream);
+        }
         if self.lazy {
             drop(dialer.open_stream().await?);
         }
@@ -419,6 +445,7 @@ impl ProxyConnector for Proxy {
         mut stream: Box<dyn AsyncStream>,
         target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        private_targets::assert_public(&target);
         self.calls
             .lock()
             .unwrap()
@@ -435,6 +462,461 @@ impl ProxyConnector for Proxy {
     }
 }
 
+mod private_targets {
+    use super::*;
+    use std::net::SocketAddr;
+
+    const PRIVATE_SUFFIX: &str = ".home.example.com";
+
+    pub(super) fn assert_public(target: &ResolvedLocation) {
+        if let Some(host) = target.address().hostname() {
+            assert!(
+                !host.ends_with(PRIVATE_SUFFIX) && host != "refused.test",
+                "{target}"
+            );
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Connect {
+        Tcp,
+        Udp,
+        PinnedTcp,
+    }
+
+    impl Connect {
+        fn port(self) -> u16 {
+            match self {
+                Self::Udp => 53,
+                Self::Tcp | Self::PinnedTcp => 443,
+            }
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct PrivateNames {
+        classifications: Mutex<Vec<String>>,
+        lookups: Mutex<Vec<String>>,
+    }
+
+    impl Resolver for PrivateNames {
+        fn is_private_name(&self, host: &str) -> std::io::Result<bool> {
+            self.classifications.lock().unwrap().push(host.into());
+            if host == "refused.test" {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(host.ends_with(PRIVATE_SUFFIX))
+            }
+        }
+
+        fn resolve_location(&self, location: &NetLocation) -> crate::resolver::ResolveFuture {
+            let mut lookups = self.lookups.lock().unwrap();
+            lookups.push(location.to_string());
+            let host = location.address().hostname().unwrap();
+            let missing = host == "missing.home.example.com";
+            let octet = if host == "moving.home.example.com" && lookups.len() > 1 {
+                45
+            } else {
+                44
+            };
+            let address = SocketAddr::from(([192, 0, 2, octet], location.port()));
+            Box::pin(async move {
+                if missing {
+                    Err(std::io::ErrorKind::NotFound.into())
+                } else {
+                    Ok(vec![address])
+                }
+            })
+        }
+    }
+
+    fn location(host: &str, port: u16) -> NetLocation {
+        NetLocation::from_str(&format!("{host}:{port}"), None).unwrap()
+    }
+
+    fn proxy(
+        address: &str,
+        lazy: bool,
+        reusable: bool,
+        calls: &Arc<Mutex<Vec<String>>>,
+    ) -> Box<dyn ProxyConnector> {
+        Box::new(Proxy {
+            location: NetLocation::from_str(address, None).unwrap(),
+            lazy,
+            early_data: None,
+            reusable,
+            calls: calls.clone(),
+        })
+    }
+
+    fn one_proxy(lazy: bool, reusable: bool, calls: &Arc<Mutex<Vec<String>>>) -> ClientProxyChain {
+        ClientProxyChain::new(
+            vec![InitialHopEntry::Proxy {
+                socket: Arc::new(Socket(0, calls.clone())),
+                proxy: proxy("proxy.test:1080", lazy, reusable, calls),
+            }],
+            vec![],
+        )
+    }
+
+    async fn connect(
+        chain: &ClientProxyChain,
+        resolver: &Arc<PrivateNames>,
+        kind: Connect,
+        target: ResolvedLocation,
+    ) -> std::io::Result<()> {
+        let resolver: Arc<dyn Resolver> = resolver.clone();
+        match kind {
+            Connect::Tcp => chain.connect_tcp(target, &resolver).await.map(|_| ()),
+            Connect::Udp => chain
+                .connect_udp_bidirectional(&resolver, target)
+                .await
+                .map(|_| ()),
+            Connect::PinnedTcp => chain
+                .connect_tcp_pinned(target, &resolver)
+                .await
+                .map(|_| ()),
+        }
+    }
+
+    fn final_call(kind: Connect, proxy: &str, target: impl std::fmt::Display) -> String {
+        match kind {
+            Connect::Tcp | Connect::PinnedTcp => format!("{proxy} -> {target}"),
+            Connect::Udp => format!("udp {proxy} -> {target}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn private_targets_are_replaced_on_linear_carrier_and_pinned_routes() {
+        for (kind, lazy) in [
+            (Connect::Tcp, false),
+            (Connect::Udp, false),
+            (Connect::Tcp, true),
+            (Connect::Udp, true),
+            (Connect::PinnedTcp, false),
+            (Connect::PinnedTcp, true),
+        ] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let resolver = Arc::new(PrivateNames::default());
+            let chain = one_proxy(lazy, false, &calls);
+            let host = "target.home.example.com";
+            connect(&chain, &resolver, kind, location(host, kind.port()).into())
+                .await
+                .unwrap();
+            let address = SocketAddr::from(([192, 0, 2, 44], kind.port()));
+            let calls = calls.lock().unwrap();
+            assert!(
+                calls.contains(&final_call(kind, "proxy.test:1080", address)),
+                "{kind:?} {calls:?}"
+            );
+            assert_eq!(
+                *resolver.lookups.lock().unwrap(),
+                [location(host, kind.port()).to_string()]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn private_names_are_replaced_at_every_chain_handoff() {
+        for (kind, lazy) in [
+            (Connect::Tcp, false),
+            (Connect::Udp, false),
+            (Connect::Tcp, true),
+            (Connect::Udp, true),
+            (Connect::PinnedTcp, false),
+        ] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let resolver = Arc::new(PrivateNames::default());
+            let chain = ClientProxyChain::new(
+                vec![InitialHopEntry::Proxy {
+                    socket: Arc::new(Socket(0, calls.clone())),
+                    proxy: proxy("first.test:1080", false, false, &calls),
+                }],
+                vec![
+                    vec![proxy("second.home.example.com:2080", false, false, &calls)],
+                    vec![proxy("final.home.example.com:3080", lazy, false, &calls)],
+                ],
+            );
+            let host = "target.home.example.com";
+            connect(&chain, &resolver, kind, location(host, kind.port()).into())
+                .await
+                .unwrap();
+            let second = SocketAddr::from(([192, 0, 2, 44], 2080));
+            let final_proxy = SocketAddr::from(([192, 0, 2, 44], 3080));
+            let target = SocketAddr::from(([192, 0, 2, 44], kind.port()));
+            let calls = calls.lock().unwrap();
+            for expected in [
+                format!("first.test:1080 -> {second}"),
+                format!("second.home.example.com:2080 -> {final_proxy}"),
+                final_call(kind, "final.home.example.com:3080", target),
+            ] {
+                assert!(calls.contains(&expected), "{expected:?} not in {calls:?}");
+            }
+            let second = location("second.home.example.com", 2080).to_string();
+            let last = location("final.home.example.com", 3080).to_string();
+            let target = location(host, kind.port()).to_string();
+            let expected = match (kind, lazy) {
+                (Connect::Tcp, true) => vec![target, last.clone(), second.clone(), last, second],
+                (Connect::Udp, true) => vec![target, last, second],
+                _ => vec![target, second, last],
+            };
+            assert_eq!(*resolver.lookups.lock().unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn socket_keeps_first_private_peer_and_proxies_receive_addresses() {
+        for kind in [Connect::Tcp, Connect::Udp] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let resolver = Arc::new(PrivateNames::default());
+            let chain = ClientProxyChain::new(
+                vec![InitialHopEntry::Direct(Arc::new(Socket(0, calls.clone())))],
+                vec![
+                    vec![proxy("first.home.example.com:1080", false, false, &calls)],
+                    vec![proxy("second.home.example.com:2080", false, false, &calls)],
+                ],
+            );
+            let target = location("target.home.example.com", kind.port());
+            connect(&chain, &resolver, kind, target.clone().into())
+                .await
+                .unwrap();
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls[0], "socket 0 -> first.home.example.com:1080");
+            assert!(calls.contains(&"first.home.example.com:1080 -> 192.0.2.44:2080".into()));
+            assert!(calls.contains(&final_call(
+                kind,
+                "second.home.example.com:2080",
+                SocketAddr::from(([192, 0, 2, 44], kind.port()))
+            )));
+            assert_eq!(
+                *resolver.lookups.lock().unwrap(),
+                [target.to_string(), "second.home.example.com:2080".into()]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn private_targets_are_replaced_before_warm_reuse() {
+        for kind in [Connect::Tcp, Connect::PinnedTcp] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let resolver = Arc::new(PrivateNames::default());
+            let chain = one_proxy(false, true, &calls);
+            let host = "target.home.example.com";
+            connect(&chain, &resolver, kind, location(host, kind.port()).into())
+                .await
+                .unwrap();
+            let address = SocketAddr::from(([192, 0, 2, 44], kind.port()));
+            let calls = calls.lock().unwrap();
+            assert!(calls.contains(&format!("reuse proxy.test:1080 -> {address}")));
+            assert!(!calls.iter().any(|call| call.starts_with("socket ")));
+            assert!(!calls.contains(&final_call(kind, "proxy.test:1080", address)));
+        }
+    }
+
+    #[tokio::test]
+    async fn rule_pinned_private_targets_do_not_trigger_another_lookup() {
+        for kind in [Connect::Tcp, Connect::Udp] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let resolver = Arc::new(PrivateNames::default());
+            let chain = one_proxy(false, false, &calls);
+            let host = "target.home.example.com";
+            let pinned = SocketAddr::from(([198, 51, 100, 77], kind.port()));
+            let target = ResolvedLocation::with_resolved(location(host, kind.port()), pinned);
+            connect(&chain, &resolver, kind, target).await.unwrap();
+            assert!(resolver.lookups.lock().unwrap().is_empty());
+            assert!(
+                calls
+                    .lock()
+                    .unwrap()
+                    .contains(&final_call(kind, "proxy.test:1080", pinned))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_and_unresolvable_private_targets_make_no_proxy_contact() {
+        for host in ["refused.test", "missing.home.example.com"] {
+            for (kind, lazy) in [
+                (Connect::Tcp, false),
+                (Connect::Udp, false),
+                (Connect::Tcp, true),
+                (Connect::Udp, true),
+            ] {
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let resolver = Arc::new(PrivateNames::default());
+                let chain = one_proxy(lazy, true, &calls);
+                let error = connect(&chain, &resolver, kind, location(host, kind.port()).into())
+                    .await
+                    .unwrap_err();
+                let expected = if host == "refused.test" {
+                    std::io::ErrorKind::PermissionDenied
+                } else {
+                    std::io::ErrorKind::NotFound
+                };
+                assert_eq!(error.kind(), expected);
+                assert!(calls.lock().unwrap().is_empty(), "{host}: {calls:?}");
+                let lookups = resolver.lookups.lock().unwrap();
+                assert_eq!(lookups.is_empty(), host == "refused.test", "{host}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_hop_failures_precede_proxy_contact() {
+        for kind in [Connect::Tcp, Connect::Udp, Connect::PinnedTcp] {
+            for lazy in [false, true] {
+                for host in ["refused.test", "missing.home.example.com"] {
+                    for (middle, last, target) in [
+                        (host, "last.home.example.com", "ordinary.test"),
+                        ("middle.test", host, "ordinary.test"),
+                        ("middle.test", "last.test", host),
+                    ] {
+                        let calls = Arc::new(Mutex::new(Vec::new()));
+                        let resolver = Arc::new(PrivateNames::default());
+                        let chain = ClientProxyChain::new(
+                            vec![InitialHopEntry::Proxy {
+                                socket: Arc::new(Socket(0, calls.clone())),
+                                proxy: proxy("first.test:1080", false, true, &calls),
+                            }],
+                            vec![
+                                vec![proxy(&format!("{middle}:2080"), lazy, false, &calls)],
+                                vec![proxy(&format!("{last}:3080"), lazy, false, &calls)],
+                            ],
+                        );
+                        connect(
+                            &chain,
+                            &resolver,
+                            kind,
+                            location(target, kind.port()).into(),
+                        )
+                        .await
+                        .unwrap_err();
+                        let calls = calls.lock().unwrap();
+                        assert!(
+                            calls
+                                .iter()
+                                .all(|call| lazy && call.starts_with("prepare ")),
+                            "{kind:?} {middle} {last} {target}: {calls:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn warm_middle_carrier_skips_unavailable_private_endpoint() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let resolver = Arc::new(PrivateNames::default());
+        let chain = ClientProxyChain::new(
+            vec![InitialHopEntry::Proxy {
+                socket: Arc::new(Socket(0, calls.clone())),
+                proxy: proxy("first.test:1080", false, false, &calls),
+            }],
+            vec![
+                vec![proxy("missing.home.example.com:2080", true, true, &calls)],
+                vec![proxy("last.home.example.com:3080", false, false, &calls)],
+            ],
+        );
+        connect(
+            &chain,
+            &resolver,
+            Connect::Tcp,
+            location("ordinary.test", 443).into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *resolver.lookups.lock().unwrap(),
+            ["last.home.example.com:3080"]
+        );
+        let calls = calls.lock().unwrap();
+        assert!(calls.contains(&"reuse missing.home.example.com:2080 -> 192.0.2.44:3080".into()));
+        assert!(!calls.iter().any(|call| call.starts_with("socket ")));
+    }
+
+    #[tokio::test]
+    async fn carrier_redial_refreshes_private_endpoint() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let resolver = Arc::new(PrivateNames::default());
+        let chain = ClientProxyChain::new(
+            vec![InitialHopEntry::Proxy {
+                socket: Arc::new(Socket(0, calls.clone())),
+                proxy: proxy("first.test:1080", false, false, &calls),
+            }],
+            vec![vec![proxy(
+                "moving.home.example.com:2080",
+                true,
+                false,
+                &calls,
+            )]],
+        );
+        connect(
+            &chain,
+            &resolver,
+            Connect::Tcp,
+            location("ordinary.test", 443).into(),
+        )
+        .await
+        .unwrap();
+        let calls = calls.lock().unwrap();
+        let endpoints: Vec<_> = calls
+            .iter()
+            .filter_map(|call| call.strip_prefix("first.test:1080 -> "))
+            .collect();
+        assert_eq!(endpoints, ["192.0.2.44:2080", "192.0.2.45:2080"]);
+    }
+
+    #[tokio::test]
+    async fn ordinary_hostnames_pass_through_without_lookup() {
+        for kind in [Connect::Tcp, Connect::Udp] {
+            for host in ["ordinary.test", "-edge.lan"] {
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let resolver = Arc::new(PrivateNames::default());
+                let chain = one_proxy(false, false, &calls);
+                connect(&chain, &resolver, kind, location(host, kind.port()).into())
+                    .await
+                    .unwrap();
+                let expected = final_call(kind, "proxy.test:1080", location(host, kind.port()));
+                assert!(calls.lock().unwrap().contains(&expected), "{calls:?}");
+                assert_eq!(*resolver.classifications.lock().unwrap(), [host]);
+                if matches!(kind, Connect::Udp) {
+                    assert!(
+                        !calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|call| call.starts_with("prepare "))
+                    );
+                }
+                assert!(resolver.lookups.lock().unwrap().is_empty(), "{host}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_and_wireguard_sockets_keep_private_hostnames() {
+        for wireguard in [false, true] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let resolver = Arc::new(PrivateNames::default());
+            let socket = Arc::new(Socket(0, calls.clone()));
+            let initial = if wireguard {
+                InitialHopEntry::Wireguard(socket)
+            } else {
+                InitialHopEntry::Direct(socket)
+            };
+            let chain = ClientProxyChain::new(vec![initial], vec![]);
+            let host = "target.home.example.com";
+            connect(&chain, &resolver, Connect::Tcp, location(host, 443).into())
+                .await
+                .unwrap();
+            assert_eq!(*calls.lock().unwrap(), [format!("socket 0 -> {host}:443")]);
+            assert!(resolver.classifications.lock().unwrap().is_empty());
+            assert!(resolver.lookups.lock().unwrap().is_empty());
+        }
+    }
+}
+
 #[tokio::test]
 async fn redial_replays_exact_selected_prefix_without_round_robin_or_direct_bypass() {
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -444,6 +926,7 @@ async fn redial_replays_exact_selected_prefix_without_round_robin_or_direct_bypa
             location: location(address),
             lazy,
             early_data: None,
+            reusable: false,
             calls: calls.clone(),
         }) as Box<dyn ProxyConnector>
     };
@@ -493,6 +976,7 @@ async fn linear_tcp_preserves_early_data_boundaries_on_fixed_and_composed_paths(
                                 .unwrap(),
                             lazy: false,
                             early_data: (hop == early_hop).then(|| early_data.clone()).flatten(),
+                            reusable: false,
                             calls: calls.clone(),
                         }) as Box<dyn ProxyConnector>
                     };
@@ -544,6 +1028,7 @@ async fn udp_chain_preserves_preparation_order_and_ignores_intermediate_early_da
                     location: NetLocation::from_str(address, None).unwrap(),
                     lazy: false,
                     early_data: Some(vec![1, 2, 3]),
+                    reusable: false,
                     calls: calls.clone(),
                 }) as Box<dyn ProxyConnector>
             };
@@ -615,6 +1100,7 @@ async fn pinned_later_endpoint_does_not_replace_the_same_directly_dialed_hostnam
             location: NetLocation::from_str("same.test:443", None).unwrap(),
             lazy: false,
             early_data: None,
+            reusable: false,
             calls: calls.clone(),
         }) as Box<dyn ProxyConnector>
     };
@@ -659,6 +1145,7 @@ fn pooled_prefix_keys_include_each_selected_connector_identity() {
             location: NetLocation::from_str("same.test:443", None).unwrap(),
             lazy: true,
             early_data: None,
+            reusable: false,
             calls: calls.clone(),
         })
     };
@@ -700,6 +1187,7 @@ fn pooled_prefix_does_not_retain_its_own_proxy() {
                 location: NetLocation::from_str("xhttp.test:443", None).unwrap(),
                 lazy: true,
                 early_data: None,
+                reusable: false,
                 calls,
             }),
         }],

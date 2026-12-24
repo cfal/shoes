@@ -887,6 +887,31 @@ mod tests {
             assert_eq!(group.due_members(now), Some(0..2));
             assert!(group.due_members(now + Duration::from_secs(1)).is_none());
         }
+        #[derive(Debug)]
+        struct Timeout;
+        impl Resolver for Timeout {
+            fn is_private_name(&self, _: &str) -> io::Result<bool> {
+                Ok(true)
+            }
+
+            fn resolve_location(&self, _: &NetLocation) -> crate::resolver::ResolveFuture {
+                Box::pin(async { Err(io::ErrorKind::TimedOut.into()) })
+            }
+        }
+        let resolver: Arc<dyn Resolver> = Arc::new(Timeout);
+        let target = NetLocation::from_str("private.test:80", None).unwrap();
+        let error = chain
+            .connect_tcp(target.into(), &resolver)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            automatic.0["auto"]
+                .due_members(now + Duration::from_secs(1))
+                .is_none()
+        );
+
         let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let target = NetLocation::from_str("192.0.2.1:80", None).unwrap();
         let peer = async {
