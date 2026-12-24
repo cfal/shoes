@@ -5,6 +5,7 @@ use crate::client_proxy_selector::ClientProxySelector;
 use crate::port_forward_handler::PortForwardServerHandler;
 use crate::resolver::NativeResolver;
 use crate::tcp::socket_connector_impl::SocketConnectorImpl;
+use crate::tls::wire::read_client_hello;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 

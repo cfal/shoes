@@ -3,10 +3,7 @@ use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 
-use super::{
-    ShadowTlsServerTarget, ShadowTlsServerTargetHandshake, read_client_hello,
-    setup_shadowtls_server_stream,
-};
+use super::{ShadowTlsServerTarget, ShadowTlsServerTargetHandshake, setup_shadowtls_server_stream};
 use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::async_stream::test_streams::FlushGatedStream;
@@ -16,6 +13,7 @@ use crate::rustls_config_util::{try_create_client_config, try_create_server_conf
 use crate::shadow_tls::ShadowTlsClientHandler;
 use crate::socks_handler::{SocksTcpClientHandler, SocksTcpServerHandler};
 use crate::tcp::tcp_handler::{TcpClientHandler, TcpServerSetupResult};
+use crate::tls::wire::read_client_hello;
 
 const PASSWORD: &str = "test-password";
 

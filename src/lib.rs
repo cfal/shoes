@@ -100,6 +100,7 @@ mod sudoku_mask;
 mod sync_adapter;
 mod tcp;
 mod thread_util;
+mod tls;
 mod tls_client_handler;
 mod tls_server_handler;
 mod trojan_handler;

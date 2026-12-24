@@ -15,20 +15,11 @@ use crate::shadow_tls::shadow_tls_hmac::ShadowTlsHmac;
 use crate::shadow_tls::shadow_tls_stream::ShadowTlsStream;
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupResult};
+use crate::tls::wire::{
+    CONTENT_TYPE_ALERT, CONTENT_TYPE_APPLICATION_DATA, CONTENT_TYPE_HANDSHAKE,
+    HANDSHAKE_TYPE_CLIENT_HELLO, TLS_FRAME_MAX_LEN, TLS_HEADER_LEN, parse_validated_server_hello,
+};
 use crate::util::{allocate_vec, write_all};
-
-use super::shadow_tls_server_handler::parse_validated_server_hello;
-
-// Constants from shadow_tls_server_handler
-// TODO: deduplicate consts
-const TLS_HEADER_LEN: usize = 5;
-const TLS_FRAME_MAX_LEN: usize = TLS_HEADER_LEN + 65535;
-const CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
-const CONTENT_TYPE_APPLICATION_DATA: u8 = 0x17;
-const CONTENT_TYPE_ALERT: u8 = 0x15;
-
-// Handshake message types
-const HANDSHAKE_TYPE_CLIENT_HELLO: u8 = 0x01;
 
 #[derive(Debug)]
 pub struct ShadowTlsClientHandler {

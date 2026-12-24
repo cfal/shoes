@@ -308,7 +308,7 @@ async fn legacy_malformed_server_hello_never_enables_direct() {
         for (name, hello) in &cases {
             eprintln!("{backend:?}, {name}");
             assert!(
-                crate::shadow_tls::parse_server_hello(hello).is_err(),
+                crate::tls::wire::parse_server_hello(hello).is_err(),
                 "{name}"
             );
             let (mut client, mut server) = pair(backend).await;

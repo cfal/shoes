@@ -11,10 +11,9 @@ use crate::naiveproxy::UserLookup;
 use crate::reality::{RealityServerTarget, setup_reality_server_stream};
 use crate::resolver::Resolver;
 use crate::rustls_connection_util::feed_rustls_server_connection;
-use crate::shadow_tls::{
-    ParsedClientHello, ShadowTlsServerTarget, read_client_hello, setup_shadowtls_server_stream,
-};
+use crate::shadow_tls::{ShadowTlsServerTarget, setup_shadowtls_server_stream};
 use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
+use crate::tls::wire::{ParsedClientHello, read_client_hello};
 
 use crate::address::NetLocation;
 
