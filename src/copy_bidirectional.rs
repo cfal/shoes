@@ -193,7 +193,7 @@ impl CopyBuffer {
 
 enum TransferState {
     Running,
-    ShuttingDown(Pin<Box<tokio::time::Sleep>>),
+    ShuttingDown(Option<Pin<Box<tokio::time::Sleep>>>),
     Done,
 }
 
@@ -267,9 +267,9 @@ where
         match state {
             TransferState::Running => {
                 ready!(buf.poll_copy(cx, r.as_mut(), w.as_mut()))?;
-                *state = TransferState::ShuttingDown(Box::pin(tokio::time::sleep(
-                    crate::util::SHUTDOWN_TIMEOUT,
-                )));
+                let deadline = (!w.shutdown_waits_for_peer())
+                    .then(|| Box::pin(tokio::time::sleep(crate::util::SHUTDOWN_TIMEOUT)));
+                *state = TransferState::ShuttingDown(deadline);
             }
             TransferState::ShuttingDown(deadline) => match w.as_mut().poll_shutdown(cx) {
                 Poll::Ready(result) => {
@@ -277,6 +277,9 @@ where
                     *state = TransferState::Done;
                 }
                 Poll::Pending => {
+                    let Some(deadline) = deadline else {
+                        return Poll::Pending;
+                    };
                     ready!(deadline.as_mut().poll(cx));
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -365,7 +368,8 @@ where
 /// The future will complete successfully once both directions of communication has been shut down.
 /// A direction is shut down when the reader reports EOF,
 /// at which point [`shutdown()`] is called on the corresponding writer.
-/// Each shutdown has a five-second deadline; an active read direction has no lifetime limit.
+/// Shutdown has a five-second deadline unless the transport times out peer acknowledgments itself.
+/// An active read direction has no lifetime limit.
 ///
 /// [`shutdown()`]: tokio::io::AsyncWriteExt::shutdown
 ///

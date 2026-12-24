@@ -755,6 +755,10 @@ impl AsyncPing for WebsocketStream {
 }
 
 impl AsyncStream for WebsocketStream {
+    fn shutdown_waits_for_peer(&self) -> bool {
+        self.stream.shutdown_waits_for_peer()
+    }
+
     fn flow(&self) -> Option<&std::sync::Arc<crate::control::flows::FlowEntry>> {
         self.stream.flow()
     }

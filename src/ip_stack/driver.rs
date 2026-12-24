@@ -366,7 +366,7 @@ impl TcpEntry {
         admitted_at: Instant,
     ) -> Self {
         let control = Arc::new(TcpConnectionControl::new(buffer_size, buffer_size));
-        let connection = TcpConnection::new(control.clone(), wake);
+        let connection = TcpConnection::new_outbound(control.clone(), wake);
         Self {
             control,
             // smoltcp and the return packet use IP and port only.

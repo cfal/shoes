@@ -871,6 +871,10 @@ impl<S: VisionTransport> crate::async_stream::AsyncPing for VisionStream<S> {
 }
 
 impl<S: VisionTransport> AsyncStream for VisionStream<S> {
+    fn shutdown_waits_for_peer(&self) -> bool {
+        self.tls.shutdown_waits_for_peer()
+    }
+
     fn local_addr(&self) -> Option<std::net::SocketAddr> {
         self.tls.local_addr()
     }

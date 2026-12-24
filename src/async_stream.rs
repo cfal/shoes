@@ -192,6 +192,11 @@ impl AsyncShutdownMessage for UdpSocket {
 }
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + AsyncPing + Unpin + Send + Sync {
+    /// The transport owns the timeout while shutdown waits for peer acknowledgments.
+    fn shutdown_waits_for_peer(&self) -> bool {
+        false
+    }
+
     fn local_addr(&self) -> Option<std::net::SocketAddr> {
         None
     }
@@ -533,6 +538,10 @@ impl<T: ?Sized + AsyncWriteSourcedMessage + Unpin> AsyncWriteSourcedMessage for 
 }
 
 impl<T: ?Sized + AsyncStream + Unpin> AsyncStream for Box<T> {
+    fn shutdown_waits_for_peer(&self) -> bool {
+        (**self).shutdown_waits_for_peer()
+    }
+
     fn local_addr(&self) -> Option<std::net::SocketAddr> {
         (**self).local_addr()
     }
@@ -552,6 +561,10 @@ impl<T: ?Sized + AsyncStream + Unpin> AsyncStream for Box<T> {
     }
 }
 impl<T: ?Sized + AsyncStream + Unpin> AsyncStream for &mut T {
+    fn shutdown_waits_for_peer(&self) -> bool {
+        (**self).shutdown_waits_for_peer()
+    }
+
     fn local_addr(&self) -> Option<std::net::SocketAddr> {
         (**self).local_addr()
     }

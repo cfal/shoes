@@ -212,6 +212,10 @@ impl AsyncPing for SudokuStream {
 }
 
 impl AsyncStream for SudokuStream {
+    fn shutdown_waits_for_peer(&self) -> bool {
+        self.inner.shutdown_waits_for_peer()
+    }
+
     fn local_addr(&self) -> Option<std::net::SocketAddr> {
         self.inner.local_addr()
     }

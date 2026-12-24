@@ -10,7 +10,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -36,6 +36,53 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Holds an upload burst while the next task is waiting to be scheduled.
 const CHANNEL_SIZE: usize = 128;
+
+// Leaves room for a second socket even when one full burst stalls.
+static TOTAL_SETUP: LazyLock<SetupBudget> = LazyLock::new(|| SetupBudget::new(2));
+
+#[derive(Clone)]
+struct SetupBudget {
+    destinations: Arc<Budget>,
+    packets: Arc<Budget>,
+    bytes: Arc<Budget>,
+}
+
+impl SetupBudget {
+    fn new(bursts: usize) -> Self {
+        let count = CHANNEL_SIZE * bursts;
+        Self {
+            destinations: Arc::new(Budget::new(Some(count + bursts))),
+            packets: Arc::new(Budget::new(Some(count * 2))),
+            bytes: Arc::new(Budget::new(Some(count * 65536))),
+        }
+    }
+
+    fn start(&self, total: &Self) -> Option<Arc<SetupPermits>> {
+        let local = self.destinations.acquire(1)?;
+        let global = total.destinations.acquire(1);
+        // The process limit exempts one dial per socket when full.
+        // max_udp_sessions bounds the number of sockets eligible for this exception.
+        if global.is_none() && self.destinations.snapshot().active > 1 {
+            return None;
+        }
+        Some(Arc::new((local, global)))
+    }
+
+    fn reserve_packet(&self, total: &Self, packet: QueuedPacket) -> Option<QueuedPacket> {
+        let size = packet.payload.len();
+        let permits = [
+            self.packets.acquire(1)?,
+            total.packets.acquire(1)?,
+            self.bytes.acquire(size)?,
+            total.bytes.acquire(size)?,
+        ];
+        Some(QueuedPacket {
+            payload: packet.payload.into_payload(true),
+            _setup: Some(Box::new(permits)),
+            ..packet
+        })
+    }
+}
 
 /// Response channel buffer size. Bounds memory growth when destination
 /// tasks produce responses faster than the manager can write to TUN.
@@ -81,6 +128,7 @@ pub struct TunUdpManager {
 struct QueuedPacket {
     payload: PacketBuffer,
     _permit: BudgetPermit,
+    _setup: Option<Box<[BudgetPermit; 4]>>,
 }
 
 impl QueuedPacket {
@@ -89,6 +137,7 @@ impl QueuedPacket {
         Some(Self {
             payload: payload.into_payload(compact),
             _permit: permit,
+            _setup: None,
         })
     }
 }
@@ -265,14 +314,26 @@ impl TunUdpManager {
 
         let (tx, rx) = mpsc::channel(CHANNEL_SIZE);
 
+        let selector = self.proxy_selector.clone();
+        let resolver = self.resolver.clone();
         let handle = crate::network_tasks::spawn(session_task(
             peer_addr,
             rx,
             self.response_tx.clone(),
-            self.proxy_selector.clone(),
-            self.resolver.clone(),
+            move |dest, packet: QueuedPacket| async move {
+                let stream = crate::routing::ingress::connect_udp_packet(
+                    &selector,
+                    dest,
+                    &resolver,
+                    Some(peer_addr),
+                    &packet.payload,
+                )
+                .await?;
+                Ok((stream, packet))
+            },
             self.destination_slots.clone(),
             self.destinations_per_session,
+            TOTAL_SETUP.clone(),
         ));
 
         let session = Session {
@@ -303,11 +364,20 @@ impl TunUdpManager {
     }
 }
 
+type SetupPermits = (BudgetPermit, Option<BudgetPermit>);
+
+#[cfg(test)]
+thread_local! {
+    static ENTRY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Per-destination state tracked by the session task.
 ///
 /// Aborts the destination task on drop, ensuring child tasks are cleaned
 /// up in all exit paths: graceful shutdown, LRU eviction, abort cancellation.
 struct DestinationEntry {
+    // The task owns the only strong reference until connect completes.
+    setup: Weak<SetupPermits>,
     /// Sends write requests to the destination task
     write_tx: mpsc::Sender<QueuedPacket>,
     /// Aborted on drop to terminate the destination task immediately
@@ -325,24 +395,28 @@ impl Drop for DestinationEntry {
 /// Routes outbound packets to per-destination tasks and lets those tasks
 /// forward responses directly to the TUN manager. The select loop is fully
 /// event-driven with no polling.
-async fn session_task(
+async fn session_task<
+    F: Future<Output = io::Result<(Box<dyn AsyncMessageStream>, QueuedPacket)>> + Send + 'static,
+>(
     peer_addr: SocketAddr,
     mut rx: mpsc::Receiver<(SocketAddr, QueuedPacket)>,
     response_tx: mpsc::Sender<UdpMessage>,
-    proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    connect: impl FnOnce(NetLocation, QueuedPacket) -> F + Send + Clone + 'static,
     destination_slots: Arc<Budget>,
     destinations_per_session: Option<usize>,
+    total: SetupBudget,
 ) {
+    let session = SetupBudget::new(1);
     debug!("[TunUdpSession {}] Starting", peer_addr);
 
+    let mut prune_at = 32;
     let mut destinations: HashMap<NetLocation, DestinationEntry> = HashMap::new();
     let mut cleanup_interval = interval(Duration::from_secs(30));
 
     loop {
         tokio::select! {
             packet = rx.recv() => {
-                let Some((dest_addr, packet)) = packet else {
+                let Some((dest_addr, mut packet)) = packet else {
                     debug!("[TunUdpSession {}] Channel closed", peer_addr);
                     break;
                 };
@@ -351,7 +425,7 @@ async fn session_task(
 
                 // Remove dead destination entry so we recreate below
                 if let Some(entry) = destinations.get(&dest)
-                    && entry.handle.is_finished()
+                    && entry.write_tx.is_closed()
                 {
                     debug!(
                         "[TunUdpSession {}] Destination task for {} died, recreating",
@@ -361,56 +435,59 @@ async fn session_task(
                 }
 
                 if !destinations.contains_key(&dest) {
+                    // Amortizes scans over live flows while bounding failed destination churn.
+                    if destinations.len() >= prune_at || destinations_per_session.is_some_and(|limit| destinations.len() >= limit) {
+                        destinations.retain(|_, entry| !entry.write_tx.is_closed());
+                        prune_at = (destinations.len() * 2).max(32);
+                    }
                     if destinations_per_session.is_some_and(|limit| destinations.len() >= limit) {
                         continue;
                     }
                     let Some(permit) = destination_slots.acquire(1) else {
                         continue;
                     };
-                    let setup = tokio::time::timeout(
-                        WRITE_TIMEOUT,
-                        crate::routing::ingress::connect_udp_packet(
-                            &proxy_selector, dest.clone(), &resolver, Some(peer_addr), &packet.payload,
-                        ),
-                    )
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(io::Error::new(io::ErrorKind::TimedOut, "TUN UDP setup timed out"))
-                    });
-                    let stream = match setup {
-                        Ok(stream) => stream,
-                        Err(e) => {
-                            debug!(
-                                "[TunUdpSession {}] Failed to connect to {}: {}",
-                                peer_addr, dest, e
-                            );
-                            continue;
-                        }
-                    };
-                    let Some(source_addr) = dest.to_socket_addr_nonblocking() else {
+                    let Some(permits) = session.start(&total) else {
+                        debug!("[TunUdpSession {}] Setup limit reached, dropping packet for {}", peer_addr, dest);
                         continue;
                     };
-
+                    // Each dial already bounds its first packet, including the classification payload.
+                    let first = QueuedPacket { payload: packet.payload.into_payload(true), ..packet };
+                    let setup = Arc::downgrade(&permits);
                     let (write_tx, write_rx) = mpsc::channel(CHANNEL_SIZE);
-                    let handle = crate::network_tasks::spawn(destination_task(
-                        peer_addr,
-                        source_addr,
-                        stream,
-                        write_rx,
-                        response_tx.clone(),
-                        permit,
-                    ));
-
-                    debug!(
-                        "[TunUdpSession {}] Created destination task for {}",
-                        peer_addr, dest
-                    );
-                    destinations.insert(dest.clone(), DestinationEntry { write_tx, handle });
+                    let responses = response_tx.clone();
+                    let connect = connect.clone();
+                    let target = dest.clone();
+                    let handle = crate::network_tasks::spawn(async move {
+                        let result = tokio::time::timeout(WRITE_TIMEOUT, connect(target, first))
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(io::Error::new(io::ErrorKind::TimedOut, "TUN UDP setup timed out"))
+                            });
+                        let (stream, first) = match result {
+                            Ok(connected) => connected,
+                            Err(e) => {
+                                debug!("[TunUdpSession {}] Failed to connect to {}: {}", peer_addr, dest_addr, e);
+                                return;
+                            }
+                        };
+                        drop(permits);
+                        destination_task(peer_addr, dest_addr, stream, write_rx, responses, permit, Some(first)).await;
+                    });
+                    debug!("[TunUdpSession {}] Created destination task for {}", peer_addr, dest);
+                    destinations.insert(dest, DestinationEntry { setup, write_tx, handle });
+                    #[cfg(test)]
+                    ENTRY_COUNT.set(destinations.len());
+                    continue;
                 }
 
-                // Forward payload to destination task. Uses try_send to avoid
-                // blocking the session loop on a single slow destination.
                 let entry = destinations.get(&dest).unwrap();
+                if entry.setup.strong_count() != 0 {
+                    let Some(reserved) = session.reserve_packet(&total, packet) else {
+                        debug!("[TunUdpSession {}] Setup queue limit reached, dropping packet for {}", peer_addr, dest);
+                        continue;
+                    };
+                    packet = reserved;
+                }
                 match entry.write_tx.try_send(packet) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(_)) => {
@@ -441,6 +518,7 @@ async fn session_task(
                     }
                     alive
                 });
+                prune_at = (destinations.len() * 2).max(32);
             }
         }
     }
@@ -462,13 +540,13 @@ async fn destination_task(
     mut write_rx: mpsc::Receiver<QueuedPacket>,
     response_tx: mpsc::Sender<UdpMessage>,
     _permit: BudgetPermit,
+    mut pending: Option<QueuedPacket>,
 ) {
     let mut read_buf = vec![0u8; 65535];
     let sleep = tokio::time::sleep(CONNECTION_TIMEOUT);
     tokio::pin!(sleep);
     let write_timeout = tokio::time::sleep(WRITE_TIMEOUT);
     tokio::pin!(write_timeout);
-    let mut pending: Option<QueuedPacket> = None;
     let mut flushing = false;
 
     loop {

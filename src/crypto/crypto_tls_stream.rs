@@ -543,6 +543,10 @@ impl<IO: AsyncStream> AsyncPing for CryptoTlsStream<IO> {
 }
 
 impl<IO: AsyncStream> AsyncStream for CryptoTlsStream<IO> {
+    fn shutdown_waits_for_peer(&self) -> bool {
+        self.io.shutdown_waits_for_peer()
+    }
+
     fn local_addr(&self) -> Option<std::net::SocketAddr> {
         self.io.local_addr()
     }
