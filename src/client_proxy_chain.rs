@@ -209,6 +209,7 @@ impl ClientProxyChain {
         }
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) fn record_carrier_demand(&self) {
         if crate::control::url_test::is_background() {
             return;
@@ -262,6 +263,7 @@ impl ClientProxyChain {
             .await
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) async fn connect_tcp_pinned(
         &self,
         target: ResolvedLocation,

@@ -80,6 +80,7 @@ pub type ResolvedXhttpServerConfig = xhttp::XhttpServerRecord<ResolvedServerProx
 pub struct ResolvedWireguardClientConfig {
     #[serde(flatten)]
     pub(crate) settings: wireguard::WireguardClientRecord<ResolvedClientChain>,
+    #[cfg(unix)]
     #[serde(skip)]
     pub(crate) endpoint_id: String,
     #[serde(skip)]

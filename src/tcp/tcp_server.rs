@@ -9,6 +9,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::tcp_client_handler_factory::create_tcp_client_proxy_selector;
+#[cfg(unix)]
 use super::tcp_server_handler_factory::create_tcp_server_handler;
 
 use crate::async_stream::{AsyncFlushMessage, AsyncMessageStream, AsyncStream};
@@ -747,8 +748,8 @@ async fn start_tcp_servers(
             }
             #[cfg(not(target_family = "unix"))]
             {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
+                let _ = path_buf;
+                return Err(std::io::Error::other(
                     "Unix sockets are not supported on this platform",
                 ));
             }

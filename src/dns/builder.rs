@@ -156,6 +156,7 @@ impl DnsRegistry {
         })
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) async fn rule_bootstrap(&self, url: &str) -> std::io::Result<Arc<dyn Resolver>> {
         if let Some(resolver) = self.get_by_name(url) {
             if self.system_groups.get(url) == Some(&true) {

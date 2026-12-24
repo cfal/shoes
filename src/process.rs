@@ -85,8 +85,10 @@ async fn load_candidate(
         }
         #[cfg(not(unix))]
         let _ = (cache_lease, retained_ranges);
-        let (mut configs, _) = config::convert_cert_paths(configs).await?;
-        let mut memory = crate::rule_set::MemorySources::new();
+        let (configs, _) = config::convert_cert_paths(configs).await?;
+        let memory = crate::rule_set::MemorySources::new();
+        #[cfg(unix)]
+        let (mut configs, mut memory) = (configs, memory);
         #[cfg(unix)]
         if for_runtime {
             (configs, memory) = crate::rule_updater::bootstrap(
@@ -193,6 +195,8 @@ async fn prepare_tracking(
         previous.map_or(&[], DnsRegistry::forbidden_ranges),
     )
     .await?;
+    #[cfg(not(unix))]
+    let _ = (snapshot, memory);
     network.validate(&validated.configs)?;
     for config in &mut validated.configs {
         if let ResolvedConfig::TunServer(tun) = config

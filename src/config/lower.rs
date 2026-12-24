@@ -51,6 +51,7 @@ fn client_protocol(
                     resource_limits: config.resource_limits,
                     peer_client_chain: carrier,
                 },
+                #[cfg(unix)]
                 endpoint_id: String::new(),
                 connector: None,
             }))

@@ -77,7 +77,10 @@ where
 
 pub(crate) enum TcpAttemptEvent {
     Started,
-    Finished { timed_out: bool },
+    Finished {
+        #[cfg(unix)]
+        timed_out: bool,
+    },
 }
 
 pub(crate) async fn connect_tcp_candidates_observed<T, F>(
@@ -139,7 +142,10 @@ where
                     // A queued fallback can lose the race before its first poll.
                     observe(TcpAttemptEvent::Started);
                     let result = tokio::time::timeout(TCP_ATTEMPT_TIMEOUT, attempt).await;
-                    observe(TcpAttemptEvent::Finished { timed_out: result.is_err() });
+                    observe(TcpAttemptEvent::Finished {
+                        #[cfg(unix)]
+                        timed_out: result.is_err(),
+                    });
                     let result = result.unwrap_or_else(|_| Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut, format!("TCP connect to {address} timed out"),
                     )));

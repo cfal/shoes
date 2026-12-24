@@ -329,7 +329,10 @@ pub fn new_tcp_listener(
 
         // This should be handled during config validation.
         #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
-        panic!("Could not bind to device, unsupported platform.")
+        {
+            let _ = interface;
+            panic!("Could not bind to device, unsupported platform.")
+        }
     }
 
     socket.bind(&SockAddr::from(bind_address))?;

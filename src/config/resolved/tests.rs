@@ -2,6 +2,7 @@ use super::*;
 use crate::config::{
     ClientChain, ClientChainHop, ClientConfigGroup, ValidatedConfigs, create_server_configs,
 };
+#[cfg(unix)]
 use crate::control::catalog::CatalogNode;
 use serde_json::{Value, json};
 

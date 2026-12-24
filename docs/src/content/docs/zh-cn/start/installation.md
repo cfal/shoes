@@ -5,11 +5,20 @@ description: "安装 shoes，并确认文档与配置所对应的版本。"
 
 ## 发行版二进制文件
 
-从 [GitHub Releases](https://github.com/cfal/shoes/releases) 下载适合操作系统和架构的压缩包。解压后将 `shoes` 可执行文件放入 `PATH`。请阅读对应版本的说明，确认支持的平台、校验和与安装要求。
+从 [GitHub Releases](https://github.com/cfal/shoes/releases) 下载适合操作系统和架构的压缩包。Unix 压缩包包含 `shoes`；Windows 的 `shoes-x86_64-pc-windows-msvc.zip` 压缩包包含 `shoes.exe`。解压后将可执行文件放入 `PATH`，或直接从解压目录运行。请阅读对应版本的说明，确认支持的平台、校验和与安装要求。
 
 ```sh
 shoes --version
 ```
+
+在 Windows 上，可以使用 PowerShell 解压并运行，无需进行系统级安装：
+
+```powershell
+Expand-Archive .\shoes-x86_64-pc-windows-msvc.zip -DestinationPath .\shoes
+.\shoes\shoes.exe --version
+```
+
+Windows 构建不支持 TUN、WireGuard、Unix 域套接字（包括 `path` 监听器和 `clash_api_path`）、远程规则更新或 `rule_cache_dir`，也不支持通过 `bind_interface` 将套接字绑定到网络接口。需要这些功能的配置会被拒绝。本地文件规则源仍可使用。
 
 本站页眉显示文档对应的源代码版本。开发版文档可能包含最新发行版尚未提供的功能。使用旧版本时，请查阅其 Git 标签中的文档，不要假定本站的所有字段都受该版本支持。
 

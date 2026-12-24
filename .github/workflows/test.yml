@@ -25,6 +25,28 @@ env:
   NAIVE_CADDY_SHA256: ac97057c925bb098eb575e7b0cb8bd547d4c5f845b09a3dedfbe34444aa7ae88
 
 jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+      with:
+        toolchain: 1.100.1
+        targets: x86_64-pc-windows-msvc
+        components: clippy
+    - uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-msvc-${{ hashFiles('**/Cargo.lock', '.cargo/config.toml') }}
+    - run: cargo test --locked --lib --bins --target x86_64-pc-windows-msvc
+    - run: cargo clippy --locked --lib --bins --target x86_64-pc-windows-msvc -- -D warnings
+
   dependency-notices:
     name: Dependency notices
     runs-on: ubuntu-latest

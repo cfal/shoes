@@ -4,7 +4,9 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -852,12 +854,14 @@ async fn tun_worker_failure_exits_nonzero_and_releases_other_listeners() {
     }
 }
 
+#[cfg(unix)]
 fn forward(address: SocketAddr, target: SocketAddr) -> String {
     format!(
         "- global_settings: {{reload_grace_secs: 2}}\n- address: '{address}'\n  protocol:\n    type: forward\n    target: '{target}'\n"
     )
 }
 
+#[cfg(unix)]
 async fn roundtrip(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
     timeout(Duration::from_secs(2), async {
         stream.write_all(b"still serving").await.unwrap();

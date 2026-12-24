@@ -6,13 +6,29 @@ description: Install shoes and check which version your configuration targets.
 ## Release binaries
 
 Download the archive for your operating system and architecture from
-[GitHub Releases](https://github.com/cfal/shoes/releases). Extract it and put
-the `shoes` executable on your `PATH`. Read that release's notes for supported
-platforms, checksums, and installation requirements.
+[GitHub Releases](https://github.com/cfal/shoes/releases). Unix archives contain
+`shoes`. The Windows `shoes-x86_64-pc-windows-msvc.zip` archive contains
+`shoes.exe`. Extract the archive and put the executable on your `PATH`, or invoke
+it directly from the extraction directory. Read that release's notes for
+supported platforms, checksums, and installation requirements.
 
 ```sh
 shoes --version
 ```
+
+On Windows, PowerShell can extract and run the binary without installing it
+system-wide.
+
+```powershell
+Expand-Archive .\shoes-x86_64-pc-windows-msvc.zip -DestinationPath .\shoes
+.\shoes\shoes.exe --version
+```
+
+Windows builds do not support TUN, WireGuard, Unix-domain sockets (including
+`path` listeners and `clash_api_path`), remote rule updates or `rule_cache_dir`,
+or binding sockets to an interface with `bind_interface`. Configurations that
+require these features are rejected. Local file-based rule sources remain
+available.
 
 This site's header identifies the documented source revision.
 Development documentation can describe features absent from the latest release.
