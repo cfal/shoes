@@ -1,5 +1,6 @@
 use super::*;
 use crate::atomic::AtomicU64;
+use crate::dns::IpStrategy;
 use std::collections::HashMap;
 use std::net::SocketAddrV6;
 use std::sync::Mutex;
@@ -10,7 +11,7 @@ use tendns::hickory_proto::{
     serialize::binary::{BinEncodable, BinEncoder, NameEncoding},
 };
 use tendns::{
-    Discovery, IpStrategy, Policy,
+    Discovery, Policy,
     names::canonical_name,
     protocol::{Entry, Publication, Secret, Value, encrypt},
 };
@@ -89,16 +90,18 @@ impl Resolver for Mock {
     }
 }
 
+const KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
 fn policy() -> Arc<Policy> {
     Arc::new(
         Policy::new(
             vec![Discovery {
                 domain: canonical_name("example.com").unwrap(),
-                key: Arc::new(
-                    Secret::decode("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc").unwrap(),
-                ),
+                key: Arc::new(Secret::decode(KEY).unwrap()),
             }],
-            vec![canonical_name("hex.test").unwrap()],
+            vec![
+                canonical_name("hex.test").unwrap(),
+                canonical_name("xn--bcher-kva.test").unwrap(),
+            ],
             60,
             1024,
         )
@@ -108,13 +111,8 @@ fn policy() -> Arc<Policy> {
 
 fn adapter(raw: Arc<Mock>, clock: Arc<Clock>) -> TendnsResolver {
     let policy = policy();
-    let mut adapter = TendnsResolver::new(
-        policy.clone(),
-        raw.clone(),
-        IpStrategy::Ipv4AndIpv6,
-        Duration::from_secs(5),
-    )
-    .unwrap();
+    let mut adapter =
+        TendnsResolver::new(policy.clone(), raw.clone(), Some(IpStrategy::Ipv4AndIpv6));
     adapter.private = Arc::new(tendns::Resolver::with_clock(
         policy,
         Arc::new(RawExchange(raw)),
@@ -124,15 +122,22 @@ fn adapter(raw: Arc<Mock>, clock: Arc<Clock>) -> TendnsResolver {
 }
 
 fn parent(raw: &Mock, value: Value) {
+    publish(raw, 100, vec![value]);
+}
+
+fn publish(raw: &Mock, issued_at: u64, values: Vec<Value>) {
     let policy = policy();
     let owner = &policy.discovery()[0].domain;
     let publication = Publication {
-        issued_at: 100,
-        expires_at: 200,
-        entries: vec![Entry {
-            subdomain: "nas".into(),
-            value,
-        }],
+        issued_at,
+        expires_at: issued_at + 100,
+        entries: values
+            .into_iter()
+            .map(|value| Entry {
+                subdomain: "nas".into(),
+                value,
+            })
+            .collect(),
     };
     let encrypted = encrypt(&publication, &policy.discovery()[0].key, owner).unwrap();
     raw.records.lock().unwrap().insert(
@@ -167,27 +172,31 @@ fn query(host: &str, kind: RecordType) -> Vec<u8> {
 }
 
 #[test]
-fn constructor_rejects_zero_and_excessive_budgets() {
-    for budget in [Duration::ZERO, Duration::from_secs(86_401), Duration::MAX] {
-        let error = TendnsResolver::new(
-            policy(),
-            Arc::new(Mock::default()),
-            IpStrategy::Ipv4AndIpv6,
-            budget,
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    }
-    for budget in [Duration::from_nanos(1), Duration::from_secs(86_400)] {
-        assert!(
-            TendnsResolver::new(
-                policy(),
-                Arc::new(Mock::default()),
-                IpStrategy::Ipv4AndIpv6,
-                budget,
-            )
-            .is_ok()
-        );
+fn classifies_native_and_international_names() {
+    let resolver = adapter(
+        Arc::new(Mock::default()),
+        Arc::new(Clock(AtomicU64::new(100))),
+    );
+    for (host, expected) in [
+        ("ＮＡＳ.ＥＸＡＭＰＬＥ.com", Some(true)),
+        ("www.bücher.test", Some(true)),
+        ("bücher.public", Some(false)),
+        ("-nas.Example.Com.", Some(true)),
+        ("-edge.lan", Some(false)),
+        ("notexample.com", Some(false)),
+        ("", None),
+        (".", None),
+        ("a..b", None),
+        ("a..", None),
+        ("a\\b", None),
+        ("a․b", None),
+        (&format!("{}example.com", "abcd.".repeat(51)), Some(true)),
+    ] {
+        let result = resolver.is_private_name(host);
+        if let Err(error) = &result {
+            assert_eq!(error.to_string(), "invalid hostname");
+        }
+        assert_eq!(result.ok(), expected, "{host}");
     }
 }
 
@@ -198,7 +207,7 @@ async fn private_lookup_uses_selected_raw_txt_and_preserves_the_port() {
     let adapter = adapter(raw.clone(), Arc::new(Clock(AtomicU64::new(100))));
     assert_eq!(
         adapter
-            .resolve_location(&location("NaS.Example.COM"))
+            .resolve_location(&location("ＮａＳ.Example.COM"))
             .await
             .unwrap(),
         vec!["192.0.2.7:443".parse().unwrap()]
@@ -266,7 +275,7 @@ async fn unicode_dot_equivalents_cannot_escape_private_resolution() {
 async fn native_underscore_names_delegate_but_private_names_do_not() {
     let raw = Arc::new(Mock::default());
     let adapter = adapter(raw.clone(), Arc::new(Clock(AtomicU64::new(100))));
-    let public = location("peer_service.public");
+    let public = location("-edge.peer_service.public");
     adapter.resolve_location(&public).await.unwrap();
     assert_eq!(raw.lookups.lock().unwrap().as_slice(), &[public]);
     assert!(raw.calls.lock().unwrap().is_empty());
@@ -298,10 +307,11 @@ async fn invalid_hostnames_fail_closed_before_native_or_txt_work() {
         "public\\.test",
         "a+b.lan",
         "a+b.example.com",
-        "-edge.lan",
         "-edge.example.com",
         "my printer.local",
         "my printer.example.com",
+        "fe80::1%+42",
+        "[fe80::1%+42]",
         "fe80::1%",
         "fe80::1%4294967296",
         "[fe80::1%42",
@@ -402,7 +412,7 @@ async fn protected_budgets_start_before_the_returned_futures_are_polled() {
     let lookup = adapter.resolve_location(&location("nas.example.com"));
     let exchange = adapter.exchange(query("nas.example.com.", RecordType::A));
 
-    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::advance(Duration::from_secs(10)).await;
 
     for error in [lookup.await.unwrap_err(), exchange.await.unwrap_err()] {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
@@ -416,14 +426,14 @@ async fn protected_budgets_start_before_the_returned_futures_are_polled() {
 async fn one_deadline_bounds_both_txt_owners_and_external_fallback() {
     for alias in [false, true] {
         let raw = Arc::new(Mock {
-            delay: Duration::from_secs(3),
+            delay: Duration::from_secs(6),
             ..Default::default()
         });
         if alias {
             parent(&raw, Value::Cname(canonical_name("public.test").unwrap()));
         }
         let adapter = adapter(raw.clone(), Arc::new(Clock(AtomicU64::new(100))));
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + Duration::from_secs(10);
         let error = adapter
             .resolve_location(&location("nas.example.com"))
             .await
@@ -493,7 +503,7 @@ async fn external_cname_is_absolute_and_expiry_is_rechecked_after_fallback() {
             });
             parent(&raw, Value::Cname(canonical_name("public.test").unwrap()));
             let mut adapter = adapter(raw.clone(), clock);
-            adapter.strategy = strategy;
+            adapter.strategy = Some(strategy);
             let result = adapter.resolve_location(&location("nas.example.com")).await;
             assert_eq!(result.is_err(), expires);
             if !expires {
@@ -610,12 +620,12 @@ async fn protected_raw_queries_validate_all_questions_and_expired_deadlines() {
 async fn protected_raw_exchange_uses_the_earlier_caller_deadline_or_private_budget() {
     for caller_seconds in [2, 30] {
         let raw = Arc::new(Mock {
-            delay: Duration::from_secs(10),
+            delay: Duration::from_secs(12),
             ..Default::default()
         });
         let adapter = adapter(raw.clone(), Arc::new(Clock(AtomicU64::new(100))));
         let now = Instant::now();
-        let end = now + Duration::from_secs(caller_seconds.min(5));
+        let end = now + Duration::from_secs(caller_seconds.min(10));
         let error = adapter
             .exchange_with_deadline(
                 query("nas.example.com.", RecordType::A),
@@ -734,4 +744,137 @@ async fn protected_raw_signed_and_nonquery_messages_never_reach_upstream() {
     }
     assert!(raw.calls.lock().unwrap().is_empty());
     assert!(raw.lookups.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn published_addresses_follow_strategy_after_filtering() {
+    use IpStrategy::*;
+    let v4 = Value::A("192.0.2.1".parse().unwrap());
+    let v6 = Value::Aaaa("2001:db8::1".parse().unwrap());
+    let both = vec![v6.clone(), v4];
+    let a = "192.0.2.1:443";
+    let b = "[2001:db8::1]:443";
+    let empty = vec![
+        Value::A("0.0.0.0".parse().unwrap()),
+        Value::Aaaa("::".parse().unwrap()),
+        Value::Aaaa("::ffff:0.0.0.0".parse().unwrap()),
+    ];
+    for (values, strategy, expected) in [
+        (both.clone(), None, vec![a, b]),
+        (both.clone(), Some(Ipv4Only), vec![a]),
+        (both.clone(), Some(Ipv6Only), vec![b]),
+        (both.clone(), Some(Ipv4ThenIpv6), vec![a]),
+        (both.clone(), Some(Ipv6ThenIpv4), vec![b]),
+        (both, Some(Ipv4AndIpv6), vec![b, a]),
+        (vec![empty[0].clone(), v6], Some(Ipv4ThenIpv6), vec![b]),
+        (empty, None, vec![]),
+    ] {
+        let raw = Arc::new(Mock::default());
+        publish(&raw, 100, values);
+        let mut resolver = adapter(raw.clone(), Arc::new(Clock(AtomicU64::new(100))));
+        resolver.strategy = strategy;
+        let result = resolver
+            .resolve_location(&location("nas.example.com"))
+            .await;
+        if expected.is_empty() {
+            for error in [
+                result.unwrap_err(),
+                resolver
+                    .resolve_location(&location("00000000.hex.test"))
+                    .await
+                    .unwrap_err(),
+            ] {
+                assert_eq!(error.kind(), io::ErrorKind::NotFound);
+                assert_eq!(
+                    error
+                        .get_ref()
+                        .unwrap()
+                        .downcast_ref::<tendns::LookupError>(),
+                    Some(&tendns::LookupError::NoData)
+                );
+            }
+        } else {
+            assert_eq!(
+                result.unwrap(),
+                expected
+                    .into_iter()
+                    .map(|s| s.parse::<SocketAddr>().unwrap())
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert!(raw.lookups.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn publication_uses_corrected_clock() {
+    const CHILD: &str = "SHOES_TENDNS_CLOCK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        shoes_test_support::isolated::run_isolated(
+            "dns::tendns_resolver::tests::publication_uses_corrected_clock",
+            CHILD,
+            "1",
+        );
+        return;
+    }
+    let raw = Arc::new(Mock::default());
+    publish(
+        &raw,
+        crate::clock::unix_seconds().unwrap() + 600,
+        vec![Value::A("192.0.2.1".parse().unwrap())],
+    );
+    let _offset = crate::clock::test_offset(600_000_000);
+    let resolver = TendnsResolver::new(policy(), raw, None);
+    assert_eq!(
+        resolver
+            .resolve_location(&location("nas.example.com"))
+            .await
+            .unwrap(),
+        vec!["192.0.2.1:443".parse().unwrap()]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn warnings_are_limited_and_identify_only_the_domain() {
+    for alias in [false, true] {
+        let raw = Arc::new(Mock {
+            alter: Some(|reply| {
+                if reply.queries[0].query_type() == RecordType::A {
+                    reply.metadata.response_code = ResponseCode::ServFail;
+                }
+            }),
+            ..Default::default()
+        });
+        parent(&raw, Value::Cname(canonical_name("public.test").unwrap()));
+        let resolver = adapter(
+            raw,
+            Arc::new(Clock(AtomicU64::new(if alias { 100 } else { 200 }))),
+        );
+        for (seconds, count) in [(0, 1), (29, 0), (1, 1)] {
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            let capture = crate::logging::test_capture::Capture::new();
+            let result = resolver
+                .exchange(query("nas.example.com.", RecordType::A))
+                .await;
+            if alias {
+                assert_eq!(
+                    Message::from_vec(&result.unwrap())
+                        .unwrap()
+                        .metadata
+                        .response_code,
+                    ResponseCode::ServFail
+                );
+            } else {
+                assert!(result.is_err());
+            }
+            let output = capture.finish();
+            assert!(!output.contains(KEY) && !output.contains("nas.example.com"));
+            assert_eq!(
+                output
+                    .matches("tendns lookup for example.com. failed:")
+                    .count(),
+                count
+            );
+        }
+    }
 }

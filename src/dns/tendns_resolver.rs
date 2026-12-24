@@ -57,20 +57,46 @@ impl tendns::Exchange for RawExchange {
     }
 }
 
-/// Staged real-resolution adapter. Builders must keep fake-IP and synthetic-address
-/// guards outside it, and must not cache its completed address results.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct CorrectedClock;
+impl tendns::resolver::Clock for CorrectedClock {
+    fn now(&self) -> anyhow::Result<u64> {
+        Ok(crate::clock::unix_seconds()?)
+    }
+}
+
+#[derive(Default)]
+struct Warnings(std::sync::Mutex<Option<Instant>>);
+impl Warnings {
+    fn warn(&self, policy: &tendns::Policy, name: &Name, reason: impl fmt::Display) {
+        let mut last = self.0.lock().unwrap();
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return;
+        }
+        *last = Some(Instant::now());
+        drop(last);
+        if let Some(domain) = policy
+            .discovery_for(name)
+            .map(|d| &d.domain)
+            .or_else(|| policy.hex_zones().iter().find(|z| z.zone_of(name)))
+        {
+            log::warn!("tendns lookup for {domain} failed: {reason}");
+        }
+    }
+}
+
 pub(super) struct TendnsResolver {
     private: Arc<tendns::Resolver>,
+    warnings: Arc<Warnings>,
     raw: Arc<dyn Resolver>,
-    strategy: tendns::IpStrategy,
-    budget: Duration,
+    strategy: Option<super::IpStrategy>,
 }
 
 impl fmt::Debug for TendnsResolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TendnsResolver")
             .field("strategy", &self.strategy)
-            .field("budget", &self.budget)
             .finish_non_exhaustive()
     }
 }
@@ -79,30 +105,30 @@ impl TendnsResolver {
     pub(super) fn new(
         policy: Arc<tendns::Policy>,
         raw: Arc<dyn Resolver>,
-        strategy: tendns::IpStrategy,
-        budget: Duration,
-    ) -> io::Result<Self> {
-        if budget.is_zero() || budget > Duration::from_secs(86_400) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "tendns budget must be positive and at most 24 hours",
-            ));
-        }
-        Ok(Self {
-            private: Arc::new(tendns::Resolver::new(
+        strategy: Option<super::IpStrategy>,
+    ) -> Self {
+        Self {
+            warnings: Default::default(),
+            private: Arc::new(tendns::Resolver::with_clock(
                 policy,
                 Arc::new(RawExchange(raw.clone())),
+                Arc::new(CorrectedClock),
             )),
             raw,
             strategy,
-            budget,
-        })
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_private_name(&self, host: &str) -> io::Result<bool> {
+        classify(self.private.policy(), host).map(|name| name.is_some())
     }
 
     fn exchange_inner(&self, bytes: Vec<u8>, deadline: Option<Instant>) -> DnsExchangeFuture {
         let private = self.private.clone();
         let raw = self.raw.clone();
-        let private_deadline = Instant::now() + self.budget;
+        let warnings = self.warnings.clone();
+        let private_deadline = Instant::now() + LOOKUP_TIMEOUT;
         Box::pin(async move {
             let request = super::message::decode(&bytes)?;
             if !request
@@ -126,10 +152,18 @@ impl TendnsResolver {
             };
             let response = match invalid {
                 Some(code) => tendns::resolver::local_response(&request, code),
-                None => private
-                    .answer_with_deadline(request, deadline)
-                    .await
-                    .map_err(map_error)?,
+                None => {
+                    let name = request.queries[0].name().clone();
+                    let answer = private.answer_with_deadline(request, deadline).await;
+                    match &answer {
+                        Err(error) => warnings.warn(private.policy(), &name, error),
+                        Ok(reply) if reply.metadata.response_code == ResponseCode::ServFail => {
+                            warnings.warn(private.policy(), &name, "SERVFAIL")
+                        }
+                        _ => {}
+                    }
+                    answer.map_err(map_error)?
+                }
             };
             response.to_vec().map_err(io::Error::other)
         })
@@ -141,62 +175,56 @@ impl Resolver for TendnsResolver {
         let Address::Hostname(host) = location.address() else {
             return self.raw.resolve_location(location);
         };
-        // Inputs are hostnames, not DNS presentation strings with escape sequences.
-        if host.is_empty() || host.contains('\\') {
-            return Box::pin(async {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid hostname",
-                ))
-            });
-        }
-        if is_ip_literal(host) {
-            return self.raw.resolve_location(location);
-        }
-        // Normalizes UTS 46 separators before Hickory splits the name into labels.
-        let normalized = host.replace(['\u{3002}', '\u{ff0e}', '\u{ff61}'], ".");
-        let name = match Name::from_str_relaxed(&normalized) {
-            Ok(name) => name,
-            Err(error) => {
-                // Rejects unparseable names rather than trusting native canonicalization
-                // not to turn them into protected names.
-                return Box::pin(
-                    async move { Err(io::Error::new(io::ErrorKind::InvalidInput, error)) },
-                );
-            }
+        let name = match classify(self.private.policy(), host) {
+            Ok(None) => return self.raw.resolve_location(location),
+            Err(e) => return Box::pin(async move { Err(e) }),
+            Ok(Some(PrivateName::Parsed(name))) => name,
+            Ok(Some(PrivateName::Ascii(host))) => match Name::from_str_relaxed(host.as_ref()) {
+                Ok(name) if self.private.policy().claims(&name) => name,
+                _ => {
+                    return Box::pin(async {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "invalid private hostname",
+                        ))
+                    });
+                }
+            },
         };
-        if !self.private.policy().claims(&name) {
-            return self.raw.resolve_location(location);
-        }
         let private = self.private.clone();
         let raw = self.raw.clone();
         let strategy = self.strategy;
         let port = location.port();
-        let deadline = Instant::now() + self.budget;
+        let deadline = Instant::now() + LOOKUP_TIMEOUT;
         Box::pin(async move {
             let mut external = None;
             let native_addresses = &mut external;
             let addresses = private
-                .lookup_ip(name, strategy, deadline, |target, deadline| async move {
-                    check_deadline(deadline)?;
-                    let location = NetLocation::new(Address::Hostname(target.to_ascii()), port);
-                    // lookup_ip bounds this fallback with the same deadline.
-                    let addresses = raw.resolve_location(&location).await?;
-                    let ips = addresses.iter().map(SocketAddr::ip).collect();
-                    *native_addresses = Some(addresses);
-                    Ok(ips)
-                })
+                .lookup_ip(
+                    name,
+                    tendns::IpStrategy::Ipv4AndIpv6,
+                    deadline,
+                    |target, deadline| async move {
+                        check_deadline(deadline)?;
+                        let location = NetLocation::new(Address::Hostname(target.to_ascii()), port);
+                        // lookup_ip bounds this fallback with the same deadline.
+                        let addresses = raw.resolve_location(&location).await?;
+                        let ips = addresses.iter().map(SocketAddr::ip).collect();
+                        *native_addresses = Some(addresses);
+                        Ok(ips)
+                    },
+                )
                 .await
                 .map_err(map_error)?;
             // Retains native IPv6 scope/flow information after private CNAME traversal.
-            if let Some(mut native) = external {
-                native.retain(|address| addresses.contains(&address.ip()));
-                return Ok(native);
-            }
-            Ok(addresses
-                .into_iter()
-                .map(|ip| SocketAddr::new(ip, port))
-                .collect())
+            let mut sockets = external.unwrap_or_else(|| {
+                addresses
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect()
+            });
+            select(&mut sockets, strategy)?;
+            Ok(sockets)
         })
     }
 
@@ -299,6 +327,30 @@ pub(crate) fn classify<'a>(
         return Err(invalid());
     }
     Ok(policy.claims(&name).then_some(PrivateName::Parsed(name)))
+}
+
+fn select(sockets: &mut Vec<SocketAddr>, strategy: Option<super::IpStrategy>) -> io::Result<()> {
+    use super::IpStrategy::*;
+    sockets.retain(|s| !s.ip().to_canonical().is_unspecified());
+    let v4 = sockets.iter().any(SocketAddr::is_ipv4);
+    let v6 = sockets.iter().any(SocketAddr::is_ipv6);
+    sockets.retain(|s| match strategy.unwrap_or(Ipv4AndIpv6) {
+        Ipv4Only => s.is_ipv4(),
+        Ipv6Only => s.is_ipv6(),
+        Ipv4ThenIpv6 => !v4 || s.is_ipv4(),
+        Ipv6ThenIpv4 => !v6 || s.is_ipv6(),
+        Ipv4AndIpv6 => true,
+    });
+    if sockets.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            tendns::LookupError::NoData,
+        ));
+    }
+    if strategy.is_none() {
+        sockets.sort_by_key(SocketAddr::is_ipv6);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
