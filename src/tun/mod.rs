@@ -358,11 +358,13 @@ async fn relay_connected<T: crate::async_stream::AsyncStream>(
 
     let wire_destination = routed.wire_destination;
     if writes.is_ok() {
-        match crate::copy_bidirectional::copy_bidirectional(
+        // Either stack socket may need to drain unacknowledged bytes before FIN.
+        match crate::copy_bidirectional::copy_bidirectional_with_shutdown_timeout(
             &mut connection,
             &mut *remote,
             false,
             false,
+            None,
         )
         .await
         {

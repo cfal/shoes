@@ -1334,10 +1334,6 @@ impl AsyncShutdownMessage for ShadowsocksStream {
 }
 
 impl AsyncStream for ShadowsocksStream {
-    fn shutdown_waits_for_peer(&self) -> bool {
-        self.stream.shutdown_waits_for_peer()
-    }
-
     fn local_addr(&self) -> Option<std::net::SocketAddr> {
         self.stream.local_addr()
     }

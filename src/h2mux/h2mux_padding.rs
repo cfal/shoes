@@ -301,10 +301,6 @@ impl<S: AsyncStream> AsyncPing for H2MuxPaddingStream<S> {
 }
 
 impl<S: AsyncStream> AsyncStream for H2MuxPaddingStream<S> {
-    fn shutdown_waits_for_peer(&self) -> bool {
-        self.inner.shutdown_waits_for_peer()
-    }
-
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         self.inner.peer_addr()
     }

@@ -192,7 +192,7 @@ impl CopyBuffer {
 }
 
 enum TransferState {
-    Running,
+    Running(Option<std::time::Duration>),
     ShuttingDown(Option<Pin<Box<tokio::time::Sleep>>>),
     Done,
 }
@@ -223,6 +223,7 @@ impl<'a, A: AsyncStream + ?Sized, B: AsyncStream + ?Sized> CopyBidirectional<'a,
         b_need_initial_flush: bool,
         a_to_b_buf_size: usize,
         b_to_a_buf_size: usize,
+        shutdown_timeout: Option<std::time::Duration>,
     ) -> Self {
         let sleep_future = if a.supports_ping() || b.supports_ping() {
             Some(Box::pin(tokio::time::sleep(
@@ -240,8 +241,8 @@ impl<'a, A: AsyncStream + ?Sized, B: AsyncStream + ?Sized> CopyBidirectional<'a,
             // Each buffer's flush obligation belongs to its writer, not its reader.
             a_buf: CopyBuffer::new(a_to_b_buf_size, b_need_initial_flush),
             b_buf: CopyBuffer::new(b_to_a_buf_size, a_need_initial_flush),
-            a_to_b: TransferState::Running,
-            b_to_a: TransferState::Running,
+            a_to_b: TransferState::Running(shutdown_timeout),
+            b_to_a: TransferState::Running(shutdown_timeout),
             sleep_future,
             #[cfg(target_os = "linux")]
             allow_splice: false,
@@ -265,10 +266,9 @@ where
 
     loop {
         match state {
-            TransferState::Running => {
+            TransferState::Running(timeout) => {
                 ready!(buf.poll_copy(cx, r.as_mut(), w.as_mut()))?;
-                let deadline = (!w.shutdown_waits_for_peer())
-                    .then(|| Box::pin(tokio::time::sleep(crate::util::SHUTDOWN_TIMEOUT)));
+                let deadline = timeout.map(|duration| Box::pin(tokio::time::sleep(duration)));
                 *state = TransferState::ShuttingDown(deadline);
             }
             TransferState::ShuttingDown(deadline) => match w.as_mut().poll_shutdown(cx) {
@@ -340,8 +340,8 @@ where
         // packet to wake us. Recheck after both directions have been polled.
         #[cfg(target_os = "linux")]
         if *allow_splice
-            && matches!(a_to_b, TransferState::Running)
-            && matches!(b_to_a, TransferState::Running)
+            && matches!(a_to_b, TransferState::Running(_))
+            && matches!(b_to_a, TransferState::Running(_))
             && a_buf.can_handoff()
             && b_buf.can_handoff()
             && !a.supports_ping()
@@ -368,7 +368,7 @@ where
 /// The future will complete successfully once both directions of communication has been shut down.
 /// A direction is shut down when the reader reports EOF,
 /// at which point [`shutdown()`] is called on the corresponding writer.
-/// Shutdown has a five-second deadline unless the transport times out peer acknowledgments itself.
+/// Each shutdown has a five-second deadline.
 /// An active read direction has no lifetime limit.
 ///
 /// [`shutdown()`]: tokio::io::AsyncWriteExt::shutdown
@@ -389,12 +389,38 @@ where
     A: AsyncStream + ?Sized,
     B: AsyncStream + ?Sized,
 {
+    copy_bidirectional_with_shutdown_timeout(
+        a,
+        b,
+        a_need_initial_flush,
+        b_need_initial_flush,
+        Some(crate::util::SHUTDOWN_TIMEOUT),
+    )
+    .await
+}
+
+pub(crate) async fn copy_bidirectional_with_shutdown_timeout<
+    A: AsyncStream + ?Sized,
+    B: AsyncStream + ?Sized,
+>(
+    a: &mut A,
+    b: &mut B,
+    a_need_initial_flush: bool,
+    b_need_initial_flush: bool,
+    shutdown_timeout: Option<std::time::Duration>,
+) -> io::Result<()> {
     let a_flow = a.flow().cloned();
     let b_flow = b.flow().cloned();
     crate::control::tracked_stream::during_flows(
         a_flow.as_deref(),
         b_flow.as_deref(),
-        copy_bidirectional_inner(a, b, a_need_initial_flush, b_need_initial_flush),
+        copy_bidirectional_inner(
+            a,
+            b,
+            a_need_initial_flush,
+            b_need_initial_flush,
+            shutdown_timeout,
+        ),
     )
     .await
 }
@@ -404,6 +430,7 @@ async fn copy_bidirectional_inner<A: AsyncStream + ?Sized, B: AsyncStream + ?Siz
     b: &mut B,
     a_need_initial_flush: bool,
     b_need_initial_flush: bool,
+    shutdown_timeout: Option<std::time::Duration>,
 ) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if let (Some(a_tcp), Some(b_tcp)) = (a.plain_tcp(), b.plain_tcp()) {
@@ -424,6 +451,7 @@ async fn copy_bidirectional_inner<A: AsyncStream + ?Sized, B: AsyncStream + ?Siz
         b_need_initial_flush,
         DEFAULT_BUF_SIZE,
         DEFAULT_BUF_SIZE,
+        shutdown_timeout,
     );
     #[cfg(target_os = "linux")]
     let copy = CopyBidirectional {
@@ -473,6 +501,7 @@ where
         b_need_initial_flush,
         a_to_b_buf_size,
         b_to_a_buf_size,
+        Some(crate::util::SHUTDOWN_TIMEOUT),
     );
     crate::control::tracked_stream::during_flows(a_flow.as_deref(), b_flow.as_deref(), copy)
         .await

@@ -145,10 +145,6 @@ impl AsyncPing for TrackedStream {
 }
 
 impl AsyncStream for TrackedStream {
-    fn shutdown_waits_for_peer(&self) -> bool {
-        self.inner.shutdown_waits_for_peer()
-    }
-
     fn local_addr(&self) -> Option<std::net::SocketAddr> {
         self.inner.local_addr()
     }

@@ -238,7 +238,7 @@ where
         output.bytes_before_shutdown = output.data.len();
     }
     reader.pending_at_eof = false;
-    let mut state = TransferState::Running;
+    let mut state = TransferState::Running(Some(crate::util::SHUTDOWN_TIMEOUT));
     std::future::poll_fn(|cx| {
         transfer_one_direction(cx, &mut state, &mut buffer, &mut reader, &mut writer)
     })

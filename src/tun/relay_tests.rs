@@ -323,10 +323,10 @@ async fn slow_stack_shutdown_waits_for_peer() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn outbound_wireguard_shutdown_keeps_relay_deadline() {
+async fn ordinary_relay_to_dead_wireguard_keeps_shutdown_deadline() {
     let ctl = Arc::new(tcp_conn::TcpConnectionControl::new(64, 64));
     let (wake, _rx) = wake::Wake::new().unwrap();
-    let mut outbound = tcp_conn::TcpConnection::new_outbound(ctl.clone(), wake);
+    let mut outbound = tcp_conn::TcpConnection::new(ctl.clone(), wake);
     let (mut local, mut client) = tokio::io::duplex(64);
     client.write_all(b"unacknowledged").await.unwrap();
     client.shutdown().await.unwrap();
@@ -342,4 +342,33 @@ async fn outbound_wireguard_shutdown_keeps_relay_deadline() {
     assert_eq!(start.elapsed(), Duration::from_secs(5));
     drop(outbound);
     assert!(ctl.should_abort());
+}
+
+#[tokio::test(start_paused = true)]
+async fn tun_upload_to_wireguard_waits_for_acknowledgments() {
+    use tcp_conn::TcpSocketState;
+    let ctl = Arc::new(tcp_conn::TcpConnectionControl::new(64, 64));
+    let (wake, _rx) = wake::Wake::new().unwrap();
+    let outbound = tcp_conn::TcpConnection::new(ctl.clone(), wake);
+    let (local, mut client) = tokio::io::duplex(64);
+    client.write_all(b"complete upload").await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut relay = Box::pin(relay_tcp(
+        local,
+        NetLocation::UNSPECIFIED,
+        route(outbound, vec![]),
+    ));
+    assert!(futures::poll!(&mut relay).is_pending());
+    assert!(matches!(ctl.send_state(), TcpSocketState::Close));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(futures::poll!(&mut relay).is_pending());
+    let mut data = [0; 64];
+    let n = ctl.dequeue_send_data(&mut data);
+    assert_eq!(&data[..n], b"complete upload");
+    ctl.set_send_state(TcpSocketState::Closing);
+    ctl.set_recv_state(TcpSocketState::Closed);
+    ctl.wake_sender();
+    ctl.wake_receiver();
+    relay.await.unwrap();
+    assert!(!ctl.should_abort());
 }

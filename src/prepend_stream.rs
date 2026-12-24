@@ -96,10 +96,6 @@ impl<S: AsyncPing + Unpin> AsyncPing for PrependStream<S> {
 }
 
 impl<S: AsyncStream> AsyncStream for PrependStream<S> {
-    fn shutdown_waits_for_peer(&self) -> bool {
-        self.inner.shutdown_waits_for_peer()
-    }
-
     fn flow(&self) -> Option<&std::sync::Arc<crate::control::flows::FlowEntry>> {
         self.inner.flow()
     }

@@ -158,7 +158,9 @@ async fn reset_upstream() -> (Arc<ClientProxySelector>, Arc<dyn Resolver>, TcpLi
 }
 
 async fn reset_peer(exit: TcpListener) {
-    let (stream, _) = exit.accept().await.unwrap();
+    let (mut stream, _) = exit.accept().await.unwrap();
+    // Waits until the relay is active so the reset cannot race the upstream dial.
+    assert_eq!(stream.read_u8().await.unwrap(), b'x');
     socket2::SockRef::from(&stream)
         .set_linger(Some(Duration::ZERO))
         .unwrap();
@@ -204,6 +206,7 @@ async fn relay_tests_wireguard_stack_resets_on_upstream_error() {
             resolver,
             Some(flow.source),
         ));
+        send(packet(101, Some(ack), false, b"x")).await;
         reset_peer(exit).await;
         while !is_reset(&output.recv().await.unwrap()) {}
         task.await.unwrap().unwrap();
@@ -230,6 +233,9 @@ async fn relay_tests_raw_tun_resets_on_upstream_error() {
         let n = wire.recv(&mut bytes).await.unwrap();
         let ack = (reply(&bytes[..n]).seq_number().0 as u32).wrapping_add(1);
         wire.send(&packet(101, Some(ack), false, &[]))
+            .await
+            .unwrap();
+        wire.send(&packet(101, Some(ack), false, b"x"))
             .await
             .unwrap();
         reset_peer(exit).await;

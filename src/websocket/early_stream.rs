@@ -38,7 +38,6 @@ impl ArcWake for UpgradeWake {
 
 pub(super) struct EarlyWebsocketStream {
     state: State,
-    shutdown_waits_for_peer: bool,
     handshake: Arc<ClientHandshake>,
     wake: Arc<UpgradeWake>,
     local: Option<SocketAddr>,
@@ -52,7 +51,6 @@ impl EarlyWebsocketStream {
             local: stream.local_addr(),
             peer: stream.peer_addr(),
             flow: stream.flow().cloned(),
-            shutdown_waits_for_peer: stream.shutdown_waits_for_peer(),
             state: State::Idle(stream),
             handshake,
             wake: Arc::default(),
@@ -173,10 +171,6 @@ impl AsyncPing for EarlyWebsocketStream {
 }
 
 impl AsyncStream for EarlyWebsocketStream {
-    fn shutdown_waits_for_peer(&self) -> bool {
-        self.shutdown_waits_for_peer
-    }
-
     fn local_addr(&self) -> Option<SocketAddr> {
         self.local
     }

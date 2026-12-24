@@ -182,27 +182,14 @@ impl TcpConnectionControl {
 ///
 /// Implements AsyncRead and AsyncWrite for use with tokio.
 pub struct TcpConnection {
-    inbound: bool,
     control: Arc<TcpConnectionControl>,
     wake: Wake,
 }
 
 impl TcpConnection {
-    /// Creates a connection accepted from a client.
+    /// Create a new TCP connection.
     pub fn new(control: Arc<TcpConnectionControl>, wake: Wake) -> Self {
-        Self {
-            control,
-            wake,
-            inbound: true,
-        }
-    }
-
-    pub(crate) fn new_outbound(control: Arc<TcpConnectionControl>, wake: Wake) -> Self {
-        Self {
-            control,
-            wake,
-            inbound: false,
-        }
+        Self { control, wake }
     }
 
     /// Wake up the stack thread.
@@ -342,11 +329,7 @@ impl crate::async_stream::AsyncPing for TcpConnection {
     }
 }
 
-impl crate::async_stream::AsyncStream for TcpConnection {
-    fn shutdown_waits_for_peer(&self) -> bool {
-        self.inbound
-    }
-}
+impl crate::async_stream::AsyncStream for TcpConnection {}
 
 #[cfg(test)]
 mod tests {
