@@ -79,4 +79,30 @@ Local smoke checks require any explicit
 revision to include `.dirty` when the binary was built from tracked changes;
 omit the revision input to accept either local development form.
 
+## Use as a Rust library
+
+Shoes is not published on crates.io. Depend on it through Git; Cargo pins the commit in `Cargo.lock`:
+
+```toml
+[dependencies]
+shoes = { git = "https://github.com/cfal/shoes" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync"] }
+```
+
+Cargo ignores a dependency's `[patch.crates-io]` table without warning, and Shoes does not compile without
+its nine fork patches. Copy every `[patch]` table (currently `[patch.crates-io]`) from the root `Cargo.toml`
+of the exact revision you depend on (the commit in `Cargo.lock`) into your own root `Cargo.toml`, not from
+master, and keep them in sync when updating. See [`tests/embedding/Cargo.toml`](https://github.com/cfal/shoes/blob/master/tests/embedding/Cargo.toml),
+checked by `python3 scripts/check-embedding-patches.py`.
+
+On Unix, a host runs a TUN service with `config::load_configs`, `config::compile_configs`,
+`dns::build_dns_registry`, and `tun::run_tun_from_config`. See
+[`tests/embedding/src/main.rs`](https://github.com/cfal/shoes/blob/master/tests/embedding/src/main.rs)
+for a complete program that CI builds on Linux. This entry point only runs unmanaged TUN devices:
+`auto_route: true` is not supported and fails, so leave `auto_route` at its default `false`.
+
+Public Rust modules may change between releases, with a changelog entry for each change in
+[`CHANGELOG.md`](https://github.com/cfal/shoes/blob/master/CHANGELOG.md). Git dependencies stay on the
+pinned commit until updated, so review it before updating Shoes.
+
 Continue with [your first configuration](/start/first-config/).

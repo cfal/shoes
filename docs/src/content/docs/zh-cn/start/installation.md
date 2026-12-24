@@ -57,4 +57,30 @@ Docker 构建通过同名的 `--build-arg` 参数接收这些值。
 如果二进制文件构建时存在已跟踪文件的修改，本地冒烟检查所指定的修订信息必须包含
 `.dirty`；不指定修订信息时，检查允许本地开发构建的两种形式。
 
+## 作为 Rust 库使用
+
+shoes 未发布到 crates.io。请通过 Git 依赖它；Cargo 会在 `Cargo.lock` 中锁定提交：
+
+```toml
+[dependencies]
+shoes = { git = "https://github.com/cfal/shoes" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync"] }
+```
+
+没有这九个 fork 补丁，shoes 无法编译，而 Cargo 会忽略依赖项的 `[patch.crates-io]` 表且不给出警告。
+请从你的项目实际依赖的同一修订版本（即 `Cargo.lock` 中的提交）的根目录 `Cargo.toml` 中，把每个
+`[patch]` 表（当前为 `[patch.crates-io]`）复制到自己项目的根 `Cargo.toml`，而不是从 master 分支复制。
+更新 shoes 时请同步这些条目。[`tests/embedding/Cargo.toml`](https://github.com/cfal/shoes/blob/master/tests/embedding/Cargo.toml)
+中的副本由 `python3 scripts/check-embedding-patches.py` 对照根目录表进行检查。
+
+在 Unix 上，宿主通过依次调用 `config::load_configs`、`config::compile_configs`、
+`dns::build_dns_registry` 和 `tun::run_tun_from_config` 运行 TUN 服务。完整程序见
+[`tests/embedding/src/main.rs`](https://github.com/cfal/shoes/blob/master/tests/embedding/src/main.rs)，
+CI 在 Linux 上构建它。此入口只运行非托管 TUN 设备：`auto_route: true` 不受支持并会导致报错，
+请保持 `auto_route` 为默认值 `false`。
+
+公开 Rust 模块可能在版本之间发生变更，每次变更都会在
+[`CHANGELOG.md`](https://github.com/cfal/shoes/blob/master/CHANGELOG.md) 中记录条目。Git 依赖在更新前
+一直停留在锁定的提交上，因此升级 shoes 前请先查阅该文件。
+
 继续阅读[首次配置](/zh-cn/start/first-config/)。

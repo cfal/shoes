@@ -219,6 +219,48 @@ jobs:
     - name: Test benchmark harness and manifests
       run: node --test benches/*.test.mjs scripts/coverage-lines.test.mjs scripts/require-tests.test.mjs
 
+  embedding:
+    name: Rust library embedding
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Check patch table consistency
+      run: |
+        python3 scripts/check-embedding-patches.py
+        python3 scripts/test-embedding-patches.py
+
+    - name: Cache cargo registry
+      uses: actions/cache@v6
+      with:
+        path: ~/.cargo/registry
+        key: ${{ runner.os }}-embedding-cargo-registry-${{ hashFiles('Cargo.lock') }}
+
+    - name: Cache cargo index
+      uses: actions/cache@v6
+      with:
+        path: ~/.cargo/git
+        key: ${{ runner.os }}-embedding-cargo-index-${{ hashFiles('Cargo.lock') }}
+
+    - name: Cache cargo build
+      uses: actions/cache@v6
+      with:
+        path: tests/embedding/target
+        key: ${{ runner.os }}-embedding-cargo-build-target-${{ hashFiles('Cargo.lock') }}
+
+    - name: Build embedding project
+      working-directory: tests/embedding
+      run: |
+        cp ../../Cargo.lock Cargo.lock
+        # Cargo must add shoes-embedding to the copied root lockfile before --locked applies.
+        cargo metadata --format-version 1 > /dev/null
+        python3 ../../scripts/check-embedding-patches.py --lock
+        cargo build --locked
+
   tun-macos:
     name: Rootless TUN (macOS)
     runs-on: macos-latest

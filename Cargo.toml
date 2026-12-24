@@ -16,6 +16,7 @@ categories = ["command-line-utilities", "network-programming"]
 
 [workspace]
 members = ["tests/support"]
+exclude = ["tests/embedding"]
 resolver = "3"
 
 [patch.crates-io]
