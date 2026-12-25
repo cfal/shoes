@@ -11,6 +11,13 @@ description: "shoes 证书源配置。"
 QuoVadis Root CA 1 G3/3 G3、Buypass Class 2/3 Root CA 和 Certigna Root CA。
 仅依赖这些根的服务器需要改用不受影响的证书链。
 
+当客户端关闭 WebPKI 证书链校验（`verify: false`，无论是否配合 `server_fingerprints`）时，
+通过严格规范 DER `SubjectPublicKeyInfo` 提取，支持对遗留 X.509 v1 和 v2 服务端证书执行
+TLS 1.2 与 TLS 1.3 握手签名校验。握手签名仍受完整密码学校验，要求 `tbsCertificate.signature`
+与外层 `signatureAlgorithm` 一致、SPKI `BIT STRING` 未使用位数为零、v1 禁止唯一标识，且
+v1 与 v2 均严格禁止携带 `[3]` 扩展（保持对畸形/重复 SCT 扩展的拒绝规则）。`verify: true`
+仍通过 WebPKI 严格要求 X.509 v3。
+
 ```yaml
 - certificate_source: public
   type: files
