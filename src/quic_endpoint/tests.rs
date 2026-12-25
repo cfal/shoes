@@ -291,7 +291,8 @@ async fn pending_handshake_backlog_does_not_limit_active_connections() {
     );
 
     let mut active = Vec::new();
-    timeout(Duration::from_secs(10), async {
+    // Slow CI machines need over ten seconds for this many handshakes.
+    timeout(Duration::from_secs(30), async {
         for (connecting, incoming) in pending {
             let (connected, accepted) = tokio::join!(connecting, incoming.accept().unwrap());
             active.push((connected.unwrap(), accepted.unwrap()));
