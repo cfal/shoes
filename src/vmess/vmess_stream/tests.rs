@@ -652,3 +652,41 @@ async fn partial_initial_datagram_resumes_after_buffered_messages() {
         assert_eq!(buf.filled(), expected);
     }
 }
+
+#[tokio::test]
+async fn end_marker_after_a_datagram_ends_the_stream_with_masked_lengths() {
+    let reader = || {
+        let mut hasher = shake::Shake128::default();
+        hasher.update(&[7; 16]);
+        hasher.finalize_xof()
+    };
+    let mut mask = LengthMask::new(reader(), false);
+    let mut wire = Vec::new();
+    for data in [b"A".as_slice(), b""] {
+        let (_, mask) = mask.next_values();
+        wire.extend_from_slice(&(data.len() as u16 ^ mask).to_be_bytes());
+        wire.extend_from_slice(data);
+    }
+    let (transport, _peer) = tokio::io::duplex(128);
+    let mut server = VmessStream::new(
+        Box::new(transport),
+        true,
+        None,
+        Some(reader()),
+        None,
+        false,
+        None,
+        None,
+    );
+    server.feed_initial_read_data(&wire).unwrap();
+    for expected in [b"A".as_slice(), b"", b""] {
+        let mut data = [0; 32];
+        let mut buf = ReadBuf::new(&mut data);
+        let read = std::future::poll_fn(|cx| Pin::new(&mut server).poll_read_message(cx, &mut buf));
+        tokio::time::timeout(std::time::Duration::from_secs(5), read)
+            .await
+            .expect("read waited for data after the end marker")
+            .unwrap();
+        assert_eq!(buf.filled(), expected);
+    }
+}

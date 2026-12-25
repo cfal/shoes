@@ -711,6 +711,7 @@ impl VmessStream {
 
     fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
         if self.unprocessed_end_offset == self.unprocessed_buf.len() {
+            // A full-sized packet fits, so the buffer is only full when the start has moved.
             self.reset_unprocessed_buf_offset();
             assert!(self.unprocessed_end_offset < self.unprocessed_buf.len());
         }
@@ -913,11 +914,15 @@ impl AsyncReadMessage for VmessStream {
             this.read_processed(buf);
             return Poll::Ready(Ok(()));
         }
+        // The end marker stays in the input, where a second look would apply the next length mask.
+        if this.is_eof {
+            return Poll::Ready(Ok(()));
+        }
 
         loop {
             match this.try_decrypt()? {
                 DecryptState::NeedData => {
-                    if this.is_eof || !ready!(this.poll_fill(cx))? {
+                    if !ready!(this.poll_fill(cx))? {
                         return Poll::Ready(Ok(()));
                     }
                 }
