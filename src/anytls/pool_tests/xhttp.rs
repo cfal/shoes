@@ -6,9 +6,10 @@ use crate::{
     resolver::{NativeResolver, Resolver},
     tcp::{
         proxy_connector::ProxyConnector,
-        proxy_connector_impl::ProxyConnectorImpl,
-        socket_connector_impl::SocketConnectorImpl,
         tcp_handler::{TcpServerHandler, TcpServerSetupResult},
+    },
+    tcp_factory::{
+        proxy_connector_impl::ProxyConnectorImpl, socket_connector_impl::SocketConnectorImpl,
         tcp_server_handler_factory::create_tcp_server_handler,
     },
 };

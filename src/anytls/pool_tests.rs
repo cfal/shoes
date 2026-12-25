@@ -1321,10 +1321,8 @@ async fn dropping_chained_idle_pools_closes_every_carrier() {
         address::NetLocationMask,
         client_proxy_chain::{ClientChainGroup, ClientProxyChain, InitialHopEntry},
         client_proxy_selector::{ClientProxySelector, ConnectAction, ConnectRule},
-        tcp::{
-            proxy_connector_impl::ProxyConnectorImpl,
-            tcp_handler::{TcpServerHandler, TcpServerSetupResult},
-        },
+        tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult},
+        tcp_factory::proxy_connector_impl::ProxyConnectorImpl,
     };
 
     tokio::time::timeout(Duration::from_secs(5), async {
