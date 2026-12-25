@@ -756,10 +756,20 @@ impl TestSession {
     }
     async fn receive(&self) -> u8 {
         let mut buf = [0; 2];
-        let n = tokio::time::timeout(Duration::from_secs(1), self.remote.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
+        // A paused clock jumps ahead while the runtime is idle, but loopback delivery takes real
+        // time on some platforms. Yielding keeps the runtime busy.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let n = loop {
+            match self.remote.try_recv(&mut buf) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::task::yield_now().await
+                }
+                result => break result.unwrap(),
+            }
+        };
         assert_eq!(n, 1);
         buf[0]
     }
