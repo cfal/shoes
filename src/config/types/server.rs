@@ -220,10 +220,11 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
 
         // Check for unknown fields
         for key in map.keys() {
-            let key_str = key
-                .as_str()
-                .ok_or_else(|| Error::custom("expected a string server field"))?;
-            if !VALID_FIELDS.contains(&key_str) {
+            // `as_str` would accept a tagged key, which the lookups below do not find.
+            let serde_yaml::Value::String(key_str) = key else {
+                return Err(Error::custom("expected a string server field"));
+            };
+            if !VALID_FIELDS.contains(&key_str.as_str()) {
                 return Err(Error::custom(format!(
                     "unknown field `{}` in server config. Expected one of: {}",
                     key_str,
@@ -427,7 +428,7 @@ pub struct RealityServerConfig {
 
 impl std::fmt::Debug for RealityServerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RealityServerRecord")
+        f.debug_struct("RealityServerConfig")
             .field("dest", &self.dest)
             .field("vision", &self.vision)
             .field("mldsa65_seed", &"<redacted>")

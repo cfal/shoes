@@ -996,7 +996,6 @@ pub(crate) fn validate_server_transport(
     protocol: &ServerProxyConfig,
     transport: &super::Transport,
 ) -> io::Result<()> {
-    crate::sudoku_mask::validate_server(protocol, transport)?;
     use crate::config::layers::Layer;
     if let ServerProxyConfig::Xhttp(config) = protocol {
         let quic = *transport == super::Transport::Quic;

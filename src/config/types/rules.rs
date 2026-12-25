@@ -542,10 +542,11 @@ fn take_wrapper<E: serde::de::Error>(
     if wrapped.is_some()
         && let Some(extra) = map.keys().next()
     {
-        return Err(E::custom(format!(
-            "unknown field `{}` beside {name}",
-            extra.as_str().unwrap_or("<non-string key>")
-        )));
+        let extra = match extra {
+            serde_yaml::Value::String(extra) => extra,
+            _ => "<non-string key>",
+        };
+        return Err(E::custom(format!("unknown field `{extra}` beside {name}")));
     }
     Ok(wrapped)
 }
