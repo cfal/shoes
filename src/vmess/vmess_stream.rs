@@ -708,6 +708,19 @@ impl VmessStream {
 
         Poll::Ready(Ok(()))
     }
+
+    fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
+        if self.unprocessed_end_offset == self.unprocessed_buf.len() {
+            self.reset_unprocessed_buf_offset();
+            assert!(self.unprocessed_end_offset < self.unprocessed_buf.len());
+        }
+        let mut buf = ReadBuf::new(&mut self.unprocessed_buf[self.unprocessed_end_offset..]);
+        ready!(Pin::new(&mut self.stream).poll_read(cx, &mut buf))?;
+        let len = buf.filled().len();
+        self.unprocessed_end_offset += len;
+        self.is_eof = len == 0;
+        Poll::Ready(Ok(!self.is_eof))
+    }
 }
 
 impl AsyncRead for VmessStream {
@@ -733,35 +746,9 @@ impl AsyncRead for VmessStream {
         }
 
         loop {
-            if this.unprocessed_end_offset == this.unprocessed_buf.len() {
-                // if we got here, there's no data in processed buf, and we don't have
-                // space in unprocessed buf to read more to decrypt.
-                // since we know we have enough space for 1 full-sized packet,
-                // this must be because start offset has moved forward too much.
-                this.reset_unprocessed_buf_offset();
-                assert!(this.unprocessed_end_offset < this.unprocessed_buf.len());
-            }
-
-            let mut read_buf =
-                ReadBuf::new(&mut this.unprocessed_buf[this.unprocessed_end_offset..]);
-            ready!(Pin::new(&mut this.stream).poll_read(cx, &mut read_buf))?;
-
-            let len = read_buf.filled().len();
-
-            // Make sure we have enough space to store the processed data.
-            if len == 0 {
-                // We've reached EOF. Return any available data first.
-                this.is_eof = true;
-                if this.processed_buf.len() > 0 {
-                    // TODO: I don't think we ever hit this clause.
-                    // The only time we read is when processed_buf is empty.
-                    this.read_processed(buf);
-                }
+            if !ready!(this.poll_fill(cx))? {
                 return Poll::Ready(Ok(()));
             }
-
-            this.unprocessed_end_offset += len;
-
             // Process some data to free up unprocessed_buf space.
             this.decrypt_available()?;
 
@@ -927,59 +914,13 @@ impl AsyncReadMessage for VmessStream {
             return Poll::Ready(Ok(()));
         }
 
-        match this.try_decrypt()? {
-            DecryptState::NeedData => {}
-            DecryptState::ReceivedEof => {
-                this.is_eof = true;
-            }
-            DecryptState::BufferFull => {
-                assert!(this.processed_buf.len() > 0);
-                this.read_processed(buf);
-                return Poll::Ready(Ok(()));
-            }
-            DecryptState::Success => {
-                this.read_processed(buf);
-                return Poll::Ready(Ok(()));
-            }
-        }
-
-        if this.is_eof {
-            return Poll::Ready(Ok(()));
-        }
-
         loop {
-            if this.unprocessed_end_offset == this.unprocessed_buf.len() {
-                // if we got here, there's no data in processed buf, and we don't have
-                // space in unprocessed buf to read more to decrypt.
-                // since we know we have enough space for 1 full-sized packet,
-                // this must be because start offset has moved forward too much.
-                this.reset_unprocessed_buf_offset();
-                assert!(this.unprocessed_end_offset < this.unprocessed_buf.len());
-            }
-
-            let mut read_buf =
-                ReadBuf::new(&mut this.unprocessed_buf[this.unprocessed_end_offset..]);
-            ready!(Pin::new(&mut this.stream).poll_read(cx, &mut read_buf))?;
-
-            let len = read_buf.filled().len();
-
-            // Make sure we have enough space to store the processed data.
-            if len == 0 {
-                // We've reached EOF. Return any available data first.
-                this.is_eof = true;
-                if this.processed_buf.len() > 0 {
-                    // TODO: I don't think we ever hit this clause.
-                    // The only time we read is when processed_buf is empty.
-                    this.read_processed(buf);
-                }
-                return Poll::Ready(Ok(()));
-            }
-
-            this.unprocessed_end_offset += len;
-
-            // Process some data to free up unprocessed_buf space.
             match this.try_decrypt()? {
-                DecryptState::NeedData => {}
+                DecryptState::NeedData => {
+                    if this.is_eof || !ready!(this.poll_fill(cx))? {
+                        return Poll::Ready(Ok(()));
+                    }
+                }
                 DecryptState::ReceivedEof => {
                     this.is_eof = true;
                     return Poll::Ready(Ok(()));
@@ -994,9 +935,6 @@ impl AsyncReadMessage for VmessStream {
                     return Poll::Ready(Ok(()));
                 }
             }
-
-            // We don't want to return zero bytes, and we haven't yet hit a Poll::Pending,
-            // so try to read again.
         }
     }
 }
