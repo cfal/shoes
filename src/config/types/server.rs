@@ -249,9 +249,9 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
 
         // Check for unknown fields
         for key in map.keys() {
-            let key_str = key.as_str().ok_or_else(|| {
-                Error::custom(format!("expected a string server field, got {key:?}"))
-            })?;
+            let key_str = key
+                .as_str()
+                .ok_or_else(|| Error::custom("expected a string server field"))?;
             if !VALID_FIELDS.contains(&key_str) {
                 return Err(Error::custom(format!(
                     "unknown field `{}` in server config. Expected one of: {}",

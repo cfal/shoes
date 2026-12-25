@@ -214,6 +214,17 @@ fn release_non_string_server_key() {
     assert!(
         parse_config_yaml("- {address: '127.0.0.1:80', protocol: {type: socks}, 7: true}").is_err()
     );
+    let error = parse_config_yaml(
+        "- address: '127.0.0.1:80'
+  protocol: {type: socks}
+  ? {password: canary-password}
+  : true",
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(error.contains("expected a string server field"));
+    assert!(!error.contains("canary-password"));
 }
 
 #[test]
