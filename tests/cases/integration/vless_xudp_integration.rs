@@ -14,7 +14,7 @@
 ///
 use shoes_test_support as common;
 
-use common::test_fixture::{start_shoes_server, start_singbox_server};
+use common::test_fixture::{generate_reality_keypair, start_shoes_server, start_singbox_server};
 use common::test_servers::{
     TestServer, start_reality_tls_template, start_udp_echo_server,
     start_udp_echo_server_with_suffix,
@@ -953,34 +953,6 @@ async fn test_vless_non_vision_mux() -> Result<(), Box<dyn std::error::Error>> {
 //
 // These tests verify that XUDP (UDP-over-TCP multiplexing) works correctly
 // with REALITY transport, which is a common production configuration.
-
-/// Generate REALITY x25519 keypair for testing
-fn generate_reality_keypair() -> (String, String) {
-    use aws_lc_rs::{
-        agreement,
-        rand::{SecureRandom, SystemRandom},
-    };
-    use base64::engine::{Engine as _, general_purpose::URL_SAFE_NO_PAD};
-
-    let rng = SystemRandom::new();
-
-    // Generate raw private key bytes
-    let mut private_bytes = [0u8; 32];
-    rng.fill(&mut private_bytes)
-        .expect("Failed to generate random bytes");
-
-    // Create private key from bytes
-    let private_key = agreement::PrivateKey::from_private_key(&agreement::X25519, &private_bytes)
-        .expect("Failed to create private key");
-    let public_key_bytes = private_key
-        .compute_public_key()
-        .expect("Failed to compute public key");
-
-    let private_key_b64 = URL_SAFE_NO_PAD.encode(private_bytes);
-    let public_key_b64 = URL_SAFE_NO_PAD.encode(public_key_bytes.as_ref());
-
-    (private_key_b64, public_key_b64)
-}
 
 type RealityResult = Result<(), Box<dyn std::error::Error>>;
 
