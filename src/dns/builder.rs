@@ -22,7 +22,9 @@ use crate::resolver::{
     CachingNativeResolver, NativeResolver, RefreshPolicy, RefreshingResolver, Resolver,
     ResolverFactory, TimeoutResolver,
 };
-use crate::tcp::chain_builder::{build_client_chain_group_with_limits, build_direct_chain_group};
+use crate::tcp_factory::chain_builder::{
+    build_client_chain_group_with_limits, build_direct_chain_group,
+};
 
 pub(crate) async fn check_interception(
     configs: &[crate::config::ResolvedConfig],

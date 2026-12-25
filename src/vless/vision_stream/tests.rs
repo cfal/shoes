@@ -705,7 +705,7 @@ async fn vision_udp_small_tls_buffers_keep_the_initial_prefix_in_one_record() {
         AsyncFlushMessage, AsyncReadSessionMessage, AsyncShutdownMessageExt,
         AsyncWriteSessionMessage,
     };
-    use crate::tcp::tcp_client_handler_factory::create_tcp_client_handler;
+    use crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_handler;
     use crate::xudp::message_stream::XudpMessageStream;
     use futures::future::poll_fn;
     use tokio::io::AsyncReadExt;

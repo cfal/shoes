@@ -623,7 +623,7 @@ fn key_update_response_precedes_the_next_application_write() {
 #[tokio::test]
 async fn vision_prefix_stays_in_one_record_after_peer_key_update() {
     use crate::address::NetLocation;
-    use crate::tcp::tcp_client_handler_factory::create_tcp_client_handler;
+    use crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_handler;
     use futures::future::poll_fn;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

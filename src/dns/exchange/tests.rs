@@ -292,7 +292,7 @@ fn endpoint_pairing_requires_equal_ip_port_and_bind_address() {
 fn exchange(addr: std::net::SocketAddr, tcp: bool) -> RawDnsExchange {
     let resolver = Arc::new(crate::resolver::NativeResolver::new());
     let provider = ProxyRuntimeProvider::with_bootstrap(
-        Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+        Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
             resolver.clone(),
         )),
         resolver,
@@ -1004,7 +1004,7 @@ async fn truncated_udp_survives_failed_or_timed_out_tcp_fallback() {
                 tcp_config.port = addr.port();
                 let resolver = HickoryResolver::build_pooled(
                     vec![(addr.ip(), udp_config), (addr.ip(), tcp_config)],
-                    Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+                    Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
                         bootstrap.clone(),
                     )),
                     bootstrap,

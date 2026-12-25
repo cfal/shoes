@@ -273,7 +273,7 @@ impl XhttpServer {
         bind_ip: Option<IpAddr>,
     ) -> io::Result<Self> {
         config.validate()?;
-        let inner = crate::tcp::tcp_server_handler_factory::create_tcp_server_handler(
+        let inner = crate::tcp_factory::tcp_server_handler_factory::create_tcp_server_handler(
             *config.protocol.clone(),
             selector,
             resolver,

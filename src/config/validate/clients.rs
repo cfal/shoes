@@ -78,7 +78,7 @@ pub(in crate::config) fn resolve_client_config(
         )?;
         if let Some(chain) = carrier {
             let chain = compiler::lower_chain(chain, named_pems, global_limits)?;
-            if !crate::tcp::chain_builder::supports_udp_offline(&chain)? {
+            if !crate::tcp_factory::chain_builder::supports_udp_offline(&chain)? {
                 return Err(crate::config::types::wireguard::invalid(
                     "WireGuard peer_client_chain does not support UDP",
                 ));

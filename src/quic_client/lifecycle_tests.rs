@@ -301,7 +301,7 @@ async fn native_placement_is_checked_in_builder_and_mixed_pools() {
     use crate::{
         config::ResolvedClientChain,
         resolver::{NativeResolver, Resolver},
-        tcp::chain_builder::try_build_client_proxy_chain,
+        tcp_factory::chain_builder::try_build_client_proxy_chain,
     };
     use serde_json::json;
     let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());

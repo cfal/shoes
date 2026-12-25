@@ -5,9 +5,9 @@ use std::sync::Arc;
 use crate::client_proxy_chain::{ClientChainGroup, ClientProxyChain, InitialHopEntry};
 use crate::config::{ResolvedClientConfig, ResolvedClientHop};
 use crate::resolver::Resolver;
-use crate::tcp::proxy_connector_impl::create_proxy_connector;
 use crate::tcp::socket_connector::SocketConnector;
-use crate::tcp::socket_connector_impl::SocketConnectorImpl;
+use crate::tcp_factory::proxy_connector_impl::create_proxy_connector;
+use crate::tcp_factory::socket_connector_impl::SocketConnectorImpl;
 
 /// Checks the final hop without creating sockets or resolving addresses.
 pub(crate) fn supports_udp_offline(

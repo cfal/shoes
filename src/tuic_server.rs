@@ -1112,7 +1112,7 @@ mod lifecycle_tests {
                 let connection = connection.unwrap();
                 let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
                 let selector = Arc::new(
-                    crate::tcp::tcp_client_handler_factory::create_test_selector(
+                    crate::tcp_factory::tcp_client_handler_factory::create_test_selector(
                         vec![crate::config::ResolvedRuleConfig::default()],
                         resolver.clone(),
                     )
@@ -1319,7 +1319,7 @@ mod lifecycle_tests {
 #[cfg(test)]
 mod auth_tests {
     use super::*;
-    use crate::tcp::tcp_client_handler_factory::create_test_selector;
+    use crate::tcp_factory::tcp_client_handler_factory::create_test_selector;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const UUID: [u8; 16] = [0x55; 16];

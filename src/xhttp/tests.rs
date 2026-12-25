@@ -7,7 +7,9 @@ use crate::{
     client_proxy_chain::{ClientProxyChain, InitialHopEntry},
     config::Config,
     resolver::{NativeResolver, Resolver},
-    tcp::{proxy_connector_impl::ProxyConnectorImpl, socket_connector_impl::SocketConnectorImpl},
+    tcp_factory::{
+        proxy_connector_impl::ProxyConnectorImpl, socket_connector_impl::SocketConnectorImpl,
+    },
 };
 
 #[tokio::test]

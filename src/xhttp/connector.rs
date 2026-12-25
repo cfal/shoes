@@ -158,7 +158,7 @@ pub(crate) fn build_with_limits(
                 false,
                 &tls.key_exchange_groups,
             )?;
-            let name = crate::tcp::tcp_client_handler_factory::tls_verification_name(
+            let name = crate::tcp_factory::tcp_client_handler_factory::tls_verification_name(
                 sni.clone(),
                 &config.address,
             )?;
@@ -189,11 +189,12 @@ pub(crate) fn build_with_limits(
                 return Err(invalid("Vision cannot wrap XHTTP"));
             }
             let sni = sni_hostname.clone().or(default_sni.clone());
-            let handler = crate::tcp::tcp_client_handler_factory::create_tcp_client_handler(
-                outer,
-                &config.address,
-                resolver.clone(),
-            )?;
+            let handler =
+                crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_handler(
+                    outer,
+                    &config.address,
+                    resolver.clone(),
+                )?;
             if !matches!(xhttp.http_version, XhttpVersion::Auto | XhttpVersion::H2) {
                 return Err(invalid("REALITY XHTTP requires H2"));
             }
@@ -258,7 +259,7 @@ pub(crate) fn build_with_limits(
         ));
     }
     // Inner protocols keep the hop identity for verification, not default wire SNI.
-    let inner = crate::tcp::tcp_client_handler_factory::create_with_hop_context(
+    let inner = crate::tcp_factory::tcp_client_handler_factory::create_with_hop_context(
         *xhttp.protocol.clone(),
         &config.address,
         None,

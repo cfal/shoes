@@ -50,9 +50,11 @@ fn url_test_nested_groups_and_each_chain_hop_preserve_udp_eligibility() {
             panic!()
         };
         let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-        let group =
-            crate::tcp::chain_builder::try_build_client_chain_group(client_chains, resolver)
-                .unwrap();
+        let group = crate::tcp_factory::chain_builder::try_build_client_chain_group(
+            client_chains,
+            resolver,
+        )
+        .unwrap();
         let chain = &group.chains[0];
         let auto = &catalog.selection.automatic;
         auto.record("http", "http://inner.invalid/", Some(10));
@@ -111,9 +113,11 @@ fn url_test_deep_udp_selection_survives_dashboard_reads() {
         panic!()
     };
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-    let group =
-        crate::tcp::chain_builder::try_build_client_chain_group(client_chains, resolver.clone())
-            .unwrap();
+    let group = crate::tcp_factory::chain_builder::try_build_client_chain_group(
+        client_chains,
+        resolver.clone(),
+    )
+    .unwrap();
     let generation = crate::control::runtime::Generation {
         id: 1,
         leaf_udp_support: crate::clash_api::dto::leaf_udp_support(&catalog).unwrap(),
@@ -168,9 +172,11 @@ fn nonterminal_url_test_udp_selection_survives_dashboard_reads() {
         panic!()
     };
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-    let group =
-        crate::tcp::chain_builder::try_build_client_chain_group(client_chains, resolver.clone())
-            .unwrap();
+    let group = crate::tcp_factory::chain_builder::try_build_client_chain_group(
+        client_chains,
+        resolver.clone(),
+    )
+    .unwrap();
     let generation = crate::control::runtime::Generation {
         id: 1,
         leaf_udp_support: crate::clash_api::dto::leaf_udp_support(&catalog).unwrap(),
@@ -247,7 +253,8 @@ fn selectors_preserve_declared_branch_weights_and_duplicate_tickets() {
     };
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     let group =
-        crate::tcp::chain_builder::try_build_client_chain_group(client_chains, resolver).unwrap();
+        crate::tcp_factory::chain_builder::try_build_client_chain_group(client_chains, resolver)
+            .unwrap();
     let chain = &group.chains[0];
     for index in [0, 2, 4, 1, 3, 4, 0, 2, 4, 1, 3, 4] {
         assert_eq!(chain.select_indices(false).unwrap(), [index]);
@@ -302,9 +309,11 @@ async fn udp_selection_rejects_ineligible_member_without_falling_back() {
         panic!()
     };
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-    let group =
-        crate::tcp::chain_builder::try_build_client_chain_group(client_chains, resolver.clone())
-            .unwrap();
+    let group = crate::tcp_factory::chain_builder::try_build_client_chain_group(
+        client_chains,
+        resolver.clone(),
+    )
+    .unwrap();
     let chain = &group.chains[0];
     let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
     owner.activate(catalog.selection.clone()).unwrap();

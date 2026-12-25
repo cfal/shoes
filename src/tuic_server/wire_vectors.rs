@@ -137,7 +137,7 @@ async fn connect_commands() {
             vec![crate::address::NetLocationMask::from("0.0.0.0/0").unwrap()],
             ConnectAction::new_allow(
                 Some(target),
-                crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone()),
             ),
         )]));
         for (_, packet, _) in DATAGRAMS {

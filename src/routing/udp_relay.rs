@@ -201,7 +201,7 @@ mod tests {
             vec![crate::address::NetLocationMask::from("0.0.0.0/0").unwrap()],
             ConnectAction::new_allow(
                 None,
-                crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone()),
             ),
         )]));
         let relay = network
@@ -295,7 +295,7 @@ mod tests {
             vec![crate::address::NetLocationMask::from("0.0.0.0/0").unwrap()],
             ConnectAction::new_allow(
                 Some(target),
-                crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone()),
             ),
         )]));
         let relay = UdpRelay::new(selector, resolver, None).unwrap();
@@ -339,7 +339,7 @@ mod tests {
                 vec![crate::address::NetLocationMask::from(mask).unwrap()],
                 ConnectAction::new_allow(
                     Some(target.clone()),
-                    crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                    crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone()),
                 ),
             )]));
             let relay = UdpRelay::new(selector, resolver.clone(), None).unwrap();

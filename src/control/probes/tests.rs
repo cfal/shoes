@@ -141,7 +141,7 @@ async fn automatic_probes_use_declared_chains_not_callers_and_keep_group_setting
         .catalog
         .unwrap();
         let caller_resolver = Arc::new(PendingAnswers::default());
-        let _caller = crate::tcp::chain_builder::try_build_client_proxy_chain(
+        let _caller = crate::tcp_factory::chain_builder::try_build_client_proxy_chain(
             catalog.route("route").unwrap().hops,
             caller_resolver.clone(),
         )
@@ -1187,7 +1187,7 @@ async fn probe_wrapped_errors(h2_proxy: bool) {
             InitialHopEntry::Proxy {
                 socket,
                 proxy: Box::new(
-                    crate::tcp::proxy_connector_impl::ProxyConnectorImpl::from_config(
+                    crate::tcp_factory::proxy_connector_impl::ProxyConnectorImpl::from_config(
                         config,
                         generation.probes.transports.lock().resolver.clone(),
                     )
@@ -2591,7 +2591,7 @@ async fn guarded_direct_resolution_keeps_fallback_candidates() {
         forbidden_ranges: Vec::new(),
         denied: |_| false,
     });
-    let chain = crate::tcp::chain_builder::try_build_client_proxy_chain(
+    let chain = crate::tcp_factory::chain_builder::try_build_client_proxy_chain(
         OneOrSome::One(crate::config::ResolvedClientHop::Single(
             crate::config::ResolvedClientConfig::default(),
         )),

@@ -2118,7 +2118,8 @@ async fn url_test_pooled_h2_sessions_record_carrier_demand() {
         client_proxy_chain::{ClientProxyChain, InitialHopEntry},
         control::url_test::{AutomaticGroups, BACKGROUND},
         resolver::{NativeResolver, Resolver},
-        tcp::{proxy_connector_impl::ProxyConnectorImpl, socket_connector::SocketConnector},
+        tcp::socket_connector::SocketConnector,
+        tcp_factory::proxy_connector_impl::ProxyConnectorImpl,
     };
 
     #[derive(Debug)]
@@ -2528,9 +2529,9 @@ async fn split_requests_share_service_across_listener_addresses() {
         client_proxy_selector::ClientProxySelector,
         config::ServerProxyConfig,
         resolver::{NativeResolver, Resolver},
-        tcp::{
-            tcp_handler::TcpServerSetupResult,
-            tcp_server_handler_factory::{HandlerServices, create_tcp_server_handler_shared},
+        tcp::tcp_handler::TcpServerSetupResult,
+        tcp_factory::tcp_server_handler_factory::{
+            HandlerServices, create_tcp_server_handler_shared,
         },
     };
     let selector = Arc::new(ClientProxySelector::new(vec![]));

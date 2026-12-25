@@ -800,7 +800,7 @@ fn compiled_routes_keep_flat_fast_path_and_independent_choice_counters() {
         };
         let plan = client_chains.into_vec().remove(0);
         let build = || {
-            crate::tcp::chain_builder::try_build_client_proxy_chain(
+            crate::tcp_factory::chain_builder::try_build_client_proxy_chain(
                 plan.hops.clone(),
                 Arc::new(crate::resolver::NativeResolver::new()),
             )

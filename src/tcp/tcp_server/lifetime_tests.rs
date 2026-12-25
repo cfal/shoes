@@ -626,7 +626,7 @@ async fn protocol_response_precedes_chained_greeting() {
     .unwrap();
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     let handler = Arc::new(Handler(Arc::new(
-        super::super::tcp_client_handler_factory::create_test_selector(
+        crate::tcp_factory::tcp_client_handler_factory::create_test_selector(
             vec![rule],
             resolver.clone(),
         )

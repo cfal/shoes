@@ -197,7 +197,7 @@ fn naive_acceptance_covers_prefixes_wrappers_and_dns() {
         json!({"type":"xhttp", "mode":"stream-one", "protocol":naive}),
     ] {
         let hop = json!({"name":"naive", "address":"192.0.2.20:443", "protocol":protocol});
-        let connector = crate::tcp::proxy_connector_impl::create_proxy_connector(
+        let connector = crate::tcp_factory::proxy_connector_impl::create_proxy_connector(
             crate::config::test_support::from_json(hop.clone()).unwrap(),
             std::sync::Arc::new(crate::resolver::NativeResolver::new()),
         )

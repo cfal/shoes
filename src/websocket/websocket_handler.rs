@@ -166,12 +166,13 @@ mod request_tests {
                     "type: websocket\n{headers}protocol: {{type: noop}}\n"
                 ))
                 .unwrap();
-                let handler = crate::tcp::tcp_client_handler_factory::create_tcp_client_handler(
-                    config,
-                    &crate::address::NetLocation::from_str(authority, None).unwrap(),
-                    Arc::new(NativeResolver::new()),
-                )
-                .unwrap();
+                let handler =
+                    crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_handler(
+                        config,
+                        &crate::address::NetLocation::from_str(authority, None).unwrap(),
+                        Arc::new(NativeResolver::new()),
+                    )
+                    .unwrap();
                 let expected = override_host.unwrap_or(authority).to_owned();
                 let check = async {
                     let mut io: Box<dyn AsyncStream> = Box::new(peer);

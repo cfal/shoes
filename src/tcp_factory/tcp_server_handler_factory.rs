@@ -25,8 +25,8 @@ use crate::shadow_tls::{ShadowTlsServerTarget, ShadowTlsServerTargetHandshake};
 use crate::shadowsocks::ShadowsocksTcpServerHandler;
 use crate::snell::snell_handler::SnellServerHandler;
 use crate::socks_handler::SocksTcpServerHandler;
-use crate::tcp::chain_builder::try_build_client_proxy_chain;
 use crate::tcp::tcp_handler::TcpServerHandler;
+use crate::tcp_factory::chain_builder::try_build_client_proxy_chain;
 use crate::tls_server_handler::NaiveConfig;
 use crate::tls_server_handler::{
     InnerProtocol, TlsServerHandler, TlsServerTarget, VisionVlessConfig,

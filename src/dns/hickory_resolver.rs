@@ -275,7 +275,7 @@ mod tests {
             let address = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
             let bootstrap: Arc<dyn ShoesResolver> =
                 Arc::new(crate::resolver::NativeResolver::new());
-            let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+            let chain = Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
                 bootstrap.clone(),
             ));
             let resolver = crate::rustls_config_util::with_test_roots(roots, || {
@@ -432,9 +432,10 @@ mod tests {
                 Box::pin(async move {
                     let bootstrap: Arc<dyn ShoesResolver> =
                         Arc::new(crate::resolver::NativeResolver::new());
-                    let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
-                        bootstrap.clone(),
-                    ));
+                    let chain =
+                        Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
+                            bootstrap.clone(),
+                        ));
                     let options = HickoryResolverOptions {
                         ip_strategy: IpStrategy::Ipv4Only,
                         request_timeout: Some(Duration::from_millis(250)),

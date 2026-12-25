@@ -197,7 +197,7 @@ impl UdpFixture {
                 false,
                 ConnectAction::new_allow(
                     Some(destination),
-                    crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                    crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone()),
                 ),
             ));
             if case == UdpCase::StunHostname {
@@ -484,18 +484,19 @@ async fn classified_udp_reaches_flow_metadata_and_notes() {
             (false, crate::sniff::udp::tests::stun_packet(), "", vec![]),
         ] {
             let registry = Arc::new(FlowRegistry::new(true));
-            let group = crate::tcp::chain_builder::build_direct_chain_group(resolver.clone())
-                .with_description(Some(Arc::new(RuleDescription {
-                    payload: "traffic".into(),
-                    proxy: "DIRECT".into(),
-                    context: Some(Arc::new(FlowContext {
-                        registry: registry.clone(),
-                        generation: 1,
-                        inbound: "test".into(),
-                        scope: "root".into(),
-                        protocol: "Socks5".into(),
-                    })),
-                })));
+            let group =
+                crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone())
+                    .with_description(Some(Arc::new(RuleDescription {
+                        payload: "traffic".into(),
+                        proxy: "DIRECT".into(),
+                        context: Some(Arc::new(FlowContext {
+                            registry: registry.clone(),
+                            generation: 1,
+                            inbound: "test".into(),
+                            scope: "root".into(),
+                            protocol: "Socks5".into(),
+                        })),
+                    })));
             let condition = if enabled {
                 Expression::Any(vec![
                     Expression::Protocol(vec![Protocol::Stun, Protocol::Dtls]),
@@ -628,7 +629,7 @@ async fn legacy_replies_preserve_domain_encoded_fake_ips_without_resolution() {
         vec![NetLocationMask::from("encoded.example").unwrap()],
         ConnectAction::new_allow(
             None,
-            crate::tcp::chain_builder::build_direct_chain_group(real.clone()),
+            crate::tcp_factory::chain_builder::build_direct_chain_group(real.clone()),
         ),
     )])
     .with_fake_dns_context(Some(context.clone()))
@@ -684,7 +685,7 @@ async fn restored_target_is_frozen_and_override_to_53_does_not_reintercept() {
         vec![NetLocationMask::from("first.example").unwrap()],
         ConnectAction::new_allow(
             Some(override_address.clone()),
-            crate::tcp::chain_builder::build_direct_chain_group(real.clone()),
+            crate::tcp_factory::chain_builder::build_direct_chain_group(real.clone()),
         ),
     )])
     .with_fake_dns_context(Some(context.clone()))

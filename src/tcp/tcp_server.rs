@@ -8,9 +8,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use super::tcp_client_handler_factory::create_tcp_client_proxy_selector;
+use crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_proxy_selector;
 #[cfg(unix)]
-use super::tcp_server_handler_factory::create_tcp_server_handler;
+use crate::tcp_factory::tcp_server_handler_factory::create_tcp_server_handler;
 
 use super::relay::{copy_spliceable, exchange_tcp};
 use crate::async_stream::{AsyncFlushMessage, AsyncMessageStream, AsyncStream};
@@ -667,7 +667,8 @@ async fn start_tcp_servers(
         BindLocation::Address(addresses) => {
             // Shares protocol state across ports without reusing an interface-specific UDP bind IP.
             let mut handlers: HashMap<IpAddr, Arc<dyn TcpServerHandler>> = HashMap::new();
-            let mut services = super::tcp_server_handler_factory::HandlerServices::default();
+            let mut services =
+                crate::tcp_factory::tcp_server_handler_factory::HandlerServices::default();
             let mut listeners = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for address in addresses.into_vec() {
@@ -682,7 +683,7 @@ async fn start_tcp_servers(
                     let tcp_handler = match handlers.entry(socket_addr.ip()) {
                         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                            super::tcp_server_handler_factory::create_tcp_server_handler_shared(
+                            crate::tcp_factory::tcp_server_handler_factory::create_tcp_server_handler_shared(
                                 protocol.clone(),
                                 &client_proxy_selector,
                                 &resolver,

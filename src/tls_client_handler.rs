@@ -254,7 +254,7 @@ mod tests {
     async fn check_hop_identity(path: IdentityPath) {
         use crate::address::NetLocation;
         use crate::async_stream::{AsyncFlushMessage, AsyncReadMessage, AsyncWriteMessage};
-        use crate::tcp::tcp_client_handler_factory::create_tcp_client_handler;
+        use crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_handler;
         use std::future::poll_fn;
         use std::pin::Pin;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

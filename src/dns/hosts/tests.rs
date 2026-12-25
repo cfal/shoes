@@ -685,7 +685,7 @@ async fn hosts_static_answers_obey_tcp_framing_udp_limits_and_prechecks() {
 
 #[tokio::test]
 async fn hosts_candidates_reach_real_socket_with_first_address_unavailable() {
-    use crate::tcp::chain_builder::build_direct_chain_group;
+    use crate::tcp_factory::chain_builder::build_direct_chain_group;
     let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let fallback = Arc::new(Fallback::default());

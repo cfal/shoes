@@ -1134,7 +1134,7 @@ mod auth_tests {
             let rules = crate::config::test_support::from_yaml(&format!(
                 "- mask: blocked.test\n  action: block\n- mask: rewrite.test\n  action: allow\n  override_address: '{}'\n- mask: 0.0.0.0/0\n  action: allow\n",
                 second.local_addr().unwrap())).unwrap();
-            let selector = Arc::new(crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone()).unwrap());
+            let selector = Arc::new(crate::tcp_factory::tcp_client_handler_factory::create_test_selector(rules, resolver.clone()).unwrap());
             let (server, client) = crate::quic_endpoint::test_endpoints();
             let address = server.local_addr().unwrap();
             let token = CancellationToken::new();

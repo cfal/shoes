@@ -539,7 +539,7 @@ async fn structural_matching_precedes_decoding_and_only_candidates_are_ambiguous
 
 #[tokio::test]
 async fn server_factory_preserves_mixed_case_selectors_and_explicit_carrier_limits() {
-    use crate::tcp::tcp_server_handler_factory::create_tcp_server_handler;
+    use crate::tcp_factory::tcp_server_handler_factory::create_tcp_server_handler;
     use serde_json::json;
 
     for (max, token) in [(0, "chat"), (0, "YQ"), (4, "YQ"), (4, "YWJjZGU")] {

@@ -740,7 +740,7 @@ impl CarrierDialer for PrefixDialer {
         } else if let Some(pinned) = &self.route.pinned_proxies
             && let Some(addresses) = pinned.endpoints.get(self.target.location())
         {
-            crate::tcp::socket_connector_impl::connect_tcp_candidates_bounded(
+            crate::tcp_factory::socket_connector_impl::connect_tcp_candidates_bounded(
                 addresses.clone(),
                 Some(&pinned.extra_attempts),
                 |address| {

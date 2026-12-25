@@ -305,7 +305,8 @@ fn vision_and_reality() {
         fallback: None,
     });
     check(&inner_protocol, secrets);
-    let socket = crate::tcp::socket_connector_impl::SocketConnectorImpl::new_tcp(None, true);
+    let socket =
+        crate::tcp_factory::socket_connector_impl::SocketConnectorImpl::new_tcp(None, true);
     let target = RealityServerTarget {
         mldsa65_key: None,
         private_key: [0xef; 32],
@@ -412,7 +413,8 @@ fn tls_handlers() {
         &ShadowTlsClientHandler::new(PASSWORD.into(), config, name, Box::new(vision)),
         secrets,
     );
-    let socket = crate::tcp::socket_connector_impl::SocketConnectorImpl::new_tcp(None, true);
+    let socket =
+        crate::tcp_factory::socket_connector_impl::SocketConnectorImpl::new_tcp(None, true);
     let chain = crate::client_proxy_chain::ClientProxyChain::new(
         vec![crate::client_proxy_chain::InitialHopEntry::Direct(
             Arc::new(socket),

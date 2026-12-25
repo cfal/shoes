@@ -16,9 +16,11 @@ use crate::quic_endpoint::Incoming;
 use crate::quic_stream::QuicStream;
 use crate::resolver::Resolver;
 use crate::rustls_config_util::try_create_server_config_with_source;
-use crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector;
 use crate::tcp::tcp_handler::TcpServerHandler;
-use crate::tcp::tcp_server_handler_factory::{HandlerServices, create_tcp_server_handler_shared};
+use crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_proxy_selector;
+use crate::tcp_factory::tcp_server_handler_factory::{
+    HandlerServices, create_tcp_server_handler_shared,
+};
 
 /// Serves the connections that one QUIC listener admits.
 pub(crate) trait QuicConnectionHandler: Send + Sync + 'static {

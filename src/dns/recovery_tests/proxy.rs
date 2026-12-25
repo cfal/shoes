@@ -152,7 +152,7 @@ async fn doh_over_xhttp_recovers_after_blackhole_and_uses_current_selector() {
         selection.activate(config.catalog.take().unwrap().selection).unwrap();
         let bootstrap: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
         let chains = config.dns_groups.remove(0).specs.remove(0).client_chains;
-        let group = Arc::new(crate::tcp::chain_builder::try_build_client_chain_group(
+        let group = Arc::new(crate::tcp_factory::chain_builder::try_build_client_chain_group(
             crate::option_util::NoneOrSome::Some(chains), bootstrap.clone()).unwrap());
         let resolver = fixture.refreshing_via(group, bootstrap).await;
         resolver.exchange(query(0)).await.unwrap();
@@ -251,7 +251,7 @@ async fn doh_over_xhttp_stream_reset_reconnects_without_retiring_the_carrier() {
         .unwrap();
         let bootstrap: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
         let group = Arc::new(
-            crate::tcp::chain_builder::try_build_client_chain_group(
+            crate::tcp_factory::chain_builder::try_build_client_chain_group(
                 crate::option_util::NoneOrSome::One(chain),
                 bootstrap.clone(),
             )
@@ -352,7 +352,7 @@ async fn doh_pool_fails_over_after_proxy_setup_other_error() {
     .unwrap();
     let bootstrap: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
     let group = Arc::new(
-        crate::tcp::chain_builder::try_build_client_chain_group(
+        crate::tcp_factory::chain_builder::try_build_client_chain_group(
             crate::option_util::NoneOrSome::One(chain),
             bootstrap.clone(),
         )
@@ -405,7 +405,7 @@ async fn rejected_proxy_pin_is_not_retried_or_bypassed() {
         let chain = crate::config::test_support::from_json(json!([proxy.client.clone()])).unwrap();
         let bootstrap: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
         let group = Arc::new(
-            crate::tcp::chain_builder::try_build_client_chain_group(
+            crate::tcp_factory::chain_builder::try_build_client_chain_group(
                 crate::option_util::NoneOrSome::One(chain),
                 bootstrap.clone(),
             )

@@ -83,7 +83,7 @@ fn handler(options: PoolOptions) -> AnyTlsClientHandler {
 }
 
 fn configured_handler(config: serde_json::Value) -> Box<dyn TcpClientHandler> {
-    crate::tcp::tcp_client_handler_factory::create_tcp_client_handler(
+    crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_handler(
         crate::config::test_support::from_json(config).unwrap(),
         &NetLocation::from_str("127.0.0.1:443", None).unwrap(),
         Arc::new(crate::resolver::NativeResolver::new()),
@@ -1166,7 +1166,7 @@ impl crate::tcp::socket_connector::SocketConnector for Dialer {
 async fn chains_reuse_tls_once_per_selected_prefix_for_tcp_and_udp() {
     use crate::{
         client_proxy_chain::{ClientProxyChain, InitialHopEntry},
-        tcp::proxy_connector_impl::ProxyConnectorImpl,
+        tcp_factory::proxy_connector_impl::ProxyConnectorImpl,
     };
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let server_config = Arc::new(

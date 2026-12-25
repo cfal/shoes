@@ -196,7 +196,7 @@ impl ProbeTransports {
             return Ok(connector.clone());
         }
         let route = catalog.route(name)?;
-        let chain = crate::tcp::chain_builder::try_build_client_proxy_chain(
+        let chain = crate::tcp_factory::chain_builder::try_build_client_proxy_chain(
             route.hops,
             self.resolver.clone(),
         )?;

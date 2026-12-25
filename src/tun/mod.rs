@@ -71,7 +71,7 @@ use crate::address::{Address, NetLocation};
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::config::ResolvedTunConfig;
 use crate::resolver::Resolver;
-use crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector;
+use crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_proxy_selector;
 
 use packet::PacketBuffer;
 use tcp_stack_direct::{PACKET_QUEUE_CAPACITY, TcpStackDirect};
@@ -690,7 +690,7 @@ mod tests {
         .unwrap();
         let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let selector = Arc::new(
-            crate::tcp::tcp_client_handler_factory::create_test_selector(
+            crate::tcp_factory::tcp_client_handler_factory::create_test_selector(
                 vec![rule],
                 resolver.clone(),
             )

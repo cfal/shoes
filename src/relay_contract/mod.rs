@@ -607,7 +607,7 @@ async fn plain_tcp_splices() {
             .unwrap();
         let server = inbound.accept().await.unwrap().0;
         let resolver = Arc::new(NativeResolver::new());
-        let selector = crate::tcp::tcp_client_handler_factory::create_test_selector(
+        let selector = crate::tcp_factory::tcp_client_handler_factory::create_test_selector(
             vec![crate::config::ResolvedRuleConfig::default()],
             resolver.clone(),
         )

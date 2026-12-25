@@ -11,8 +11,8 @@ use crate::async_stream::AsyncStream;
 use crate::client_proxy_chain::{ClientProxyChain, InitialHopEntry};
 use crate::config::{ResolvedClientConfig, ResolvedConfig, ResolvedRuleActionConfig};
 use crate::resolver::{NativeResolver, Resolver};
-use crate::tcp::proxy_connector_impl::create_proxy_connector;
-use crate::tcp::socket_connector_impl::SocketConnectorImpl;
+use crate::tcp_factory::proxy_connector_impl::create_proxy_connector;
+use crate::tcp_factory::socket_connector_impl::SocketConnectorImpl;
 
 struct Prefix {
     config: Value,
@@ -257,7 +257,7 @@ async fn composed_naive_prefix_selection_preserves_live_tunnels() {
             let ResolvedConfig::Server(server) = validated.configs.remove(0) else { panic!() };
             let ResolvedRuleActionConfig::Allow { client_chains, .. } =
                 server.rules.into_vec().remove(0).action else { panic!() };
-            let chain = crate::tcp::chain_builder::try_build_client_proxy_chain(
+            let chain = crate::tcp_factory::chain_builder::try_build_client_proxy_chain(
                 client_chains.into_vec().remove(0).hops, resolver(),
             ).unwrap();
             let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();

@@ -591,7 +591,7 @@ mod decoy_tests {
                     SocketAddr::from(([127, 0, 0, 1], 1)),
                     SocketAddr::from(([127, 0, 0, 1], 2)),
                 ];
-                crate::tcp::socket_connector_impl::connect_tcp_candidates(addresses, |_| {
+                crate::tcp_factory::socket_connector_impl::connect_tcp_candidates(addresses, |_| {
                     self.0.fetch_add(1, Ordering::SeqCst);
                     Ok(std::future::pending())
                 })

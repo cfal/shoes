@@ -1,5 +1,5 @@
 use super::*;
-use crate::tcp::tcp_client_handler_factory::create_test_selector;
+use crate::tcp_factory::tcp_client_handler_factory::create_test_selector;
 use etherparse::PacketBuilder;
 use futures::FutureExt;
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket};

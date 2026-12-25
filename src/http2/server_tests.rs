@@ -1,8 +1,8 @@
 use super::*;
 use crate::http2::client::H2ClientSession;
 use crate::resolver::NativeResolver;
-use crate::tcp::tcp_client_handler_factory::create_test_selector;
 use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
+use crate::tcp_factory::tcp_client_handler_factory::create_test_selector;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Peer {

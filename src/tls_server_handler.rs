@@ -313,7 +313,7 @@ mod tests {
     #[tokio::test]
     async fn acme_offers_preserve_reality_forwarding_and_case_sensitive_routing() {
         use crate::client_proxy_chain::{ClientProxyChain, InitialHopEntry};
-        use crate::tcp::socket_connector_impl::SocketConnectorImpl;
+        use crate::tcp_factory::socket_connector_impl::SocketConnectorImpl;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {

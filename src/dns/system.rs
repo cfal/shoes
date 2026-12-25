@@ -98,9 +98,9 @@ impl SystemResolver {
                         .map_err(io::Error::other)??;
                     filter_endpoints(&mut config, &forbidden)?;
                     options.timeout = options.timeout.min(timeout);
-                    let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
-                        lookup.clone(),
-                    ));
+                    let chain = Arc::new(
+                        crate::tcp_factory::chain_builder::build_direct_chain_group(lookup.clone()),
+                    );
                     let provider = ProxyRuntimeProvider::with_bootstrap(chain, lookup, timeout);
                     *current = Some(Snapshot {
                         loaded: Instant::now(),
@@ -304,7 +304,7 @@ mod tests {
         });
         let lookup: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let provider = ProxyRuntimeProvider::with_bootstrap(
-            Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+            Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
                 lookup.clone(),
             )),
             lookup.clone(),
@@ -374,7 +374,7 @@ mod tests {
         let lookup: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let new_exchange = || {
             let provider = ProxyRuntimeProvider::with_bootstrap(
-                Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+                Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
                     lookup.clone(),
                 )),
                 lookup.clone(),
@@ -459,7 +459,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let lookup: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let provider = ProxyRuntimeProvider::with_bootstrap(
-            Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+            Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
                 lookup.clone(),
             )),
             lookup.clone(),

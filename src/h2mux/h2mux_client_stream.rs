@@ -823,7 +823,7 @@ mod write_tests {
                 confirmed.send(byte[..n].to_vec()).unwrap();
             });
             let resolver = Arc::new(crate::resolver::NativeResolver::new());
-            let selector = crate::tcp::tcp_client_handler_factory::create_test_selector(
+            let selector = crate::tcp_factory::tcp_client_handler_factory::create_test_selector(
                 vec![Default::default()],
                 resolver.clone(),
             )

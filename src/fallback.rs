@@ -6,8 +6,8 @@ use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_chain::ClientProxyChain;
 use crate::resolver::{Resolver, resolve_addresses};
-use crate::tcp::socket_connector_impl::connect_tcp_candidates;
 use crate::tcp::tcp_handler::{TcpClientSetupResult, TcpServerSetupResult};
+use crate::tcp_factory::socket_connector_impl::connect_tcp_candidates;
 use crate::util::{shutdown_stream, write_all};
 
 pub(crate) enum Route<'a> {

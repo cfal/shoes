@@ -35,7 +35,7 @@ pub(super) fn resolve_server_config(
             })
             .transpose()?;
         if let Some(chain) = &peer_client_chain
-            && !crate::tcp::chain_builder::supports_udp_offline(chain)?
+            && !crate::tcp_factory::chain_builder::supports_udp_offline(chain)?
         {
             return Err(crate::config::types::wireguard::invalid(
                 "WireGuard peer_client_chain does not support UDP",

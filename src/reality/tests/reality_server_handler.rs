@@ -169,7 +169,7 @@ async fn incompatible_hellos_and_small_targets_forward_unchanged() {
         configs, separate_target_records, target_with_unknown_extension, write_record_header,
     };
     use crate::reality::{CipherSuite, mldsa65_signing_key};
-    use crate::tcp::socket_connector_impl::SocketConnectorImpl;
+    use crate::tcp_factory::socket_connector_impl::SocketConnectorImpl;
 
     for case in [
         "small",
@@ -407,7 +407,7 @@ async fn authenticated_non_vision_oversized_preread_returns_error_without_panick
     use crate::client_proxy_chain::InitialHopEntry;
     use crate::port_forward_handler::PortForwardServerHandler;
     use crate::reality::RealityClientConfig;
-    use crate::tcp::socket_connector_impl::SocketConnectorImpl;
+    use crate::tcp_factory::socket_connector_impl::SocketConnectorImpl;
     use aws_lc_rs::agreement;
 
     let private_key = [1; 32];
@@ -515,7 +515,7 @@ async fn authenticated_vless_handoff_flushes_buffered_response() {
     use crate::client_proxy_chain::InitialHopEntry;
     use crate::reality::CipherSuite;
     use crate::reality::tests::reality_fixtures::configs;
-    use crate::tcp::socket_connector_impl::SocketConnectorImpl;
+    use crate::tcp_factory::socket_connector_impl::SocketConnectorImpl;
     use crate::vless::vless_server_handler::VlessTcpServerHandler;
 
     const USER_ID: &str = "b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4";

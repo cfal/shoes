@@ -112,7 +112,7 @@ pub async fn server_datagrams<F>(
             vec![crate::address::NetLocationMask::from("0.0.0.0/0").unwrap()],
             ConnectAction::new_allow(
                 Some(target),
-                crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone()),
             ),
         )]));
         let relay = Arc::new(UdpRelay::new(selector, resolver, None).unwrap());

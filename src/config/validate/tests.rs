@@ -5,7 +5,7 @@ use crate::dns::IpStrategy;
 
 #[test]
 fn websocket_early_data_validation_reaches_clients_and_every_server_target() {
-    use crate::tcp::{
+    use crate::tcp_factory::{
         tcp_client_handler_factory::create_tcp_client_handler,
         tcp_server_handler_factory::create_tcp_server_handler,
     };
@@ -287,7 +287,7 @@ fn sudoku_mask_preserves_sni_and_existing_immediate_child_constraints() {
     .unwrap();
     validate_client_proxy_config(&mut reality, &HashMap::new(), Some("origin.example")).unwrap();
     let resolver = std::sync::Arc::new(crate::resolver::NativeResolver::new());
-    crate::tcp::tcp_client_handler_factory::create_tcp_client_handler(
+    crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_handler(
         crate::config::test_support::Inline::inline(reality),
         &crate::address::NetLocation::from_str("origin.example:443", None).unwrap(),
         resolver,

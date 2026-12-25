@@ -13,6 +13,7 @@ use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::config::ResolvedClientConfig;
 use crate::resolver::Resolver;
+use crate::tcp::carrier_dialer::CarrierDialer;
 use crate::tcp::proxy_connector::ProxyConnector;
 use crate::tcp::tcp_handler::{
     ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpTransport,
@@ -549,7 +550,7 @@ mod tests {
     #[tokio::test]
     async fn h2_reuses_one_handshake_through_each_transport() {
         use crate::client_proxy_chain::{ClientProxyChain, InitialHopEntry};
-        use crate::tcp::socket_connector_impl::SocketConnectorImpl;
+        use crate::tcp_factory::socket_connector_impl::SocketConnectorImpl;
         use serde_json::json;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::net::TcpListener;
