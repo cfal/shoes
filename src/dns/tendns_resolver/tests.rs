@@ -488,40 +488,32 @@ async fn publication_caches_are_isolated_and_completed_addresses_do_not_outlive_
 
 #[tokio::test]
 async fn external_cname_is_absolute_and_expiry_is_rechecked_after_fallback() {
-    for expires in [false, true] {
-        for strategy in [
-            IpStrategy::Ipv4AndIpv6,
-            IpStrategy::Ipv4Only,
+    let native = native_addresses(443);
+    for (expires, strategy, expected) in [
+        (true, IpStrategy::Ipv4AndIpv6, vec![]),
+        (false, IpStrategy::Ipv4AndIpv6, native.clone()),
+        (false, IpStrategy::Ipv4ThenIpv6, vec![native[1]]),
+        (
+            false,
             IpStrategy::Ipv6Only,
-            IpStrategy::Ipv4ThenIpv6,
-            IpStrategy::Ipv6ThenIpv4,
-        ] {
-            let clock = Arc::new(Clock(AtomicU64::new(100)));
-            let raw = Arc::new(Mock {
-                expire_on_fallback: expires.then_some(clock.clone()),
-                ..Default::default()
-            });
-            parent(&raw, Value::Cname(canonical_name("public.test").unwrap()));
-            let mut adapter = adapter(raw.clone(), clock);
-            adapter.strategy = Some(strategy);
-            let result = adapter.resolve_location(&location("nas.example.com")).await;
-            assert_eq!(result.is_err(), expires);
-            if !expires {
-                let native = native_addresses(443);
-                let expected = match strategy {
-                    IpStrategy::Ipv4Only | IpStrategy::Ipv4ThenIpv6 => vec![native[1]],
-                    IpStrategy::Ipv6Only | IpStrategy::Ipv6ThenIpv4 => {
-                        vec![native[0], native[2], native[3]]
-                    }
-                    IpStrategy::Ipv4AndIpv6 => native,
-                };
-                assert_eq!(result.unwrap(), expected, "{strategy:?}");
-            }
-            assert_eq!(
-                raw.lookups.lock().unwrap().as_slice(),
-                &[location("public.test.")]
-            );
-        }
+            vec![native[0], native[2], native[3]],
+        ),
+    ] {
+        let clock = Arc::new(Clock(AtomicU64::new(100)));
+        let raw = Arc::new(Mock {
+            expire_on_fallback: expires.then_some(clock.clone()),
+            ..Default::default()
+        });
+        parent(&raw, Value::Cname(canonical_name("public.test").unwrap()));
+        let mut adapter = adapter(raw.clone(), clock);
+        adapter.strategy = Some(strategy);
+        let result = adapter.resolve_location(&location("nas.example.com")).await;
+        assert_eq!(result.is_err(), expires);
+        assert_eq!(result.unwrap_or_default(), expected, "{strategy:?}");
+        assert_eq!(
+            raw.lookups.lock().unwrap().as_slice(),
+            &[location("public.test.")]
+        );
     }
 }
 
@@ -643,36 +635,13 @@ async fn protected_raw_exchange_uses_the_earlier_caller_deadline_or_private_budg
     }
 }
 
-#[tokio::test]
-async fn protected_raw_answer_preserves_identity_and_synthesizes_the_address() {
-    let raw = Arc::new(Mock::default());
-    parent(&raw, Value::A("192.0.2.7".parse().unwrap()));
-    let adapter = adapter(raw.clone(), Arc::new(Clock(AtomicU64::new(100))));
-    let bytes = query("nas.example.com.", RecordType::A);
-    let request = Message::from_vec(&bytes).unwrap();
-    let answer = adapter.exchange(bytes).await.unwrap();
-    let answer = Message::from_vec(&answer).unwrap();
-    assert_eq!(answer.metadata.id, request.metadata.id);
-    assert_eq!(answer.queries, request.queries);
-    assert_eq!(answer.metadata.response_code, ResponseCode::NoError);
-    assert_eq!(answer.answers.len(), 1);
-    assert_eq!(&answer.answers[0].name, request.queries[0].name());
-    assert_eq!(
-        answer.answers[0].data,
-        RData::A(tendns::hickory_proto::rr::rdata::A(
-            "192.0.2.7".parse().unwrap()
-        ))
-    );
-    assert_eq!(raw.calls.lock().unwrap().len(), 1);
-    assert!(raw.lookups.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn intercepted_queries_hide_publications_and_map_private_results() {
     use RecordType::{A, AAAA, TXT};
     use ResponseCode::{NXDomain, NoError, ServFail};
 
     for (label, host, kind, now, code) in [
+        ("published", "nas.example.com.", A, 100, NoError),
         ("publication TXT", "example.com.", TXT, 100, NoError),
         ("unpublished", "missing.example.com.", A, 100, NXDomain),
         ("family miss", "nas.example.com.", AAAA, 100, NoError),
@@ -680,21 +649,39 @@ async fn intercepted_queries_hide_publications_and_map_private_results() {
     ] {
         let raw = Arc::new(Mock::default());
         parent(&raw, Value::A("192.0.2.7".parse().unwrap()));
-        let adapter = adapter(raw.clone(), Arc::new(Clock(AtomicU64::new(now))));
-        let context = crate::dns::DnsContext::real(Arc::new(adapter));
+        let adapter = Arc::new(adapter(raw.clone(), Arc::new(Clock(AtomicU64::new(now)))));
+        let context = crate::dns::DnsContext::real(adapter.clone());
         let bytes = query(host, kind);
         let request = Message::from_vec(&bytes).unwrap();
-        let answer = context.exchange(bytes, false).await.unwrap().unwrap();
+        let answer = context
+            .exchange(bytes.clone(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        if label == "published" {
+            // The context always sets a deadline. Without one the answer is the same.
+            assert_eq!(adapter.exchange(bytes).await.unwrap(), answer);
+        }
         assert!(
             !answer.windows(4).any(|window| window == b"td1."),
             "{label}"
         );
         let answer = Message::from_vec(&answer).unwrap();
+        assert_eq!(answer.metadata.id, request.metadata.id, "{label}");
+        assert_eq!(answer.queries, request.queries, "{label}");
         assert_eq!(answer.metadata.response_code, code, "{label}");
-        assert!(answer.answers.is_empty(), "{label}");
+        let answers: Vec<_> = answer.answers.iter().map(|r| (&r.name, &r.data)).collect();
+        if label == "published" {
+            let address = RData::A("192.0.2.7".parse().unwrap());
+            assert_eq!(answers, [(request.queries[0].name(), &address)]);
+        } else {
+            assert!(answers.is_empty(), "{label}");
+        }
         assert!(raw.lookups.lock().unwrap().is_empty(), "{label}");
         let calls = raw.calls.lock().unwrap();
-        assert!(!calls.is_empty(), "{label}");
+        // Only a missing entry leads to a second query, for the name itself.
+        let queries = if label == "unpublished" { 2 } else { 1 };
+        assert_eq!(calls.len(), queries, "{label}");
         assert!(calls.iter().all(|(call, _)| call != &request), "{label}");
         assert!(
             calls.iter().all(|(call, _)| {

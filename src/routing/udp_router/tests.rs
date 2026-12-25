@@ -11,7 +11,7 @@ use crate::address::Address;
 use crate::async_stream::AsyncStream;
 use crate::resolver::NativeResolver;
 use crate::xudp::XudpMessageStream;
-use crate::xudp::frame::{FrameMetadata, FrameOption, SessionStatus, TargetNetwork};
+use crate::xudp::frame::{SessionStatus, append_frame};
 use crate::xudp::message_stream::MAX_XUDP_ROUTES;
 
 #[tokio::test]
@@ -1090,7 +1090,7 @@ async fn pending_packets_keep_order_and_a_single_flow_burst_uses_bounded_backpre
     let mut input = BytesMut::new();
     let expected: Vec<Vec<u8>> = (0..20).map(|i| vec![i]).collect();
     for (index, payload) in expected.iter().enumerate() {
-        append_xudp_frame(
+        append_frame(
             &mut input,
             10,
             if index == 0 {
@@ -1146,38 +1146,12 @@ async fn pending_packets_keep_order_and_a_single_flow_burst_uses_bounded_backpre
     assert!(router.remote_write_queue.is_empty());
 }
 
-fn append_xudp_frame(
-    output: &mut BytesMut,
-    session_id: u16,
-    status: SessionStatus,
-    destination: Option<NetLocation>,
-    payload: Option<&[u8]>,
-) {
-    FrameMetadata {
-        session_id,
-        status,
-        option: if payload.is_some() {
-            FrameOption::new().with_data()
-        } else {
-            FrameOption::new()
-        },
-        network: destination.as_ref().map(|_| TargetNetwork::Udp),
-        target: destination,
-    }
-    .encode(output)
-    .unwrap();
-    if let Some(payload) = payload {
-        output.put_u16(payload.len() as u16);
-        output.extend_from_slice(payload);
-    }
-}
-
 #[tokio::test]
 async fn route_overflow_preserves_existing_route_and_end_cancels_remote() {
     let address = Address::Ipv4("127.0.0.1".parse().unwrap());
     let default_destination = NetLocation::new(address.clone(), 1);
     let mut input = BytesMut::new();
-    append_xudp_frame(
+    append_frame(
         &mut input,
         10,
         SessionStatus::New,
@@ -1185,7 +1159,7 @@ async fn route_overflow_preserves_existing_route_and_end_cancels_remote() {
         Some(b"before limit"),
     );
     for port in 2..=MAX_XUDP_ROUTES as u16 {
-        append_xudp_frame(
+        append_frame(
             &mut input,
             10,
             SessionStatus::Keep,
@@ -1198,7 +1172,7 @@ async fn route_overflow_preserves_existing_route_and_end_cancels_remote() {
         MAX_XUDP_ROUTES as u16 + 1,
     );
     for _ in 0..2 {
-        append_xudp_frame(
+        append_frame(
             &mut input,
             10,
             SessionStatus::Keep,
@@ -1206,14 +1180,14 @@ async fn route_overflow_preserves_existing_route_and_end_cancels_remote() {
             Some(b"overflow"),
         );
     }
-    append_xudp_frame(
+    append_frame(
         &mut input,
         10,
         SessionStatus::Keep,
         None,
         Some(b"after limit"),
     );
-    append_xudp_frame(&mut input, 10, SessionStatus::End, None, None);
+    append_frame(&mut input, 10, SessionStatus::End, None, None);
 
     let inner = PendingByteStream {
         input: input.to_vec(),
@@ -1351,7 +1325,7 @@ async fn xudp_isolates_direct_lookups_and_leaves_proxy_names_unresolved() {
         .enumerate()
         {
             let target = NetLocation::from_str(&format!("{name}:{port}"), None).unwrap();
-            append_xudp_frame(
+            append_frame(
                 &mut input,
                 7,
                 if index == 0 {

@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-use crate::dns::ParsedDnsUrl;
+use crate::address::Address;
+use crate::dns::{ParsedDnsUrl, tendns_resolver::classify};
 use crate::option_util::{NoneOrOne, NoneOrSome, OneOrSome};
 use crate::reality::{decode_private_key, decode_short_id};
 use crate::thread_util::get_num_threads;
@@ -176,8 +177,7 @@ pub(super) fn create_server_configs_with_memory(
                     .tendns
                     .as_ref()
                     .map(super::TendnsSettings::compile)
-                    .transpose()?
-                    .map(std::sync::Arc::new);
+                    .transpose()?;
                 ntp = settings.ntp;
                 global_default_dns = settings.default_dns;
             }
@@ -439,18 +439,23 @@ pub(super) fn create_server_configs_with_memory(
         result.push(ResolvedConfig::TunServer(config));
     }
     crate::desktop::validate_config(&result)?;
+    let binds = result
+        .iter()
+        .filter_map(|config| match config {
+            ResolvedConfig::Server(server) => Some((&server.bind_location, "server address")),
+            _ => None,
+        })
+        .chain(
+            control
+                .listeners
+                .iter()
+                .map(|listener| (&listener.bind, "clash_api controller")),
+        );
     if result
         .iter()
         .any(|config| matches!(config, ResolvedConfig::TunServer(tun) if tun.auto_route))
     {
-        let binds = result
-            .iter()
-            .filter_map(|config| match config {
-                ResolvedConfig::Server(server) => Some(&server.bind_location),
-                _ => None,
-            })
-            .chain(control.listeners.iter().map(|listener| &listener.bind));
-        for bind in binds {
+        for (bind, _) in binds.clone() {
             if let BindLocation::Address(addresses) = bind
                 && addresses.iter().any(|address| !address.is_literal())
             {
@@ -463,41 +468,19 @@ pub(super) fn create_server_configs_with_memory(
     }
 
     if let Some(dns) = &private {
-        let check = |host: Option<&str>, setting: &str| {
-            if let Some(host) = host
-                && !matches!(
-                    crate::dns::tendns_resolver::classify(&dns.policy, host),
-                    Ok(None)
-                )
-            {
-                return Err(crate::rules::invalid(format!(
-                    "{setting} requires an ordinary name or IP address"
-                )));
-            }
-            Ok(())
+        let check = |address: &Address, setting: &str| match address.hostname() {
+            Some(host) if !matches!(classify(&dns.policy, host), Ok(None)) => Err(
+                crate::rules::invalid(format!("{setting} requires an ordinary name or IP address")),
+            ),
+            _ => Ok(()),
         };
         if let Some(ntp) = &ntp {
-            check(
-                ntp.server.address().hostname(),
-                "global_settings.ntp.server",
-            )?;
+            check(ntp.server.address(), "global_settings.ntp.server")?;
         }
-        for (bind, setting) in result
-            .iter()
-            .filter_map(|c| match c {
-                ResolvedConfig::Server(s) => Some((&s.bind_location, "server address")),
-                _ => None,
-            })
-            .chain(
-                control
-                    .listeners
-                    .iter()
-                    .map(|l| (&l.bind, "clash_api controller")),
-            )
-        {
+        for (bind, setting) in binds {
             if let BindLocation::Address(addresses) = bind {
                 for a in addresses.iter() {
-                    check(a.address().hostname(), setting)?;
+                    check(a.address(), setting)?;
                 }
             }
         }

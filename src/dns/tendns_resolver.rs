@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,11 +15,28 @@ use tokio::time::Instant;
 use crate::address::{Address, NetLocation};
 use crate::resolver::{DnsExchangeFuture, ResolveFuture, Resolver};
 
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct RawExchange(Arc<dyn Resolver>);
 
-impl RawExchange {
-    fn response(request: &Message, bytes: &[u8]) -> anyhow::Result<Message> {
-        let response = super::message::decode(bytes)?;
+#[async_trait]
+impl tendns::Exchange for RawExchange {
+    async fn exchange(&self, request: Message) -> anyhow::Result<Message> {
+        self.exchange_with_deadline(request, Instant::now() + LOOKUP_TIMEOUT)
+            .await
+    }
+
+    async fn exchange_with_deadline(
+        &self,
+        request: Message,
+        deadline: Instant,
+    ) -> anyhow::Result<Message> {
+        check_deadline(deadline)?;
+        let bytes = self
+            .0
+            .exchange_with_deadline(request.to_vec()?, deadline)
+            .await?;
+        let response = super::message::decode(&bytes)?;
         anyhow::ensure!(
             response.metadata.message_type == MessageType::Response
                 && response.metadata.id == request.metadata.id
@@ -36,29 +53,6 @@ impl RawExchange {
     }
 }
 
-#[async_trait]
-impl tendns::Exchange for RawExchange {
-    async fn exchange(&self, request: Message) -> anyhow::Result<Message> {
-        let bytes = self.0.exchange(request.to_vec()?).await?;
-        Self::response(&request, &bytes)
-    }
-
-    async fn exchange_with_deadline(
-        &self,
-        request: Message,
-        deadline: Instant,
-    ) -> anyhow::Result<Message> {
-        check_deadline(deadline)?;
-        let bytes = self
-            .0
-            .exchange_with_deadline(request.to_vec()?, deadline)
-            .await?;
-        Self::response(&request, &bytes)
-    }
-}
-
-const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
-
 struct CorrectedClock;
 impl tendns::resolver::Clock for CorrectedClock {
     fn now(&self) -> anyhow::Result<u64> {
@@ -70,19 +64,17 @@ impl tendns::resolver::Clock for CorrectedClock {
 struct Warnings(std::sync::Mutex<Option<Instant>>);
 impl Warnings {
     fn warn(&self, policy: &tendns::Policy, name: &Name, reason: impl fmt::Display) {
+        // Hex names are answered locally and must not use up the allowance.
+        let Some(discovery) = policy.discovery_for(name) else {
+            return;
+        };
         let mut last = self.0.lock().unwrap();
         if last.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
             return;
         }
         *last = Some(Instant::now());
         drop(last);
-        if let Some(domain) = policy
-            .discovery_for(name)
-            .map(|d| &d.domain)
-            .or_else(|| policy.hex_zones().iter().find(|z| z.zone_of(name)))
-        {
-            log::warn!("tendns lookup for {domain} failed: {reason}");
-        }
+        log::warn!("tendns lookup for {} failed: {reason}", discovery.domain);
     }
 }
 
@@ -237,22 +229,12 @@ impl Resolver for TendnsResolver {
 }
 
 fn is_ip_literal(host: &str) -> bool {
-    if host.parse::<IpAddr>().is_ok() {
-        return true;
-    }
-    let host = host
+    let bare = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
-    let ip = match host.split_once('%') {
-        Some((ip, scope))
-            if scope.bytes().all(|b| b.is_ascii_digit()) && scope.parse::<u32>().is_ok() =>
-        {
-            ip
-        }
-        _ => host,
-    };
-    ip.parse::<Ipv6Addr>().is_ok()
+    host.parse::<IpAddr>().is_ok()
+        || (bare.contains(':') && format!("[{bare}]:0").parse::<SocketAddrV6>().is_ok())
 }
 
 fn check_deadline(deadline: Instant) -> io::Result<()> {
@@ -331,23 +313,25 @@ pub(crate) fn classify<'a>(
 fn select(sockets: &mut Vec<SocketAddr>, strategy: Option<super::IpStrategy>) -> io::Result<()> {
     use super::IpStrategy::*;
     sockets.retain(|s| !s.ip().to_canonical().is_unspecified());
-    let v4 = sockets.iter().any(SocketAddr::is_ipv4);
-    let v6 = sockets.iter().any(SocketAddr::is_ipv6);
-    sockets.retain(|s| match strategy.unwrap_or(Ipv4AndIpv6) {
-        Ipv4Only => s.is_ipv4(),
-        Ipv6Only => s.is_ipv6(),
-        Ipv4ThenIpv6 => !v4 || s.is_ipv4(),
-        Ipv6ThenIpv4 => !v6 || s.is_ipv6(),
-        Ipv4AndIpv6 => true,
-    });
+    match strategy {
+        // The system order: both families, IPv4 first.
+        None => sockets.sort_by_key(SocketAddr::is_ipv6),
+        Some(Ipv4AndIpv6) => {}
+        Some(Ipv4Only) => sockets.retain(SocketAddr::is_ipv4),
+        Some(Ipv6Only) => sockets.retain(SocketAddr::is_ipv6),
+        Some(Ipv4ThenIpv6) if sockets.iter().any(SocketAddr::is_ipv4) => {
+            sockets.retain(SocketAddr::is_ipv4)
+        }
+        Some(Ipv6ThenIpv4) if sockets.iter().any(SocketAddr::is_ipv6) => {
+            sockets.retain(SocketAddr::is_ipv6)
+        }
+        Some(Ipv4ThenIpv6 | Ipv6ThenIpv4) => {}
+    }
     if sockets.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             tendns::LookupError::NoData,
         ));
-    }
-    if strategy.is_none() {
-        sockets.sort_by_key(SocketAddr::is_ipv6);
     }
     Ok(())
 }

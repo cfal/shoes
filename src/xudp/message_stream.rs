@@ -481,6 +481,7 @@ impl AsyncSessionMessageStream for XudpMessageStream {
 mod tests {
     use super::*;
     use crate::address::Address;
+    use crate::xudp::frame::append_frame;
     use futures::task::noop_waker;
     use std::collections::HashSet;
     use std::io;
@@ -537,34 +538,25 @@ mod tests {
 
     impl AsyncStream for PendingOnceWriter {}
 
-    fn encoded_frame(
-        session_id: u16,
-        status: SessionStatus,
-        target: &NetLocation,
-        payload: &[u8],
-    ) -> BytesMut {
-        let mut encoded = BytesMut::new();
-        FrameMetadata {
-            session_id,
-            status,
-            option: FrameOption::new().with_data(),
-            target: Some(target.clone()),
-            network: Some(TargetNetwork::Udp),
-        }
-        .encode(&mut encoded)
-        .unwrap();
-        encoded.put_u16(payload.len() as u16);
-        encoded.extend_from_slice(payload);
-        encoded
-    }
-
     #[test]
     fn hostnames_reach_the_router_as_sent_and_label_their_own_replies() {
         let first = NetLocation::from_str("first.example:443", None).unwrap();
         let second = NetLocation::from_str("second.example:443", None).unwrap();
-        let mut encoded = encoded_frame(3, SessionStatus::New, &first, b"first");
-        encoded.extend(encoded_frame(3, SessionStatus::Keep, &second, b"second"));
-        encoded.extend(encoded_frame(4, SessionStatus::New, &first, b"elsewhere"));
+        let packets = [
+            (3, SessionStatus::New, &first, b"first".as_slice()),
+            (3, SessionStatus::Keep, &second, b"second"),
+            (4, SessionStatus::New, &first, b"elsewhere"),
+        ];
+        let mut encoded = BytesMut::new();
+        for (session, status, target, payload) in packets {
+            append_frame(
+                &mut encoded,
+                session,
+                status,
+                Some(target.clone()),
+                Some(payload),
+            );
+        }
         let output = Arc::new(Mutex::new(Vec::new()));
         let mut stream = XudpMessageStream::new(Box::new(PendingOnceWriter {
             output: Arc::clone(&output),
@@ -583,11 +575,7 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 
         let mut routes = Vec::new();
-        for (payload, destination) in [
-            (b"first".as_slice(), &first),
-            (b"second".as_slice(), &second),
-            (b"elsewhere".as_slice(), &first),
-        ] {
+        for (_, _, destination, payload) in packets {
             let mut storage = [0; 16];
             let mut buffer = ReadBuf::new(&mut storage);
             let Poll::Ready(Ok((route, target))) =
@@ -625,47 +613,13 @@ mod tests {
             let (metadata, payload) = crate::xudp::frame::decode_frame(&mut wire)
                 .unwrap()
                 .unwrap();
-            assert_eq!(metadata.session_id, [3u16, 3, 4][index]);
+            let (session, _, destination, _) = packets[index];
+            assert_eq!(metadata.session_id, session);
             assert_eq!(metadata.status, SessionStatus::Keep);
-            assert_eq!(
-                metadata.target.as_ref(),
-                Some([&first, &second, &first][index])
-            );
+            assert_eq!(metadata.target.as_ref(), Some(destination));
             assert_eq!(&payload[..], [index as u8]);
         }
         assert!(wire.is_empty());
-    }
-
-    #[test]
-    fn hostname_destination_reaches_router_without_native_resolution() {
-        let destination = NetLocation::from_str("unresolvable.invalid:53", None).unwrap();
-        let mut encoded = BytesMut::new();
-        FrameMetadata {
-            session_id: 8,
-            status: SessionStatus::New,
-            option: FrameOption::new().with_data(),
-            target: Some(destination.clone()),
-            network: Some(TargetNetwork::Udp),
-        }
-        .encode(&mut encoded)
-        .unwrap();
-        encoded.put_u16(1);
-        encoded.extend_from_slice(b"x");
-        let mut stream = XudpMessageStream::new(Box::new(PendingOnceWriter {
-            output: Arc::new(Mutex::new(Vec::new())),
-            pending: false,
-        }));
-        stream.feed_initial_read_data(&encoded).unwrap();
-        let mut storage = [0; 8];
-        let mut buffer = ReadBuf::new(&mut storage);
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        let Poll::Ready(Ok((_, target))) =
-            Pin::new(&mut stream).poll_read_session_message(&mut cx, &mut buffer)
-        else {
-            panic!("hostname must reach preparation synchronously");
-        };
-        assert_eq!(target, destination);
-        assert_eq!(buffer.filled(), b"x");
     }
 
     #[test]

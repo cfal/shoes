@@ -233,7 +233,7 @@ async fn private_peer_refresh_and_reload() {
                 "hex_zones: [hex.test]\ndiscovery: [{{domain: private.test, key: '{key}'}}]"
             ))
             .unwrap();
-            Arc::new(settings.compile().unwrap())
+            settings.compile().unwrap()
         });
         Prepared::new(&mut configs).await.unwrap()
     };
@@ -2158,7 +2158,6 @@ async fn recovery_discards_cached_private_publications() {
         op::Message,
         rr::{RData, Record, rdata::TXT},
     };
-    use tendns::protocol::{Entry, Publication, Secret, Value, encrypt};
 
     const CHILD: &str = "SHOES_PRIVATE_RECOVERY_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -2189,20 +2188,18 @@ async fn recovery_discards_cached_private_publications() {
         }
     }
 
-    let key = Secret::generate().unwrap();
+    let key = tendns::protocol::Secret::generate().unwrap();
     let publish = |last| {
-        let now = crate::clock::unix_seconds().unwrap();
-        encrypt(
-            &Publication {
-                issued_at: now,
-                expires_at: now + 600,
-                entries: vec![Entry {
-                    subdomain: "peer".into(),
-                    value: Value::A([192, 0, 2, last].into()),
-                }],
-            },
-            &Secret::decode(&key).unwrap(),
-            &tendns::names::canonical_name("private.test").unwrap(),
+        crate::cli::tendns_generator::generate_at(
+            &[
+                "--name",
+                "private.test",
+                "--entry",
+                &format!("peer:A:192.0.2.{last}"),
+            ]
+            .map(String::from),
+            &key,
+            crate::clock::unix_seconds().unwrap(),
         )
         .unwrap()
     };
@@ -2222,7 +2219,7 @@ async fn recovery_discards_cached_private_publications() {
         "discovery: [{{domain: private.test, key: '{key}'}}]"
     ))
     .unwrap();
-    configs.dns_groups.private = Some(Arc::new(settings.compile().unwrap()));
+    configs.dns_groups.private = Some(settings.compile().unwrap());
     let mut prepared = Prepared::new(&mut configs).await.unwrap();
     let old = prepared.endpoints[CLIENT].outer_resolver.clone();
     *bootstrap.0.lock() = publish(2);

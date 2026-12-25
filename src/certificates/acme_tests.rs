@@ -29,7 +29,6 @@ async fn existing_client_reads_the_resolver_for_each_request() {
             Box::pin(async { Err(io::Error::other("recorded")) })
         }
     }
-    let slot = ResolverSlot::default();
     let config = AcmeConfig {
         directory_url: "https://ca.test/directory".into(),
         domains: vec!["proxy.test".into()],
@@ -39,7 +38,11 @@ async fn existing_client_reads_the_resolver_for_each_request() {
         challenge: ChallengeConfig::TlsAlpn01,
         ca_cert: None,
     };
-    let mut scheduler = Scheduler::new(slot.clone());
+    let slot = ResolverSlot::default();
+    let mut scheduler = Scheduler {
+        resolver: slot.clone(),
+        ..Scheduler::new()
+    };
     let client = scheduler.client(&config).unwrap();
     for _ in 0..2 {
         let recorder = Arc::new(Recorder::default());
@@ -177,7 +180,7 @@ async fn drive(
     config: &AcmeConfig,
     client: HttpClient,
 ) -> Result<Turn, instant_acme::Error> {
-    let mut scheduler = Scheduler::new(ResolverSlot::default());
+    let mut scheduler = Scheduler::new();
     scheduler.client = Some(client);
     for _ in 0..10 {
         let turn = scheduler.turn(source, config).await;
@@ -898,11 +901,7 @@ async fn issuance_roundtrip(tls_alpn: bool) {
     assert!(lock_state(&config).is_err(), "storage must have one owner");
     let count = Arc::new(AtomicUsize::new(0));
     let mut serving = serve_challenges(listener, source.clone(), tls_alpn, count.clone());
-    let client = HttpClient::new(
-        client_tls(config.ca_cert.as_deref()).unwrap(),
-        &config,
-        ResolverSlot::default(),
-    );
+    let client = HttpClient::new(client_tls(config.ca_cert.as_deref()).unwrap(), &config);
     drive(&source, &config, client.clone()).await.unwrap();
     let first = source.current().unwrap().cert[0].clone();
     assert!(source.challenges.read().is_empty());
@@ -981,7 +980,7 @@ async fn issuance_roundtrip(tls_alpn: bool) {
     let mut renewal = JoinSet::new();
     let worker_source = source.clone();
     let worker_config = config.clone();
-    renewal.spawn(async move { run(worker_source, &worker_config, ResolverSlot::default()).await });
+    renewal.spawn(async move { run(worker_source, &worker_config, Default::default()).await });
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if load(&config)
@@ -1034,11 +1033,7 @@ async fn ari_window_and_retry_after_survive_restart() {
         let serving_source = source.clone();
         serving
             .spawn(async move { challenge::serve(vec![Arc::new(listener)], serving_source).await });
-        let client = HttpClient::new(
-            client_tls(config.ca_cert.as_deref()).unwrap(),
-            &config,
-            ResolverSlot::default(),
-        );
+        let client = HttpClient::new(client_tls(config.ca_cert.as_deref()).unwrap(), &config);
         drive(&source, &config, client.clone()).await.unwrap();
         let turn = drive(&source, &config, client.clone()).await.unwrap();
         assert!(matches!(turn.outcome, Ok(Progress::Idle)));
@@ -1107,7 +1102,7 @@ async fn malformed_directory_nonce_url_backs_off_and_recovers() {
             false,
             Arc::new(AtomicUsize::new(0)),
         );
-        let mut scheduler = Scheduler::new(ResolverSlot::default());
+        let mut scheduler = Scheduler::new();
         let failed = scheduler.turn(&source, &config).await;
         assert_eq!(
             failure_message(&failed.outcome.unwrap_err()),
@@ -1158,18 +1153,12 @@ async fn worker_renews_despite_failed_ari_deadline_with_and_without_restart() {
             false,
             Arc::new(AtomicUsize::new(0)),
         );
-        let client = HttpClient::new(
-            client_tls(config.ca_cert.as_deref()).unwrap(),
-            &config,
-            ResolverSlot::default(),
-        );
+        let client = HttpClient::new(client_tls(config.ca_cert.as_deref()).unwrap(), &config);
         drive(&source, &config, client).await.unwrap();
         let mut workers = JoinSet::new();
         let worker_source = source.clone();
         let worker_config = config.clone();
-        workers.spawn(
-            async move { run(worker_source, &worker_config, ResolverSlot::default()).await },
-        );
+        workers.spawn(async move { run(worker_source, &worker_config, Default::default()).await });
         let mut state = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let state = load(&config).unwrap().unwrap();
@@ -1189,9 +1178,8 @@ async fn worker_renews_despite_failed_ari_deadline_with_and_without_restart() {
             workers.shutdown().await;
             let worker_source = source.clone();
             let worker_config = config.clone();
-            workers.spawn(async move {
-                run(worker_source, &worker_config, ResolverSlot::default()).await
-            });
+            workers
+                .spawn(async move { run(worker_source, &worker_config, Default::default()).await });
         } else {
             tokio::time::pause();
             tokio::time::advance(MAINTENANCE_INTERVAL).await;
@@ -1240,11 +1228,7 @@ async fn optional_ari_setup_timeout_and_unsupported_leave_mandatory_policy_untou
                 false,
                 Arc::new(AtomicUsize::new(0)),
             );
-            let client = HttpClient::new(
-                client_tls(config.ca_cert.as_deref()).unwrap(),
-                &config,
-                ResolverSlot::default(),
-            );
+            let client = HttpClient::new(client_tls(config.ca_cert.as_deref()).unwrap(), &config);
             drive(&source, &config, client.clone()).await.unwrap();
             if mode == "contacts" {
                 config
@@ -1254,7 +1238,7 @@ async fn optional_ari_setup_timeout_and_unsupported_leave_mandatory_policy_untou
                 state.ari_retry_at = now() + 24 * 3600;
                 persist(&config, &state).unwrap();
             }
-            let mut scheduler = Scheduler::new(ResolverSlot::default());
+            let mut scheduler = Scheduler::new();
             scheduler.client = Some(client);
             scheduler.backoff = 240;
             fixture
@@ -1344,7 +1328,7 @@ async fn order_metadata_is_operation_local_and_nonce_404_does_not_delete_order()
             false,
             Arc::new(AtomicUsize::new(0)),
         );
-        let mut scheduler = Scheduler::new(ResolverSlot::default());
+        let mut scheduler = Scheduler::new();
         let turn = scheduler.turn(&source, &config).await;
         assert!(matches!(turn.outcome, Ok(Progress::Pending)));
         assert!(turn.wake_at < now() + 30, "recovered badNonce hint leaked");
@@ -1401,7 +1385,7 @@ async fn pending_authorization_and_challenge_hints_survive_restart() {
             let _lock = lock_state(&config).unwrap();
             let source =
                 Source::new("fixture".into(), super::super::Spec::Acme(config.clone())).unwrap();
-            let mut scheduler = Scheduler::new(ResolverSlot::default());
+            let mut scheduler = Scheduler::new();
             if processing {
                 assert_eq!(
                     scheduler.turn(&source, &config).await.outcome.unwrap(),
@@ -1422,7 +1406,7 @@ async fn pending_authorization_and_challenge_hints_survive_restart() {
             assert_eq!(fixture.state.lock().challenge_requests, 1);
             assert_eq!(source.challenges.read().len(), 1);
             let requests = fixture.requests.load(Ordering::SeqCst);
-            for scheduler in [&mut scheduler, &mut Scheduler::new(ResolverSlot::default())] {
+            for scheduler in [&mut scheduler, &mut Scheduler::new()] {
                 let deferred = scheduler.turn(&source, &config).await;
                 assert_eq!(deferred.outcome.unwrap(), Progress::Deferred);
                 assert_eq!(deferred.wake_at, turn.wake_at);
@@ -1448,7 +1432,7 @@ async fn authorization_hint_is_durable_before_challenge_submission_completes() {
     let config = fixture.config(directory.path(), false);
     let _lock = lock_state(&config).unwrap();
     let source = Source::new("fixture".into(), super::super::Spec::Acme(config.clone())).unwrap();
-    let mut scheduler = Scheduler::new(ResolverSlot::default());
+    let mut scheduler = Scheduler::new();
     let mut turn = Box::pin(scheduler.turn(&source, &config));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1469,9 +1453,7 @@ async fn authorization_hint_is_durable_before_challenge_submission_completes() {
     let state = load(&config).unwrap().unwrap();
     assert!(state.retry_at >= now() + 890);
     let requests = fixture.requests.load(Ordering::SeqCst);
-    let deferred = Scheduler::new(ResolverSlot::default())
-        .turn(&source, &config)
-        .await;
+    let deferred = Scheduler::new().turn(&source, &config).await;
     assert_eq!(deferred.outcome.unwrap(), Progress::Deferred);
     assert_eq!(deferred.wake_at, state.retry_at);
     assert_eq!(fixture.requests.load(Ordering::SeqCst), requests);
@@ -1503,7 +1485,7 @@ async fn order_hints_survive_persistence_and_challenge_preparation_failures() {
                 false,
                 Arc::new(AtomicUsize::new(0)),
             );
-            let mut scheduler = Scheduler::new(ResolverSlot::default());
+            let mut scheduler = Scheduler::new();
             if mode == "missing" {
                 assert!(matches!(
                     scheduler.turn(&source, &config).await.outcome,
@@ -1558,10 +1540,7 @@ async fn order_hints_survive_persistence_and_challenge_preparation_failures() {
                 Ok(Progress::Deferred)
             ));
             assert!(matches!(
-                Scheduler::new(ResolverSlot::default())
-                    .turn(&source, &config)
-                    .await
-                    .outcome,
+                Scheduler::new().turn(&source, &config).await.outcome,
                 Ok(Progress::Deferred)
             ));
             assert_eq!(fixture.requests.load(Ordering::SeqCst), requests);
@@ -1592,11 +1571,7 @@ async fn retry_after_overflow_does_not_stop_issuance_or_ari() {
             false,
             Arc::new(AtomicUsize::new(0)),
         );
-        let client = HttpClient::new(
-            client_tls(config.ca_cert.as_deref()).unwrap(),
-            &config,
-            ResolverSlot::default(),
-        );
+        let client = HttpClient::new(client_tls(config.ca_cert.as_deref()).unwrap(), &config);
         let error = drive(&source, &config, client.clone()).await.err().unwrap();
         assert!(failure_message(&error).contains("Retry-After exceeds supported range"));
         assert_eq!(fixture.state.lock().order_requests, 1);
@@ -1643,9 +1618,7 @@ async fn successful_order_retry_after_is_persisted_and_respected_on_restart() {
         let mut workers = JoinSet::new();
         let worker_config = config.clone();
         let worker_source = source.clone();
-        workers.spawn(
-            async move { run(worker_source, &worker_config, ResolverSlot::default()).await },
-        );
+        workers.spawn(async move { run(worker_source, &worker_config, Default::default()).await });
         let retry_at = tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 if let Some(state) = load(&config).unwrap()
@@ -1675,11 +1648,7 @@ async fn successful_order_retry_after_is_persisted_and_respected_on_restart() {
         workers.shutdown().await;
         let resumed =
             Source::new("restarted".into(), super::super::Spec::Acme(config.clone())).unwrap();
-        let client = HttpClient::new(
-            client_tls(config.ca_cert.as_deref()).unwrap(),
-            &config,
-            ResolverSlot::default(),
-        );
+        let client = HttpClient::new(client_tls(config.ca_cert.as_deref()).unwrap(), &config);
         let turn = drive(&resumed, &config, client).await.unwrap();
         assert!(matches!(turn.outcome, Ok(Progress::Deferred)));
         assert!(turn.wake_at >= now() + 890);
@@ -1711,11 +1680,7 @@ async fn finalize_and_restored_order_retry_after_prevent_early_polls() {
             false,
             Arc::new(AtomicUsize::new(0)),
         );
-        let client = HttpClient::new(
-            client_tls(config.ca_cert.as_deref()).unwrap(),
-            &config,
-            ResolverSlot::default(),
-        );
+        let client = HttpClient::new(client_tls(config.ca_cert.as_deref()).unwrap(), &config);
         let outcome = drive(&source, &config, client.clone()).await.unwrap();
         assert!(matches!(outcome.outcome, Ok(Progress::Pending)));
         assert!(outcome.wake_at >= now() + 890);
@@ -1779,9 +1744,8 @@ async fn pending_order_deferral_keeps_challenges_until_cancelled() {
             let mut workers = JoinSet::new();
             let worker_source = source.clone();
             let worker_config = config.clone();
-            workers.spawn(async move {
-                run(worker_source, &worker_config, ResolverSlot::default()).await
-            });
+            workers
+                .spawn(async move { run(worker_source, &worker_config, Default::default()).await });
             loop {
                 if load(&config)
                     .unwrap()
@@ -1827,11 +1791,7 @@ async fn missing_orders_and_invalid_authorizations_recover_without_an_extra_fail
                 false,
                 Arc::new(AtomicUsize::new(0)),
             );
-            let client = HttpClient::new(
-                client_tls(config.ca_cert.as_deref()).unwrap(),
-                &config,
-                ResolverSlot::default(),
-            );
+            let client = HttpClient::new(client_tls(config.ca_cert.as_deref()).unwrap(), &config);
             if let Ok(status) = mode.parse::<u16>() {
                 fixture.state.lock().finalize_retry_after = Some(900);
                 assert!(matches!(
@@ -1850,7 +1810,7 @@ async fn missing_orders_and_invalid_authorizations_recover_without_an_extra_fail
                 fixture.state.lock().invalid_authorization = mode == "invalid-authorization";
                 if mode == "invalid-order" {
                     assert_eq!(
-                        Scheduler::new(ResolverSlot::default())
+                        Scheduler::new()
                             .turn(&source, &config)
                             .await
                             .outcome
@@ -1922,11 +1882,7 @@ async fn resumed_processing_challenges_are_served_without_resubmission() {
             false,
             Arc::new(AtomicUsize::new(0)),
         );
-        let client = HttpClient::new(
-            client_tls(config.ca_cert.as_deref()).unwrap(),
-            &config,
-            ResolverSlot::default(),
-        );
+        let client = HttpClient::new(client_tls(config.ca_cert.as_deref()).unwrap(), &config);
         assert!(matches!(
             drive(&source, &config, client.clone())
                 .await
@@ -1971,7 +1927,7 @@ async fn untrusted_ca_and_unaccepted_terms_never_register() {
             (true, Some("https://ca.test/different-terms".into())),
         ] {
             let client = HttpClient {
-                resolver: ResolverSlot::default(),
+                resolver: Default::default(),
                 tls: client_tls(if trusted {
                     config.ca_cert.as_deref()
                 } else {
@@ -2007,7 +1963,7 @@ async fn deferred_retries_do_not_reset_failure_backoff() {
     let source = Source::new("backoff".into(), super::super::Spec::Acme(config.clone())).unwrap();
     let mut workers = JoinSet::new();
     let worker_config = config.clone();
-    workers.spawn(async move { run(source, &worker_config, ResolverSlot::default()).await });
+    workers.spawn(async move { run(source, &worker_config, Default::default()).await });
     for (attempt, backoff) in [60, 120, 240].into_iter().enumerate() {
         let mut state = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -2213,7 +2169,7 @@ async fn ca_http_client_bounds_response_size_headers_and_time() {
             }
         });
         let client = HttpClient {
-            resolver: ResolverSlot::default(),
+            resolver: Default::default(),
             tls: client_tls(None).unwrap(),
             directory: format!("{base}/directory"),
             terms: None,

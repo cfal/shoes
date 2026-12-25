@@ -117,12 +117,7 @@ impl DnsRegistry {
         for config in configs {
             let policy = match config {
                 crate::config::Config::GlobalSettings(settings) => {
-                    private = settings
-                        .tendns
-                        .as_ref()
-                        .map(|s| s.compile())
-                        .transpose()?
-                        .map(Arc::new);
+                    private = settings.tendns.as_ref().map(|s| s.compile()).transpose()?;
                     settings
                         .default_dns
                         .as_ref()
@@ -198,12 +193,25 @@ impl DnsRegistry {
                 "rule bootstrap endpoint overlaps a synthetic endpoint",
             ));
         }
-        build_native_bootstrap(
+        self.native_bootstrap(server)
+    }
+
+    fn native_bootstrap(&self, server: ParsedDnsServer) -> std::io::Result<Arc<dyn Resolver>> {
+        let native = real_only(Arc::new(NativeResolver::new()), self.forbidden.clone());
+        let entry = ParsedDnsServerEntry::new(
             server,
-            self.limits,
-            &self.forbidden,
-            self.private.as_deref(),
-        )
+            Arc::new(build_direct_chain_group(native.clone())),
+            native,
+            super::IpStrategy::default(),
+            10, // Default timeout for bootstrap
+            5,  // Default connect timeout for bootstrap
+            2,  // Default attempts for bootstrap
+        );
+        let raw = build_resolver_with_limits(vec![entry], self.limits, self.forbidden.clone())?;
+        Ok(real_only(
+            adapt(raw, self.private.as_deref(), None),
+            self.forbidden.clone(),
+        ))
     }
 
     /// Creates a new empty registry.
@@ -357,32 +365,6 @@ fn system_resolver(
         private,
         None,
     )
-}
-
-fn build_native_bootstrap(
-    server: ParsedDnsServer,
-    limits: GlobalLimits,
-    forbidden: &Arc<[IpNetwork]>,
-    private: Option<&PrivateDns>,
-) -> std::io::Result<Arc<dyn Resolver>> {
-    let native = real_only(Arc::new(NativeResolver::new()), forbidden.clone());
-    let entry = ParsedDnsServerEntry::new(
-        server,
-        Arc::new(build_direct_chain_group(native.clone())),
-        native,
-        super::IpStrategy::default(),
-        10, // Default timeout for bootstrap
-        5,  // Default connect timeout for bootstrap
-        2,  // Default attempts for bootstrap
-    );
-    Ok(real_only(
-        adapt(
-            build_resolver_with_limits(vec![entry], limits, forbidden.clone())?,
-            private,
-            None,
-        ),
-        forbidden.clone(),
-    ))
 }
 
 fn group_uses_system(
@@ -950,7 +932,7 @@ pub async fn build_dns_registry_for_runtime(
         }
     }
     let mut registry = DnsRegistry {
-        private: groups.private.clone(),
+        private: groups.private,
         limits,
         forbidden: forbidden.into(),
         pools: previous
@@ -960,7 +942,7 @@ pub async fn build_dns_registry_for_runtime(
     };
 
     let mut bootstraps = FxHashMap::default();
-    for mut group in groups {
+    for mut group in groups.groups {
         if group.hosts.addresses().any(|ip| {
             registry
                 .forbidden
@@ -1149,12 +1131,7 @@ async fn build_entry_and_plan(
                     .to_parsed_server(None)
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-                build_native_bootstrap(
-                    bootstrap_server,
-                    registry.limits,
-                    &registry.forbidden,
-                    registry.private.as_deref(),
-                )?
+                registry.native_bootstrap(bootstrap_server)?
             }
             None => super::direct_system_resolver(
                 registry.forbidden.clone(),

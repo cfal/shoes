@@ -2,7 +2,7 @@ use crate::wireguard_support as wg;
 use serde_json::{Value, json};
 use shoes_test_support::{
     isolated::assert_one_test_passed,
-    socks5::Socks5UdpAssociation,
+    socks5::{Socks5UdpAssociation, SocksDestination, connect},
     test_fixture::TEST_UUID,
     test_servers::{start_tcp_stream_echo_server, start_udp_echo_server_with_suffix},
     vless::{
@@ -280,47 +280,34 @@ impl Shoes {
         }
     }
 
+    fn signal(&self, signal: libc::c_int) {
+        let id = self.child.id().unwrap() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(id, signal) }, 0);
+    }
+
     async fn stop(mut self) -> io::Result<()> {
-        assert!(
-            Command::new("kill")
-                .arg("-TERM")
-                .arg(self.child.id().unwrap().to_string())
-                .status()?
-                .success()
-        );
+        self.signal(libc::SIGTERM);
         assert!(self.child.wait().await?.success());
         Ok(())
     }
 
     async fn reload(&mut self, config: &Value, marker: &str) -> io::Result<()> {
         std::fs::write(self.path.path(), config.to_string())?;
-        assert!(
-            Command::new("kill")
-                .arg("-HUP")
-                .arg(self.child.id().unwrap().to_string())
-                .status()?
-                .success()
-        );
+        self.signal(libc::SIGHUP);
         self.wait(marker).await
     }
 }
 
 async fn socks(entry: u16, host: &str, port: u16, success: bool) -> io::Result<()> {
-    let mut stream = TcpStream::connect((LOCAL, entry)).await?;
-    stream.write_all(&[5, 1, 0]).await?;
-    assert_eq!(stream.read_u16().await?, 0x0500);
-    let mut request = vec![5, 1, 0, 3, host.len() as u8];
-    request.extend(host.as_bytes());
-    request.extend(port.to_be_bytes());
-    stream.write_all(&request).await?;
-    let mut response = [0; 10];
-    stream.read_exact(&mut response).await?;
-    assert_eq!(response[0], 5);
-    assert_eq!(response[1] == 0, success, "SOCKS reply {response:?}");
-    if success {
-        echo(stream).await?;
+    match connect(entry, SocksDestination::Hostname(host.into(), port)).await {
+        Ok(stream) => {
+            assert!(success, "SOCKS CONNECT succeeded for {host}");
+            echo(stream).await
+        }
+        // A refused TCP connection to Shoes itself is not a refused name.
+        Err(error) if !success && error.to_string().starts_with("SOCKS CONNECT failed") => Ok(()),
+        Err(error) => Err(error),
     }
-    Ok(())
 }
 
 async fn echo(mut stream: TcpStream) -> io::Result<()> {
@@ -392,7 +379,7 @@ async fn intercepted(entry: u16, fake: bool, port: u16) -> io::Result<()> {
     };
     if fake {
         assert_eq!(ip.0.octets()[0], 198);
-        echo(shoes_test_support::wireguard::connect(entry, (ip.0, port).into()).await?).await?;
+        echo(connect(entry, SocksDestination::Ip((ip.0, port).into())).await?).await?;
     } else {
         assert_eq!(ip.0, Ipv4Addr::LOCALHOST);
     }
@@ -547,11 +534,8 @@ impl Case {
             Control | Bootstrap => socks(entry, CONTROL, port, true).await?,
             Intercept | Fake => intercepted(entry, matches!(self, Fake), port).await?,
             Wireguard => {
-                echo(
-                    shoes_test_support::wireguard::connect(entry, ([10, 77, 0, 1], port).into())
-                        .await?,
-                )
-                .await?;
+                echo(connect(entry, SocksDestination::Ip(([10, 77, 0, 1], port).into())).await?)
+                    .await?;
             }
             Reload => {
                 shoes.reload(&config, "Servers ready").await?;

@@ -1486,7 +1486,7 @@ async fn tendns_registry_reads_one_encrypted_owner_per_resolver() {
             rr::{RData, Record, RecordType, rdata::TXT},
         },
         names::canonical_name,
-        protocol::{Entry, Publication, Secret, Value, encrypt},
+        protocol::Secret,
     };
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let url = format!("udp://{}", socket.local_addr().unwrap());
@@ -1533,21 +1533,15 @@ async fn tendns_registry_reads_one_encrypted_owner_per_resolver() {
         for name in ["single", "pooled", "mixed"] {
             resolvers.push((name, registry.get_by_name(name).unwrap()));
         }
-        let now = crate::clock::unix_seconds().unwrap();
         let ip = std::net::Ipv4Addr::new(192, 0, 2, last);
         let v6 = std::net::Ipv6Addr::LOCALHOST;
-        let publication = Publication {
-            issued_at: now,
-            expires_at: now + 600,
-            entries: [Value::A(ip), Value::Aaaa(v6)]
-                .into_iter()
-                .map(|value| Entry {
-                    subdomain: "nas".into(),
-                    value,
-                })
-                .collect(),
-        };
-        let encrypted = encrypt(&publication, &Secret::decode(&key).unwrap(), &owner).unwrap();
+        let (a, aaaa) = (format!("nas:A:{ip}"), format!("nas:AAAA:{v6}"));
+        let encrypted = crate::cli::tendns_generator::generate_at(
+            &["--name", "example.test", "--entry", &a, "--entry", &aaaa].map(String::from),
+            &key,
+            crate::clock::unix_seconds().unwrap(),
+        )
+        .unwrap();
         for (name, resolver) in resolvers {
             let location =
                 crate::address::NetLocation::from_str("nas.example.test:443", None).unwrap();

@@ -343,37 +343,18 @@ impl ClientProxyChain {
     }
 }
 
-#[derive(Default)]
-struct PrivateHops(Vec<(usize, NetLocation)>);
-
-impl PrivateHops {
-    fn endpoint(&self, index: usize, original: &NetLocation) -> ResolvedLocation {
-        self.0
-            .iter()
-            .find(|(i, _)| *i == index)
-            .map_or(original, |(_, address)| address)
-            .into()
-    }
-}
-
-async fn private_address(
-    location: &NetLocation,
-    pinned: Option<std::net::SocketAddr>,
+/// Replaces a private hostname with its address, so that a proxy never receives the name.
+async fn local_target(
+    mut target: ResolvedLocation,
     resolver: &Arc<dyn Resolver>,
-) -> std::io::Result<Option<NetLocation>> {
-    if let Some(host) = location.address().hostname()
+) -> std::io::Result<ResolvedLocation> {
+    if let Some(host) = target.address().hostname()
         && resolver.is_private_name(host)?
     {
-        let address = match pinned {
-            Some(address) => address,
-            None => crate::resolver::resolve_single_address(resolver, location).await?,
-        };
-        return Ok(Some(NetLocation::from_ip_addr(
-            address.ip(),
-            address.port(),
-        )));
+        let address = crate::resolver::resolve_location(&mut target, resolver).await?;
+        return Ok(NetLocation::from_ip_addr(address.ip(), address.port()).into());
     }
-    Ok(None)
+    Ok(target)
 }
 
 impl SelectedPath {
@@ -387,28 +368,25 @@ impl SelectedPath {
         {
             return Ok(target);
         }
-        Ok(
-            private_address(target.location(), target.resolved_addr(), resolver)
-                .await?
-                .map_or(target, Into::into),
-        )
+        local_target(target, resolver).await
     }
 
-    async fn linear_hops(&self, resolver: &Arc<dyn Resolver>) -> std::io::Result<PrivateHops> {
-        let mut hops = PrivateHops::default();
+    async fn linear_hops(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+    ) -> std::io::Result<std::vec::IntoIter<ResolvedLocation>> {
         let socket_first = !matches!(self.initial.as_ref(), InitialHopEntry::Proxy { .. });
-        // The socket resolves its own peer.
-        for (index, proxy) in self
-            .subsequent
-            .iter()
-            .enumerate()
-            .skip(usize::from(socket_first))
-        {
-            if let Some(address) = private_address(proxy.proxy_location(), None, resolver).await? {
-                hops.0.push((index, address));
-            }
+        let mut hops = Vec::with_capacity(self.subsequent.len());
+        for proxy in &self.subsequent {
+            let hop = proxy.proxy_location().into();
+            // The socket resolves its own peer.
+            hops.push(if socket_first && hops.is_empty() {
+                hop
+            } else {
+                local_target(hop, resolver).await?
+            });
         }
-        Ok(hops)
+        Ok(hops.into_iter())
     }
 
     fn num_hops(&self) -> usize {
@@ -487,20 +465,15 @@ impl SelectedPath {
         resolver: &Arc<dyn Resolver>,
     ) -> std::io::Result<TcpClientSetupResult> {
         if self.needs_carrier_dialer() {
-            let route = self.selected_route(resolver);
-            return route.connect(target).await;
+            return self.selected_route(resolver).connect(target).await;
         }
-        let hops = self.linear_hops(resolver).await?;
+        let mut hops = self.linear_hops(resolver).await?;
         debug!(
             "Chain TCP connect: 1 initial + {} subsequent hop(s) -> {}",
             self.subsequent.len(),
             target.location()
         );
-        let first_target = self
-            .subsequent
-            .first()
-            .map(|proxy| hops.endpoint(0, proxy.proxy_location()))
-            .unwrap_or_else(|| target.clone());
+        let first_target = hops.next().unwrap_or_else(|| target.clone());
         let mut result = match self.initial.as_ref() {
             InitialHopEntry::Direct(socket) | InitialHopEntry::Wireguard(socket) => {
                 debug!(
@@ -532,11 +505,7 @@ impl SelectedPath {
             }
         };
         for (index, proxy) in self.subsequent.iter().enumerate() {
-            let next = self
-                .subsequent
-                .get(index + 1)
-                .map(|proxy| hops.endpoint(index + 1, proxy.proxy_location()))
-                .unwrap_or_else(|| target.clone());
+            let next = hops.next().unwrap_or_else(|| target.clone());
             let next = proxy.prepare_target(next, resolver).await?;
             debug!(
                 "Subsequent hop {}/{}: {} -> {}",
@@ -591,7 +560,6 @@ impl SelectedPath {
                 }
             };
         }
-        let hops = self.linear_hops(resolver).await?;
         let Some((final_proxy, intermediate)) = self.subsequent.split_last() else {
             debug!(
                 "Chain UDP connect: 1 hop (initial IS final), target={}",
@@ -619,10 +587,8 @@ impl SelectedPath {
             intermediate.len(),
             target.location()
         );
-        let first_target = hops.endpoint(
-            0,
-            intermediate.first().unwrap_or(final_proxy).proxy_location(),
-        );
+        let mut hops = self.linear_hops(resolver).await?;
+        let first_target = hops.next().expect("a chain with later proxies");
         let mut stream = match self.initial.as_ref() {
             InitialHopEntry::Direct(socket) | InitialHopEntry::Wireguard(socket) => {
                 debug!("Chain UDP: Direct -> {} (TCP)", first_target.location());
@@ -644,14 +610,7 @@ impl SelectedPath {
                     .client_stream
             }
         };
-        for (index, proxy) in intermediate.iter().enumerate() {
-            let next = hops.endpoint(
-                index + 1,
-                intermediate
-                    .get(index + 1)
-                    .unwrap_or(final_proxy)
-                    .proxy_location(),
-            );
+        for (index, (proxy, next)) in intermediate.iter().zip(hops).enumerate() {
             let next = proxy.prepare_target(next, resolver).await?;
             debug!(
                 "Chain UDP intermediate hop {}/{}: {} -> {} (TCP)",
@@ -779,15 +738,8 @@ impl CarrierDialer for PrefixDialer {
             .await?
         } else {
             // A warm carrier skips its prefix. Each replacement resolves the current endpoint.
-            let target = private_address(
-                self.target.location(),
-                self.target.resolved_addr(),
-                &self.route.resolver,
-            )
-            .await?;
-            self.route
-                .connect(target.map_or_else(|| self.target.clone(), Into::into))
-                .await?
+            let target = local_target(self.target.clone(), &self.route.resolver).await?;
+            self.route.connect(target).await?
         };
         if result
             .early_data

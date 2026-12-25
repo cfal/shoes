@@ -31,34 +31,28 @@ struct Discovery {
     key: Key,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct TendnsSettings {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fields {
+    #[serde(default)]
     discovery: Vec<Discovery>,
+    #[serde(default)]
     hex_zones: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TendnsSettings(Fields);
+
 impl<'de> Deserialize<'de> for TendnsSettings {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            #[serde(default)]
-            discovery: Vec<Discovery>,
-            #[serde(default)]
-            hex_zones: Vec<String>,
-        }
         // YAML type errors can repeat secret values supplied at the wrong level.
         let value = serde_yaml::Value::deserialize(d)?;
-        let fields: Fields = serde_yaml::from_value(value)
-            .map_err(|_| serde::de::Error::custom("invalid tendns settings or key"))?;
-        Ok(Self {
-            discovery: fields.discovery,
-            hex_zones: fields.hex_zones,
-        })
+        serde_yaml::from_value(value)
+            .map(Self)
+            .map_err(|_| serde::de::Error::custom("invalid tendns settings or key"))
     }
 }
 
-#[derive(Clone)]
 pub(crate) struct PrivateDns {
     settings: TendnsSettings,
     pub policy: Arc<Policy>,
@@ -71,26 +65,28 @@ impl PartialEq for PrivateDns {
 }
 
 impl TendnsSettings {
-    pub(crate) fn compile(&self) -> io::Result<PrivateDns> {
-        self.policy()
-            .map(|policy| PrivateDns {
-                settings: self.clone(),
-                policy: Arc::new(policy),
-            })
-            .map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("global_settings.tendns: {e}"),
-                )
-            })
+    pub(crate) fn compile(&self) -> io::Result<Arc<PrivateDns>> {
+        let policy = self.policy().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("global_settings.tendns: {e}"),
+            )
+        })?;
+        Ok(Arc::new(PrivateDns {
+            settings: self.clone(),
+            policy: Arc::new(policy),
+        }))
     }
     fn policy(&self) -> anyhow::Result<Policy> {
+        let Fields {
+            discovery,
+            hex_zones,
+        } = &self.0;
         anyhow::ensure!(
-            !self.discovery.is_empty() || !self.hex_zones.is_empty(),
+            !discovery.is_empty() || !hex_zones.is_empty(),
             "expected discovery or hex_zones"
         );
-        let discovery = self
-            .discovery
+        let discovery = discovery
             .iter()
             .map(|d| {
                 Ok(tendns::Discovery {
@@ -99,8 +95,7 @@ impl TendnsSettings {
                 })
             })
             .collect::<anyhow::Result<_>>()?;
-        let zones = self
-            .hex_zones
+        let zones = hex_zones
             .iter()
             .map(|z| canonical_name(z))
             .collect::<anyhow::Result<_>>()?;

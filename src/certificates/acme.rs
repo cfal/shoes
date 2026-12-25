@@ -196,9 +196,9 @@ impl From<io::Error> for Failure {
 }
 
 impl HttpClient {
-    fn new(tls: Arc<rustls::ClientConfig>, config: &AcmeConfig, resolver: ResolverSlot) -> Self {
+    fn new(tls: Arc<rustls::ClientConfig>, config: &AcmeConfig) -> Self {
         Self {
-            resolver,
+            resolver: Default::default(),
             tls,
             directory: config.directory_url.clone(),
             terms: config.terms_of_service.clone(),
@@ -707,9 +707,9 @@ fn response_deadline(response: &Option<ResponseMetadata>) -> i64 {
 }
 
 impl Scheduler {
-    fn new(resolver: ResolverSlot) -> Self {
+    fn new() -> Self {
         Self {
-            resolver,
+            resolver: Default::default(),
             client: None,
             account: None,
             backoff: 60,
@@ -864,11 +864,10 @@ impl Scheduler {
 
     fn client(&mut self, config: &AcmeConfig) -> io::Result<HttpClient> {
         if self.client.is_none() {
-            self.client = Some(HttpClient::new(
-                client_tls(config.ca_cert.as_deref())?,
-                config,
-                self.resolver.clone(),
-            ));
+            self.client = Some(HttpClient {
+                resolver: self.resolver.clone(),
+                ..HttpClient::new(client_tls(config.ca_cert.as_deref())?, config)
+            });
         }
         Ok(self.client.as_ref().unwrap().clone())
     }
@@ -1182,7 +1181,10 @@ impl Scheduler {
 
 pub(super) async fn run(source: Arc<Source>, config: &AcmeConfig, resolver: ResolverSlot) {
     let _cleanup = challenge::Cleanup(source.clone());
-    let mut scheduler = Scheduler::new(resolver);
+    let mut scheduler = Scheduler {
+        resolver,
+        ..Scheduler::new()
+    };
     let mut first_turn = true;
     loop {
         let turn = scheduler.turn(&source, config).await;

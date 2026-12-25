@@ -14,6 +14,14 @@ pub struct GlobalSettings {
     pub ntp: Option<super::ntp::NtpConfig>,
 }
 
+/// Removes a setting, reading a missing or null one as `None`.
+fn take<T: serde::de::DeserializeOwned>(
+    fields: &mut serde_yaml::Mapping,
+    name: &str,
+) -> Result<Option<T>, serde_yaml::Error> {
+    fields.remove(name).map_or(Ok(None), serde_yaml::from_value)
+}
+
 impl<'de> Deserialize<'de> for GlobalSettings {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
@@ -23,22 +31,10 @@ impl<'de> Deserialize<'de> for GlobalSettings {
         let Value::Mapping(mut fields) = Value::deserialize(deserializer)? else {
             return Err(Error::custom("global_settings must be a mapping"));
         };
-        let rule_cache_dir = match fields.remove("rule_cache_dir") {
-            Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
-            None => None,
-        };
-        let default_dns = match fields.remove("default_dns") {
-            Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
-            None => None,
-        };
-        let tendns = match fields.remove("tendns") {
-            Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
-            None => None,
-        };
-        let ntp = match fields.remove("ntp") {
-            Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
-            None => None,
-        };
+        let rule_cache_dir = take(&mut fields, "rule_cache_dir").map_err(Error::custom)?;
+        let default_dns = take(&mut fields, "default_dns").map_err(Error::custom)?;
+        let tendns = take(&mut fields, "tendns").map_err(Error::custom)?;
+        let ntp = take(&mut fields, "ntp").map_err(Error::custom)?;
         let limits = serde_yaml::from_value(Value::Mapping(fields)).map_err(Error::custom)?;
         Ok(Self {
             limits,
