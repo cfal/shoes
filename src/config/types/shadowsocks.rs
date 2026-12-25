@@ -5,6 +5,46 @@ use serde::Deserialize;
 
 use crate::shadowsocks::ShadowsocksCipher;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fields {
+    cipher: String,
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
+    password: String,
+    #[serde(default = "super::common::default_true")]
+    udp_enabled: bool,
+}
+
+pub(super) fn deserialize_shadowsocks_client<'de, D>(
+    deserializer: D,
+) -> Result<(ShadowsocksConfig, bool), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+
+    let temp = Fields::deserialize(deserializer)?;
+    let config = ShadowsocksConfig::from_client_fields(&temp.cipher, &temp.password)
+        .map_err(Error::custom)?;
+
+    Ok((config, temp.udp_enabled))
+}
+
+pub(super) fn deserialize_shared<'de, D>(
+    deserializer: D,
+) -> Result<(ShadowsocksConfig, bool), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+
+    let temp = Fields::deserialize(deserializer)?;
+    let config =
+        ShadowsocksConfig::from_fields(&temp.cipher, &temp.password).map_err(Error::custom)?;
+
+    Ok((config, temp.udp_enabled))
+}
+
 #[derive(PartialEq)]
 enum Shadowsocks<'a> {
     Legacy(&'static str, &'a str),

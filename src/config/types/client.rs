@@ -36,32 +36,6 @@ impl H2MuxConfig {
     }
 }
 
-/// Custom deserializer for ClientProxyConfig::Shadowsocks
-fn deserialize_shadowsocks_client<'de, D>(
-    deserializer: D,
-) -> Result<(ShadowsocksConfig, bool), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error;
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct ShadowsocksClientTemp {
-        cipher: String,
-        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
-        password: String,
-        #[serde(default = "default_true")]
-        udp_enabled: bool,
-    }
-
-    let temp = ShadowsocksClientTemp::deserialize(deserializer)?;
-    let config = ShadowsocksConfig::from_client_fields(&temp.cipher, &temp.password)
-        .map_err(Error::custom)?;
-
-    Ok((config, temp.udp_enabled))
-}
-
 /// Custom serializer for ClientProxyConfig::Shadowsocks - flattens config fields
 fn serialize_shadowsocks_client<S>(
     config: &ShadowsocksConfig,
@@ -83,30 +57,6 @@ where
     state.end()
 }
 
-/// Custom deserializer for ClientProxyConfig::Snell - flattens config fields
-fn deserialize_snell_client<'de, D>(deserializer: D) -> Result<(ShadowsocksConfig, bool), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error;
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct SnellClientTemp {
-        cipher: String,
-        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
-        password: String,
-        #[serde(default = "default_true")]
-        udp_enabled: bool,
-    }
-
-    let temp = SnellClientTemp::deserialize(deserializer)?;
-    let config =
-        ShadowsocksConfig::from_fields(&temp.cipher, &temp.password).map_err(Error::custom)?;
-
-    Ok((config, temp.udp_enabled))
-}
-
 /// Custom serializer for ClientProxyConfig::Snell - flattens config fields
 fn serialize_snell_client<S>(
     config: &ShadowsocksConfig,
@@ -126,25 +76,6 @@ where
         state.serialize_field("udp_enabled", udp_enabled)?;
     }
     state.end()
-}
-
-fn deserialize_shadowtls_variant<'de, D>(
-    deserializer: D,
-) -> Result<(String, Option<String>, Box<ClientProxyConfig>), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct ShadowTlsFields {
-        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
-        password: String,
-        #[serde(default)]
-        sni_hostname: Option<String>,
-        protocol: Box<ClientProxyConfig>,
-    }
-    let fields = ShadowTlsFields::deserialize(deserializer)?;
-    Ok((fields.password, fields.sni_hostname, fields.protocol))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -307,7 +238,7 @@ pub enum ClientProxyConfig {
     },
     #[serde(
         alias = "ss",
-        deserialize_with = "deserialize_shadowsocks_client",
+        deserialize_with = "super::shadowsocks::deserialize_shadowsocks_client",
         serialize_with = "serialize_shadowsocks_client"
     )]
     Shadowsocks {
@@ -315,7 +246,7 @@ pub enum ClientProxyConfig {
         udp_enabled: bool,
     },
     #[serde(
-        deserialize_with = "deserialize_snell_client",
+        deserialize_with = "super::shadowsocks::deserialize_shared",
         serialize_with = "serialize_snell_client"
     )]
     Snell {
@@ -383,12 +314,10 @@ pub enum ClientProxyConfig {
 
         protocol: Box<ClientProxyConfig>,
     },
-    #[serde(
-        alias = "shadowtls",
-        deserialize_with = "deserialize_shadowtls_variant"
-    )]
+
     ShadowTls {
         /// ShadowTLS password for authentication
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: String,
 
         /// Optional SNI hostname override
@@ -638,8 +567,7 @@ pub enum ResolvedClientProxyConfig {
         user_id: crate::config::Compiled<[u8; 16]>,
         #[serde(skip_serializing_if = "super::vless::VlessEncryptionSetting::is_disabled")]
         encryption: super::vless::VlessEncryptionSetting,
-        #[serde(rename = "decryption", skip_serializing)]
-        _invalid_decryption: (),
+
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         vision: bool,
         #[serde(skip_serializing_if = "is_true")]

@@ -105,7 +105,7 @@ pub(super) fn client_protocol(
         ClientProxyConfig::Vless {
             user_id,
             encryption,
-            _invalid_decryption,
+            _invalid_decryption: _,
             vision,
             udp_enabled,
             h2mux,
@@ -132,7 +132,6 @@ pub(super) fn client_protocol(
             ResolvedClientProxyConfig::Vless {
                 user_id,
                 encryption,
-                _invalid_decryption,
                 vision,
                 udp_enabled,
                 h2mux,

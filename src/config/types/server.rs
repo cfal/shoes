@@ -112,35 +112,6 @@ impl serde::Serialize for NaiveFallbackConfig {
     }
 }
 
-// Forward declarations for client types (used in ShadowTlsRemoteHandshake)
-use super::client::ClientConfig;
-
-/// Custom deserializer for ServerProxyConfig::Shadowsocks
-fn deserialize_shadowsocks_server<'de, D>(
-    deserializer: D,
-) -> Result<(ShadowsocksConfig, bool), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error;
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct ShadowsocksServerTemp {
-        cipher: String,
-        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
-        password: String,
-        #[serde(default = "default_true")]
-        udp_enabled: bool,
-    }
-
-    let temp = ShadowsocksServerTemp::deserialize(deserializer)?;
-    let config =
-        ShadowsocksConfig::from_fields(&temp.cipher, &temp.password).map_err(Error::custom)?;
-
-    Ok((config, temp.udp_enabled))
-}
-
 /// Custom serializer for ServerProxyConfig::Shadowsocks - flattens config fields
 fn serialize_shadowsocks_server<S>(
     config: &ShadowsocksConfig,
@@ -400,9 +371,8 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(bound(deserialize = "P: Deserialize<'de>, R: Deserialize<'de>, H: Deserialize<'de>"))]
 #[serde(deny_unknown_fields)]
-pub struct RealityServerRecord<P, R, H> {
+pub struct RealityServerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub mldsa65_seed: Option<String>,
@@ -443,19 +413,19 @@ pub struct RealityServerRecord<P, R, H> {
     #[serde(default)]
     pub vision: bool,
     /// Inner protocol (VLESS, Trojan, etc.)
-    pub protocol: P,
+    pub protocol: ServerProxyConfig,
 
     /// Client chain for connecting to dest server (for fallback connections).
     /// If not specified, connects directly to dest.
     #[serde(default)]
-    pub dest_client_chain: NoneOrSome<H>,
+    pub dest_client_chain: NoneOrSome<ClientChainHop>,
 
     /// Override rules
     #[serde(alias = "override_rule", default)]
-    pub override_rules: NoneOrSome<R>,
+    pub override_rules: NoneOrSome<ConfigSelection<RuleConfig>>,
 }
 
-impl<P, R, H> std::fmt::Debug for RealityServerRecord<P, R, H> {
+impl std::fmt::Debug for RealityServerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RealityServerRecord")
             .field("dest", &self.dest)
@@ -466,9 +436,6 @@ impl<P, R, H> std::fmt::Debug for RealityServerRecord<P, R, H> {
             .finish_non_exhaustive()
     }
 }
-
-pub type RealityServerConfig =
-    RealityServerRecord<ServerProxyConfig, ConfigSelection<RuleConfig>, ClientChainHop>;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(bound(deserialize = "P: Deserialize<'de>, R: Deserialize<'de>"))]
@@ -632,18 +599,12 @@ impl<'de> Deserialize<'de> for ShadowTlsRemoteHandshake {
 
         let temp = ShadowTlsRemoteHandshakeTemp::deserialize(deserializer)?;
 
-        let client_chain = if !temp.client_chain.is_empty() {
-            let hops = temp.client_chain.into_vec();
-            if hops.len() == 1 {
-                OneOrSome::One(hops.into_iter().next().unwrap())
-            } else {
-                OneOrSome::Some(hops)
+        let client_chain = match temp.client_chain {
+            NoneOrSome::One(hop) => OneOrSome::One(hop),
+            NoneOrSome::Some(hops) if !hops.is_empty() => {
+                OneOrSome::try_from(hops).map_err(serde::de::Error::custom)?
             }
-        } else {
-            // Default: single direct hop
-            OneOrSome::One(ClientChainHop::Single(ConfigSelection::Config(
-                ClientConfig::default(),
-            )))
+            _ => super::rules::ClientChain::default().hops,
         };
 
         Ok(ShadowTlsRemoteHandshake {
@@ -836,7 +797,7 @@ pub enum ServerProxyConfig {
     },
     #[serde(
         alias = "ss",
-        deserialize_with = "deserialize_shadowsocks_server",
+        deserialize_with = "super::shadowsocks::deserialize_shared",
         serialize_with = "serialize_shadowsocks_server"
     )]
     Shadowsocks {
@@ -1071,8 +1032,7 @@ pub enum ResolvedServerProxyConfig {
         user_id: crate::config::Compiled<[u8; 16]>,
         #[serde(skip_serializing_if = "super::vless::VlessEncryptionSetting::is_disabled")]
         decryption: super::vless::VlessEncryptionSetting,
-        #[serde(rename = "encryption", skip_serializing)]
-        _invalid_encryption: (),
+
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         vision: bool,
         #[serde(skip_serializing_if = "Option::is_none")]

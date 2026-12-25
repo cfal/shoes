@@ -53,8 +53,8 @@ fn credential_records() {
     }
     yaml::<server::AnyTlsUserConfig>("name: alice\npassword: CANARY");
     yaml::<server::NaiveUserConfig>("username: alice\npassword: CANARY");
-    yaml::<server::RealityServerRecord<(), (), ()>>(
-        "private_key: CANARY\nshort_ids: [CANARY]\nmldsa65_seed: CANARY\ndest: example.org:443\nprotocol: null",
+    yaml::<server::RealityServerConfig>(
+        "private_key: CANARY\nshort_ids: [CANARY]\nmldsa65_seed: CANARY\ndest: example.org:443\nprotocol: {type: socks}",
     );
     yaml::<server::ShadowTlsLocalHandshake>("cert: CANARY\nkey: CANARY");
     yaml::<server::ShadowTlsServerRecord<(), (), ()>>(

@@ -157,28 +157,11 @@ impl<'de> Deserialize<'de> for ClientChain {
                 use serde::de::Error;
                 use serde_yaml::Value;
 
-                // First deserialize as a generic Value to inspect keys
-                let value = Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
-
-                let mapping = match &value {
-                    Value::Mapping(m) => m,
-                    _ => {
-                        return Err(Error::custom("expected a mapping"));
-                    }
-                };
-
-                // Check if this has a 'chain' key
-                let chain_key = Value::String("chain".to_string());
-                if let Some(chain_value) = mapping.get(&chain_key) {
-                    if let Some(extra) = mapping.keys().find(|key| *key != &chain_key) {
-                        return Err(Error::custom(format!(
-                            "unknown field `{}` beside chain",
-                            extra.as_str().unwrap_or("<non-string key>")
-                        )));
-                    }
-                    // { chain: [...] } syntax
-                    let hops: OneOrSome<ClientChainHop> =
-                        serde_yaml::from_value(chain_value.clone()).map_err(|e| {
+                let mut value =
+                    Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                if let Some(chain_value) = take_wrapper::<A::Error>(&mut value, "chain")? {
+                    let hops: OneOrSome<ClientChainHop> = serde_yaml::from_value(chain_value)
+                        .map_err(|e| {
                             Error::custom(format!(
                                 "Invalid 'chain' value: {}. Expected an array of hops.",
                                 e
@@ -470,28 +453,11 @@ impl<'de> serde::de::Deserialize<'de> for ClientChainHop {
             {
                 use serde_yaml::Value;
 
-                // First deserialize as a generic Value to inspect keys
-                let value = Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
-
-                let map = match &value {
-                    Value::Mapping(m) => m,
-                    _ => {
-                        return Err(Error::custom("expected a mapping"));
-                    }
-                };
-
-                // Check if this is a pool (has "pool" key)
-                let pool_key = Value::String("pool".to_string());
-                if let Some(pool_value) = map.get(&pool_key) {
-                    if let Some(extra) = map.keys().find(|key| *key != &pool_key) {
-                        return Err(Error::custom(format!(
-                            "unknown field `{}` beside pool",
-                            extra.as_str().unwrap_or("<non-string key>")
-                        )));
-                    }
-                    // pool: [...] syntax - can contain group refs and/or inline configs
+                let mut value =
+                    Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                if let Some(pool_value) = take_wrapper::<A::Error>(&mut value, "pool")? {
                     let selections: OneOrSome<ConfigSelection<ClientConfig>> =
-                        serde_yaml::from_value(pool_value.clone()).map_err(|e| {
+                        serde_yaml::from_value(pool_value).map_err(|e| {
                             Error::custom(format!(
                                 "Invalid pool in chain hop: {}. \
                                  Expected a list of proxy configurations and/or group references.",
@@ -565,100 +531,23 @@ pub enum RuleActionRecord<C> {
 
 pub type RuleActionConfig = RuleActionRecord<ClientChain>;
 
-impl<'de> Deserialize<'de> for RuleActionConfig {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
+fn take_wrapper<E: serde::de::Error>(
+    value: &mut serde_yaml::Value,
+    name: &str,
+) -> Result<Option<serde_yaml::Value>, E> {
+    let map = value
+        .as_mapping_mut()
+        .ok_or_else(|| E::custom("expected a mapping"))?;
+    let wrapped = map.shift_remove(name);
+    if wrapped.is_some()
+        && let Some(extra) = map.keys().next()
     {
-        use serde::de::Error;
-
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct RuleActionTemp {
-            #[serde(default)]
-            action: Option<String>,
-            #[serde(default)]
-            override_address: Option<String>,
-            #[serde(alias = "client_chain", default)]
-            client_chains: NoneOrSome<ClientChain>,
-        }
-
-        let temp = RuleActionTemp::deserialize(deserializer)?;
-
-        // Determine action type
-        let action_str = temp.action.as_deref().unwrap_or("allow");
-        match action_str {
-            "block" => Ok(RuleActionConfig::Block),
-            "allow" => {
-                // Parse override_address if present
-                let override_address = if let Some(addr_str) = temp.override_address {
-                    Some(NetLocation::from_str(&addr_str, Some(0)).map_err(|_| {
-                        D::Error::custom(format!(
-                            "invalid override_address '{}': expected format like 'host:port' or 'host'",
-                            addr_str
-                        ))
-                    })?)
-                } else {
-                    None
-                };
-
-                let client_chains = if temp.client_chains.is_empty() {
-                    NoneOrSome::Unspecified
-                } else {
-                    temp.client_chains
-                };
-
-                Ok(RuleActionConfig::Allow {
-                    override_address,
-                    client_chains,
-                })
-            }
-            other => Err(D::Error::custom(format!(
-                "invalid action '{}': expected 'allow' or 'block'",
-                other
-            ))),
-        }
+        return Err(E::custom(format!(
+            "unknown field `{}` beside {name}",
+            extra.as_str().unwrap_or("<non-string key>")
+        )));
     }
+    Ok(wrapped)
 }
-
-impl<C: Serialize> Serialize for RuleActionRecord<C> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeMap;
-
-        match self {
-            RuleActionRecord::Block => {
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry("action", "block")?;
-                map.end()
-            }
-            RuleActionRecord::Allow {
-                override_address,
-                client_chains,
-            } => {
-                let mut count = 1; // action
-                if override_address.is_some() {
-                    count += 1;
-                }
-                if !client_chains.is_empty() {
-                    count += 1;
-                }
-
-                let mut map = serializer.serialize_map(Some(count))?;
-                map.serialize_entry("action", "allow")?;
-                if let Some(addr) = override_address {
-                    map.serialize_entry("override_address", &addr.to_string())?;
-                }
-                if !client_chains.is_empty() {
-                    map.serialize_entry("client_chains", client_chains)?;
-                }
-                map.end()
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests;

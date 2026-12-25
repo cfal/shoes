@@ -655,7 +655,7 @@ pub(super) fn resolve_server_proxy_config(
         ServerProxyConfig::Vless {
             user_id,
             decryption,
-            _invalid_encryption,
+            _invalid_encryption: _,
             vision,
             encryption_limits,
             udp_enabled,
@@ -684,7 +684,6 @@ pub(super) fn resolve_server_proxy_config(
             ResolvedServerProxyConfig::Vless {
                 user_id,
                 decryption,
-                _invalid_encryption,
                 vision,
                 encryption_limits,
                 udp_enabled,

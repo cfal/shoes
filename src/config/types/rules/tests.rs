@@ -2,71 +2,55 @@ use super::*;
 use std::net::{IpAddr, Ipv4Addr};
 
 #[test]
-fn rule_and_standalone_action_share_chain_parsing() {
+fn rule_action_chain_parsing() {
     use serde_json::{Value, json};
 
-    let parse = |value: Value, standalone| -> Result<RuleActionConfig, String> {
-        if standalone {
-            serde_json::from_value(value).map_err(|error| error.to_string())
-        } else {
-            let mut value = value;
-            value["masks"] = json!("0.0.0.0/0");
-            serde_json::from_value::<RuleConfig>(value)
-                .map(|rule| rule.action)
-                .map_err(|error| error.to_string())
-        }
+    let parse = |mut value: Value| -> Result<RuleActionConfig, String> {
+        value["masks"] = json!("0.0.0.0/0");
+        serde_json::from_value::<RuleConfig>(value)
+            .map(|rule| rule.action)
+            .map_err(|error| error.to_string())
     };
-    for standalone in [false, true] {
-        for key in ["client_proxy", "client_proxies"] {
-            for value in [json!(null), json!([]), json!("a"), json!(["a", "b"])] {
-                assert!(
-                    parse(json!({key:value}), standalone)
-                        .unwrap_err()
-                        .contains(key)
-                );
-            }
+    for key in ["client_proxy", "client_proxies"] {
+        for value in [json!(null), json!([]), json!("a"), json!(["a", "b"])] {
+            assert!(parse(json!({key:value})).unwrap_err().contains(key));
         }
-        for key in ["client_chain", "client_chains"] {
-            for (value, expected) in [
-                (json!(null), vec![]),
-                (json!([]), vec![]),
-                (json!("a"), vec![json!("a")]),
-                (json!(["a", "b"]), vec![json!("a"), json!("b")]),
-                (
-                    json!({"chain":[{"pool":["a","b"]}]}),
-                    vec![json!({"pool":["a","b"]})],
-                ),
-            ] {
-                let RuleActionConfig::Allow { client_chains, .. } =
-                    parse(json!({key:value}), standalone).unwrap()
-                else {
-                    panic!()
-                };
-                if expected.is_empty() {
-                    assert!(client_chains.is_unspecified());
-                    continue;
-                }
-                let NoneOrSome::One(chain) = client_chains else {
-                    panic!()
-                };
-                assert_eq!(
-                    chain
-                        .hops
-                        .iter()
-                        .map(|hop| serde_json::to_value(hop).unwrap())
-                        .collect::<Vec<_>>(),
-                    expected
-                );
+    }
+    for key in ["client_chain", "client_chains"] {
+        for (value, expected) in [
+            (json!(null), vec![]),
+            (json!([]), vec![]),
+            (json!("a"), vec![json!("a")]),
+            (json!(["a", "b"]), vec![json!("a"), json!("b")]),
+            (
+                json!({"chain":[{"pool":["a","b"]}]}),
+                vec![json!({"pool":["a","b"]})],
+            ),
+        ] {
+            let RuleActionConfig::Allow { client_chains, .. } = parse(json!({key:value})).unwrap()
+            else {
+                panic!()
+            };
+            if expected.is_empty() {
+                assert!(client_chains.is_unspecified());
+                continue;
             }
+            let NoneOrSome::One(chain) = client_chains else {
+                panic!()
+            };
             assert_eq!(
-                parse(
-                    json!({"override_address":"host:not-a-port",key:"b"}),
-                    standalone
-                )
-                .unwrap_err(),
-                "invalid override_address 'host:not-a-port': expected format like 'host:port' or 'host'"
+                chain
+                    .hops
+                    .iter()
+                    .map(|hop| serde_json::to_value(hop).unwrap())
+                    .collect::<Vec<_>>(),
+                expected
             );
         }
+        assert_eq!(
+            parse(json!({"override_address":"host:not-a-port",key:"b"}),).unwrap_err(),
+            "invalid override_address 'host:not-a-port': expected format like 'host:port' or 'host'"
+        );
     }
 }
 
