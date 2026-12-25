@@ -3,6 +3,19 @@ use crate::async_stream::test_streams::FlushGatedStream;
 use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+fn handlers(udp_enabled: bool) -> (SnellClientHandler, SnellServerHandler) {
+    let cipher = || "aes-128-gcm".parse::<ShadowsocksCipher>().unwrap();
+    let client = SnellClientHandler::new(cipher(), "test", true);
+    let server = SnellServerHandler::new(
+        cipher(),
+        "test",
+        udp_enabled,
+        Arc::new(ClientProxySelector::new(vec![])),
+        Arc::new(crate::resolver::NativeResolver::new()),
+    );
+    (client, server)
+}
+
 fn peer(io: tokio::io::DuplexStream, client: &SnellClientHandler) -> ShadowsocksStream {
     ShadowsocksStream::new(
         Box::new(io),
@@ -17,18 +30,7 @@ fn peer(io: tokio::io::DuplexStream, client: &SnellClientHandler) -> Shadowsocks
 // Captured mihomo 94b13aed snell.WriteHeader with version 3 before stream encryption.
 #[tokio::test]
 async fn tcp_headers() {
-    let client = SnellClientHandler::new(
-        "aes-128-gcm".parse::<ShadowsocksCipher>().unwrap(),
-        "test",
-        true,
-    );
-    let server = SnellServerHandler::new(
-        "aes-128-gcm".parse::<ShadowsocksCipher>().unwrap(),
-        "test",
-        true,
-        Arc::new(ClientProxySelector::new(vec![])),
-        Arc::new(crate::resolver::NativeResolver::new()),
-    );
+    let (client, server) = handlers(true);
     for name in [
         "example.com",
         "192.0.2.53",
@@ -90,15 +92,7 @@ async fn tcp_headers() {
 
 #[tokio::test]
 async fn mux_destination_starts_session_after_tunnel_reply() {
-    let cipher = || "aes-128-gcm".parse::<ShadowsocksCipher>().unwrap();
-    let client = SnellClientHandler::new(cipher(), "test", true);
-    let server = SnellServerHandler::new(
-        cipher(),
-        "test",
-        true,
-        Arc::new(ClientProxySelector::new(vec![])),
-        Arc::new(crate::resolver::NativeResolver::new()),
-    );
+    let (client, server) = handlers(true);
     let wire = [
         &[1, 1, 0, MUX_DESTINATION_HOST.len() as u8][..],
         MUX_DESTINATION_HOST.as_bytes(),
@@ -148,15 +142,7 @@ async fn decode(
 }
 
 async fn rejected_command(command: u8, expected: &str) -> ShadowsocksStream {
-    let cipher = || "aes-128-gcm".parse::<ShadowsocksCipher>().unwrap();
-    let client = SnellClientHandler::new(cipher(), "test", true);
-    let server = SnellServerHandler::new(
-        cipher(),
-        "test",
-        false,
-        Arc::new(ClientProxySelector::new(vec![])),
-        Arc::new(crate::resolver::NativeResolver::new()),
-    );
+    let (client, server) = handlers(false);
     let (local, remote) = tokio::io::duplex(2048);
     let local: Box<dyn AsyncStream> = if command == 0 {
         Box::new(FlushGatedStream::new(local))

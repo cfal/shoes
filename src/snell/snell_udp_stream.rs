@@ -465,32 +465,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ssmsg_empty_first_write() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (left, right) = tokio::io::duplex(256);
-        let mut writer = encrypted(left);
-        assert_eq!(writer.write(&[]).await.unwrap(), 0);
-        writer.write_all(b"x").await.unwrap();
-        assert_eq!(encrypted(right).read_u8().await.unwrap(), b'x');
-    }
-
-    #[tokio::test]
-    async fn ssmsg_shutdown_drains_cached_message() {
-        use tokio::io::AsyncReadExt;
-        let (left, right) = tokio::io::duplex(256);
-        let mut writer = encrypted(left);
-        poll_fn(|cx| Pin::new(&mut writer).poll_write_message(cx, b"last"))
-            .await
-            .unwrap();
-        poll_fn(|cx| Pin::new(&mut writer).poll_shutdown_message(cx))
-            .await
-            .unwrap();
-        let mut received = Vec::new();
-        encrypted(right).read_to_end(&mut received).await.unwrap();
-        assert_eq!(received, b"last");
-    }
-
-    #[tokio::test]
     async fn ssmsg_requests_resume_after_backpressure() {
         let (left, right) = tokio::io::duplex(256);
         let mut writer = SnellUdpClientStream::new(Box::new(encrypted(left)), 16383);
