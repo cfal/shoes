@@ -46,11 +46,7 @@ impl Script {
     }
 }
 
-impl AsyncPing for Script {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-}
+impl AsyncPing for Script {}
 impl AsyncStream for Script {}
 
 impl AsyncRead for Script {
@@ -617,11 +613,7 @@ mod tests {
         pending: bool,
     }
 
-    impl AsyncPing for MissingReadWake {
-        fn supports_ping(&self) -> bool {
-            false
-        }
-    }
+    impl AsyncPing for MissingReadWake {}
 
     impl AsyncStream for MissingReadWake {}
 

@@ -53,14 +53,7 @@ impl AsyncShutdownMessage for StalledFlush {
     }
 }
 
-impl AsyncPing for StalledFlush {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for StalledFlush {}
 
 impl AsyncMessageStream for StalledFlush {}
 

@@ -673,11 +673,7 @@ mod tests {
         }
     }
 
-    impl AsyncPing for RecordingTransport {
-        fn supports_ping(&self) -> bool {
-            false
-        }
-    }
+    impl AsyncPing for RecordingTransport {}
 
     impl AsyncStream for RecordingTransport {}
 

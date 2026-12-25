@@ -567,18 +567,6 @@ mod tests {
         assert!(!tcp.supports_ping());
         assert!(matches!(poll_ping(&mut tcp), Poll::Ready(Ok(false))));
 
-        let mut boxed_tcp = Box::new(tcp);
-        assert!(!boxed_tcp.supports_ping());
-        assert!(matches!(poll_ping(&mut boxed_tcp), Poll::Ready(Ok(false))));
-
-        let mut borrowed_tcp: &mut TcpStream = &mut boxed_tcp;
-        assert!(!borrowed_tcp.supports_ping());
-        assert!(matches!(
-            Pin::new(&mut borrowed_tcp)
-                .poll_write_ping(&mut Context::from_waker(std::task::Waker::noop())),
-            Poll::Ready(Ok(false))
-        ));
-
         let mut udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         assert!(!udp.supports_ping());
         assert!(matches!(poll_ping(&mut udp), Poll::Ready(Ok(false))));

@@ -66,14 +66,7 @@ impl AsyncWrite for Slow {
         Poll::Pending
     }
 }
-impl AsyncPing for Slow {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for Slow {}
 impl AsyncStream for Slow {}
 
 async fn check_reset(error: bool, prefix: Vec<u8>) {
