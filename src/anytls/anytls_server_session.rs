@@ -653,37 +653,35 @@ impl AnyTlsSession {
                         }
                     }
                 }
-                if let Some(data) = client_result.early_data
-                    && let Err(error) = crate::control::tracked_stream::during_flow(
-                        flow.as_deref(),
-                        setup_timeout(send_initial(
-                            Interrupted::Retry,
-                            &mut stream,
-                            None,
-                            Some(data),
-                            false,
-                        )),
-                    )
-                    .await
-                {
-                    drop(client_stream);
-                    stream.close_read();
-                    if flow.as_ref().is_some_and(|flow| flow.cancel.is_cancelled()) {
-                        cancelled_fin(&mut stream).await;
+                let sent = async {
+                    if let Some(data) = client_result.early_data {
+                        crate::control::tracked_stream::during_flow(
+                            flow.as_deref(),
+                            setup_timeout(send_initial(
+                                Interrupted::Retry,
+                                &mut stream,
+                                None,
+                                Some(data),
+                                false,
+                            )),
+                        )
+                        .await?;
                     }
-                    return Err(error);
+                    if !routed.prefix.is_empty() {
+                        crate::control::tracked_stream::during_flow(
+                            flow.as_deref(),
+                            setup_timeout(send_prefix(
+                                Interrupted::Retry,
+                                &mut client_stream,
+                                &routed.prefix,
+                            )),
+                        )
+                        .await?;
+                    }
+                    std::io::Result::Ok(())
                 }
-                if !routed.prefix.is_empty()
-                    && let Err(error) = crate::control::tracked_stream::during_flow(
-                        flow.as_deref(),
-                        setup_timeout(send_prefix(
-                            Interrupted::Retry,
-                            &mut client_stream,
-                            &routed.prefix,
-                        )),
-                    )
-                    .await
-                {
+                .await;
+                if let Err(error) = sent {
                     drop(client_stream);
                     stream.close_read();
                     if flow.as_ref().is_some_and(|flow| flow.cancel.is_cancelled()) {
