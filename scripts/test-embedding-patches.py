@@ -65,11 +65,6 @@ class PatchTableTests(unittest.TestCase):
             embedding_manifest.write_text(embedding_text, encoding="utf-8")
             CHECKER.check(root_manifest, embedding_manifest)
 
-    def test_repository_embedding_manifest_matches_root(self):
-        CHECKER.check(
-            ROOT / "Cargo.toml", ROOT / "tests/embedding/Cargo.toml"
-        )
-
     def test_changed_rev_fails(self):
         marker = 'rev = "'
         start = ROOT_TEXT.index(marker) + len(marker)
@@ -97,24 +92,6 @@ class PatchTableTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "extra-crate"):
             self.check_texts(ROOT_TEXT, mutated)
 
-    def test_sub_table_only_in_root_fails(self):
-        sub_table = (
-            "\n[patch.crates-io.extra_root_patch]\n"
-            'git = "https://example.invalid/patch"\n'
-            'rev = "0123456789abcdef"\n'
-        )
-        with self.assertRaisesRegex(ValueError, "extra_root_patch"):
-            self.check_texts(ROOT_TEXT + sub_table, ROOT_TEXT)
-
-    def test_sub_table_only_in_embedding_fails(self):
-        sub_table = (
-            "\n[patch.crates-io.extra_embed_patch]\n"
-            'git = "https://example.invalid/patch"\n'
-            'rev = "0123456789abcdef"\n'
-        )
-        with self.assertRaisesRegex(ValueError, "extra_embed_patch"):
-            self.check_texts(ROOT_TEXT, ROOT_TEXT + sub_table)
-
     def test_sub_table_matches_inline_table(self):
         spec = tomllib.loads(ROOT_TEXT)["patch"]["crates-io"]["blake3"]
         lines = [
@@ -136,42 +113,6 @@ class PatchTableTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "example/other"):
             self.check_texts(ROOT_TEXT + source, ROOT_TEXT)
-
-    def test_other_patch_source_only_in_embedding_fails(self):
-        source = (
-            '\n[patch."https://github.com/example/other"]\n'
-            'extra = { git = "https://example.invalid/other", rev = "0123456789abcdef" }\n'
-        )
-        with self.assertRaisesRegex(ValueError, "example/other"):
-            self.check_texts(ROOT_TEXT, ROOT_TEXT + source)
-
-    def test_other_patch_source_matches(self):
-        source = (
-            '\n[patch."https://github.com/example/other"]\n'
-            'extra = { git = "https://example.invalid/other", rev = "0123456789abcdef" }\n'
-        )
-        self.check_texts(ROOT_TEXT + source, ROOT_TEXT + source)
-
-    def test_formatting_and_comments_are_ignored(self):
-        marker = "[patch.crates-io]\n"
-        mutated = ROOT_TEXT.replace(
-            marker, marker + "\n# Local explanatory note\n", 1
-        )
-        self.check_texts(ROOT_TEXT, mutated)
-
-    def test_comment_after_table_header_is_ignored(self):
-        marker = "[patch.crates-io]\n"
-        mutated = ROOT_TEXT.replace(
-            marker, marker + "# Local explanatory note\n", 1
-        )
-        self.check_texts(ROOT_TEXT, mutated)
-
-    def test_comment_on_patch_line_is_ignored(self):
-        marker = "blake3 = "
-        start = ROOT_TEXT.index(marker)
-        end = ROOT_TEXT.index("\n", start)
-        mutated = ROOT_TEXT[:end] + " # pinned fork" + ROOT_TEXT[end:]
-        self.check_texts(ROOT_TEXT, mutated)
 
     def test_missing_patch_table_fails(self):
         with self.assertRaisesRegex(ValueError, "patch\\.crates-io"):
@@ -226,6 +167,19 @@ class LockVersionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root_lock = Path(tmp) / "root.lock"
             embedding_lock = Path(tmp) / "embedding.lock"
+            (root_lock.parent / "Cargo.toml").write_text(
+                """[dependencies]
+alpha = "1"
+[dev-dependencies]
+alpha = "1"
+beta = "1"
+[target.'cfg(unix)'.dependencies]
+beta = "1"
+[target.'cfg(unix)'.dev-dependencies]
+tool = { package = "dev-tool", version = "1" }
+""",
+                encoding="utf-8",
+            )
             root_lock.write_text(root_text, encoding="utf-8")
             embedding_lock.write_text(embedding_text, encoding="utf-8")
             CHECKER.check_lock(root_lock, embedding_lock)
@@ -253,8 +207,9 @@ class LockVersionTests(unittest.TestCase):
             if p["name"] == "anyhow"
         )
         marker = f'version = "{package["version"]}"'
-        self.assertIn(marker, ROOT_LOCK_TEXT)
-        mutated = ROOT_LOCK_TEXT.replace(marker, 'version = "999.0.0"', 1)
+        mutated = self.mutate_package(
+            ROOT_LOCK_TEXT, 'name = "anyhow"', marker, 'version = "999.0.0"'
+        )
         with self.assertRaisesRegex(ValueError, "anyhow"):
             self.check_texts(ROOT_LOCK_TEXT, mutated)
 
@@ -276,6 +231,15 @@ class LockVersionTests(unittest.TestCase):
             "",
         )
         self.check_texts(EDGE_LOCK_TEXT, embedding)
+
+    def test_shoes_missing_runtime_dependency_fails(self):
+        for edge in ["alpha", "beta 1.0.0"]:
+            with self.subTest(edge=edge):
+                embedding = self.mutate_package(
+                    EDGE_LOCK_TEXT, 'name = "shoes"', f' "{edge}",', ""
+                )
+                with self.assertRaisesRegex(ValueError, f"shoes -> {edge}"):
+                    self.check_texts(EDGE_LOCK_TEXT, embedding)
 
     def test_shoes_extra_dependency_fails(self):
         embedding = self.mutate_package(

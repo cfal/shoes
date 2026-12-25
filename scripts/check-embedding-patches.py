@@ -52,6 +52,18 @@ def locked_packages(lockfile: Path) -> dict[tuple[str, str, str | None], dict]:
     }
 
 
+def dev_only_packages(manifest: Path) -> set[str]:
+    data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    dev = set()
+    required = set()
+    for scope in [data, *data.get("target", {}).values()]:
+        for table in ("dependencies", "build-dependencies", "dev-dependencies"):
+            names = dev if table == "dev-dependencies" else required
+            for alias, spec in scope.get(table, {}).items():
+                names.add(spec.get("package", alias) if isinstance(spec, dict) else alias)
+    return dev - required
+
+
 def check_lock(root_lock: Path, embedding_lock: Path) -> None:
     """Allows adding only the local embedding package to the root lockfile."""
     root_packages = locked_packages(root_lock)
@@ -74,9 +86,10 @@ def check_lock(root_lock: Path, embedding_lock: Path) -> None:
         embedding_deps = set(embedding_packages[entry].get("dependencies", []))
         missing = root_deps - embedding_deps
         extra = embedding_deps - root_deps
-        if entry[0] == "shoes":
+        if entry[0] == "shoes" and missing:
             # Path dependencies resolve without the workspace's dev-dependencies.
-            missing = set()
+            dev = dev_only_packages(root_lock.with_name("Cargo.toml"))
+            missing = {dep for dep in missing if dep.split()[0] not in dev}
         for dep in sorted(missing | extra):
             changed.append(f"{entry[0]} -> {dep}")
     if changed:
