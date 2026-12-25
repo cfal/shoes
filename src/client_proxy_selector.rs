@@ -591,7 +591,7 @@ impl ClientProxySelector {
     ///
     /// By default caching is enabled only above 16 rules.
     #[inline]
-    #[cfg(any(unix, test))]
+    #[cfg(test)]
     pub async fn judge<'a>(
         &'a self,
         location: ResolvedLocation,
