@@ -1,3 +1,7 @@
+mod global_limits;
+
+pub use global_limits::GlobalLimits;
+
 use crate::atomic::AtomicU64;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -5,8 +9,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 
 use parking_lot::{Mutex, RwLock};
-
-use crate::config::GlobalLimits;
 
 static LIMITS: LazyLock<RwLock<GlobalLimits>> = LazyLock::new(Default::default);
 

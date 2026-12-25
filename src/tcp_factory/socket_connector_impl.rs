@@ -24,9 +24,9 @@ use crate::quic_stream::QuicStream;
 use crate::resolver::{Resolver, resolve_addresses, resolve_location};
 use crate::rustls_config_util::try_create_client_config;
 use crate::socket_util::{new_tcp_socket, new_udp_socket, set_tcp_keepalive};
+use crate::tcp::carrier_dialer::QuicCarrier;
+use crate::tcp::socket_connector::SocketConnector;
 use crate::thread_util::get_num_threads;
-
-use super::socket_connector::SocketConnector;
 
 const MAX_QUIC_ENDPOINTS: usize = 32;
 const TCP_FALLBACK_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
@@ -451,7 +451,7 @@ impl SocketConnectorImpl {
         &self,
         resolver: &Arc<dyn Resolver>,
         address: &ResolvedLocation,
-        open: impl AsyncFn(super::carrier_dialer::QuicCarrier) -> std::io::Result<T>,
+        open: impl AsyncFn(QuicCarrier) -> std::io::Result<T>,
     ) -> std::io::Result<T> {
         let TransportConfig::Quic {
             endpoints,
@@ -503,7 +503,7 @@ impl SocketConnectorImpl {
             };
             let result = match result {
                 Ok(connection) => {
-                    open(super::carrier_dialer::QuicCarrier {
+                    open(QuicCarrier {
                         connection,
                         _endpoint: endpoint,
                     })
@@ -529,7 +529,7 @@ impl SocketConnector for SocketConnectorImpl {
         &self,
         resolver: &Arc<dyn Resolver>,
         address: &ResolvedLocation,
-    ) -> std::io::Result<super::carrier_dialer::QuicCarrier> {
+    ) -> std::io::Result<QuicCarrier> {
         self.connect_quic_candidates(resolver, address, async |carrier| Ok(carrier))
             .await
     }

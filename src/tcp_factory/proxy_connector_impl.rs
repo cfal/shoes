@@ -8,13 +8,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use log::debug;
 
-use super::carrier_dialer::CarrierDialer;
-use super::proxy_connector::ProxyConnector;
 use super::tcp_client_handler_factory::create_tcp_client_handler;
 use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::config::ResolvedClientConfig;
 use crate::resolver::Resolver;
+use crate::tcp::proxy_connector::ProxyConnector;
 use crate::tcp::tcp_handler::{
     ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpTransport,
 };

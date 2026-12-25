@@ -92,6 +92,15 @@ mod slide_buffer;
 mod snell;
 mod sniff;
 mod socket_policy;
+#[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
+#[cfg_attr(
+    all(feature = "ffi", not(any(target_os = "android", target_os = "ios"))),
+    allow(
+        dead_code,
+        reason = "Desktop FFI builds omit mobile socket protection callers"
+    )
+)]
+mod socket_protector;
 mod socket_util;
 mod socks5_udp_relay;
 mod socks_handler;
@@ -104,6 +113,7 @@ mod stream_reader;
 mod sudoku_mask;
 mod sync_adapter;
 mod tcp;
+mod tcp_factory;
 mod thread_util;
 mod tls;
 mod tls_client_handler;

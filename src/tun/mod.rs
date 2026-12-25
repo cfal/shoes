@@ -44,22 +44,12 @@ use crate::ip_stack::test_gate;
 #[cfg(test)]
 mod udp_tests;
 
-// Platform module only needed for mobile FFI targets
-#[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
-#[cfg_attr(
-    all(feature = "ffi", not(any(target_os = "android", target_os = "ios"))),
-    allow(
-        dead_code,
-        reason = "Desktop FFI builds omit mobile socket protection callers"
-    )
-)]
-mod platform;
 #[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
 #[cfg_attr(
     all(feature = "ffi", not(any(target_os = "android", target_os = "ios"))),
     allow(unused_imports)
 )]
-pub use platform::{
+pub use crate::socket_protector::{
     FnSocketProtector, NoOpSocketProtector, SocketProtector, clear_global_socket_protector,
     clear_global_socket_protector_if_current, get_global_socket_protector, protect_socket,
     set_global_socket_protector,
