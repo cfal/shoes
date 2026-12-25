@@ -513,7 +513,7 @@ mod tests {
         use crate::client_proxy_chain::{ClientProxyChain, InitialHopEntry};
         use crate::http_handler::{HttpTcpClientHandler, h2_tests::marker_carrier};
         let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let entries = [b'A', b'B']
+        let entries = (*b"AB")
             .into_iter()
             .map(|marker| {
                 let (client, _server) = marker_carrier(10, marker, false);
@@ -534,7 +534,7 @@ mod tests {
         };
         assert!(!proxy.needs_carrier_dialer());
         let chain = ClientProxyChain::new(entries, vec![vec![Box::new(proxy)]]);
-        for expected in [b'A', b'B', b'A', b'B'] {
+        for expected in *b"ABAB" {
             let target = NetLocation::from_str("example.com:443", None)
                 .unwrap()
                 .into();
