@@ -210,6 +210,7 @@ fn fake_groups(enabled: bool) -> Vec<ExpandedDnsGroup> {
         hosts: Default::default(),
         name: "fake".into(),
         specs: vec![make_spec("system")],
+        dns_rules: Vec::new(),
         fake_ip: enabled.then(FakeIpOptions::default),
         use_default_resolver: false,
     }]
@@ -1400,4 +1401,253 @@ async fn test_plan_group_falls_back_for_incompatible_specs() {
         "incompatible specs should fall back to CompositeResolver, got: {}",
         debug
     );
+}
+
+#[tokio::test]
+async fn dns_rules_routes_split_horizon_queries_and_validates_targets() {
+    use std::net::SocketAddr;
+    use std::str::FromStr;
+
+    use hickory_resolver::proto::op::{Message, Query};
+    use hickory_resolver::proto::rr::{Name, RData, RecordType};
+
+    use crate::address::{Address, NetLocation};
+
+    let yaml = r#"
+- dns_group: internal-dns
+  hosts:
+    gitlab.corp.example: 192.0.2.10
+    status.corp.example: 192.0.2.11
+  dns_servers:
+    - url: udp://192.0.2.53
+
+- dns_group: sub-dns
+  hosts:
+    api.site.test: 198.51.100.20
+  dns_servers:
+    - url: udp://198.51.100.53
+
+- dns_group: main-dns
+  hosts:
+    override.corp.example: 192.0.2.99
+    site.test: 203.0.113.10
+    public.example: 203.0.113.20
+  fake_ip:
+    ipv4_range: 198.18.0.0/15
+    bypass_domains:
+      - corp.example
+      - site.test
+  dns_rules:
+    - domain_suffix:
+        - corp.example
+      dns_group: internal-dns
+    - subdomains:
+        - site.test
+      dns_group: sub-dns
+  dns_servers:
+    - url: udp://203.0.113.53
+"#;
+
+    let validated =
+        crate::config::create_server_configs(serde_yaml::from_str(yaml).unwrap()).unwrap();
+    let registry = build_dns_registry_with_limits(validated.dns_groups, GlobalLimits::default())
+        .await
+        .unwrap();
+    let main = registry.get_by_name("main-dns").unwrap();
+
+    let gitlab = main
+        .resolve_location(&NetLocation::new(
+            Address::Hostname("gitlab.corp.example".into()),
+            443,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(gitlab, vec![SocketAddr::from(([192, 0, 2, 10], 443))]);
+
+    let overridden = main
+        .resolve_location(&NetLocation::new(
+            Address::Hostname("override.corp.example".into()),
+            443,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(overridden, vec![SocketAddr::from(([192, 0, 2, 99], 443))]);
+
+    let api = main
+        .resolve_location(&NetLocation::new(
+            Address::Hostname("api.site.test".into()),
+            443,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(api, vec![SocketAddr::from(([198, 51, 100, 20], 443))]);
+
+    let apex = main
+        .resolve_location(&NetLocation::new(
+            Address::Hostname("site.test".into()),
+            443,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(apex, vec![SocketAddr::from(([203, 0, 113, 10], 443))]);
+
+    let public = main
+        .resolve_location(&NetLocation::new(
+            Address::Hostname("public.example".into()),
+            443,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(public, vec![SocketAddr::from(([203, 0, 113, 20], 443))]);
+
+    // Intercepted port-53 exchange: bypassed split-horizon query hits target hosts,
+    // while non-bypassed domain gets synthesized from the Fake-IP pool.
+    let mut q_corp = Message::query();
+    q_corp.metadata.id = 0x1111;
+    q_corp.metadata.recursion_desired = true;
+    q_corp.add_query(Query::query(
+        Name::from_str("gitlab.corp.example.").unwrap(),
+        RecordType::A,
+    ));
+    let dns_ctx = main.fake_dns_context().expect("main-dns has fake_ip");
+    let resp_corp = crate::dns::message::decode(
+        &dns_ctx
+            .exchange(q_corp.to_vec().unwrap(), false)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        resp_corp.answers[0].data,
+        RData::A(std::net::Ipv4Addr::new(192, 0, 2, 10).into())
+    );
+
+    let mut q_fake = Message::query();
+    q_fake.metadata.id = 0x2222;
+    q_fake.metadata.recursion_desired = true;
+    q_fake.add_query(Query::query(
+        Name::from_str("unlisted.example.").unwrap(),
+        RecordType::A,
+    ));
+    let resp_fake = crate::dns::message::decode(
+        &dns_ctx
+            .exchange(q_fake.to_vec().unwrap(), false)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    match &resp_fake.answers[0].data {
+        RData::A(ip) => {
+            let octets = ip.0.octets();
+            assert_eq!((octets[0], octets[1] & 0xfe), (198, 18));
+        }
+        other => panic!("expected Fake-IP A answer, got {other:?}"),
+    }
+
+    // Cycles across dns_rules and mixed bootstrap_url + dns_rules must fail validation.
+    for cycle_yaml in [
+        r#"
+- dns_group: a
+  dns_rules:
+    - domain_suffix: [a.example]
+      dns_group: b
+  dns_servers:
+    - url: udp://203.0.113.53
+- dns_group: b
+  dns_rules:
+    - domain_suffix: [b.example]
+      dns_group: a
+  dns_servers:
+    - url: udp://203.0.113.54
+"#,
+        r#"
+- dns_group: a
+  dns_rules:
+    - domain_suffix: [a.example]
+      dns_group: b
+  dns_servers:
+    - url: udp://203.0.113.53
+- dns_group: b
+  dns_servers:
+    - url: https://dns.example/dns-query
+      bootstrap_url: a
+"#,
+    ] {
+        let err = crate::config::create_server_configs(serde_yaml::from_str(cycle_yaml).unwrap())
+            .err()
+            .expect("cyclic dns_rules must fail");
+        assert!(
+            err.to_string().contains("Circular dependency"),
+            "unexpected err: {err}"
+        );
+    }
+
+    // Invalid targets, IP literals, leading/trailing whitespace, wildcards, and empty rules fail.
+    for bad_yaml in [
+        r#"
+- dns_group: target
+  fake_ip:
+    ipv4_range: 198.18.0.0/15
+  dns_servers:
+    - url: udp://203.0.113.53
+- dns_group: parent
+  dns_rules:
+    - domain: [app.example]
+      dns_group: target
+  dns_servers:
+    - url: udp://203.0.113.54
+"#,
+        r#"
+- dns_group: target
+  dns_servers: [udp://203.0.113.53]
+- dns_group: parent
+  dns_rules:
+    - domain: ["192.0.2.1"]
+      dns_group: target
+  dns_servers: [udp://203.0.113.54]
+"#,
+        r#"
+- dns_group: target
+  dns_servers: [udp://203.0.113.53]
+- dns_group: parent
+  dns_rules:
+    - domain: [" corp.example"]
+      dns_group: target
+  dns_servers: [udp://203.0.113.54]
+"#,
+        r#"
+- dns_group: target
+  dns_servers: [udp://203.0.113.53]
+- dns_group: parent
+  dns_rules:
+    - domain_suffix: ["*.corp.example"]
+      dns_group: target
+  dns_servers: [udp://203.0.113.54]
+"#,
+        r#"
+- dns_group: target
+  dns_servers: [udp://203.0.113.53]
+- dns_group: parent
+  dns_rules:
+    - dns_group: target
+  dns_servers: [udp://203.0.113.54]
+"#,
+        r#"
+- dns_group: target
+  dns_servers: [udp://203.0.113.53]
+- dns_group: parent
+  dns_rules:
+    - domain: [corp.example]
+      dns_group: " target "
+  dns_servers: [udp://203.0.113.54]
+"#,
+    ] {
+        assert!(
+            crate::config::create_server_configs(serde_yaml::from_str(bad_yaml).unwrap()).is_err(),
+            "expected validation error for:
+{bad_yaml}"
+        );
+    }
 }

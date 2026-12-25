@@ -10,6 +10,7 @@ use super::context::{DnsContext, FakeDnsResolver};
 use super::fake_ip::{FakeIpOptions, FakeIpPool};
 use super::hosts::HostsResolver;
 use super::real_only;
+use super::routed_resolver::{CompiledDnsRoute, RoutedResolver};
 use super::system::SystemResolver;
 use crate::config::{ExpandedDnsGroup, ExpandedDnsSpec, GlobalLimits, ResolvedDnsConfig};
 use crate::dns::composite_resolver::CompositeResolver;
@@ -45,13 +46,28 @@ pub(crate) async fn check_interception(
         }
         let uses_system = match tun.dns.as_ref().and_then(ResolvedDnsConfig::resolved_group) {
             None => true,
-            Some(name) => groups
-                .iter()
-                .find(|group| group.name == name)
-                .is_some_and(|group| {
-                    group.use_default_resolver
-                        || group.specs.iter().any(|spec| spec.url == "system")
-                }),
+            Some(name) => {
+                let mut visited = std::collections::HashSet::new();
+                let mut stack = vec![name];
+                let mut found = false;
+                while let Some(current) = stack.pop() {
+                    if !visited.insert(current) {
+                        continue;
+                    }
+                    if let Some(group) = groups.iter().find(|g| g.name == current) {
+                        if group.use_default_resolver
+                            || group.specs.iter().any(|spec| spec.url == "system")
+                        {
+                            found = true;
+                            break;
+                        }
+                        for rule in &group.dns_rules {
+                            stack.push(rule.dns_group.as_str());
+                        }
+                    }
+                }
+                found
+            }
         };
         if uses_system {
             SystemResolver::check_configuration(forbidden.clone()).await?;
@@ -322,6 +338,13 @@ fn group_uses_system(
     system_groups: &std::collections::HashMap<String, bool>,
 ) -> std::io::Result<bool> {
     if group.use_default_resolver {
+        return Ok(true);
+    }
+    if group
+        .dns_rules
+        .iter()
+        .any(|rule| system_groups.get(&rule.dns_group).copied().unwrap_or(false))
+    {
         return Ok(true);
     }
     for spec in &mut group.specs {
@@ -821,7 +844,7 @@ fn try_build_hickory_pool(
 
 /// Build DnsRegistry from expanded DNS groups.
 ///
-/// Groups must be in topological order (bootstrap dependencies first).
+/// Groups must be in topological order (bootstrap and `dns_rules` dependencies first).
 /// This function:
 /// - Builds client chain groups from expanded client chains
 /// - Resolves hostnames in DNS URLs using bootstrap resolvers
@@ -891,6 +914,8 @@ pub async fn build_dns_registry_for_runtime(
     };
 
     let mut bootstraps = FxHashMap::default();
+    let mut direct_system_groups: FxHashMap<String, bool> = FxHashMap::default();
+    let mut raw_resolvers: FxHashMap<String, Arc<dyn Resolver>> = FxHashMap::default();
     for mut group in groups {
         if group.hosts.addresses().any(|ip| {
             registry
@@ -932,19 +957,52 @@ pub async fn build_dns_registry_for_runtime(
                 }
             }
         }
-        if group.fake_ip.is_some() && group.specs.iter().any(|spec| spec.url == "system") {
+        let direct_system = group.use_default_resolver
+            || group.specs.iter().any(|spec| spec.url == "system")
+            || group.dns_rules.iter().any(|rule| {
+                direct_system_groups
+                    .get(&rule.dns_group)
+                    .copied()
+                    .unwrap_or(false)
+            });
+        direct_system_groups.insert(group.name.clone(), direct_system);
+        if group.fake_ip.is_some() && direct_system {
             SystemResolver::check_configuration(registry.forbidden.clone()).await?;
         }
-        let resolver = if group.use_default_resolver {
+        let base_resolver = if group.use_default_resolver {
             registry.get_or_create_default()
         } else {
             build_resolver_from_specs(&group.specs, &registry, &group.name, &mut bootstraps).await?
         };
+        let resolver: Arc<dyn Resolver> = if group.dns_rules.is_empty() {
+            base_resolver
+        } else {
+            let mut routes = Vec::with_capacity(group.dns_rules.len());
+            for rule in &group.dns_rules {
+                let target = raw_resolvers.get(&rule.dns_group).cloned().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "DNS group '{}' dns_rules target '{}' was not initialized",
+                            group.name, rule.dns_group
+                        ),
+                    )
+                })?;
+                routes.push(CompiledDnsRoute::new(
+                    rule.domain.clone(),
+                    rule.domain_suffix.clone(),
+                    rule.subdomains.clone(),
+                    target,
+                )?);
+            }
+            Arc::new(RoutedResolver::new(base_resolver, routes))
+        };
         let hosts = Arc::new(group.hosts);
-        let real = real_only(
-            HostsResolver::wrap(hosts.clone(), resolver),
-            registry.forbidden.clone(),
-        );
+        let with_hosts = HostsResolver::wrap(hosts.clone(), resolver);
+        if group.fake_ip.is_none() {
+            raw_resolvers.insert(group.name.clone(), with_hosts.clone());
+        }
+        let real = real_only(with_hosts, registry.forbidden.clone());
         let old = previous.and_then(|previous| previous.pools.get(&group.name));
         let resolver: Arc<dyn Resolver> = if let Some(options) = group.fake_ip {
             options.validate()?;

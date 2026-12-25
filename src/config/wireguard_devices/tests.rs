@@ -857,6 +857,42 @@ fn unused_wireguard_dns_groups_validate_without_starting_devices() {
 }
 
 #[test]
+fn dns_rules_transitive_wireguard_pruning_and_bootstrap_rejection() {
+    // Unreferenced split-horizon group pointing to an unreferenced WireGuard DNS group
+    // prunes both groups cleanly so runtime init never hits a dangling target.
+    let unreferenced = json!([
+        {"dns_group": "wg-dns", "dns_servers": [{"url": "tcp://192.0.2.53", "client_chain": [client()]}]},
+        {"dns_group": "unused-split", "dns_rules": [{"domain_suffix": ["corp.example"], "dns_group": "wg-dns"}], "dns_servers": ["udp://203.0.113.53"]},
+        {"dns_group": "direct", "dns_servers": ["system"]},
+        {"address": "0.0.0.0:1080", "protocol": {"type": "socks"}},
+    ]);
+    let validated = validate(unreferenced).unwrap();
+    assert!(validated.wireguard_endpoints.is_empty());
+    assert_eq!(validated.dns_groups.len(), 1);
+    assert_eq!(validated.dns_groups[0].name, "direct");
+
+    // When a listener references the split-horizon group, both groups and the WireGuard device stay active.
+    let referenced = json!([
+        {"dns_group": "wg-dns", "dns_servers": [{"url": "tcp://192.0.2.53", "client_chain": [client()]}]},
+        {"dns_group": "split-dns", "dns_rules": [{"domain_suffix": ["corp.example"], "dns_group": "wg-dns"}], "dns_servers": ["udp://203.0.113.53"]},
+        {"address": "0.0.0.0:1080", "protocol": {"type": "socks"}, "dns": {"servers": "split-dns"}},
+    ]);
+    let validated = validate(referenced).unwrap();
+    assert_eq!(validated.wireguard_endpoints.len(), 1);
+    assert!(validated.dns_groups.iter().any(|g| g.name == "wg-dns"));
+    assert!(validated.dns_groups.iter().any(|g| g.name == "split-dns"));
+
+    // A bootstrap_url pointing to a split-horizon group that transitively routes into WireGuard is rejected.
+    let bootstrap_via_split = json!([
+        {"dns_group": "wg-dns", "dns_servers": [{"url": "tcp://192.0.2.53", "client_chain": [client()]}]},
+        {"dns_group": "split-dns", "dns_rules": [{"domain_suffix": ["corp.example"], "dns_group": "wg-dns"}], "dns_servers": ["udp://203.0.113.53"]},
+        {"dns_group": "doh-dns", "dns_servers": [{"url": "https://dns.example/dns-query", "bootstrap_url": "split-dns"}]},
+        {"address": "0.0.0.0:1080", "protocol": {"type": "socks"}, "dns": {"servers": "doh-dns"}},
+    ]);
+    assert!(validate(bootstrap_via_split).is_err());
+}
+
+#[test]
 fn discarded_dns_groups_keep_normalized_catalog_leaves() {
     let mut client = client();
     client["name"] = json!("dns-vpn");

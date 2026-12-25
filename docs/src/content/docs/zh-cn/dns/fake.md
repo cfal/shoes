@@ -62,4 +62,4 @@ fake_ip:
 
 SOCKS、UoT、H2MUX、XUDP、Hysteria2 和 TUIC 保留原始逻辑回复地址。 Snell 的回复格式仅支持 IP 地址：主机名寻址的 DNS 需要对其回复身份进行真正的查找，如果查找失败，则会失败。文字地址 DNS 拦截在 Snell 上仍然完全本地化。
 
-请参阅[共享池示例](/zh-cn/examples/fake_dns/)。
+当 Fake DNS 组同时配置 `dns_rules` 时，`bypass_domains` 控制被截获的 53 端口查询是否跳过合成并转发至 `dns_rules`，真实连接解析始终遵循 `dns_rules`；目标组不可启用 `fake_ip`。请参阅[分流 DNS 规则](/zh-cn/dns/configuration/#split-horizon-dns-rules)与[共享池示例](/zh-cn/examples/fake_dns/)。

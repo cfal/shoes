@@ -257,7 +257,7 @@ pub(super) fn collect_devices(
     if !validated.control.listeners.is_empty() {
         super::validate::refresh_catalog_clients(validated, groups, catalog)?;
     }
-    let referenced_dns: HashSet<_> = validated
+    let mut referenced_dns: HashSet<String> = validated
         .configs
         .iter()
         .filter_map(|config| match config {
@@ -265,15 +265,27 @@ pub(super) fn collect_devices(
             ResolvedConfig::TunServer(tun) => tun.dns.as_ref(),
         })
         .filter_map(|dns| dns.resolved_group())
+        .map(str::to_string)
         .collect();
-    // WireGuard-routed DNS cannot be a bootstrap dependency; only listeners and TUNs activate it.
+    let mut stack: Vec<String> = referenced_dns.iter().cloned().collect();
+    while let Some(name) = stack.pop() {
+        if let Some(group) = validated.dns_groups.iter().find(|g| g.name == name) {
+            for rule in &group.dns_rules {
+                if referenced_dns.insert(rule.dns_group.clone()) {
+                    stack.push(rule.dns_group.clone());
+                }
+            }
+        }
+    }
+    // WireGuard-routed DNS (and any split-horizon group routing into it) cannot be a bootstrap
+    // dependency; only listeners and TUNs activate them.
+    let tunnel_dns: HashSet<String> =
+        super::validate::transitive_wireguard_dns_groups(&validated.dns_groups)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
     validated.dns_groups.retain(|group| {
-        referenced_dns.contains(group.name.as_str())
-            || !group.specs.iter().any(|spec| {
-                spec.client_chains
-                    .iter()
-                    .any(super::validate::chain_uses_wireguard)
-            })
+        referenced_dns.contains(group.name.as_str()) || !tunnel_dns.contains(&group.name)
     });
     let mut used = HashSet::new();
     validated.visit_clients(&mut |client| {
