@@ -220,7 +220,6 @@ pub(crate) fn encode_datagram<'a>(
     let mut suffix = BytesMut::with_capacity(8 + address.len());
     put_varint(&mut suffix, address.len() as u64)?;
     suffix.extend_from_slice(address.as_bytes());
-    let suffix = suffix.freeze();
     let chunk = mtu
         .checked_sub(8 + suffix.len())
         .filter(|n| *n > 0)

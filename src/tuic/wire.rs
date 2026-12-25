@@ -352,7 +352,6 @@ mod tests {
         assert_eq!(address.len(), 7);
         let packets = encode_datagram(258, 772, &address, b"", 17, SERVER_ENCODE)
             .unwrap()
-            .into_iter()
             .collect::<Vec<_>>();
         assert_eq!(packets.len(), 1);
         assert_eq!(packets[0].len(), 17);
