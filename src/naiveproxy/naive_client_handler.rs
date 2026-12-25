@@ -14,9 +14,7 @@ use parking_lot::Mutex;
 use crate::address::ResolvedLocation;
 use crate::async_stream::AsyncStream;
 use crate::tcp::carrier_dialer::CarrierDialer;
-use crate::tcp::tcp_handler::{
-    ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpTransport,
-};
+use crate::tcp::tcp_handler::{TcpClientHandler, TcpClientSetupResult, TcpTransport};
 
 use super::naive_client_session::NaiveClientSession;
 
@@ -74,7 +72,7 @@ impl TcpClientHandler for NaiveProxyTcpClientHandler {
         transport: TcpTransport<'_>,
         target: ResolvedLocation,
     ) -> io::Result<TcpClientSetupResult> {
-        let session = self.session_for(transport.build()).await?;
+        let session = self.session_for(transport).await?;
         self.open_stream(session, &target).await
     }
 
@@ -118,16 +116,22 @@ impl NaiveProxyTcpClientHandler {
             early_data: None,
         })
     }
-    async fn session_for(&self, transport: ClientTransport<'_>) -> io::Result<NaiveClientSession> {
+    async fn session_for<'a>(
+        &self,
+        transport: impl Into<TcpTransport<'a>>,
+    ) -> io::Result<NaiveClientSession> {
+        let transport = transport.into();
         let cached = {
             let mut sessions = self.sessions.lock();
             let index = sessions.iter().position(|cached| {
-                cached.route.route_key() == transport.route.route_key() && cached.session.is_ready()
+                transport.matches(&cached.route.route_key().0) && cached.session.is_ready()
             });
             index.map(|index| {
-                let cached = sessions.remove(index);
-                let session = cached.session.clone();
-                sessions.push(cached);
+                let session = sessions[index].session.clone();
+                if index + 1 != sessions.len() {
+                    let cached = sessions.remove(index);
+                    sessions.push(cached);
+                }
                 session
             })
         };
@@ -138,21 +142,15 @@ impl NaiveProxyTcpClientHandler {
 
         // Dialing stays outside the lock so a stalled prefix cannot block others.
         // Each cold flow uses its own transport, even if another flow publishes first.
+        let transport = transport.build();
         let session = NaiveClientSession::new(transport.open.await?).await?;
         let mut retired = Vec::new();
         {
             let mut sessions = self.sessions.lock();
-            let mut index = 0;
-            while index < sessions.len() {
-                let cached = &sessions[index];
-                if !cached.session.is_ready()
+            retired.extend(sessions.extract_if(.., |cached| {
+                !cached.session.is_ready()
                     || cached.route.route_key() == transport.route.route_key()
-                {
-                    retired.push(sessions.remove(index));
-                } else {
-                    index += 1;
-                }
-            }
+            }));
             if sessions.len() == MAX_CACHED_SESSIONS {
                 retired.push(sessions.remove(0));
             }
@@ -171,6 +169,7 @@ impl NaiveProxyTcpClientHandler {
 mod tests {
     use super::*;
     use crate::tcp::carrier_dialer::RouteKey;
+    use crate::tcp::tcp_handler::ClientTransport;
     use std::time::Duration;
 
     #[derive(Debug)]
@@ -218,7 +217,15 @@ mod tests {
         }
         assert_eq!(handler.sessions.lock().len(), 16);
         assert!(
-            sessions[0].same_generation(&handler.session_for(transport(0, None)).await.unwrap())
+            sessions[0].same_generation(
+                &handler
+                    .session_for(TcpTransport::Deferred {
+                        matches: &|key| key == [0],
+                        build: &|| panic!("warm acquisition built a transport")
+                    })
+                    .await
+                    .unwrap()
+            )
         );
         let (client, peer) = tokio::io::duplex(8192);
         peers.push(peer);

@@ -224,7 +224,13 @@ async fn transport_wrappers_run_in_order_only_on_pool_miss() {
     drop(stream);
     assert_eq!(peer.frame().await.cmd, Command::Fin);
     let _next = handler
-        .connect_client_tcp(wrapped_transport().into(), target())
+        .connect_client_tcp(
+            crate::tcp::tcp_handler::TcpTransport::Deferred {
+                matches: &|key| key == dialer.route_key().0,
+                build: &|| panic!("warm checkout built a transport"),
+            },
+            target(),
+        )
         .await
         .unwrap();
     peer.opened(2).await;
