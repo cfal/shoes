@@ -31,7 +31,7 @@ use crate::vless::vless_client_handler::VlessTcpClientHandler;
 use crate::vmess::VmessTcpClientHandler;
 use crate::websocket::WebsocketTcpClientHandler;
 
-fn create_auth_credentials(
+pub(super) fn create_auth_credentials(
     username: Option<String>,
     password: Option<String>,
 ) -> Option<(String, String)> {
@@ -150,13 +150,22 @@ pub(crate) fn create_with_hop_context(
                     encryption.as_str(),
                 )?)
             };
-            create_vless_handler(user_id, udp_enabled, h2mux, encryption, vision)
+            let handler = Box::new(VlessTcpClientHandler::from_uuid(
+                Box::new(user_id.value),
+                udp_enabled,
+                encryption,
+                vision,
+            )?);
+            Ok(with_h2mux(handler, h2mux))
         }
         ResolvedClientProxyConfig::Trojan {
             password,
             shadowsocks,
             h2mux,
-        } => create_trojan_handler(password, shadowsocks, h2mux),
+        } => {
+            let handler = Box::new(TrojanTcpClientHandler::new_client(&password, &shadowsocks));
+            Ok(with_h2mux(handler, h2mux))
+        }
         ResolvedClientProxyConfig::Tls(config) => create_tls_handler(config, context),
         ResolvedClientProxyConfig::Reality {
             public_key,
@@ -188,7 +197,14 @@ pub(crate) fn create_with_hop_context(
             user_id,
             udp_enabled,
             h2mux,
-        } => create_vmess_handler(cipher, user_id, udp_enabled, h2mux),
+        } => {
+            let handler = Box::new(VmessTcpClientHandler::from_uuid(
+                cipher.0.value,
+                user_id.value.to_vec(),
+                udp_enabled,
+            ));
+            Ok(with_h2mux(handler, h2mux))
+        }
         ResolvedClientProxyConfig::Websocket(config) => create_websocket_handler(config, context),
         ResolvedClientProxyConfig::PortForward => Ok(Box::new(PortForwardClientHandler)),
         ResolvedClientProxyConfig::Anytls {
@@ -300,43 +316,13 @@ fn create_snell_handler(
     }
 }
 
-fn create_vless_handler(
-    user_id: Compiled<[u8; 16]>,
-    udp_enabled: bool,
+fn with_h2mux(
+    handler: Box<dyn TcpClientHandler>,
     h2mux: Option<H2MuxConfig>,
-    encryption: Option<crate::vless::encryption::ClientEncryption>,
-    vision: bool,
-) -> std::io::Result<Box<dyn TcpClientHandler>> {
-    let handler: Box<dyn TcpClientHandler> = Box::new(VlessTcpClientHandler::from_uuid(
-        Box::new(user_id.value),
-        udp_enabled,
-        encryption,
-        vision,
-    )?);
-    if let Some(config) = h2mux {
-        Ok(Box::new(H2MuxClientHandler::new(
-            Arc::from(handler),
-            config.to_options(),
-        )))
-    } else {
-        Ok(handler)
-    }
-}
-
-fn create_trojan_handler(
-    password: String,
-    shadowsocks: Option<ShadowsocksConfig>,
-    h2mux: Option<H2MuxConfig>,
-) -> std::io::Result<Box<dyn TcpClientHandler>> {
-    let handler: Box<dyn TcpClientHandler> =
-        Box::new(TrojanTcpClientHandler::new_client(&password, &shadowsocks));
-    if let Some(config) = h2mux {
-        Ok(Box::new(H2MuxClientHandler::new(
-            Arc::from(handler),
-            config.to_options(),
-        )))
-    } else {
-        Ok(handler)
+) -> Box<dyn TcpClientHandler> {
+    match h2mux {
+        Some(config) => Box::new(H2MuxClientHandler::new(handler, config.to_options())),
+        None => handler,
     }
 }
 
@@ -516,27 +502,6 @@ fn create_shadow_tls_handler(
     )))
 }
 
-fn create_vmess_handler(
-    cipher: crate::config::VmessCipher,
-    user_id: Compiled<[u8; 16]>,
-    udp_enabled: bool,
-    h2mux: Option<H2MuxConfig>,
-) -> std::io::Result<Box<dyn TcpClientHandler>> {
-    let handler: Box<dyn TcpClientHandler> = Box::new(VmessTcpClientHandler::from_uuid(
-        cipher.0.value,
-        user_id.value.to_vec(),
-        udp_enabled,
-    ));
-    if let Some(config) = h2mux {
-        Ok(Box::new(H2MuxClientHandler::new(
-            Arc::from(handler),
-            config.to_options(),
-        )))
-    } else {
-        Ok(handler)
-    }
-}
-
 fn create_websocket_handler(
     websocket_client_config: ResolvedWebsocketClientConfig,
     context: HopContext<'_>,
@@ -571,6 +536,15 @@ fn create_websocket_handler(
     ))
 }
 
+pub(super) fn padding_factory(scheme: Option<Vec<String>>) -> std::io::Result<Arc<PaddingFactory>> {
+    match scheme {
+        Some(lines) => PaddingFactory::new(lines.join("\n").as_bytes())
+            .map(Arc::new)
+            .map_err(std::io::Error::other),
+        None => Ok(PaddingFactory::default_factory()),
+    }
+}
+
 fn create_anytls_handler(
     password: String,
     udp_enabled: bool,
@@ -580,13 +554,7 @@ fn create_anytls_handler(
     min_idle_session: usize,
     disable_reuse: bool,
 ) -> std::io::Result<Box<dyn TcpClientHandler>> {
-    let padding = match padding_scheme {
-        Some(lines) => {
-            let scheme = lines.join("\n");
-            Arc::new(PaddingFactory::new(scheme.as_bytes()).map_err(std::io::Error::other)?)
-        }
-        None => PaddingFactory::default_factory(),
-    };
+    let padding = padding_factory(padding_scheme)?;
     Ok(Box::new(AnyTlsClientHandler::with_options(
         password,
         padding,

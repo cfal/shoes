@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
-use crate::anytls::{AnyTlsServerHandler, PaddingFactory};
+use crate::anytls::AnyTlsServerHandler;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::config::{ResolvedClientConfig, ResolvedClientHop};
 use crate::config::{
@@ -36,7 +36,9 @@ use crate::vless::vless_server_handler::VlessTcpServerHandler;
 use crate::vmess::VmessTcpServerHandler;
 use crate::websocket::{WebsocketServerTarget, WebsocketTcpServerHandler};
 
-use super::tcp_client_handler_factory::create_tcp_client_proxy_selector;
+use super::tcp_client_handler_factory::{
+    create_auth_credentials, create_tcp_client_proxy_selector, padding_factory,
+};
 
 #[derive(Default)]
 pub(crate) struct HandlerServices {
@@ -57,16 +59,6 @@ impl ServiceScope<'_> {
             services: self.services,
             path,
         }
-    }
-}
-
-fn create_auth_credentials(
-    username: Option<String>,
-    password: Option<String>,
-) -> Option<(String, String)> {
-    match (&username, &password) {
-        (None, None) => None,
-        _ => Some((username.unwrap_or_default(), password.unwrap_or_default())),
     }
 }
 
@@ -399,12 +391,7 @@ fn create_handler(
                 .map(|u| (u.name, u.password))
                 .collect();
 
-            let padding = if let Some(scheme_lines) = padding_scheme {
-                let scheme_str = scheme_lines.join("\n");
-                Arc::new(PaddingFactory::new(scheme_str.as_bytes()).map_err(std::io::Error::other)?)
-            } else {
-                PaddingFactory::default_factory()
-            };
+            let padding = padding_factory(padding_scheme)?;
 
             // AnyTLS handles its logical streams internally, so it needs the proxy
             // provider directly (it won't inherit from outer handler through TcpForward)
