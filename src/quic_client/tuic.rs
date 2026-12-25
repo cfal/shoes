@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     address::{Address, NetLocation, ResolvedLocation},
-    config::quic_client::TuicClientConfig,
+    config::quic_client::ResolvedTuicClientConfig,
     quic_stream::QuicStream,
     tcp::tcp_handler::TcpClientSetupResult,
 };
@@ -59,9 +59,9 @@ impl CommandWriter {
 
 pub(super) async fn authenticate(
     commands: &CommandWriter,
-    config: &TuicClientConfig,
+    config: &ResolvedTuicClientConfig,
 ) -> io::Result<()> {
-    let uuid = config.uuid_bytes()?;
+    let uuid = config.uuid.value;
     let mut token = [0; 32];
     commands
         .connection

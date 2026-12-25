@@ -23,42 +23,29 @@ fn protocol(
     visitor: &mut dyn FnMut(&mut RuleConfig) -> io::Result<()>,
     group: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> io::Result<()> {
-    match protocol {
-        ServerProxyConfig::Tls {
-            tls_targets,
-            default_tls_target,
-            shadowtls_targets,
-            reality_targets,
-            ..
-        } => {
-            for (_, target) in super::client_visit::sorted_targets(tls_targets) {
-                rules(&mut target.override_rules, visitor, group)?;
-                self::protocol(&mut target.protocol, visitor, group)?;
+    use crate::config::layers::Layer;
+    let mut layers = protocol.layers_mut();
+    layers.sort_unstable_by_key(Layer::order);
+    for layer in layers {
+        match layer {
+            Layer::Tls(_, t) => {
+                rules(&mut t.override_rules, visitor, group)?;
+                self::protocol(&mut t.protocol, visitor, group)?;
             }
-            if let Some(target) = default_tls_target {
-                rules(&mut target.override_rules, visitor, group)?;
-                self::protocol(&mut target.protocol, visitor, group)?;
+            Layer::Websocket(_, t) => {
+                rules(&mut t.override_rules, visitor, group)?;
+                self::protocol(&mut t.protocol, visitor, group)?;
             }
-            for (_, target) in super::client_visit::sorted_targets(shadowtls_targets) {
-                rules(&mut target.override_rules, visitor, group)?;
-                self::protocol(&mut target.protocol, visitor, group)?;
+            Layer::Shadow(_, t) => {
+                rules(&mut t.override_rules, visitor, group)?;
+                self::protocol(&mut t.protocol, visitor, group)?;
             }
-            for (_, target) in super::client_visit::sorted_targets(reality_targets) {
-                rules(&mut target.override_rules, visitor, group)?;
-                self::protocol(&mut target.protocol, visitor, group)?;
+            Layer::Reality(_, t) => {
+                rules(&mut t.override_rules, visitor, group)?;
+                self::protocol(&mut t.protocol, visitor, group)?;
             }
+            Layer::Wrapper(_, p) => self::protocol(p, visitor, group)?,
         }
-        ServerProxyConfig::Websocket { targets } => {
-            for target in targets.iter_mut() {
-                rules(&mut target.override_rules, visitor, group)?;
-                self::protocol(&mut target.protocol, visitor, group)?;
-            }
-        }
-        ServerProxyConfig::SudokuMask(config) => {
-            self::protocol(&mut config.protocol, visitor, group)?
-        }
-        ServerProxyConfig::Xhttp(config) => self::protocol(&mut config.protocol, visitor, group)?,
-        _ => {}
     }
     Ok(())
 }

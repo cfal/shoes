@@ -26,7 +26,6 @@ use crate::tcp::chain_builder::try_build_client_chain_group;
 use crate::tcp::tcp_handler::TcpClientHandler;
 use crate::tls_client_handler::TlsClientHandler;
 use crate::trojan_handler::TrojanTcpHandler;
-use crate::uuid_util::parse_uuid;
 use crate::vless::vless_client_handler::VlessTcpClientHandler;
 use crate::vmess::VmessTcpClientHandler;
 use crate::websocket::WebsocketTcpClientHandler;
@@ -177,8 +176,8 @@ pub(crate) fn create_with_hop_context(
                     encryption.as_str(),
                 )?)
             };
-            let handler: Box<dyn TcpClientHandler> = Box::new(VlessTcpClientHandler::new(
-                &user_id,
+            let handler: Box<dyn TcpClientHandler> = Box::new(VlessTcpClientHandler::from_uuid(
+                Box::new(user_id.value),
                 udp_enabled,
                 encryption,
                 vision,
@@ -266,9 +265,7 @@ pub(crate) fn create_with_hop_context(
                     // Validated when loading config
                     unreachable!();
                 };
-                let user_id_bytes = parse_uuid(user_id)
-                    .expect("Invalid user_id UUID")
-                    .into_boxed_slice();
+                let user_id_bytes = Box::new(user_id.value);
                 Box::new(TlsClientHandler::new_vision_vless(
                     client_config,
                     tls_buffer_size,
@@ -298,14 +295,9 @@ pub(crate) fn create_with_hop_context(
             protocol,
         } => {
             crate::config::validate_resolved_client_vision_protocol(vision, &protocol, "REALITY")?;
-            let public_key_bytes =
-                crate::reality::decode_public_key(&public_key).map_err(std::io::Error::other)?;
-            let mldsa65_verify = mldsa65_verify
-                .as_deref()
-                .map(crate::reality::decode_mldsa65_verify)
-                .transpose()?;
-            let short_id_bytes =
-                crate::reality::decode_short_id(&short_id).map_err(std::io::Error::other)?;
+            let public_key_bytes = public_key.value;
+            let short_id_bytes = short_id.value;
+            let mldsa65_verify = mldsa65_verify.map(|key| key.value);
             let Some(sni_hostname) = sni_hostname.or(default_sni_hostname) else {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -325,9 +317,7 @@ pub(crate) fn create_with_hop_context(
                 else {
                     unreachable!("Vision requires VLESS (should be validated during config load)")
                 };
-                let user_id_bytes = parse_uuid(user_id)
-                    .expect("Invalid user_id UUID")
-                    .into_boxed_slice();
+                let user_id_bytes = Box::new(user_id.value);
                 Box::new(
                     RealityClientHandler::new_vision_vless(
                         public_key_bytes,
@@ -399,8 +389,11 @@ pub(crate) fn create_with_hop_context(
             udp_enabled,
             h2mux,
         } => {
-            let handler: Box<dyn TcpClientHandler> =
-                Box::new(VmessTcpClientHandler::new(&cipher, &user_id, udp_enabled)?);
+            let handler: Box<dyn TcpClientHandler> = Box::new(VmessTcpClientHandler::from_uuid(
+                cipher.0.value,
+                user_id.value.to_vec(),
+                udp_enabled,
+            ));
             if let Some(h2mux_config) = h2mux {
                 Box::new(H2MuxClientHandler::new(
                     Arc::from(handler),

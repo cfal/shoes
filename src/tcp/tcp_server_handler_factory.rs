@@ -32,7 +32,6 @@ use crate::tls_server_handler::{
     InnerProtocol, TlsServerHandler, TlsServerTarget, VisionVlessConfig,
 };
 use crate::trojan_handler::TrojanTcpHandler;
-use crate::uuid_util::parse_uuid;
 use crate::vless::vless_server_handler::VlessTcpServerHandler;
 use crate::vmess::VmessTcpServerHandler;
 use crate::websocket::{WebsocketServerTarget, WebsocketTcpServerHandler};
@@ -223,7 +222,7 @@ fn create_handler(
             password,
             udp_enabled,
         } => Box::new(SnellServerHandler::new(
-            cipher.as_str().try_into().unwrap(),
+            cipher.value,
             &password,
             udp_enabled,
             client_proxy_selector.clone(),
@@ -258,8 +257,8 @@ fn create_handler(
                 };
                 Some(service.clone())
             };
-            Box::new(VlessTcpServerHandler::new(
-                &user_id,
+            Box::new(VlessTcpServerHandler::from_uuid(
+                Box::new(user_id.value),
                 udp_enabled,
                 client_proxy_selector.clone(),
                 resolver.clone(),
@@ -353,13 +352,13 @@ fn create_handler(
             cipher,
             user_id,
             udp_enabled,
-        } => Box::new(VmessTcpServerHandler::new(
-            &cipher,
-            &user_id,
+        } => Box::new(VmessTcpServerHandler::from_uuid(
+            cipher.0.value,
+            user_id.value.to_vec(),
             udp_enabled,
             client_proxy_selector.clone(),
             resolver.clone(),
-        )?),
+        )),
         ResolvedServerProxyConfig::Websocket { targets } => {
             let server_targets: Vec<WebsocketServerTarget> = targets
                 .into_vec()
@@ -447,7 +446,7 @@ fn create_vision_vless_config(
     };
 
     Ok(VisionVlessConfig {
-        user_id: parse_uuid(user_id)?.into_boxed_slice(),
+        user_id: Box::new(user_id.value),
         udp_enabled: *udp_enabled,
         fallback: fallback.clone(),
     })
@@ -653,17 +652,6 @@ fn create_reality_server_target(
         ));
     }
 
-    // Decode private key from base64url (validated during config load)
-    let private_key_bytes = crate::reality::decode_private_key(&private_key)?;
-
-    // Decode short IDs from hex strings (validated during config load)
-    // OneOrSome ensures at least one short_id is always present (default is all zeros)
-    let short_id_bytes: Vec<[u8; 8]> = short_ids
-        .into_vec()
-        .into_iter()
-        .map(|s| crate::reality::decode_short_id(&s))
-        .collect::<std::io::Result<_>>()?;
-
     let effective_selector = if !override_rules.is_empty() {
         create_override_selector(override_rules, client_proxy_selector, resolver)?
     } else {
@@ -713,12 +701,13 @@ fn create_reality_server_target(
     }?;
 
     Ok(TlsServerTarget::Reality(RealityServerTarget {
-        mldsa65_key: mldsa65_seed
-            .as_deref()
-            .map(crate::reality::mldsa65_signing_key)
-            .transpose()?,
-        private_key: private_key_bytes,
-        short_ids: short_id_bytes,
+        mldsa65_key: mldsa65_seed.map(|seed| seed.value),
+        private_key: private_key.value,
+        short_ids: short_ids
+            .into_vec()
+            .into_iter()
+            .map(|id| id.value)
+            .collect(),
         dest,
         max_time_diff,
         min_client_version,
@@ -955,7 +944,7 @@ mod tests {
                 "Vision requires VLESS",
             ),
             (
-                json!({"type": "tls", "reality_targets": {"localhost": {"private_key": "unused", "dest": "localhost:443", "vision": true, "protocol": {"type": "trojan", "password": "do-not-log"}}}}),
+                json!({"type": "tls", "reality_targets": {"localhost": {"private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "dest": "localhost:443", "vision": true, "protocol": {"type": "trojan", "password": "do-not-log"}}}}),
                 ErrorKind::InvalidInput,
                 "Vision requires VLESS",
             ),

@@ -19,7 +19,7 @@ use super::transport::{ClientQuicConfig, TcpConfig, Transport};
 ///
 /// H2MUX multiplexes multiple proxy streams over a single HTTP/2 connection,
 /// reducing connection overhead and improving performance for many concurrent streams.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(PartialEq, Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct H2MuxConfig {
     /// Enable padding for traffic obfuscation
@@ -588,7 +588,7 @@ impl<P> std::fmt::Debug for WebsocketClientRecord<P> {
     }
 }
 
-// DNS resolver pooling compares serialized chains, including header order.
+// Keeps exported header maps deterministic.
 fn serialize_headers<S: serde::Serializer>(
     headers: &Option<HashMap<String, String>>,
     serializer: S,
@@ -609,7 +609,7 @@ pub enum ResolvedClientProxyConfig {
     Direct,
     Wireguard(Box<crate::config::resolved::ResolvedWireguardClientConfig>),
     Hysteria2(super::quic_client::Hysteria2ClientConfig),
-    Tuic(super::quic_client::TuicClientConfig),
+    Tuic(super::quic_client::ResolvedTuicClientConfig),
     Http {
         #[serde(skip_serializing_if = "Option::is_none")]
         username: Option<String>,
@@ -636,7 +636,7 @@ pub enum ResolvedClientProxyConfig {
         udp_enabled: bool,
     },
     Vless {
-        user_id: String,
+        user_id: crate::config::Compiled<[u8; 16]>,
         #[serde(skip_serializing_if = "super::vless::VlessEncryptionSetting::is_disabled")]
         encryption: super::vless::VlessEncryptionSetting,
         #[serde(rename = "decryption", skip_serializing)]
@@ -657,9 +657,9 @@ pub enum ResolvedClientProxyConfig {
     },
     Reality {
         #[serde(skip_serializing_if = "Option::is_none")]
-        mldsa65_verify: Option<String>,
-        public_key: String,
-        short_id: String,
+        mldsa65_verify: Option<crate::config::Compiled<crate::reality::Mldsa65VerifyKey>>,
+        public_key: crate::config::Compiled<[u8; 32]>,
+        short_id: crate::config::Compiled<[u8; 8]>,
         #[serde(skip_serializing_if = "Option::is_none")]
         sni_hostname: Option<String>,
 
@@ -681,8 +681,8 @@ pub enum ResolvedClientProxyConfig {
     },
     Tls(crate::config::resolved::ResolvedTlsClientConfig),
     Vmess {
-        cipher: String,
-        user_id: String,
+        cipher: crate::config::VmessCipher,
+        user_id: crate::config::Compiled<[u8; 16]>,
         #[serde(skip_serializing_if = "is_true")]
         udp_enabled: bool,
         #[serde(skip_serializing_if = "Option::is_none")]

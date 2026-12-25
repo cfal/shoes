@@ -56,7 +56,7 @@ pub(crate) fn validate_resolved(config: &ResolvedClientConfig, first: bool) -> i
     }
     match &config.protocol {
         ResolvedClientProxyConfig::Hysteria2(settings) => settings.validate(),
-        ResolvedClientProxyConfig::Tuic(settings) => settings.validate(),
+        ResolvedClientProxyConfig::Tuic(settings) => settings.validate_heartbeat(),
         _ => unreachable!(),
     }
 }
@@ -64,7 +64,7 @@ pub(crate) fn validate_resolved(config: &ResolvedClientConfig, first: bool) -> i
 #[derive(Clone, Debug)]
 enum Protocol {
     Hysteria2(crate::config::quic_client::Hysteria2ClientConfig),
-    Tuic(crate::config::quic_client::TuicClientConfig),
+    Tuic(crate::config::quic_client::ResolvedTuicClientConfig),
 }
 
 impl Protocol {

@@ -583,7 +583,6 @@ mod tests {
     #[test]
     fn malformed_protocol_settings_return_errors_without_validation() {
         for protocol in [
-            serde_json::json!({"type": "reality", "public_key": "invalid", "sni_hostname": "example.com", "protocol": {"type": "socks"}}),
             serde_json::json!({"type": "reality", "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "protocol": {"type": "socks"}}),
             serde_json::json!({"type": "anytls", "password": "test", "padding_scheme": ["stop=invalid"]}),
             serde_json::json!({"type": "reality", "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "sni_hostname": "127.0.0.1", "protocol": {"type": "socks"}}),

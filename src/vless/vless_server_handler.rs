@@ -13,6 +13,7 @@ use crate::resolver::Resolver;
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
 use crate::util::write_all;
+#[cfg(test)]
 use crate::uuid_util::parse_uuid;
 use crate::xudp::XudpMessageStream;
 
@@ -46,8 +47,28 @@ impl std::fmt::Debug for VlessTcpServerHandler {
 }
 
 impl VlessTcpServerHandler {
+    #[cfg(test)]
     pub(crate) fn new(
         user_id: &str,
+        udp_enabled: bool,
+        proxy_selector: Arc<ClientProxySelector>,
+        resolver: Arc<dyn Resolver>,
+        fallback: Option<NetLocation>,
+        encryption: Option<Arc<ServerEncryption>>,
+        vision: bool,
+    ) -> std::io::Result<Self> {
+        Self::from_uuid(
+            parse_uuid(user_id)?.into_boxed_slice(),
+            udp_enabled,
+            proxy_selector,
+            resolver,
+            fallback,
+            encryption,
+            vision,
+        )
+    }
+    pub(crate) fn from_uuid(
+        user_id: Box<[u8]>,
         udp_enabled: bool,
         proxy_selector: Arc<ClientProxySelector>,
         resolver: Arc<dyn Resolver>,
@@ -62,7 +83,7 @@ impl VlessTcpServerHandler {
             ));
         }
         Ok(Self {
-            user_id: parse_uuid(user_id)?.into_boxed_slice(),
+            user_id,
             udp_enabled,
             proxy_selector,
             resolver,

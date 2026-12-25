@@ -30,6 +30,7 @@ use crate::tcp::tcp_handler::{
     TcpClientHandler, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
 };
 use crate::util::{allocate_vec, write_all};
+#[cfg(test)]
 use crate::uuid_util::parse_uuid;
 use crate::xudp::XudpMessageStream;
 
@@ -100,6 +101,7 @@ impl std::fmt::Debug for VmessTcpServerHandler {
 }
 
 impl VmessTcpServerHandler {
+    #[cfg(test)]
     pub fn new(
         cipher_name: &str,
         user_id: &str,
@@ -107,7 +109,22 @@ impl VmessTcpServerHandler {
         proxy_selector: Arc<ClientProxySelector>,
         resolver: Arc<dyn Resolver>,
     ) -> std::io::Result<Self> {
-        let mut user_id_bytes = parse_uuid(user_id)?;
+        let bytes = parse_uuid(user_id)?;
+        Ok(Self::from_uuid(
+            DataCipher::try_from(cipher_name)?,
+            bytes,
+            udp_enabled,
+            proxy_selector,
+            resolver,
+        ))
+    }
+    pub(crate) fn from_uuid(
+        data_cipher: DataCipher,
+        mut user_id_bytes: Vec<u8>,
+        udp_enabled: bool,
+        proxy_selector: Arc<ClientProxySelector>,
+        resolver: Arc<dyn Resolver>,
+    ) -> Self {
         user_id_bytes.extend(b"c48619fe-8f02-49e0-b9e9-edf763e17e21");
         let instruction_key: [u8; 16] = compute_md5(&user_id_bytes);
 
@@ -115,14 +132,14 @@ impl VmessTcpServerHandler {
         let unbound_key = UnboundCipherKey::new(&AES_128, &derived_key[0..16]).unwrap();
         let aead_decrypting_key = CipherDecryptingKey::ecb(unbound_key).unwrap();
 
-        Ok(Self {
-            data_cipher: DataCipher::try_from(cipher_name)?,
+        Self {
+            data_cipher,
             aead_decrypting_key,
             instruction_key,
             udp_enabled,
             proxy_selector,
             resolver,
-        })
+        }
     }
 }
 
@@ -762,8 +779,20 @@ impl std::fmt::Debug for VmessTcpClientHandler {
 }
 
 impl VmessTcpClientHandler {
+    #[cfg(test)]
     pub fn new(cipher_name: &str, user_id: &str, udp_enabled: bool) -> std::io::Result<Self> {
-        let mut user_id_bytes = parse_uuid(user_id)?;
+        let bytes = parse_uuid(user_id)?;
+        Ok(Self::from_uuid(
+            DataCipher::try_from(cipher_name)?,
+            bytes,
+            udp_enabled,
+        ))
+    }
+    pub(crate) fn from_uuid(
+        data_cipher: DataCipher,
+        mut user_id_bytes: Vec<u8>,
+        udp_enabled: bool,
+    ) -> Self {
         user_id_bytes.extend(b"c48619fe-8f02-49e0-b9e9-edf763e17e21");
         let instruction_key: [u8; 16] = compute_md5(&user_id_bytes);
 
@@ -771,12 +800,12 @@ impl VmessTcpClientHandler {
         let unbound_key = UnboundCipherKey::new(&AES_128, &derived_key[0..16]).unwrap();
         let aead_encrypting_key = CipherEncryptingKey::ecb(unbound_key).unwrap();
 
-        Ok(Self {
-            data_cipher: DataCipher::try_from(cipher_name)?,
+        Self {
+            data_cipher,
             aead_encrypting_key,
             instruction_key,
             udp_enabled,
-        })
+        }
     }
 }
 

@@ -2706,3 +2706,19 @@ fn empty_fingerprints_warning_goes_to_stderr() {
         "warning missing on stderr: {stderr}"
     );
 }
+
+#[test]
+fn invalid_reality_key_fails_during_client_compilation() {
+    let protocol = serde_json::json!({"type": "reality", "public_key": "invalid", "sni_hostname": "example.com", "protocol": {"type": "socks"}});
+    let client =
+        serde_json::from_value(serde_json::json!({"address":"127.0.0.1:443","protocol":protocol}))
+            .unwrap();
+    let error =
+        resolve_client_config(client, None, &HashMap::new(), GlobalLimits::default()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        crate::reality::decode_public_key("invalid")
+            .unwrap_err()
+            .to_string()
+    );
+}

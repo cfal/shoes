@@ -46,43 +46,22 @@ pub(crate) fn validate_server(
 }
 
 fn contains_client(protocol: &ClientProxyConfig) -> bool {
-    use crate::config::ClientProxyConfig as P;
-    match protocol {
-        P::SudokuMask(_) => true,
-        P::Tls(c) => contains_client(&c.protocol),
-        P::Reality { protocol, .. } | P::ShadowTls { protocol, .. } => contains_client(protocol),
-        P::Websocket(c) => contains_client(&c.protocol),
-        P::Xhttp(c) => contains_client(&c.protocol),
-        _ => false,
-    }
+    matches!(protocol, crate::config::ClientProxyConfig::SudokuMask(_))
+        || protocol
+            .layers()
+            .is_some_and(|layer| contains_client(layer.inner))
 }
 
 fn contains_server(protocol: &ServerProxyConfig) -> bool {
-    use crate::config::ServerProxyConfig as P;
-    match protocol {
-        P::SudokuMask(_) => true,
-        P::Tls {
-            tls_targets,
-            default_tls_target,
-            shadowtls_targets,
-            reality_targets,
-            ..
-        } => {
-            tls_targets
-                .values()
-                .chain(default_tls_target.as_deref())
-                .any(|c| contains_server(&c.protocol))
-                || shadowtls_targets
-                    .values()
-                    .any(|c| contains_server(&c.protocol))
-                || reality_targets
-                    .values()
-                    .any(|c| contains_server(&c.protocol))
-        }
-        P::Websocket { targets } => targets.iter().any(|c| contains_server(&c.protocol)),
-        P::Xhttp(c) => contains_server(&c.protocol),
-        _ => false,
-    }
+    use crate::config::layers::Layer;
+    matches!(protocol, crate::config::ServerProxyConfig::SudokuMask(_))
+        || protocol.layers().into_iter().any(|layer| match layer {
+            Layer::Tls(_, t) => contains_server(&t.protocol),
+            Layer::Shadow(_, t) => contains_server(&t.protocol),
+            Layer::Reality(_, t) => contains_server(&t.protocol),
+            Layer::Websocket(_, t) => contains_server(&t.protocol),
+            Layer::Wrapper(_, p) => contains_server(p),
+        })
 }
 
 pub(crate) fn validate_resolved_client(
@@ -100,17 +79,12 @@ pub(crate) fn validate_resolved_client(
 }
 
 fn contains_resolved_client(protocol: &crate::config::ResolvedClientProxyConfig) -> bool {
-    use crate::config::ResolvedClientProxyConfig as P;
-    match protocol {
-        P::SudokuMask(_) => true,
-        P::Tls(c) => contains_resolved_client(&c.protocol),
-        P::Reality { protocol, .. } | P::ShadowTls { protocol, .. } => {
-            contains_resolved_client(protocol)
-        }
-        P::Websocket(c) => contains_resolved_client(&c.protocol),
-        P::Xhttp(c) => contains_resolved_client(&c.protocol),
-        _ => false,
-    }
+    matches!(
+        protocol,
+        crate::config::ResolvedClientProxyConfig::SudokuMask(_)
+    ) || protocol
+        .layers()
+        .is_some_and(|layer| contains_resolved_client(layer.inner))
 }
 
 fn check_transport(present: bool, transport: &Transport) -> io::Result<()> {
@@ -122,7 +96,7 @@ fn check_transport(present: bool, transport: &Transport) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(PartialEq, Clone, Default, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct Password(
     #[serde(deserialize_with = "crate::option_util::deserialize_credential")] String,

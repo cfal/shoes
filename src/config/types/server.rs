@@ -1069,12 +1069,12 @@ pub enum ResolvedServerProxyConfig {
         udp_enabled: bool,
     },
     Snell {
-        cipher: String,
+        cipher: crate::config::Compiled<crate::shadowsocks::ShadowsocksCipher>,
         password: String,
         udp_enabled: bool,
     },
     Vless {
-        user_id: String,
+        user_id: crate::config::Compiled<[u8; 16]>,
         #[serde(skip_serializing_if = "super::vless::VlessEncryptionSetting::is_disabled")]
         decryption: super::vless::VlessEncryptionSetting,
         #[serde(rename = "encryption", skip_serializing)]
@@ -1103,8 +1103,8 @@ pub enum ResolvedServerProxyConfig {
         tls_buffer_size: Option<usize>,
     },
     Vmess {
-        cipher: String,
-        user_id: String,
+        cipher: crate::config::VmessCipher,
+        user_id: crate::config::Compiled<[u8; 16]>,
         udp_enabled: bool,
     },
     Anytls {
@@ -1125,7 +1125,7 @@ pub enum ResolvedServerProxyConfig {
         udp_enabled: bool,
     },
     TuicV5 {
-        uuid: String,
+        uuid: crate::config::Compiled<[u8; 16]>,
         password: String,
         zero_rtt_handshake: bool,
     },

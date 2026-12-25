@@ -79,7 +79,7 @@ pub enum XhttpDataPlacement {
 /// The longest session ID a Shoes server accepts.
 const MAX_SESSION_ID_LENGTH: u32 = 256;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(PartialEq, Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum XhttpRange {
     Number(i64),
@@ -195,7 +195,7 @@ fn validate_header_values<'a>(
     Ok(())
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(PartialEq, Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct XhttpLimits {
     pub max_sessions: Option<usize>,
@@ -327,7 +327,7 @@ impl XhttpLimits {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(PartialEq, Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct XhttpPool {
     pub max_connections: usize,
@@ -977,65 +977,27 @@ impl ResolvedXhttpServerConfig {
 pub(crate) fn contains_resolved_server(
     protocol: &crate::config::ResolvedServerProxyConfig,
 ) -> bool {
-    match protocol {
-        crate::config::ResolvedServerProxyConfig::SudokuMask(config) => {
-            contains_resolved_server(&config.protocol)
-        }
-        crate::config::ResolvedServerProxyConfig::Xhttp(_) => true,
-        crate::config::ResolvedServerProxyConfig::Tls {
-            tls_targets,
-            default_tls_target,
-            shadowtls_targets,
-            reality_targets,
-            ..
-        } => {
-            tls_targets
-                .values()
-                .any(|t| contains_resolved_server(&t.protocol))
-                || default_tls_target
-                    .as_ref()
-                    .is_some_and(|t| contains_resolved_server(&t.protocol))
-                || shadowtls_targets
-                    .values()
-                    .any(|t| contains_resolved_server(&t.protocol))
-                || reality_targets
-                    .values()
-                    .any(|t| contains_resolved_server(&t.protocol))
-        }
-        crate::config::ResolvedServerProxyConfig::Websocket { targets } => targets
-            .iter()
-            .any(|t| contains_resolved_server(&t.protocol)),
-        _ => false,
-    }
+    use crate::config::layers::Layer;
+    matches!(protocol, crate::config::ResolvedServerProxyConfig::Xhttp(_))
+        || protocol.layers().into_iter().any(|layer| match layer {
+            Layer::Tls(_, t) => contains_resolved_server(&t.protocol),
+            Layer::Shadow(_, t) => contains_resolved_server(&t.protocol),
+            Layer::Reality(_, t) => contains_resolved_server(&t.protocol),
+            Layer::Websocket(_, t) => contains_resolved_server(&t.protocol),
+            Layer::Wrapper(_, p) => contains_resolved_server(p),
+        })
 }
 
 pub(crate) fn contains_server(protocol: &ServerProxyConfig) -> bool {
-    match protocol {
-        ServerProxyConfig::SudokuMask(config) => contains_server(&config.protocol),
-        ServerProxyConfig::Xhttp(_) => true,
-        ServerProxyConfig::Tls {
-            tls_targets,
-            default_tls_target,
-            shadowtls_targets,
-            reality_targets,
-            ..
-        } => {
-            tls_targets.values().any(|t| contains_server(&t.protocol))
-                || default_tls_target
-                    .as_ref()
-                    .is_some_and(|t| contains_server(&t.protocol))
-                || shadowtls_targets
-                    .values()
-                    .any(|t| contains_server(&t.protocol))
-                || reality_targets
-                    .values()
-                    .any(|t| contains_server(&t.protocol))
-        }
-        ServerProxyConfig::Websocket { targets } => {
-            targets.iter().any(|t| contains_server(&t.protocol))
-        }
-        _ => false,
-    }
+    use crate::config::layers::Layer;
+    matches!(protocol, crate::config::ServerProxyConfig::Xhttp(_))
+        || protocol.layers().into_iter().any(|layer| match layer {
+            Layer::Tls(_, t) => contains_server(&t.protocol),
+            Layer::Shadow(_, t) => contains_server(&t.protocol),
+            Layer::Reality(_, t) => contains_server(&t.protocol),
+            Layer::Websocket(_, t) => contains_server(&t.protocol),
+            Layer::Wrapper(_, p) => contains_server(p),
+        })
 }
 
 pub(crate) fn validate_server_transport(
@@ -1043,60 +1005,54 @@ pub(crate) fn validate_server_transport(
     transport: &super::Transport,
 ) -> io::Result<()> {
     crate::sudoku_mask::validate_server(protocol, transport)?;
-    match protocol {
-        ServerProxyConfig::SudokuMask(config) => {
-            validate_server_transport(&config.protocol, transport)?
+    use crate::config::layers::Layer;
+    if let ServerProxyConfig::Xhttp(config) = protocol {
+        let quic = *transport == super::Transport::Quic;
+        if (quic && !matches!(config.http_version, XhttpVersion::Auto | XhttpVersion::H3))
+            || (!quic && config.http_version == XhttpVersion::H3)
+        {
+            return Err(invalid(
+                "XHTTP HTTP version does not match listener transport",
+            ));
         }
-        ServerProxyConfig::Xhttp(config) => {
-            let quic = *transport == super::Transport::Quic;
-            if (quic && !matches!(config.http_version, XhttpVersion::Auto | XhttpVersion::H3))
-                || (!quic && config.http_version == XhttpVersion::H3)
-            {
-                return Err(invalid(
-                    "XHTTP HTTP version does not match listener transport",
-                ));
-            }
-        }
-        ServerProxyConfig::Tls {
-            tls_targets,
-            default_tls_target,
-            shadowtls_targets,
-            reality_targets,
-            ..
-        } => {
-            if *transport == super::Transport::Quic && contains_server(protocol) {
-                return Err(invalid("QUIC XHTTP must be a top-level protocol"));
-            }
-            for target in tls_targets.values().chain(default_tls_target.as_deref()) {
-                if let ServerProxyConfig::Xhttp(config) = &target.protocol {
-                    config.tls_alpn(&target.alpn_protocols)?;
+
+        return Ok(());
+    }
+    if matches!(protocol, ServerProxyConfig::Tls { .. })
+        && *transport == super::Transport::Quic
+        && contains_server(protocol)
+    {
+        return Err(invalid("QUIC XHTTP must be a top-level protocol"));
+    }
+    if matches!(protocol, ServerProxyConfig::Websocket { .. }) && contains_server(protocol) {
+        return Err(invalid("WebSocket cannot wrap XHTTP"));
+    }
+    for layer in protocol.layers() {
+        let inner = match layer {
+            Layer::Tls(_, t) => {
+                if let ServerProxyConfig::Xhttp(config) = &t.protocol {
+                    config.tls_alpn(&t.alpn_protocols)?;
                 }
-                validate_server_transport(&target.protocol, transport)?;
+                &t.protocol
             }
-            for target in shadowtls_targets.values() {
-                if contains_server(&target.protocol) {
+            Layer::Shadow(_, t) => {
+                if contains_server(&t.protocol) {
                     return Err(invalid("ShadowTLS cannot wrap XHTTP"));
                 }
-                validate_server_transport(&target.protocol, transport)?;
+                &t.protocol
             }
-            for target in reality_targets.values() {
-                if let ServerProxyConfig::Xhttp(config) = &target.protocol
+            Layer::Reality(_, t) => {
+                if let ServerProxyConfig::Xhttp(config) = &t.protocol
                     && !matches!(config.http_version, XhttpVersion::Auto | XhttpVersion::H2)
                 {
                     return Err(invalid("REALITY XHTTP requires H2"));
                 }
-                validate_server_transport(&target.protocol, transport)?;
+                &t.protocol
             }
-        }
-        ServerProxyConfig::Websocket { targets } => {
-            if contains_server(protocol) {
-                return Err(invalid("WebSocket cannot wrap XHTTP"));
-            }
-            for target in targets.iter() {
-                validate_server_transport(&target.protocol, transport)?;
-            }
-        }
-        _ => {}
+            Layer::Websocket(_, t) => &t.protocol,
+            Layer::Wrapper(_, p) => p,
+        };
+        validate_server_transport(inner, transport)?;
     }
     Ok(())
 }

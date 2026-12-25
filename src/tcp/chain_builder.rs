@@ -364,7 +364,7 @@ mod tests {
     #[test]
     fn flat_chain_preflight_validates_later_hops_before_creating_connectors() {
         let invalid_proxy = crate::config::test_support::from_yaml(
-            "address: '127.0.0.1:443'\nprotocol: {type: vless, user_id: invalid}\n",
+            "address: '127.0.0.1:443'\nprotocol: {type: vless, user_id: 550e8400-e29b-41d4-a716-446655440000, encryption: invalid}\n",
         )
         .unwrap();
         let invalid_transport = crate::config::test_support::from_yaml(

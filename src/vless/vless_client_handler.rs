@@ -6,6 +6,7 @@ use crate::async_stream::AsyncMessageStream;
 use crate::async_stream::AsyncStream;
 use crate::tcp::tcp_handler::{TcpClientHandler, TcpClientSetupResult};
 use crate::util::{allocate_vec, write_all};
+#[cfg(test)]
 use crate::uuid_util::parse_uuid;
 
 use super::encryption::ClientEncryption;
@@ -32,8 +33,22 @@ impl std::fmt::Debug for VlessTcpClientHandler {
 }
 
 impl VlessTcpClientHandler {
+    #[cfg(test)]
     pub(crate) fn new(
         user_id: &str,
+        udp_enabled: bool,
+        encryption: Option<ClientEncryption>,
+        vision: bool,
+    ) -> std::io::Result<Self> {
+        Self::from_uuid(
+            parse_uuid(user_id)?.into_boxed_slice(),
+            udp_enabled,
+            encryption,
+            vision,
+        )
+    }
+    pub(crate) fn from_uuid(
+        user_id: Box<[u8]>,
         udp_enabled: bool,
         encryption: Option<ClientEncryption>,
         vision: bool,
@@ -45,7 +60,7 @@ impl VlessTcpClientHandler {
             ));
         }
         Ok(Self {
-            user_id: parse_uuid(user_id)?.into_boxed_slice(),
+            user_id,
             udp_enabled,
             encryption,
             vision,

@@ -585,17 +585,15 @@ impl Catalog {
 }
 
 pub fn protocol_type(protocol: &ResolvedClientProxyConfig) -> &str {
-    match protocol {
-        ResolvedClientProxyConfig::Tls(config) => protocol_type(&config.protocol),
-        ResolvedClientProxyConfig::Reality { protocol, .. }
-        | ResolvedClientProxyConfig::ShadowTls { protocol, .. } => protocol_type(protocol),
-        ResolvedClientProxyConfig::Websocket(config) => protocol_type(&config.protocol),
-        ResolvedClientProxyConfig::SudokuMask(config) => protocol_type(&config.protocol),
-        ResolvedClientProxyConfig::Xhttp(config) => protocol_type(&config.protocol),
-        ResolvedClientProxyConfig::Socks { .. } => "Socks5",
-        ResolvedClientProxyConfig::Vless { .. } => "VLESS",
-        ResolvedClientProxyConfig::Vmess { .. } => "Vmess",
-        other => other.protocol_name(),
+    if let Some(inner) = protocol.layers() {
+        return protocol_type(inner.inner);
+    }
+    if matches!(protocol, ResolvedClientProxyConfig::Socks { .. }) {
+        "Socks5"
+    } else if matches!(protocol, ResolvedClientProxyConfig::Vmess { .. }) {
+        "Vmess"
+    } else {
+        protocol.protocol_name()
     }
 }
 

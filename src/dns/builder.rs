@@ -450,7 +450,7 @@ struct HickoryResolverPlan {
     parsed_url: ParsedDnsUrl,
     chain_group: Arc<crate::client_proxy_chain::ClientChainGroup>,
     bootstrap_resolver: Arc<dyn Resolver>,
-    chain_key: String,
+    chain_key: crate::config::DnsChainKey,
     bootstrap_key: Option<String>,
     options: HickoryResolverOptions,
     description: String,
@@ -1042,13 +1042,7 @@ async fn build_entry_and_plan(
             parsed_url: parsed_url.clone(),
             chain_group: chain_group.clone(),
             bootstrap_resolver: bootstrap_resolver.clone(),
-            chain_key: serde_yaml::to_string(&(
-                &spec.client_chains,
-                crate::control::catalog::chain_selection_key(&spec.client_chains),
-            ))
-            .map_err(|e| {
-                std::io::Error::other(format!("failed to serialize client_chains: {e}"))
-            })?,
+            chain_key: crate::config::DnsChainKey::new(&spec.client_chains),
             bootstrap_key: spec.bootstrap_url.clone(),
             options,
             description: spec.url.clone(),

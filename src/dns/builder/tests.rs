@@ -1007,7 +1007,8 @@ async fn test_different_chain_groups_prevent_pooling() {
         test_plan("udp://8.8.8.8").await,
         test_plan("udp://8.8.4.4").await,
     ];
-    plans[1].chain_key = "other".into();
+    plans[1].chain_key =
+        crate::config::DnsChainKey::new(&[crate::config::ResolvedClientChain::default()]);
     let resolver = build_hickory_resolver_group(&plans).await.unwrap();
     let debug = format!("{:?}", resolver);
     assert!(

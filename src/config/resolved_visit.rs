@@ -1,7 +1,6 @@
 use std::io;
 
 use super::ValidatedConfigs;
-use super::client_visit::sorted_targets;
 use super::resolved::{
     ResolvedClientChain as ClientChain, ResolvedClientConfig as ClientConfig,
     ResolvedClientHop as ClientChainHop, ResolvedClientProxyConfig as ClientProxyConfig,
@@ -26,44 +25,20 @@ pub(crate) fn rules(configs: &[Config]) -> impl Iterator<Item = &RuleConfig> {
 }
 
 fn protocol_rules(protocol: &ServerProxyConfig) -> Box<dyn Iterator<Item = &RuleConfig> + '_> {
-    let mut targets = Vec::new();
-    match protocol {
-        ServerProxyConfig::Tls {
-            tls_targets,
-            default_tls_target,
-            shadowtls_targets,
-            reality_targets,
-            ..
-        } => {
-            for target in tls_targets
-                .values()
-                .chain(default_tls_target.iter().map(Box::as_ref))
-            {
-                targets.push((&target.override_rules, &target.protocol));
-            }
-            for target in shadowtls_targets.values() {
-                targets.push((&target.override_rules, &target.protocol));
-            }
-            for target in reality_targets.values() {
-                targets.push((&target.override_rules, &target.protocol));
-            }
-        }
-        ServerProxyConfig::Websocket { targets: websocket } => {
-            targets.extend(
-                websocket
-                    .iter()
-                    .map(|target| (&target.override_rules, &target.protocol)),
-            );
-        }
-        ServerProxyConfig::SudokuMask(config) => return protocol_rules(&config.protocol),
-        ServerProxyConfig::Xhttp(config) => return protocol_rules(&config.protocol),
-        _ => {}
-    }
-    Box::new(
-        targets
+    use super::layers::Layer;
+    Box::new(protocol.layers().into_iter().flat_map(|layer| {
+        let (rules, inner) = match layer {
+            Layer::Tls(_, t) => (Some(&t.override_rules), &t.protocol),
+            Layer::Shadow(_, t) => (Some(&t.override_rules), &t.protocol),
+            Layer::Reality(_, t) => (Some(&t.override_rules), &t.protocol),
+            Layer::Websocket(_, t) => (Some(&t.override_rules), &t.protocol),
+            Layer::Wrapper(_, p) => (None, p),
+        };
+        rules
             .into_iter()
-            .flat_map(|(rules, protocol)| rules.iter().chain(protocol_rules(protocol))),
-    )
+            .flat_map(|rules| rules.iter())
+            .chain(protocol_rules(inner))
+    }))
 }
 
 pub(crate) fn visit_chain(chain: &mut ClientChain, visitor: &mut Visitor<'_>) -> io::Result<()> {
@@ -112,55 +87,42 @@ fn visit_rules(rules: &mut NoneOrSome<RuleConfig>, visitor: &mut Visitor<'_>) ->
 }
 
 fn visit_protocol(protocol: &mut ServerProxyConfig, visitor: &mut Visitor<'_>) -> io::Result<()> {
-    match protocol {
-        ServerProxyConfig::Wireguard(config) => {
-            if let Some(chain) = &mut config.peer_client_chain {
-                visit_chain(chain, visitor)?;
+    if let ServerProxyConfig::Wireguard(config) = protocol
+        && let Some(chain) = &mut config.peer_client_chain
+    {
+        visit_chain(chain, visitor)?;
+    }
+    use crate::config::layers::Layer;
+    let mut layers = protocol.layers_mut();
+    layers.sort_unstable_by_key(Layer::order);
+    for layer in layers {
+        match layer {
+            Layer::Tls(_, t) => {
+                visit_rules(&mut t.override_rules, visitor)?;
+                visit_protocol(&mut t.protocol, visitor)?;
             }
-        }
-        ServerProxyConfig::Tls {
-            tls_targets,
-            default_tls_target,
-            shadowtls_targets,
-            reality_targets,
-            ..
-        } => {
-            for (_, target) in sorted_targets(tls_targets) {
-                visit_rules(&mut target.override_rules, visitor)?;
-                visit_protocol(&mut target.protocol, visitor)?;
+            Layer::Websocket(_, t) => {
+                visit_rules(&mut t.override_rules, visitor)?;
+                visit_protocol(&mut t.protocol, visitor)?;
             }
-            if let Some(target) = default_tls_target {
-                visit_rules(&mut target.override_rules, visitor)?;
-                visit_protocol(&mut target.protocol, visitor)?;
-            }
-            for (_, target) in sorted_targets(shadowtls_targets) {
-                visit_rules(&mut target.override_rules, visitor)?;
-                visit_protocol(&mut target.protocol, visitor)?;
-                if let ShadowTlsServerHandshakeConfig::Remote(remote) = &mut target.handshake {
+            Layer::Shadow(_, t) => {
+                visit_rules(&mut t.override_rules, visitor)?;
+                visit_protocol(&mut t.protocol, visitor)?;
+                if let ShadowTlsServerHandshakeConfig::Remote(remote) = &mut t.handshake {
                     for hop in remote.client_chain.iter_mut() {
                         visit_hop(hop, visitor)?;
                     }
                 }
             }
-            for (_, target) in sorted_targets(reality_targets) {
-                visit_rules(&mut target.override_rules, visitor)?;
-                visit_protocol(&mut target.protocol, visitor)?;
-                for hop in target.dest_client_chain.iter_mut() {
+            Layer::Reality(_, t) => {
+                visit_rules(&mut t.override_rules, visitor)?;
+                visit_protocol(&mut t.protocol, visitor)?;
+                for hop in t.dest_client_chain.iter_mut() {
                     visit_hop(hop, visitor)?;
                 }
             }
+            Layer::Wrapper(_, p) => visit_protocol(p, visitor)?,
         }
-        ServerProxyConfig::Websocket { targets } => {
-            for target in targets.iter_mut() {
-                visit_rules(&mut target.override_rules, visitor)?;
-                visit_protocol(&mut target.protocol, visitor)?;
-            }
-        }
-        ServerProxyConfig::SudokuMask(config) => {
-            visit_protocol(&mut config.protocol, visitor)?;
-        }
-        ServerProxyConfig::Xhttp(config) => visit_protocol(&mut config.protocol, visitor)?,
-        _ => {}
     }
     Ok(())
 }

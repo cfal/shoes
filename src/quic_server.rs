@@ -14,7 +14,6 @@ use crate::rustls_config_util::try_create_server_config_with_source;
 use crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector;
 use crate::tcp::tcp_handler::TcpServerHandler;
 use crate::tcp::tcp_server_handler_factory::{HandlerServices, create_tcp_server_handler_shared};
-use crate::uuid_util::parse_uuid;
 
 async fn start_quic_server(
     bind_address: SocketAddr,
@@ -319,7 +318,7 @@ pub async fn start_quic_servers(
             password,
             zero_rtt_handshake,
         } => {
-            let uuid: Arc<[u8]> = parse_uuid(&uuid)?.into();
+            let uuid: Arc<[u8]> = uuid.value.into();
             let password: Arc<str> = password.into();
             for bind_address in bind_addresses.into_iter() {
                 let quic_server_config = quic_server_config.clone();
@@ -476,7 +475,8 @@ mod tests {
     #[tokio::test]
     async fn partial_tuic_startup_releases_earlier_listeners() {
         assert_partial_startup_cleanup(ResolvedServerProxyConfig::TuicV5 {
-            uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
+            uuid: crate::config::Compiled::uuid("550e8400-e29b-41d4-a716-446655440000".into())
+                .unwrap(),
             password: "password".into(),
             zero_rtt_handshake: false,
         })

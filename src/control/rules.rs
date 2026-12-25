@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use super::catalog::RuleDescription;
 use super::flows::{FlowContext, FlowRegistry};
-use crate::config::client_visit::sorted_targets;
 use crate::config::{
     ResolvedConfig, ResolvedRuleConfig, ResolvedServerProxyConfig, ValidatedConfigs,
 };
@@ -91,81 +90,48 @@ impl Builder {
         scope: &str,
         inherited: &NoneOrSome<ResolvedRuleConfig>,
     ) {
-        match protocol {
-            ResolvedServerProxyConfig::Tls {
-                tls_targets,
-                default_tls_target,
-                shadowtls_targets,
-                reality_targets,
-                ..
-            } => {
-                for (key, target) in sorted_targets(tls_targets) {
-                    let scope = format!("{scope}/tls/{key}");
-                    self.project_target(
-                        &mut target.override_rules,
-                        &mut target.protocol,
-                        inherited,
-                        inbound,
-                        &scope,
-                    );
-                }
-                if let Some(target) = default_tls_target {
-                    let scope = format!("{scope}/tls/default");
-                    self.project_target(
-                        &mut target.override_rules,
-                        &mut target.protocol,
-                        inherited,
-                        inbound,
-                        &scope,
-                    );
-                }
-                for (key, target) in sorted_targets(shadowtls_targets) {
-                    let scope = format!("{scope}/shadowtls/{key}");
-                    self.project_target(
-                        &mut target.override_rules,
-                        &mut target.protocol,
-                        inherited,
-                        inbound,
-                        &scope,
-                    );
-                }
-                for (key, target) in sorted_targets(reality_targets) {
-                    let scope = format!("{scope}/reality/{key}");
-                    self.project_target(
-                        &mut target.override_rules,
-                        &mut target.protocol,
-                        inherited,
-                        inbound,
-                        &scope,
-                    );
+        use crate::config::layers::Layer;
+        let mut layers = protocol.layers_mut();
+        layers.sort_unstable_by_key(Layer::order);
+        for layer in layers {
+            match layer {
+                Layer::Tls(name, t) => self.project_target(
+                    &mut t.override_rules,
+                    &mut t.protocol,
+                    inherited,
+                    inbound,
+                    &format!("{scope}/tls/{}", name.unwrap_or("default")),
+                ),
+                Layer::Shadow(name, t) => self.project_target(
+                    &mut t.override_rules,
+                    &mut t.protocol,
+                    inherited,
+                    inbound,
+                    &format!("{scope}/shadowtls/{name}"),
+                ),
+                Layer::Reality(name, t) => self.project_target(
+                    &mut t.override_rules,
+                    &mut t.protocol,
+                    inherited,
+                    inbound,
+                    &format!("{scope}/reality/{name}"),
+                ),
+                Layer::Websocket(i, t) => self.project_target(
+                    &mut t.override_rules,
+                    &mut t.protocol,
+                    inherited,
+                    inbound,
+                    &format!("{scope}/websocket/{i}"),
+                ),
+                Layer::Wrapper(label, p) => {
+                    let path = format!("{scope}/{label}");
+                    if label == "xhttp" {
+                        self.project_target(&mut NoneOrSome::None, p, inherited, inbound, &path)
+                    } else {
+                        self.project_protocol(p, inbound, &path, inherited)
+                    }
                 }
             }
-            ResolvedServerProxyConfig::Websocket { targets } => {
-                for (index, target) in targets.iter_mut().enumerate() {
-                    let scope = format!("{scope}/websocket/{index}");
-                    self.project_target(
-                        &mut target.override_rules,
-                        &mut target.protocol,
-                        inherited,
-                        inbound,
-                        &scope,
-                    );
-                }
-            }
-            ResolvedServerProxyConfig::SudokuMask(config) => self.project_protocol(
-                &mut config.protocol,
-                inbound,
-                &format!("{scope}/sudoku_mask"),
-                inherited,
-            ),
-            ResolvedServerProxyConfig::Xhttp(config) => self.project_target(
-                &mut NoneOrSome::None,
-                &mut config.protocol,
-                inherited,
-                inbound,
-                &format!("{scope}/xhttp"),
-            ),
-            _ => {}
         }
     }
 }

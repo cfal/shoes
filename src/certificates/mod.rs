@@ -484,47 +484,25 @@ type Visitor<'a> = dyn FnMut(&mut Option<Arc<Source>>, Option<&str>, &str, &str,
     + 'a;
 
 fn visit_proxy(protocol: &mut ServerProxyConfig, visitor: &mut Visitor<'_>) -> io::Result<()> {
-    match protocol {
-        ServerProxyConfig::Tls {
-            tls_targets,
-            default_tls_target,
-            shadowtls_targets,
-            reality_targets,
-            ..
-        } => {
-            for (sni, target) in tls_targets
-                .iter_mut()
-                .map(|(sni, target)| (Some(sni.as_str()), target))
-                .chain(
-                    default_tls_target
-                        .iter_mut()
-                        .map(|target| (None, target.as_mut())),
-                )
-            {
+    use crate::config::layers::Layer;
+    for layer in protocol.layers_mut() {
+        let inner = match layer {
+            Layer::Tls(sni, t) => {
                 visitor(
-                    &mut target.certificate_binding,
-                    target.certificate_source.as_deref(),
-                    &target.cert,
-                    &target.key,
+                    &mut t.certificate_binding,
+                    t.certificate_source.as_deref(),
+                    &t.cert,
+                    &t.key,
                     sni,
                 )?;
-                visit_proxy(&mut target.protocol, visitor)?;
+                &mut t.protocol
             }
-            for target in shadowtls_targets.values_mut() {
-                visit_proxy(&mut target.protocol, visitor)?;
-            }
-            for target in reality_targets.values_mut() {
-                visit_proxy(&mut target.protocol, visitor)?;
-            }
-        }
-        ServerProxyConfig::Websocket { targets } => {
-            for target in targets.iter_mut() {
-                visit_proxy(&mut target.protocol, visitor)?;
-            }
-        }
-        ServerProxyConfig::SudokuMask(target) => visit_proxy(&mut target.protocol, visitor)?,
-        ServerProxyConfig::Xhttp(target) => visit_proxy(&mut target.protocol, visitor)?,
-        _ => {}
+            Layer::Shadow(_, t) => &mut t.protocol,
+            Layer::Reality(_, t) => &mut t.protocol,
+            Layer::Websocket(_, t) => &mut t.protocol,
+            Layer::Wrapper(_, p) => p,
+        };
+        visit_proxy(inner, visitor)?;
     }
     Ok(())
 }
@@ -551,51 +529,25 @@ fn visit_resolved_proxy(
     protocol: &mut crate::config::ResolvedServerProxyConfig,
     visitor: &mut Visitor<'_>,
 ) -> io::Result<()> {
-    match protocol {
-        crate::config::ResolvedServerProxyConfig::Tls {
-            tls_targets,
-            default_tls_target,
-            shadowtls_targets,
-            reality_targets,
-            ..
-        } => {
-            for (sni, target) in tls_targets
-                .iter_mut()
-                .map(|(sni, target)| (Some(sni.as_str()), target))
-                .chain(
-                    default_tls_target
-                        .iter_mut()
-                        .map(|target| (None, target.as_mut())),
-                )
-            {
+    use crate::config::layers::Layer;
+    for layer in protocol.layers_mut() {
+        let inner = match layer {
+            Layer::Tls(sni, t) => {
                 visitor(
-                    &mut target.certificate_binding,
-                    target.certificate_source.as_deref(),
-                    &target.cert,
-                    &target.key,
+                    &mut t.certificate_binding,
+                    t.certificate_source.as_deref(),
+                    &t.cert,
+                    &t.key,
                     sni,
                 )?;
-                visit_resolved_proxy(&mut target.protocol, visitor)?;
+                &mut t.protocol
             }
-            for target in shadowtls_targets.values_mut() {
-                visit_resolved_proxy(&mut target.protocol, visitor)?;
-            }
-            for target in reality_targets.values_mut() {
-                visit_resolved_proxy(&mut target.protocol, visitor)?;
-            }
-        }
-        crate::config::ResolvedServerProxyConfig::Websocket { targets } => {
-            for target in targets.iter_mut() {
-                visit_resolved_proxy(&mut target.protocol, visitor)?;
-            }
-        }
-        crate::config::ResolvedServerProxyConfig::SudokuMask(target) => {
-            visit_resolved_proxy(&mut target.protocol, visitor)?
-        }
-        crate::config::ResolvedServerProxyConfig::Xhttp(target) => {
-            visit_resolved_proxy(&mut target.protocol, visitor)?
-        }
-        _ => {}
+            Layer::Shadow(_, t) => &mut t.protocol,
+            Layer::Reality(_, t) => &mut t.protocol,
+            Layer::Websocket(_, t) => &mut t.protocol,
+            Layer::Wrapper(_, p) => p,
+        };
+        visit_resolved_proxy(inner, visitor)?;
     }
     Ok(())
 }

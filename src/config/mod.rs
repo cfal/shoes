@@ -16,7 +16,10 @@ mod compiler;
 pub(crate) mod composition;
 #[cfg(test)]
 mod composition_tests;
+mod dns_chain;
+pub(crate) use dns_chain::DnsChainKey;
 mod fake_dns;
+pub(crate) mod layers;
 mod lower;
 mod pem;
 mod plan_ops;
@@ -134,7 +137,7 @@ pub(crate) async fn compile_configs_with_memory(
     configs: Vec<Config>,
     memory: Option<crate::rule_set::MemorySources>,
 ) -> std::io::Result<ValidatedConfigs> {
-    blocking_compile(move || validate::create_server_configs_with_memory(configs, memory)).await
+    blocking_compile(move || validate::compile(configs, memory)).await
 }
 
 pub(crate) async fn blocking_compile<T: Send + 'static>(

@@ -75,13 +75,17 @@ fn endpoints() -> (quinn::Endpoint, Arc<Dialer>) {
 }
 
 fn protocol() -> Protocol {
-    Protocol::Tuic(TuicClientConfig {
-        uuid: Secret("01234567-89ab-4def-8123-456789abcdef".into()),
-        password: Secret("password".into()),
-        udp_relay_mode: TuicUdpMode::Native,
-        udp_enabled: true,
-        heartbeat_interval_secs: 1,
-    })
+    Protocol::Tuic(
+        TuicClientConfig {
+            uuid: Secret("01234567-89ab-4def-8123-456789abcdef".into()),
+            password: Secret("password".into()),
+            udp_relay_mode: TuicUdpMode::Native,
+            udp_enabled: true,
+            heartbeat_interval_secs: 1,
+        }
+        .resolve()
+        .unwrap(),
+    )
 }
 
 #[tokio::test]

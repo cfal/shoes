@@ -111,59 +111,44 @@ fn rules(ranges: &[IpNetwork], rules: &NoneOrSome<ResolvedRuleConfig>) -> io::Re
 }
 
 fn protocol(ranges: &[IpNetwork], config: &ResolvedServerProxyConfig) -> io::Result<()> {
-    match config {
-        ResolvedServerProxyConfig::Tls {
-            tls_targets,
-            default_tls_target,
-            shadowtls_targets,
-            reality_targets,
-            ..
-        } => {
-            for target in tls_targets
-                .values()
-                .chain(default_tls_target.iter().map(|target| target.as_ref()))
-            {
-                rules(ranges, &target.override_rules)?;
-                protocol(ranges, &target.protocol)?;
-            }
-            for server in shadowtls_targets.values() {
-                if let ResolvedShadowTlsServerHandshakeConfig::Remote(handshake) = &server.handshake
-                {
-                    target(
-                        ranges,
-                        &handshake.address,
-                        "ShadowTLS handshake destination",
-                    )?;
+    use super::layers::Layer;
+    if let ResolvedServerProxyConfig::Vless {
+        fallback: Some(address),
+        ..
+    }
+    | ResolvedServerProxyConfig::Anytls {
+        fallback: Some(address),
+        ..
+    } = config
+    {
+        target(ranges, address, "authentication fallback destination")?;
+    }
+    if let ResolvedServerProxyConfig::PortForward { targets } = config {
+        for address in targets.iter() {
+            target(ranges, address, "port-forward destination")?;
+        }
+    }
+    for layer in config.layers() {
+        let (inner, overrides) = match layer {
+            Layer::Tls(_, t) => (&t.protocol, &t.override_rules),
+            Layer::Websocket(_, t) => (&t.protocol, &t.override_rules),
+            Layer::Shadow(_, t) => {
+                if let ResolvedShadowTlsServerHandshakeConfig::Remote(h) = &t.handshake {
+                    target(ranges, &h.address, "ShadowTLS handshake destination")?;
                 }
-                rules(ranges, &server.override_rules)?;
-                protocol(ranges, &server.protocol)?;
+                (&t.protocol, &t.override_rules)
             }
-            for server in reality_targets.values() {
-                target(ranges, &server.dest, "Reality fallback destination")?;
-                rules(ranges, &server.override_rules)?;
-                protocol(ranges, &server.protocol)?;
+            Layer::Reality(_, t) => {
+                target(ranges, &t.dest, "Reality fallback destination")?;
+                (&t.protocol, &t.override_rules)
             }
-        }
-        ResolvedServerProxyConfig::Vless { fallback, .. }
-        | ResolvedServerProxyConfig::Anytls { fallback, .. } => {
-            if let Some(address) = fallback {
-                target(ranges, address, "authentication fallback destination")?;
+            Layer::Wrapper(_, p) => {
+                protocol(ranges, p)?;
+                continue;
             }
-        }
-        ResolvedServerProxyConfig::PortForward { targets } => {
-            for address in targets.iter() {
-                target(ranges, address, "port-forward destination")?;
-            }
-        }
-        ResolvedServerProxyConfig::Websocket { targets } => {
-            for target in targets.iter() {
-                rules(ranges, &target.override_rules)?;
-                protocol(ranges, &target.protocol)?;
-            }
-        }
-        ResolvedServerProxyConfig::SudokuMask(config) => protocol(ranges, &config.protocol)?,
-        ResolvedServerProxyConfig::Xhttp(config) => protocol(ranges, &config.protocol)?,
-        _ => {}
+        };
+        rules(ranges, overrides)?;
+        protocol(ranges, inner)?;
     }
     Ok(())
 }

@@ -71,15 +71,8 @@ impl Security {
 }
 
 pub fn contains(config: &ResolvedClientProxyConfig) -> bool {
-    match config {
-        ResolvedClientProxyConfig::SudokuMask(config) => contains(&config.protocol),
-        ResolvedClientProxyConfig::Xhttp(_) => true,
-        ResolvedClientProxyConfig::Tls(tls) => contains(&tls.protocol),
-        ResolvedClientProxyConfig::Reality { protocol, .. }
-        | ResolvedClientProxyConfig::ShadowTls { protocol, .. } => contains(protocol),
-        ResolvedClientProxyConfig::Websocket(ws) => contains(&ws.protocol),
-        _ => false,
-    }
+    matches!(config, crate::config::ResolvedClientProxyConfig::Xhttp(_))
+        || config.layers().is_some_and(|layer| contains(layer.inner))
 }
 
 type ClientTransport = (Arc<Client>, Box<dyn TcpClientHandler>);
@@ -295,7 +288,7 @@ mod tests {
         let xhttp = json!({"type":"xhttp","protocol":{"type":"socks"}});
         for protocol in [
             json!({"type":"tls","protocol":mask(xhttp.clone())}),
-            json!({"type":"reality","public_key":"unused","protocol":mask(xhttp)}),
+            json!({"type":"reality","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","protocol":mask(xhttp)}),
             json!({"type":"xhttp","protocol":mask(json!({"type":"socks"}))}),
         ] {
             for protocol in [protocol.clone(), mask(protocol)] {
