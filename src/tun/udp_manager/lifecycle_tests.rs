@@ -246,11 +246,12 @@ async fn buffered_reply_bursts_share_capacity_without_losing_other_flows() {
     assert_eq!(slots.available_permits(), FLOWS);
 }
 
-#[tokio::test(start_paused = true)]
-async fn closed_tun_output_stops_the_udp_manager() {
-    let (_input, from_tun) = mpsc::channel(1);
-    let (to_tun, output) = mpsc::channel(1);
-    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
+fn test_manager(
+    from_tun: mpsc::Receiver<PacketBuffer>,
+    to_tun: mpsc::Sender<PacketBuffer>,
+    limits: TunResourceLimits,
+) -> (super::super::wake::WakeReceiver, TunUdpManager) {
+    let (wake, receiver) = super::super::wake::Wake::new().unwrap();
     let (reader, writer) =
         super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
     let manager = TunUdpManager::new(
@@ -258,8 +259,16 @@ async fn closed_tun_output_stops_the_udp_manager() {
         writer,
         Arc::new(ClientProxySelector::new(Vec::new())),
         Arc::new(crate::resolver::NativeResolver::new()),
-        TunResourceLimits::default(),
+        limits,
     );
+    (receiver, manager)
+}
+
+#[tokio::test(start_paused = true)]
+async fn closed_tun_output_stops_the_udp_manager() {
+    let (_input, from_tun) = mpsc::channel(1);
+    let (to_tun, output) = mpsc::channel(1);
+    let (_receiver, manager) = test_manager(from_tun, to_tun, TunResourceLimits::default());
     manager
         .response_tx
         .send((
@@ -420,16 +429,7 @@ fn rejected_queue_packets_release_their_payload_permits() {
 async fn manager_shares_setup_limit_across_sockets() {
     let (_, from_tun) = mpsc::channel(1);
     let (to_tun, _) = mpsc::channel(1);
-    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
-    let (reader, writer) =
-        super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
-    let mut manager = TunUdpManager::new(
-        reader,
-        writer,
-        Arc::new(ClientProxySelector::new(Vec::new())),
-        Arc::new(crate::resolver::NativeResolver::new()),
-        TunResourceLimits::default(),
-    );
+    let (_receiver, mut manager) = test_manager(from_tun, to_tun, TunResourceLimits::default());
     manager.total_setup.destinations = Arc::new(Budget::new(Some(1)));
     let budget = manager.total_setup.destinations.clone();
     let (started, mut attempts) = mpsc::unbounded_channel();
@@ -474,16 +474,7 @@ async fn manager_shares_setup_limit_across_sockets() {
 async fn default_session_admission_does_not_evict_at_the_old_limit() {
     let (_, from_tun) = mpsc::channel(1);
     let (to_tun, _) = mpsc::channel(1);
-    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
-    let (reader, writer) =
-        super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
-    let mut manager = TunUdpManager::new(
-        reader,
-        writer,
-        Arc::new(ClientProxySelector::new(Vec::new())),
-        Arc::new(crate::resolver::NativeResolver::new()),
-        TunResourceLimits::default(),
-    );
+    let (_receiver, mut manager) = test_manager(from_tun, to_tun, TunResourceLimits::default());
     for port in 10000..10300 {
         manager.create_session(SocketAddr::from(([127, 0, 0, 1], port)));
     }
@@ -504,16 +495,7 @@ fn session_limit_does_not_preallocate_entries() {
     limits.validate().unwrap();
     let (_, from_tun) = mpsc::channel(1);
     let (to_tun, _) = mpsc::channel(1);
-    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
-    let (reader, writer) =
-        super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
-    let manager = TunUdpManager::new(
-        reader,
-        writer,
-        Arc::new(ClientProxySelector::new(Vec::new())),
-        Arc::new(crate::resolver::NativeResolver::new()),
-        limits,
-    );
+    let (_receiver, manager) = test_manager(from_tun, to_tun, limits);
     assert!(manager.sessions.is_empty());
     assert_eq!(manager.sessions.cap().get(), usize::MAX);
 }
@@ -603,16 +585,7 @@ async fn empty_udp_reply_does_not_close_destination() {
 async fn reply_only_sessions_expire_only_after_inactivity() {
     let (_input, from_tun) = mpsc::channel(1);
     let (to_tun, mut output) = mpsc::channel(1);
-    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
-    let (reader, writer) =
-        super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
-    let mut manager = TunUdpManager::new(
-        reader,
-        writer,
-        Arc::new(ClientProxySelector::new(Vec::new())),
-        Arc::new(crate::resolver::NativeResolver::new()),
-        TunResourceLimits::default(),
-    );
+    let (_receiver, mut manager) = test_manager(from_tun, to_tun, TunResourceLimits::default());
     let (tx, _rx) = mpsc::channel(1);
     let (alive, mut closed) = tokio::sync::oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
