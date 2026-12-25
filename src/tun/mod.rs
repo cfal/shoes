@@ -268,7 +268,7 @@ pub(crate) async fn handle_tcp_connection<T: crate::async_stream::AsyncStream>(
     target: NetLocation,
     proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
-    source: Option<std::net::SocketAddr>,
+    source: Option<SocketAddr>,
 ) -> std::io::Result<()> {
     let _permit = crate::resources::try_stream().ok_or_else(crate::resources::exhausted)?;
     let prepared =
