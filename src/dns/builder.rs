@@ -566,12 +566,12 @@ impl HickoryResolverPlan {
             .to_parsed_server(resolved_ip)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-        build_hickory_from_server(
+        Ok(Arc::new(HickoryResolver::from_server(
             server,
             self.chain_group.clone(),
             self.bootstrap_resolver.clone(),
             self.options,
-        )
+        )?))
     }
 }
 
@@ -594,10 +594,6 @@ async fn try_build_hickory_pool_from_plans(
     let mut ns_pairs = Vec::new();
     for plan in plans {
         ns_pairs.extend(plan.resolved_name_server_pairs().await?);
-    }
-
-    if ns_pairs.len() < 2 {
-        return Ok(None);
     }
 
     let descriptions: Vec<String> = plans.iter().map(|plan| plan.description.clone()).collect();
@@ -635,18 +631,6 @@ async fn build_hickory_resolver_group(
     } else {
         Ok(Arc::new(CompositeResolver::new(resolvers)))
     }
-}
-
-/// Construct a single HickoryResolver from a ParsedDnsServer.
-fn build_hickory_from_server(
-    server: ParsedDnsServer,
-    chain: Arc<crate::client_proxy_chain::ClientChainGroup>,
-    bootstrap: Arc<dyn Resolver>,
-    options: HickoryResolverOptions,
-) -> std::io::Result<Arc<dyn Resolver>> {
-    Ok(Arc::new(HickoryResolver::from_server(
-        server, chain, bootstrap, options,
-    )?))
 }
 
 /// Convert a ParsedDnsServer to (IpAddr, ConnectionConfig) for pooling.
@@ -738,12 +722,12 @@ fn build_resolver_with_limits(
                 ),
                 timeout_secs,
             ),
-            server => build_hickory_from_server(
+            server => Arc::new(HickoryResolver::from_server(
                 server,
                 entry.client_chain,
                 entry.bootstrap_resolver,
                 options,
-            )?,
+            )?),
         };
 
         resolvers.push(resolver);
