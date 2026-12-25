@@ -19,7 +19,7 @@ use crate::client_proxy_chain::ClientProxyChain;
 use crate::resolver::Resolver;
 use crate::rustls_connection_util::feed_rustls_server_connection;
 use crate::stream_reader::StreamReader;
-use crate::tcp::tcp_handler::{TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult};
+use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
 use crate::tls::wire::{
     CONTENT_TYPE_APPLICATION_DATA, ParsedClientHello, ParsedServerHello, TLS_FRAME_MAX_LEN,
     TLS_HEADER_LEN, parse_validated_server_hello,
@@ -159,78 +159,6 @@ fn validate_shadowtls_client_hello(
     Ok(())
 }
 
-/// Fallback mechanism for ShadowTLS authentication failures.
-///
-/// When a client fails ShadowTLS authentication (invalid HMAC, wrong TLS version,
-/// missing session ID, etc.), instead of dropping the connection, we transparently
-/// forward it to the configured handshake server. This makes the server
-/// indistinguishable from a legitimate SNI proxy, defeating active probing attacks.
-async fn shadowtls_fallback_to_handshake_server(
-    mut client_stream: Box<dyn AsyncStream>,
-    client_hello_bytes: &[u8],
-    preread_data: &[u8],
-    location: &NetLocation,
-    client_chain: &ClientProxyChain,
-    resolver: &Arc<dyn Resolver>,
-) -> std::io::Result<TcpServerSetupResult> {
-    log::debug!(
-        "SHADOWTLS FALLBACK: Connecting to handshake server: {}",
-        location
-    );
-
-    let TcpClientSetupResult {
-        client_stream: mut handshake_stream,
-        early_data,
-    } = client_chain
-        .connect_tcp(location.clone().into(), resolver)
-        .await
-        .map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::ConnectionRefused,
-                format!("SHADOWTLS FALLBACK: Failed to connect to handshake server: {e}"),
-            )
-        })?;
-
-    // early_data should never be present since this is a TLS server waiting for a ClientHello
-    debug_assert!(
-        early_data.is_none(),
-        "unexpected early_data from handshake server connection"
-    );
-
-    log::debug!(
-        "SHADOWTLS FALLBACK: Connected, forwarding ClientHello ({} bytes)",
-        client_hello_bytes.len()
-    );
-
-    write_all(&mut handshake_stream, client_hello_bytes).await?;
-    write_all(&mut handshake_stream, preread_data).await?;
-    handshake_stream.flush().await?;
-
-    log::debug!("SHADOWTLS FALLBACK: ClientHello forwarded, spawning bidirectional copy");
-
-    // Return the transfer to the caller so cancellation owns the entire connection.
-    Ok(TcpServerSetupResult::Session(Box::pin(async move {
-        let result = crate::copy_bidirectional::copy_bidirectional(
-            &mut *client_stream,
-            &mut *handshake_stream,
-            false, // client doesn't need initial flush
-            false, // handshake server doesn't need initial flush
-        )
-        .await;
-
-        futures::join!(
-            crate::util::shutdown_stream(&mut client_stream),
-            crate::util::shutdown_stream(&mut handshake_stream),
-        );
-
-        if let Err(e) = result {
-            log::debug!("SHADOWTLS FALLBACK: Connection ended: {}", e);
-        } else {
-            log::debug!("SHADOWTLS FALLBACK: Connection completed");
-        }
-    })))
-}
-
 #[inline]
 pub async fn setup_shadowtls_server_stream(
     server_stream: Box<dyn AsyncStream>,
@@ -252,13 +180,15 @@ pub async fn setup_shadowtls_server_stream(
                     location,
                     e
                 );
-                return shadowtls_fallback_to_handshake_server(
+                return crate::fallback::relay(
                     server_stream,
-                    &parsed_client_hello.client_hello_frame,
-                    parsed_client_hello.client_reader.unparsed_data(),
                     location,
-                    client_chain,
                     resolver,
+                    crate::fallback::Route::ShadowTls(client_chain),
+                    &[
+                        &parsed_client_hello.client_hello_frame,
+                        parsed_client_hello.client_reader.unparsed_data(),
+                    ],
                 )
                 .await;
             }

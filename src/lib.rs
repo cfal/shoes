@@ -54,6 +54,7 @@ mod crypto;
 mod desktop;
 pub mod dns;
 mod drain;
+mod fallback;
 mod file_watcher;
 mod h2mux;
 mod http2;

@@ -9,6 +9,7 @@
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+#[cfg(test)]
 use tokio::io::AsyncWriteExt;
 
 use crate::address::NetLocation;
@@ -16,11 +17,9 @@ use crate::anytls::anytls_padding::PaddingFactory;
 use crate::anytls::anytls_server_session::AnyTlsSession;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::copy_bidirectional::copy_bidirectional;
 use crate::resolver::Resolver;
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
-use crate::util::write_all;
 use aws_lc_rs::digest::{SHA256, digest};
 
 /// AnyTLS server handler implementing TcpServerHandler
@@ -190,68 +189,20 @@ impl TcpServerHandler for AnyTlsServerHandler {
 }
 
 impl AnyTlsServerHandler {
-    /// Forward the connection to a fallback destination when authentication fails.
-    ///
-    /// This makes the server indistinguishable from a legitimate server by transparently
-    /// proxying failed auth attempts to the configured fallback destination.
     async fn fallback_to_dest(
         &self,
-        mut client_stream: Box<dyn AsyncStream>,
+        client_stream: Box<dyn AsyncStream>,
         reader: StreamReader,
         fallback: &NetLocation,
     ) -> std::io::Result<TcpServerSetupResult> {
-        log::debug!("AnyTLS FALLBACK: Connecting to fallback: {}", fallback);
-
-        // Get the unconsumed data from the reader (includes auth header)
-        let unconsumed_data = reader.unparsed_data();
-
-        // Resolve and connect to the fallback destination
-        let addresses = crate::resolver::resolve_addresses(&self.resolver, fallback).await?;
-        let stream =
-            crate::tcp::socket_connector_impl::connect_tcp_candidates(addresses, |address| {
-                // Keeps socket creation errors local to this attempt so other addresses can still succeed.
-                Ok(async move {
-                    let socket = crate::socket_util::new_tcp_socket(None, address.is_ipv6())?;
-                    socket.connect(address).await
-                })
-            })
-            .await?;
-        let mut dest_stream: Box<dyn AsyncStream> = Box::new(stream);
-
-        log::debug!(
-            "AnyTLS FALLBACK: Connected to fallback, forwarding {} bytes",
-            unconsumed_data.len()
-        );
-
-        // Forward the unconsumed data (auth header that the client sent)
-        if !unconsumed_data.is_empty() {
-            write_all(&mut dest_stream, unconsumed_data).await?;
-            dest_stream.flush().await?;
-        }
-
-        log::debug!("AnyTLS FALLBACK: Spawning bidirectional copy");
-
-        // Return the transfer to the caller so cancellation owns the entire connection.
-        Ok(TcpServerSetupResult::Session(Box::pin(async move {
-            let result = copy_bidirectional(
-                &mut *client_stream,
-                &mut *dest_stream,
-                false, // client doesn't need initial flush
-                false, // dest doesn't need initial flush
-            )
-            .await;
-
-            futures::join!(
-                crate::util::shutdown_stream(&mut client_stream),
-                crate::util::shutdown_stream(&mut dest_stream),
-            );
-
-            if let Err(e) = result {
-                log::debug!("AnyTLS FALLBACK: Connection ended: {}", e);
-            } else {
-                log::debug!("AnyTLS FALLBACK: Connection completed");
-            }
-        })))
+        crate::fallback::relay(
+            client_stream,
+            fallback,
+            &self.resolver,
+            crate::fallback::Route::Direct("AnyTLS"),
+            &[reader.unparsed_data()],
+        )
+        .await
     }
 }
 
@@ -437,12 +388,10 @@ mod decoy_tests {
 
     const FLIGHT: &[u8] = b"invalid authentication";
 
-    async fn setup(
+    fn decoy_handler(
         vless: bool,
-        addresses: Vec<SocketAddr>,
-        limit: Duration,
-    ) -> std::io::Result<()> {
-        let resolver: Arc<dyn Resolver> = Arc::new(Candidates(addresses));
+        resolver: &Arc<dyn Resolver>,
+    ) -> std::io::Result<Arc<dyn TcpServerHandler>> {
         let fallback = Some(NetLocation::new(
             Address::Hostname("decoy.test".into()),
             443,
@@ -468,6 +417,69 @@ mod decoy_tests {
                 fallback,
             ))
         };
+        Ok(handler)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn fallback_splices_after_prefix_and_keeps_reverse_half_open() {
+        timeout(Duration::from_secs(5), async {
+            for vless in [true, false] {
+                let inbound = bound().listen(1).unwrap();
+                let outbound = bound().listen(1).unwrap();
+                let resolver: Arc<dyn Resolver> =
+                    Arc::new(Candidates(vec![outbound.local_addr().unwrap()]));
+                let handler = decoy_handler(vless, &resolver).unwrap();
+                let mut peer = tokio::net::TcpStream::connect(inbound.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let server = inbound.accept().await.unwrap().0;
+                peer.write_all(FLIGHT).await.unwrap();
+                let TcpServerSetupResult::Session(session) =
+                    handler.setup_server_stream(Box::new(server)).await.unwrap()
+                else {
+                    panic!("expected fallback session");
+                };
+                let mut target = outbound.accept().await.unwrap().0;
+                let mut prefix = [0; FLIGHT.len()];
+                target.read_exact(&mut prefix[..1]).await.unwrap();
+                let task = tokio::spawn(session);
+                target.read_exact(&mut prefix[1..]).await.unwrap();
+                assert_eq!(&prefix[..], FLIGHT);
+
+                // Exceeds the buffered read that precedes splice.
+                let payload = vec![42; 128 * 1024];
+                crate::splice::TEST_SPLICED_BYTES.set(0);
+                let mut received = Vec::new();
+                tokio::try_join!(
+                    async {
+                        peer.write_all(&payload).await?;
+                        peer.shutdown().await
+                    },
+                    target.read_to_end(&mut received)
+                )
+                .unwrap();
+                assert!(received == payload);
+                assert!(crate::splice::TEST_SPLICED_BYTES.get() > 0, "vless={vless}");
+                target.write_all(b"reply").await.unwrap();
+                target.shutdown().await.unwrap();
+                received.clear();
+                peer.read_to_end(&mut received).await.unwrap();
+                assert_eq!(received, b"reply");
+                task.await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn setup(
+        vless: bool,
+        addresses: Vec<SocketAddr>,
+        limit: Duration,
+    ) -> std::io::Result<()> {
+        let resolver: Arc<dyn Resolver> = Arc::new(Candidates(addresses));
+        let handler = decoy_handler(vless, &resolver)?;
         let (io, mut peer) = tokio::io::duplex(128);
         peer.write_all(FLIGHT).await?;
         peer.shutdown().await?;

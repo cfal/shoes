@@ -78,66 +78,20 @@ const SERVER_RESPONSE_HEADER: &[u8] = &[
     0u8, // addons length
 ];
 
-/// Forward the connection to a fallback destination when VLESS authentication fails.
-///
-/// This makes the server indistinguishable from a legitimate server by transparently
-/// proxying failed auth attempts to the configured fallback destination.
-///
-/// Used by both `VlessTcpServerHandler` and `setup_custom_tls_vision_vless_server_stream`.
 async fn vless_fallback_to_dest<S: AsyncStream + 'static>(
     client_stream: S,
     reader: StreamReader,
     fallback: &NetLocation,
     resolver: &Arc<dyn Resolver>,
 ) -> std::io::Result<TcpServerSetupResult> {
-    debug!("VLESS FALLBACK: Connecting to fallback: {}", fallback);
-
-    let unconsumed_data = reader.unparsed_data();
-    let addresses = crate::resolver::resolve_addresses(resolver, fallback).await?;
-    let stream = crate::tcp::socket_connector_impl::connect_tcp_candidates(addresses, |address| {
-        // Keeps socket creation errors local to this attempt so other addresses can still succeed.
-        Ok(async move {
-            let socket = crate::socket_util::new_tcp_socket(None, address.is_ipv6())?;
-            socket.connect(address).await
-        })
-    })
-    .await?;
-    let mut dest_stream: Box<dyn AsyncStream> = Box::new(stream);
-
-    debug!(
-        "VLESS FALLBACK: Connected to fallback, forwarding {} bytes",
-        unconsumed_data.len()
-    );
-
-    if !unconsumed_data.is_empty() {
-        write_all(&mut dest_stream, unconsumed_data).await?;
-        dest_stream.flush().await?;
-    }
-
-    debug!("VLESS FALLBACK: Spawning bidirectional copy");
-
-    // Return the transfer to the caller so cancellation owns the entire connection.
-    Ok(TcpServerSetupResult::Session(Box::pin(async move {
-        let mut client_stream = client_stream;
-        let result = crate::copy_bidirectional::copy_bidirectional(
-            &mut client_stream,
-            &mut *dest_stream,
-            false, // client doesn't need initial flush
-            false, // dest doesn't need initial flush
-        )
-        .await;
-
-        futures::join!(
-            crate::util::shutdown_stream(&mut client_stream),
-            crate::util::shutdown_stream(&mut dest_stream),
-        );
-
-        if let Err(e) = result {
-            debug!("VLESS FALLBACK: Connection ended: {}", e);
-        } else {
-            debug!("VLESS FALLBACK: Connection completed");
-        }
-    })))
+    crate::fallback::relay(
+        client_stream,
+        fallback,
+        resolver,
+        crate::fallback::Route::Direct("VLESS"),
+        &[reader.unparsed_data()],
+    )
+    .await
 }
 
 #[async_trait]
@@ -616,11 +570,13 @@ mod tests {
                 let TcpServerSetupResult::Session(session) = setup else {
                     panic!("{name}: expected a fallback session");
                 };
-                let session = tokio::spawn(session);
                 let (mut origin, _) = listener.accept().await.unwrap();
 
                 let mut forwarded = vec![0; probe.len()];
-                origin.read_exact(&mut forwarded).await.unwrap();
+                // Setup sends the first byte before the session is polled.
+                origin.read_exact(&mut forwarded[..1]).await.unwrap();
+                let session = tokio::spawn(session);
+                origin.read_exact(&mut forwarded[1..]).await.unwrap();
                 assert_eq!(forwarded, probe, "{name}");
                 client.write_all(b" and later bytes").await.unwrap();
                 let mut later = [0; 16];

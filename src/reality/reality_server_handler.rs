@@ -445,22 +445,13 @@ fn start_forward_to_dest(
             remaining_data.len()
         );
 
-        let result = crate::copy_bidirectional::copy_bidirectional(
-            &mut client_stream,
-            &mut dest_stream,
-            !remaining_data.is_empty(), // flush the client if we wrote remaining data
-            false,
+        crate::fallback::copy_connected(
+            client_stream,
+            dest_stream,
+            !remaining_data.is_empty(),
+            "REALITY",
         )
         .await;
-
-        futures::join!(
-            crate::util::shutdown_stream(&mut client_stream),
-            crate::util::shutdown_stream(&mut dest_stream),
-        );
-
-        if let Err(e) = result {
-            log::debug!("REALITY FALLBACK: Connection ended with error: {}", e);
-        }
     }))
 }
 
