@@ -652,6 +652,7 @@ mod tests {
     fn generator_names_after_a_config_stay_config_paths() {
         for name in [
             "generate-reality-keypair",
+            "generate-reality-mldsa65-keypair",
             "generate-shadowsocks-2022-password",
             "generate-vless-user-id",
             "generate-vless-encryption",

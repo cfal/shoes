@@ -111,8 +111,9 @@ async fn network_reset_retires_external_quinn_runtime_through_dns_socket() {
     .unwrap();
 }
 
-/// Runs a test that rebinds its port in a child process, where no other test can take the port.
-fn owns_its_port(test: &str) -> bool {
+/// Runs a port rebind test in a child process. Children that other tests start briefly inherit
+/// the sockets of this process, which keeps a closed port in use.
+fn runs_without_forks(test: &str) -> bool {
     const CHILD: &str = "SHOES_QUIC_REBIND_CHILD";
     if std::env::var_os(CHILD).is_some() {
         return true;
@@ -124,7 +125,7 @@ fn owns_its_port(test: &str) -> bool {
 
 #[tokio::test]
 async fn endpoint_cancellation_wakes_retained_handles_before_releasing_memory() {
-    if !owns_its_port("endpoint_cancellation_wakes_retained_handles_before_releasing_memory") {
+    if !runs_without_forks("endpoint_cancellation_wakes_retained_handles_before_releasing_memory") {
         return;
     }
     let (client_config, server_config) = configs();
@@ -181,7 +182,7 @@ async fn endpoint_cancellation_wakes_retained_handles_before_releasing_memory() 
 
 #[tokio::test]
 async fn socket_release_waits_for_delegated_poller() {
-    if !owns_its_port("socket_release_waits_for_delegated_poller") {
+    if !runs_without_forks("socket_release_waits_for_delegated_poller") {
         return;
     }
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();

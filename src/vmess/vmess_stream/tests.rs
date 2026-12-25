@@ -623,6 +623,7 @@ async fn partial_initial_datagram_resumes_after_buffered_messages() {
 
 #[tokio::test]
 async fn end_marker_after_a_datagram_is_read_once() {
+    use futures::FutureExt;
     // With this key, a second look at the marker decodes a length below the padding and fails.
     let reader = || {
         let mut hasher = shake::Shake128::default();
@@ -653,7 +654,8 @@ async fn end_marker_after_a_datagram_is_read_once() {
         let mut data = [0; 32];
         let mut buf = ReadBuf::new(&mut data);
         std::future::poll_fn(|cx| Pin::new(&mut server).poll_read_message(cx, &mut buf))
-            .await
+            .now_or_never()
+            .expect("read waited for input after the end marker")
             .unwrap();
         assert_eq!(buf.filled(), expected);
     }
