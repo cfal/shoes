@@ -6,7 +6,7 @@ use crate::address::ResolvedLocation;
 use crate::async_stream::AsyncMessageStream;
 use crate::async_stream::AsyncStream;
 use crate::crypto::{CryptoTlsStream, TlsConnection, TlsReadMode};
-use crate::tcp::tcp_handler::{ClientTransport, Layered, TcpClientHandler, TcpClientSetupResult};
+use crate::tcp::tcp_handler::{Layered, TcpClientHandler, TcpClientSetupResult};
 use std::io;
 
 pub(crate) trait TlsConnect: std::fmt::Debug + Send + Sync {
@@ -103,17 +103,6 @@ impl Layered for TlsClientHandler {
         let stream = self.tls.connect(stream, TlsReadMode::Stream).await?;
         self.handler.validate_alpn(stream.alpn_protocol())?;
         Ok(Box::new(stream))
-    }
-
-    // Pooled carriers report rustls setup failures as transport errors.
-    fn wrap_transport<'a>(&'a self, transport: ClientTransport<'a>) -> ClientTransport<'a> {
-        transport.wrap(move |stream| async move {
-            let connection = self.tls.create_connection().map_err(io::Error::other)?;
-            let stream =
-                CryptoTlsStream::handshake(stream, connection, TlsReadMode::Stream, &[]).await?;
-            self.handler.validate_alpn(stream.alpn_protocol())?;
-            Ok(stream)
-        })
     }
 }
 

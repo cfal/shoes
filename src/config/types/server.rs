@@ -1032,7 +1032,6 @@ pub enum ResolvedServerProxyConfig {
         user_id: crate::config::Compiled<[u8; 16]>,
         #[serde(skip_serializing_if = "super::vless::VlessEncryptionSetting::is_disabled")]
         decryption: super::vless::VlessEncryptionSetting,
-
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         vision: bool,
         #[serde(skip_serializing_if = "Option::is_none")]

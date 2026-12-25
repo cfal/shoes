@@ -115,6 +115,7 @@ pub struct ClientTransport<'a> {
     pub open: futures::future::BoxFuture<'a, std::io::Result<Box<dyn AsyncStream>>>,
 }
 
+#[cfg(test)]
 impl<'a> ClientTransport<'a> {
     pub fn wrap<F, Fut, S>(self, wrap: F) -> Self
     where

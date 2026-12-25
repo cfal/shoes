@@ -232,6 +232,7 @@ fn encode_request_header(
         ));
     }
 
+    // An overlong hostname is rejected below, so it needs no room.
     let destination_len = remote_location
         .map_or(0, crate::address_codec::location_len)
         .min(259);

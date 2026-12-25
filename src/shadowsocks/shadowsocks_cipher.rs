@@ -10,6 +10,12 @@ pub struct ShadowsocksCipher {
     name: &'static str,
 }
 
+impl PartialEq for ShadowsocksCipher {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
 impl ShadowsocksCipher {
     fn chacha20_ietf_poly1305() -> Self {
         Self::new(&CHACHA20_POLY1305, 32, "chacha20-ietf-poly1305")

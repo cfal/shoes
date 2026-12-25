@@ -1,6 +1,5 @@
 //! DNS connection reuse depends on the route, selection policy and effective credentials.
 use super::*;
-
 use std::sync::Arc;
 
 #[derive(Clone, PartialEq)]

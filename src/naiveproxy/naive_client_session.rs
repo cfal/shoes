@@ -240,7 +240,6 @@ mod transport_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::address::Address;
 
     #[tokio::test(start_paused = true)]
     async fn last_owner_drain_is_bounded_when_peer_stalls() {
@@ -308,25 +307,5 @@ mod tests {
         assert!(weak.upgrade().is_none());
         server.abort();
         let _ = server.await;
-    }
-
-    #[test]
-    fn test_format_authority_ipv4() {
-        use std::net::Ipv4Addr;
-        let loc = NetLocation::new(Address::Ipv4(Ipv4Addr::new(192, 168, 1, 1)), 8080);
-        assert_eq!(loc.authority(), "192.168.1.1:8080");
-    }
-
-    #[test]
-    fn test_format_authority_ipv6() {
-        use std::net::Ipv6Addr;
-        let loc = NetLocation::new(Address::Ipv6(Ipv6Addr::LOCALHOST), 443);
-        assert_eq!(loc.authority(), "[::1]:443");
-    }
-
-    #[test]
-    fn test_format_authority_hostname() {
-        let loc = NetLocation::new(Address::Hostname("example.com".to_string()), 443);
-        assert_eq!(loc.authority(), "example.com:443");
     }
 }

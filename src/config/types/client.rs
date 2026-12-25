@@ -311,7 +311,6 @@ pub enum ClientProxyConfig {
 
         protocol: Box<ClientProxyConfig>,
     },
-
     ShadowTls {
         /// ShadowTLS password for authentication
         #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
@@ -564,7 +563,6 @@ pub enum ResolvedClientProxyConfig {
         user_id: crate::config::Compiled<[u8; 16]>,
         #[serde(skip_serializing_if = "super::vless::VlessEncryptionSetting::is_disabled")]
         encryption: super::vless::VlessEncryptionSetting,
-
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         vision: bool,
         #[serde(skip_serializing_if = "is_true")]

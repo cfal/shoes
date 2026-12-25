@@ -107,13 +107,6 @@ pub struct NetLocation {
 }
 
 impl NetLocation {
-    pub(crate) fn authority(&self) -> String {
-        match self.address() {
-            Address::Ipv6(ip) => format!("[{ip}]:{}", self.port()),
-            _ => self.to_string(),
-        }
-    }
-
     pub const UNSPECIFIED: Self = NetLocation::new(Address::UNSPECIFIED, 0);
 
     pub const fn new(address: Address, port: u16) -> Self {
@@ -203,6 +196,14 @@ impl NetLocation {
             IpAddr::V6(addr) => Address::Ipv6(addr),
         };
         Self { address, port }
+    }
+
+    /// Formats the location for a URI, with brackets around an IPv6 address.
+    pub(crate) fn authority(&self) -> String {
+        match &self.address {
+            Address::Ipv6(ip) => format!("[{ip}]:{}", self.port),
+            _ => self.to_string(),
+        }
     }
 
     pub fn address(&self) -> &Address {
@@ -772,6 +773,14 @@ impl serde::ser::Serialize for NetLocationMask {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn authority_brackets_only_ipv6() {
+        for authority in ["192.168.1.1:8080", "[::1]:443", "example.com:443"] {
+            let location = NetLocation::from_str(authority, None).unwrap();
+            assert_eq!(location.authority(), authority);
+        }
+    }
 
     #[test]
     fn listener_overlap_respects_address_families_and_dual_stack_wildcards() {
