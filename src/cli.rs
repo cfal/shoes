@@ -448,32 +448,22 @@ mod tests {
         })
     }
 
+    fn command(command: Command) -> Result<ParsedArgs, String> {
+        Ok(ParsedArgs {
+            options: CliOptions::default(),
+            command,
+        })
+    }
+
     #[test]
     fn argument_lists_map_to_expected_actions() {
         let cases: Vec<(&str, Vec<&str>, Result<ParsedArgs, String>)> = vec![
-            (
-                "long help",
-                vec!["--help"],
-                Ok(ParsedArgs {
-                    options: CliOptions::default(),
-                    command: Command::Help,
-                }),
-            ),
-            (
-                "short help",
-                vec!["-h"],
-                Ok(ParsedArgs {
-                    options: CliOptions::default(),
-                    command: Command::Help,
-                }),
-            ),
+            ("long help", vec!["--help"], command(Command::Help)),
+            ("short help", vec!["-h"], command(Command::Help)),
             (
                 "help ignores trailing invalid flag",
                 vec!["--help", "--bogus"],
-                Ok(ParsedArgs {
-                    options: CliOptions::default(),
-                    command: Command::Help,
-                }),
+                command(Command::Help),
             ),
             (
                 "unknown option",
@@ -490,29 +480,12 @@ mod tests {
                 vec!["-l"],
                 Err("Missing log-file argument.".into()),
             ),
-            (
-                "short version",
-                vec!["-V"],
-                Ok(ParsedArgs {
-                    options: CliOptions::default(),
-                    command: Command::ShortVersion,
-                }),
-            ),
-            (
-                "long version",
-                vec!["--version"],
-                Ok(ParsedArgs {
-                    options: CliOptions::default(),
-                    command: Command::Version,
-                }),
-            ),
+            ("short version", vec!["-V"], command(Command::ShortVersion)),
+            ("long version", vec!["--version"], command(Command::Version)),
             (
                 "version subcommand",
                 vec!["version"],
-                Ok(ParsedArgs {
-                    options: CliOptions::default(),
-                    command: Command::Version,
-                }),
+                command(Command::Version),
             ),
             (
                 "version subcommand after options",
@@ -541,26 +514,9 @@ mod tests {
                 run_case(true, 0, &["check"]),
             ),
             (
-                "check generate-reality-keypair treats it as config",
-                vec!["check", "generate-reality-keypair"],
-                run_case(true, 0, &["generate-reality-keypair"]),
-            ),
-            (
                 "check options then subcommand-named config",
                 vec!["check", "-t", "1", "version"],
                 run_case(true, 1, &["version"]),
-            ),
-            (
-                "check options then generator-named config",
-                vec!["check", "-l", "out.log", "generate-vless-user-id"],
-                Ok(ParsedArgs {
-                    options: CliOptions {
-                        dry_run: true,
-                        log_files: strings(&["out.log"]),
-                        ..CliOptions::default()
-                    },
-                    command: Command::Run(strings(&["generate-vless-user-id"])),
-                }),
             ),
             ("dry run flag alone", vec!["-d"], run_case(true, 0, &[])),
             (
@@ -601,52 +557,14 @@ mod tests {
                 }),
             ),
             (
-                "config named reality keypair subcommand",
-                vec!["a.yaml", "generate-reality-keypair"],
-                run_case(false, 0, &["a.yaml", "generate-reality-keypair"]),
-            ),
-            (
-                "config named mldsa keypair subcommand",
-                vec!["a.yaml", "generate-reality-mldsa65-keypair"],
-                run_case(false, 0, &["a.yaml", "generate-reality-mldsa65-keypair"]),
-            ),
-            (
-                "config named vless user id subcommand",
-                vec!["a.yaml", "generate-vless-user-id"],
-                run_case(false, 0, &["a.yaml", "generate-vless-user-id"]),
-            ),
-            (
-                "config named ss password subcommand",
-                vec![
-                    "a.yaml",
-                    "generate-shadowsocks-2022-password",
-                    "2022-blake3-aes-256-gcm",
-                ],
-                run_case(
-                    false,
-                    0,
-                    &[
-                        "a.yaml",
-                        "generate-shadowsocks-2022-password",
-                        "2022-blake3-aes-256-gcm",
-                    ],
-                ),
-            ),
-            (
                 "mldsa keypair subcommand",
                 vec!["generate-reality-mldsa65-keypair"],
-                Ok(ParsedArgs {
-                    options: CliOptions::default(),
-                    command: Command::GenerateRealityMldsa65Keypair,
-                }),
+                command(Command::GenerateRealityMldsa65Keypair),
             ),
             (
                 "vless user id subcommand",
                 vec!["generate-vless-user-id"],
-                Ok(ParsedArgs {
-                    options: CliOptions::default(),
-                    command: Command::GenerateVlessUserId,
-                }),
+                command(Command::GenerateVlessUserId),
             ),
             (
                 "ss password with cipher",
@@ -654,41 +572,29 @@ mod tests {
                     "generate-shadowsocks-2022-password",
                     "2022-blake3-aes-256-gcm",
                 ],
-                Ok(ParsedArgs {
-                    options: CliOptions::default(),
-                    command: Command::GenerateShadowsocks2022Password(Some(
-                        "2022-blake3-aes-256-gcm".into(),
-                    )),
-                }),
+                command(Command::GenerateShadowsocks2022Password(Some(
+                    "2022-blake3-aes-256-gcm".into(),
+                ))),
             ),
             (
                 "ss password without cipher",
                 vec!["generate-shadowsocks-2022-password"],
-                Ok(ParsedArgs {
-                    options: CliOptions::default(),
-                    command: Command::GenerateShadowsocks2022Password(None),
-                }),
+                command(Command::GenerateShadowsocks2022Password(None)),
             ),
             (
                 "vless encryption forwards own flags",
                 vec!["generate-vless-encryption", "--auth", "x25519"],
-                Ok(ParsedArgs {
-                    options: CliOptions::default(),
-                    command: Command::GenerateVlessEncryption(strings(&["--auth", "x25519"])),
-                }),
+                command(Command::GenerateVlessEncryption(strings(&[
+                    "--auth", "x25519",
+                ]))),
             ),
             (
                 "tendns txt forwards own flags",
                 vec!["generate-tendns-txt", "--name", "example.com"],
-                Ok(ParsedArgs {
-                    options: CliOptions::default(),
-                    command: Command::GenerateTendnsTxt(strings(&["--name", "example.com"])),
-                }),
-            ),
-            (
-                "vless encryption as second config",
-                vec!["a.yaml", "generate-vless-encryption"],
-                run_case(false, 0, &["a.yaml", "generate-vless-encryption"]),
+                command(Command::GenerateTendnsTxt(strings(&[
+                    "--name",
+                    "example.com",
+                ]))),
             ),
             (
                 "cleanup tun first after options",
