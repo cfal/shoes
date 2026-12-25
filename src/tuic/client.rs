@@ -16,7 +16,7 @@ use crate::{
     tcp::tcp_handler::TcpClientSetupResult,
 };
 
-pub(crate) const MAX_PACKET: usize = wire::MAX_HEADER_LEN + 65535;
+pub(crate) use wire::MAX_PACKET;
 const MAX_COMMAND_WRITERS: usize = 64;
 
 #[derive(Clone)]
@@ -156,6 +156,12 @@ pub(crate) async fn connect(
 }
 
 fn encode_address(out: &mut BytesMut, location: &NetLocation) -> io::Result<()> {
+    validate_address(location)?;
+    wire::encode_address(out, location);
+    Ok(())
+}
+
+fn validate_address(location: &NetLocation) -> io::Result<()> {
     if let Address::Hostname(name) = location.address() {
         if name.is_empty() {
             return Err(invalid("empty TUIC hostname"));
@@ -167,7 +173,6 @@ fn encode_address(out: &mut BytesMut, location: &NetLocation) -> io::Result<()> 
             ));
         }
     }
-    wire::encode_address(out, location);
     Ok(())
 }
 
@@ -177,11 +182,11 @@ fn invalid(message: &'static str) -> io::Error {
 
 #[cfg(test)]
 fn decode_address(input: &mut &[u8]) -> io::Result<Option<NetLocation>> {
-    wire::decode_address(input, wire::EmptyHostnames::Reject)
+    wire::decode_address(input, wire::Side::Client)
 }
 
 pub(crate) fn decode(input: &[u8]) -> io::Result<Fragment<'_>> {
-    let packet = wire::decode_datagram(input, wire::CLIENT_DECODE)?;
+    let packet = wire::decode_datagram(input, wire::Side::Client)?;
     Ok(Fragment {
         session: packet.assoc_id as u32,
         packet: packet.packet_id,
@@ -199,15 +204,14 @@ pub(crate) fn encode(
     payload: &[u8],
     mtu: usize,
 ) -> io::Result<Vec<Bytes>> {
-    let mut address = BytesMut::new();
-    encode_address(&mut address, target)?;
+    validate_address(target)?;
     Ok(wire::encode_datagram(
         session as u16,
         packet,
-        &address,
+        target,
         payload,
         mtu,
-        wire::CLIENT_ENCODE,
+        wire::Side::Client,
     )?
     .collect())
 }

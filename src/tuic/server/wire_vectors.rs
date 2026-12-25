@@ -117,7 +117,7 @@ async fn address_boundaries() {
 #[tokio::test]
 async fn server_fragment_bytes() {
     crate::wire_vectors::server_datagrams(true, |conn, relay, cancel| {
-        run_udp_remote_to_local_datagram_loop(258, conn, relay, cancel)
+        run_udp_remote_to_local_loop(258, conn, relay, cancel, false)
     })
     .await;
 }

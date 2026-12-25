@@ -18,7 +18,7 @@ use crate::resources::{Budget, BudgetPermit};
 
 use super::{COMMAND_TYPE_AUTHENTICATE, COMMAND_TYPE_DISSOCIATE, COMMAND_TYPE_PACKET};
 
-const MAX_PACKET_LEN: usize = super::MAX_HEADER_LEN + 65535;
+use super::wire::{MAX_PACKET, VERSION};
 
 #[derive(Clone, Copy)]
 pub(super) struct Settings {
@@ -35,7 +35,7 @@ impl Settings {
                 .unwrap_or(super::UNI_STREAM_WINDOW as usize)
                 .min(super::UNI_STREAM_WINDOW as usize),
             bi_streams: limits.max_streams_per_connection.unwrap_or(4096),
-            bytes: limits.quic_receive_window.max(MAX_PACKET_LEN),
+            bytes: limits.quic_receive_window.max(MAX_PACKET),
         }
     }
 }
@@ -95,7 +95,7 @@ pub(super) fn command_len(prefix: &[u8]) -> io::Result<Option<usize>> {
     if prefix.len() < 2 {
         return Ok(None);
     }
-    if prefix[0] != 5 {
+    if prefix[0] != VERSION {
         return Err(invalid("invalid TUIC version"));
     }
     Ok(match prefix[1] {

@@ -15,8 +15,11 @@ use tokio_util::sync::CancellationToken;
 use super::wire::UdpPacket;
 use super::wire::{
     self, COMMAND_TYPE_AUTHENTICATE, COMMAND_TYPE_CONNECT, COMMAND_TYPE_DISSOCIATE,
-    COMMAND_TYPE_HEARTBEAT, COMMAND_TYPE_PACKET, MAX_HEADER_LEN,
+    COMMAND_TYPE_HEARTBEAT, COMMAND_TYPE_PACKET,
 };
+use wire::read_address;
+#[cfg(any(test, feature = "fuzzing"))]
+use wire::serialize_address;
 
 #[cfg(test)]
 use crate::address::Address;
@@ -205,7 +208,7 @@ async fn run_heartbeat_loop(
             }
             _ = interval.tick() => {
                 // Send heartbeat datagram: [version, command_heartbeat]
-                let heartbeat = bytes::Bytes::from_static(&[5, COMMAND_TYPE_HEARTBEAT]);
+                let heartbeat = bytes::Bytes::from_static(&[wire::VERSION, COMMAND_TYPE_HEARTBEAT]);
                 if let Err(e) = connection.send_datagram(heartbeat) {
                     // Per sing-box reference, heartbeat failure should close the connection
                     return Err(std::io::Error::other(format!("heartbeat failed: {e}")));
@@ -290,17 +293,6 @@ async fn run_bidirectional_loop(
     Ok(())
 }
 
-async fn read_address<R: tokio::io::AsyncRead + Unpin>(
-    recv: &mut R,
-    stream_reader: &mut StreamReader,
-) -> std::io::Result<Option<NetLocation>> {
-    wire::read_address(recv, stream_reader, wire::EmptyHostnames::Allow).await
-}
-
-fn serialize_address(location: &NetLocation) -> Vec<u8> {
-    wire::serialize_address(location)
-}
-
 async fn process_tcp_stream(
     client_proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
@@ -308,7 +300,7 @@ async fn process_tcp_stream(
 ) -> std::io::Result<()> {
     let mut stream_reader = StreamReader::new_with_buffer_size(1024);
     let tuic_version = stream_reader.read_u8(&mut stream).await?;
-    if tuic_version != 5 {
+    if tuic_version != wire::VERSION {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("invalid tuic version: {tuic_version}"),
@@ -445,23 +437,14 @@ impl UdpSession {
 
         session.task = Some(
             crate::network_tasks::spawn(async move {
-                let result = if is_uni_stream {
-                    run_udp_remote_to_local_stream_loop(
-                        assoc_id,
-                        connection,
-                        client_socket,
-                        session_cancel_token,
-                    )
-                    .await
-                } else {
-                    run_udp_remote_to_local_datagram_loop(
-                        assoc_id,
-                        connection,
-                        client_socket,
-                        session_cancel_token,
-                    )
-                    .await
-                };
+                let result = run_udp_remote_to_local_loop(
+                    assoc_id,
+                    connection,
+                    client_socket,
+                    session_cancel_token,
+                    is_uni_stream,
+                )
+                .await;
                 if let Err(e) = result {
                     error!("UDP remote-to-local write loop ended with error: {e}");
                 }
@@ -473,47 +456,21 @@ impl UdpSession {
     }
 }
 
-async fn run_udp_remote_to_local_stream_loop(
-    assoc_id: u16,
-    connection: quinn::Connection,
-    socket: Arc<UdpRelay>,
-    cancel_token: CancellationToken,
-) -> std::io::Result<()> {
-    let mut next_packet_id: u16 = 0;
-    let mut loop_count: u8 = 0;
-
-    loop {
-        let (payload, src_addr) = tokio::select! {
-            _ = cancel_token.cancelled() => return Ok(()),
-            result = socket.recv() => result?,
-        };
-
-        // Yield periodically to allow quinn's internal tasks to run (keepalives, ACKs, etc.)
-        loop_count = loop_count.wrapping_add(1);
-        if loop_count == 0 {
-            tokio::task::yield_now().await;
-        }
-
-        let packet_id = next_packet_id;
-        next_packet_id = next_packet_id.wrapping_add(1);
-
-        let address_bytes = serialize_address(&src_addr);
-        let frame = wire::put_packet(assoc_id, packet_id, 1, 0, Some(&address_bytes), &payload);
-        let mut send_stream = connection.open_uni().await?;
-        write_all(&mut send_stream, &frame).await?;
-        send_stream.finish()?;
-    }
-}
-
-async fn run_udp_remote_to_local_datagram_loop(
+async fn run_udp_remote_to_local_loop(
     assoc_id: u16,
     connection: quinn::Connection,
     client_socket: Arc<UdpRelay>,
     cancel_token: CancellationToken,
+    is_uni_stream: bool,
 ) -> std::io::Result<()> {
-    let max_datagram_size = connection
-        .max_datagram_size()
-        .ok_or_else(|| std::io::Error::other("datagram not supported by remote endpoint"))?;
+    let mtu =
+        if is_uni_stream {
+            None
+        } else {
+            Some(connection.max_datagram_size().ok_or_else(|| {
+                std::io::Error::other("datagram not supported by remote endpoint")
+            })?)
+        };
 
     let mut next_packet_id: u16 = 0;
     let mut loop_count: u8 = 0;
@@ -533,21 +490,28 @@ async fn run_udp_remote_to_local_datagram_loop(
         let packet_id = next_packet_id;
         next_packet_id = next_packet_id.wrapping_add(1);
 
-        let address_bytes = serialize_address(&src_addr);
-        for datagram in wire::encode_datagram(
-            assoc_id,
-            packet_id,
-            &address_bytes,
-            &payload,
-            max_datagram_size,
-            wire::SERVER_ENCODE,
-        )? {
-            connection
-                .send_datagram(datagram)
-                .map_err(|e| std::io::Error::other(format!("Failed to send datagram: {e}")))?;
+        if let Some(max_datagram_size) = mtu {
+            for datagram in wire::encode_datagram(
+                assoc_id,
+                packet_id,
+                &src_addr,
+                &payload,
+                max_datagram_size,
+                wire::Side::Server,
+            )? {
+                connection
+                    .send_datagram(datagram)
+                    .map_err(|e| std::io::Error::other(format!("Failed to send datagram: {e}")))?;
+            }
+        } else {
+            let frame = wire::put_packet(assoc_id, packet_id, 1, 0, Some(&src_addr), &payload);
+            let mut send_stream = connection.open_uni().await?;
+            write_all(&mut send_stream, &frame).await?;
+            send_stream.finish()?;
         }
     }
 }
+
 async fn run_unidirectional_loop(
     connection: quinn::Connection,
     client_proxy_selector: Arc<ClientProxySelector>,
@@ -801,7 +765,7 @@ async fn process_udp_packet(
 }
 
 fn parse_udp_packet(data: &[u8]) -> std::io::Result<wire::UdpPacket<'_>> {
-    wire::decode_datagram(data, wire::SERVER_DECODE)
+    wire::decode_datagram(data, wire::Side::Server)
 }
 
 async fn run_datagram_loop(
@@ -823,7 +787,7 @@ async fn run_datagram_loop(
         }
 
         let tuic_version = data[0];
-        if tuic_version != 5 {
+        if tuic_version != wire::VERSION {
             return Err(std::io::Error::other(format!(
                 "unknown version: {tuic_version}"
             )));
