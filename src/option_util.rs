@@ -178,11 +178,9 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for OneOrSome<T> {
 }
 
 impl<T> OneOrSome<T> {
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        match self {
-            OneOrSome::One(_) => 1,
-            OneOrSome::Some(v) => v.len(),
-        }
+        self.as_slice().len()
     }
 
     pub fn into_vec(self) -> Vec<T> {
