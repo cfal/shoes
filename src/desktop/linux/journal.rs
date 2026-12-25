@@ -66,7 +66,7 @@ impl Journal {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&root)?;
         private(&directory.metadata()?)?;
-        let lock = private::options(libc::O_CLOEXEC)
+        let lock = private::options(false)
             .read(true)
             .write(true)
             .create(true)
@@ -90,10 +90,7 @@ impl Journal {
     }
 
     pub(super) fn load(&self) -> io::Result<Option<Record>> {
-        let file = match private::options(libc::O_CLOEXEC)
-            .read(true)
-            .open(&self.path)
-        {
+        let file = match private::options(false).read(true).open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
@@ -117,7 +114,7 @@ impl Journal {
 
     pub(super) fn save(&self, record: &Record) -> io::Result<()> {
         let path = self.path.with_extension("pending");
-        let mut file = private::options(libc::O_CLOEXEC)
+        let mut file = private::options(false)
             .write(true)
             .create(true)
             .truncate(true)

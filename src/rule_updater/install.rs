@@ -392,7 +392,7 @@ fn open_at(directory: &File, name: &CString, flags: i32) -> io::Result<File> {
         libc::openat(
             directory.as_raw_fd(),
             name.as_ptr(),
-            private::nofollow(flags | libc::O_NONBLOCK | libc::O_CLOEXEC),
+            libc::O_NOFOLLOW | flags | libc::O_NONBLOCK | libc::O_CLOEXEC,
             0o600,
         )
     };

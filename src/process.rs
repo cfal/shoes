@@ -86,12 +86,9 @@ async fn load_candidate(
         #[cfg(not(unix))]
         let _ = (cache_lease, retained_ranges);
         let (configs, _) = config::convert_cert_paths(configs).await?;
-        let memory = crate::rule_set::MemorySources::new();
         #[cfg(unix)]
-        let (mut configs, mut memory) = (configs, memory);
-        #[cfg(unix)]
-        if for_runtime {
-            (configs, memory) = crate::rule_updater::bootstrap(
+        let (configs, memory) = if for_runtime {
+            crate::rule_updater::bootstrap(
                 configs,
                 retained_ranges,
                 previous_servers
@@ -99,8 +96,12 @@ async fn load_candidate(
                     .unwrap_or_default(),
                 cache_lease.clone(),
             )
-            .await?;
-        }
+            .await?
+        } else {
+            (configs, crate::rule_set::MemorySources::new())
+        };
+        #[cfg(not(unix))]
+        let memory = crate::rule_set::MemorySources::new();
         let snapshot = if memory.is_empty() {
             Vec::new()
         } else {

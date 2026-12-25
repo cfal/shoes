@@ -765,17 +765,16 @@ pub(crate) fn load_memory<C>(
     })
 }
 
-enum SourceInput<#[cfg(unix)] 'a> {
+enum SourceInput<'a> {
     File(std::fs::File),
-    #[cfg(unix)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     Memory(&'a [u8]),
 }
 
 fn read_data<C>(
     source: &RuleSource<C>,
     path: PathBuf,
-    #[cfg(unix)] mut input: SourceInput<'_>,
-    #[cfg(not(unix))] mut input: SourceInput,
+    mut input: SourceInput<'_>,
     compiler: &mut Compiler,
 ) -> io::Result<(Format, Arc<Predicate>)> {
     let url_hint = source.url_format()?;
@@ -789,7 +788,6 @@ fn read_data<C>(
             }
             metadata.len()
         }
-        #[cfg(unix)]
         SourceInput::Memory(bytes) => bytes.len() as u64,
     };
     if size > MAX_INPUT as u64 {
@@ -803,7 +801,6 @@ fn read_data<C>(
             file.read_exact(prefix)?;
             file.rewind()?;
         }
-        #[cfg(unix)]
         SourceInput::Memory(bytes) => prefix.copy_from_slice(&bytes[..prefix.len()]),
     }
     let remote_hint = compiler.remote_files.get(&path).copied().flatten();
@@ -841,7 +838,6 @@ fn read_data<C>(
             let factor = if format == Format::SingboxJson { 4 } else { 2 };
             compiler.charge(size.saturating_mul(factor).saturating_add(64), 0)?;
             let bytes: std::borrow::Cow<'_, [u8]> = match input {
-                #[cfg(unix)]
                 SourceInput::Memory(bytes) => std::borrow::Cow::Borrowed(bytes),
                 SourceInput::File(file) => {
                     let mut bytes = Vec::with_capacity(size + 1);

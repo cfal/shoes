@@ -1,4 +1,3 @@
-#[cfg(unix)]
 use crate::private_file as private;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -395,10 +394,7 @@ struct State {
 }
 
 fn open_private(path: &Path, new: bool) -> io::Result<File> {
-    #[cfg(unix)]
-    let mut options = private::options(0);
-    #[cfg(not(unix))]
-    let mut options = std::fs::OpenOptions::new();
+    let mut options = private::options(false);
     options.read(true).write(true);
     if new {
         options.create_new(true);
@@ -429,9 +425,13 @@ pub(super) fn lock_state(config: &AcmeConfig) -> io::Result<File> {
     builder.create(&config.state_dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(&config.state_dir)?;
-        if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+        if private::check_access(
+            &std::fs::metadata(&config.state_dir)?,
+            Some(private::effective_uid()),
+            0o077,
+        )
+        .is_err()
+        {
             return Err(invalid(
                 "ACME state_dir must be owner-only and owned by the current user",
             ));
@@ -450,10 +450,7 @@ fn load(config: &AcmeConfig) -> io::Result<Option<State>> {
 
 #[cfg_attr(not(unix), allow(unused_variables))]
 fn load_state(config: &AcmeConfig, check_owner: bool) -> io::Result<Option<State>> {
-    #[cfg(unix)]
-    let mut options = private::options(0);
-    #[cfg(not(unix))]
-    let mut options = std::fs::OpenOptions::new();
+    let mut options = private::options(false);
     options.read(true);
     let file = match options.open(config.state_dir.join("state.json")) {
         Ok(file) => file,

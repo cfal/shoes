@@ -1,20 +1,26 @@
-use std::fs::{Metadata, OpenOptions};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::{
+    fs::Metadata,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+};
 
-pub(crate) const fn nofollow(flags: i32) -> i32 {
-    libc::O_NOFOLLOW | flags
-}
-
-pub(crate) fn options(flags: i32) -> OpenOptions {
+#[cfg_attr(not(unix), allow(unused_mut, unused_variables))]
+pub(crate) fn options(nonblocking: bool) -> OpenOptions {
     let mut options = OpenOptions::new();
-    options.mode(0o600).custom_flags(nofollow(flags));
+    #[cfg(unix)]
+    options
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | if nonblocking { libc::O_NONBLOCK } else { 0 });
     options
 }
 
+#[cfg(unix)]
 pub(crate) fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+#[cfg(unix)]
 #[derive(Debug, PartialEq)]
 pub(crate) enum Violation {
     Type,
@@ -22,6 +28,7 @@ pub(crate) enum Violation {
     Mode,
 }
 
+#[cfg(unix)]
 pub(crate) fn check_regular(
     metadata: &Metadata,
     uid: u32,
@@ -33,6 +40,7 @@ pub(crate) fn check_regular(
     check_access(metadata, Some(uid), forbidden)
 }
 
+#[cfg(unix)]
 pub(crate) fn check_access(
     metadata: &Metadata,
     uid: Option<u32>,
@@ -47,7 +55,7 @@ pub(crate) fn check_access(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -56,7 +64,7 @@ mod tests {
     fn open_refuses_links_and_preserves_missing_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state");
-        let mut read = options(libc::O_NONBLOCK);
+        let mut read = options(true);
         read.read(true);
         assert_eq!(
             read.open(&path).unwrap_err().kind(),

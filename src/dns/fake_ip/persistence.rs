@@ -1,7 +1,6 @@
-#[cfg(unix)]
 use crate::private_file as private;
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -166,10 +165,7 @@ fn state_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn open_state_file(path: &Path, lock: bool) -> io::Result<File> {
-    #[cfg(unix)]
-    let mut options = private::options(libc::O_NONBLOCK);
-    #[cfg(not(unix))]
-    let mut options = OpenOptions::new();
+    let mut options = private::options(true);
     options.read(true).write(lock).create(lock);
     let context =
         |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", path.display()));
@@ -277,14 +273,10 @@ impl SnapshotStore {
             self.path.file_name().unwrap().to_string_lossy(),
             rand::random::<u64>()
         ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&path)?;
+        let mut file = private::options(false)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
         let result = (|| {
             let mut writer = BufWriter::new(&mut file);
             serde_json::to_writer(&mut writer, snapshot).map_err(invalid_json)?;
@@ -665,7 +657,7 @@ mod tests {
     #[cfg(unix)]
     fn create_private(path: &Path) {
         use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new()
+        std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)

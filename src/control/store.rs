@@ -1,4 +1,3 @@
-#[cfg(unix)]
 use crate::private_file as private;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -84,10 +83,9 @@ fn private_file(file: &File) -> io::Result<()> {
 }
 
 fn private_options() -> OpenOptions {
-    #[cfg(unix)]
-    let options = private::options(libc::O_NONBLOCK | libc::O_CLOEXEC);
-    #[cfg(not(unix))]
-    let mut options = OpenOptions::new();
+    let options = private::options(true);
+    #[cfg(windows)]
+    let mut options = options;
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
