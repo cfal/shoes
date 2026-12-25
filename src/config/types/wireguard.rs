@@ -87,7 +87,7 @@ pub struct WireguardDeviceConfig {
     pub resource_limits: TunResourceLimits,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct WireguardClientRecord<C> {
     pub private_key: WireguardKey,

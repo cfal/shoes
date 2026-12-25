@@ -503,7 +503,7 @@ impl ClientProxyConfig {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct TlsClientRecord<P> {
     #[serde(
@@ -559,7 +559,7 @@ impl<P> std::fmt::Debug for TlsClientRecord<P> {
 
 pub type TlsClientConfig = TlsClientRecord<ClientProxyConfig>;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct WebsocketClientRecord<P> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -600,7 +600,7 @@ fn serialize_headers<S: serde::Serializer>(
 
 pub type WebsocketClientConfig = WebsocketClientRecord<ClientProxyConfig>;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ResolvedClientProxyConfig {
     #[serde(rename = "sudoku_mask")]
@@ -757,6 +757,28 @@ impl ResolvedClientProxyConfig {
             ResolvedClientProxyConfig::Anytls { .. } => "AnyTLS",
             ResolvedClientProxyConfig::Naiveproxy { .. } => "NaiveProxy",
         }
+    }
+}
+
+impl<P: PartialEq> PartialEq for ClientRecord<P> {
+    fn eq(&self, other: &Self) -> bool {
+        // Selection paths are compared separately from dialing settings.
+        let Self {
+            name: _,
+            control: _,
+            address,
+            bind_interface,
+            transport,
+            tcp_settings,
+            quic_settings,
+            protocol,
+        } = self;
+        address == &other.address
+            && bind_interface == &other.bind_interface
+            && transport == &other.transport
+            && tcp_settings == &other.tcp_settings
+            && quic_settings == &other.quic_settings
+            && protocol == &other.protocol
     }
 }
 

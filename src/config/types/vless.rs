@@ -88,6 +88,12 @@ impl VlessEncryptionLimits {
     }
 }
 
+impl PartialEq for VlessEncryptionSetting {
+    fn eq(&self, other: &Self) -> bool {
+        (self.is_disabled() && other.is_disabled()) || self.as_str() == other.as_str()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

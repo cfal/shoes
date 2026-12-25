@@ -42,7 +42,7 @@ pub enum Format {
     GeoipDat,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RuleSource<C = crate::config::ClientChain> {
     #[serde(default)]
@@ -63,7 +63,7 @@ pub struct RuleSource<C = crate::config::ClientChain> {
     pub attributes: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Download<C = crate::config::ClientChain> {
     pub client_chain: C,

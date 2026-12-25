@@ -428,10 +428,8 @@ pub enum ClientChainHop {
 impl ClientChainHop {
     pub(crate) fn selections(&self) -> &[ConfigSelection<ClientConfig>] {
         match self {
-            Self::Single(member) | Self::Pool(OneOrSome::One(member)) => {
-                std::slice::from_ref(member)
-            }
-            Self::Pool(OneOrSome::Some(members)) => members.as_slice(),
+            Self::Single(member) => std::slice::from_ref(member),
+            Self::Pool(members) => members.as_slice(),
         }
     }
 }

@@ -10,7 +10,7 @@ where
         .map_err(|_| serde::de::Error::custom("expected a credential string"))
 }
 
-#[derive(Default, Debug, Clone, Serialize)]
+#[derive(Default, Debug, Clone, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum NoneOrOne<T> {
     #[default]
@@ -123,31 +123,6 @@ impl<T> NoneOrSome<T> {
             NoneOrSome::Some(v) => NoneOrSome::Some(v.into_iter().map(f).collect()),
         }
     }
-
-    pub fn _filter<F>(self, f: F) -> Self
-    where
-        F: Fn(&T) -> bool,
-    {
-        match self {
-            NoneOrSome::Unspecified => NoneOrSome::Unspecified,
-            NoneOrSome::None => NoneOrSome::None,
-            NoneOrSome::One(item) => {
-                if f(&item) {
-                    NoneOrSome::One(item)
-                } else {
-                    NoneOrSome::None
-                }
-            }
-            NoneOrSome::Some(v) => {
-                let filtered: Vec<T> = v.into_iter().filter(f).collect();
-                if filtered.is_empty() {
-                    NoneOrSome::None
-                } else {
-                    NoneOrSome::Some(filtered)
-                }
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -237,13 +212,10 @@ impl<T> OneOrSome<T> {
         }
     }
 
-    pub fn _contains(&self, x: &T) -> bool
-    where
-        T: PartialEq,
-    {
+    pub(crate) fn as_slice(&self) -> &[T] {
         match self {
-            OneOrSome::One(item) => item == x,
-            OneOrSome::Some(v) => v.contains(x),
+            Self::One(v) => std::slice::from_ref(v),
+            Self::Some(v) => v,
         }
     }
 }
@@ -255,6 +227,21 @@ impl<T> Iterator for SingleItemIter<T> {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.0.take()
+    }
+}
+
+impl<T: PartialEq> PartialEq for NoneOrSome<T> {
+    fn eq(&self, other: &Self) -> bool {
+        fn list<T>(v: &NoneOrSome<T>) -> Option<Option<&[T]>> {
+            match v {
+                NoneOrSome::Unspecified => None,
+                NoneOrSome::None => Some(None),
+                NoneOrSome::One(v) => Some(Some(std::slice::from_ref(v))),
+                NoneOrSome::Some(v) => Some(Some(v)),
+            }
+        }
+
+        list(self) == list(other)
     }
 }
 

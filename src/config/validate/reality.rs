@@ -54,10 +54,7 @@ pub(super) fn validate_reality_server_short_ids(
     short_ids: OneOrSome<String>,
     target_name: &str,
 ) -> std::io::Result<OneOrSome<Compiled<[u8; 8]>>> {
-    let is_default = match &short_ids {
-        OneOrSome::One(id) => id == DEFAULT_REALITY_SHORT_ID,
-        OneOrSome::Some(ids) => ids.len() == 1 && ids[0] == DEFAULT_REALITY_SHORT_ID,
-    };
+    let is_default = short_ids.as_slice() == [DEFAULT_REALITY_SHORT_ID];
 
     if is_default {
         log::warn!(
@@ -93,14 +90,8 @@ pub(super) fn validate_reality_server_short_ids(
         }
     }
 
-    let convert = |text: String| decode_short_id(&text).map(|bytes| Compiled::new(text, bytes));
-    Ok(match short_ids {
-        OneOrSome::One(id) => OneOrSome::One(convert(id)?),
-        OneOrSome::Some(ids) => OneOrSome::Some(
-            ids.into_iter()
-                .map(convert)
-                .collect::<std::io::Result<_>>()?,
-        ),
+    crate::config::plan_ops::map_one(short_ids, &mut |text| {
+        decode_short_id(&text).map(|bytes| Compiled::new(text, bytes))
     })
 }
 

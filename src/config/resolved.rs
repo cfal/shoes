@@ -216,14 +216,14 @@ pub struct ChainPlan<C> {
     pub(crate) hops: OneOrSome<HopPlan<C>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum HopPlan<C> {
     Single(C),
     Choice(Box<ChoicePlan<C>>),
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ChoicePlan<C> {
     pub(crate) name: String,
     pub(crate) group_type: GroupType,
@@ -273,6 +273,18 @@ impl Default for ResolvedRuleConfig {
 impl ResolvedDnsConfig {
     pub fn resolved_group(&self) -> Option<&str> {
         self.group.as_deref()
+    }
+}
+
+impl<C: PartialEq> PartialEq for ChainPlan<C> {
+    fn eq(&self, other: &Self) -> bool {
+        self.hops.as_slice() == other.hops.as_slice()
+    }
+}
+// Device IDs and prepared connectors belong to one running generation.
+impl PartialEq for ResolvedWireguardClientConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.settings == other.settings
     }
 }
 

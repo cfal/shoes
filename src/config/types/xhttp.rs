@@ -347,7 +347,7 @@ impl Default for XhttpPool {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct XhttpClientRecord<P> {
     #[serde(default)]

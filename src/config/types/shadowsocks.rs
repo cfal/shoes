@@ -5,6 +5,30 @@ use serde::Deserialize;
 
 use crate::shadowsocks::ShadowsocksCipher;
 
+#[derive(PartialEq)]
+enum Shadowsocks<'a> {
+    Legacy(&'static str, &'a str),
+    Aead2022(&'static str, &'a [u8], &'a [Box<[u8]>]),
+}
+
+fn shadowsocks_key(c: &ShadowsocksConfig) -> Shadowsocks<'_> {
+    match c {
+        ShadowsocksConfig::Legacy { cipher, password } => {
+            Shadowsocks::Legacy(cipher.name(), password)
+        }
+        ShadowsocksConfig::Aead2022 {
+            cipher,
+            key_bytes,
+            identity_keys,
+        } => Shadowsocks::Aead2022(cipher.name(), key_bytes, identity_keys),
+    }
+}
+
+impl PartialEq for ShadowsocksConfig {
+    fn eq(&self, other: &Self) -> bool {
+        shadowsocks_key(self) == shadowsocks_key(other)
+    }
+}
 #[derive(Clone)]
 pub enum ShadowsocksConfig {
     Legacy {
