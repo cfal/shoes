@@ -95,7 +95,8 @@ impl User {
                 udp_enabled: true,
             },
             Self::Tuic => ResolvedServerProxyConfig::TuicV5 {
-                uuid: crate::config::Compiled::uuid("550e8400-e29b-41d4-a716-446655440000".into()).unwrap(),
+                uuid: crate::config::Compiled::uuid("550e8400-e29b-41d4-a716-446655440000".into())
+                    .unwrap(),
                 password: "password".into(),
                 zero_rtt_handshake: false,
             },
