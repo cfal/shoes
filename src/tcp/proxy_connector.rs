@@ -78,13 +78,6 @@ pub trait ProxyConnector: Send + Sync + Debug {
     /// Whether the connector can relay UDP, independently of its carrier transport.
     fn supports_udp(&self) -> bool;
 
-    async fn try_reuse_tcp_stream(
-        &self,
-        _target: &ResolvedLocation,
-    ) -> std::io::Result<Option<TcpClientSetupResult>> {
-        Ok(None)
-    }
-
     /// Setup protocol on existing stream.
     ///
     /// # Arguments

@@ -132,16 +132,6 @@ impl ProxyConnector for ProxyConnectorImpl {
         self.client_handler.supports_udp_over_tcp()
     }
 
-    async fn try_reuse_tcp_stream(
-        &self,
-        target: &ResolvedLocation,
-    ) -> std::io::Result<Option<TcpClientSetupResult>> {
-        if self.xhttp.is_some() {
-            return Ok(None);
-        }
-        self.client_handler.try_reuse_tcp_stream(target).await
-    }
-
     async fn setup_tcp_stream(
         &self,
         stream: Box<dyn AsyncStream>,
@@ -446,6 +436,222 @@ mod tests {
         fn bind_interface(&self) -> Option<&str> {
             None
         }
+    }
+
+    #[tokio::test]
+    async fn pinned_routes_to_one_h2_proxy_keep_separate_sessions() {
+        use crate::client_proxy_chain::{ClientProxyChain, InitialHopEntry};
+        use crate::http_handler::{HttpTcpClientHandler, h2_tests::marker_carrier};
+        let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entries = [b'A', b'B']
+            .into_iter()
+            .map(|marker| {
+                let (client, _server) = marker_carrier(10, marker, false);
+                InitialHopEntry::Direct(Arc::new(OneTransport {
+                    stream: std::sync::Mutex::new(Some(client)),
+                    connects: connects.clone(),
+                }))
+            })
+            .collect();
+        let proxy = ProxyConnectorImpl {
+            location: NetLocation::from_str("127.0.0.1:443", None).unwrap(),
+            xhttp: None,
+            client_handler: Box::new(HttpTcpClientHandler::new(
+                None,
+                None,
+                crate::config::HttpVersion::H2,
+            )),
+        };
+        assert!(!proxy.needs_carrier_dialer());
+        let chain = ClientProxyChain::new(entries, vec![vec![Box::new(proxy)]]);
+        for expected in [b'A', b'B', b'A', b'B'] {
+            let target = NetLocation::from_str("example.com:443", None)
+                .unwrap()
+                .into();
+            let mut result = chain
+                .connect_tcp_pinned(target, &mock_resolver())
+                .await
+                .unwrap();
+            assert_eq!(result.client_stream.read_u8().await.unwrap(), expected);
+        }
+        assert_eq!(connects.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn h2_reuses_one_handshake_through_each_transport() {
+        use crate::client_proxy_chain::{ClientProxyChain, InitialHopEntry};
+        use crate::tcp::socket_connector_impl::SocketConnectorImpl;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        for layer in ["websocket", "shadowtls", "xhttp", "xhttp-socks"] {
+            let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let forward =
+                json!({"type":"portforward","target":peer.local_addr().unwrap().to_string()});
+            let http = json!({"type":"http","http_version":"h2"});
+            let (server, client) = match layer {
+                "websocket" => (
+                    json!({"type":"websocket","targets":[{"protocol":forward}]}),
+                    json!({"type":"websocket","protocol":http}),
+                ),
+                "shadowtls" => (
+                    json!({"type":"tls","shadowtls_targets":{"localhost":{
+                        "password":"secret","handshake":{"cert":cert.cert.pem(),"key":cert.signing_key.serialize_pem()},"protocol":forward
+                    }}}),
+                    json!({"type":"shadowtls","password":"secret","sni_hostname":"localhost","protocol":http}),
+                ),
+                "xhttp-socks" => (
+                    json!({"type":"xhttp","http_version":"h2","path":"/tunnel","protocol":{"type":"socks"}}),
+                    json!({"type":"xhttp","http_version":"h2","path":"/tunnel","mode":"stream-one","protocol":{"type":"socks"}}),
+                ),
+                _ => (
+                    json!({"type":"xhttp","http_version":"h2","path":"/tunnel","protocol":forward}),
+                    json!({"type":"xhttp","http_version":"h2","path":"/tunnel","mode":"stream-one","protocol":http}),
+                ),
+            };
+            let resolver = mock_resolver();
+            let mut retries = 3;
+            let (address, handles) = loop {
+                let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let address = reservation.local_addr().unwrap().to_string();
+                let config = crate::config::create_server_configs(
+                    serde_json::from_value(json!([{"address":address,"protocol":server}])).unwrap(),
+                )
+                .unwrap()
+                .configs
+                .remove(0);
+                drop(reservation);
+                match crate::tcp::tcp_server::start_servers(config, resolver.clone()).await {
+                    Ok(handles) => break (address, handles),
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && retries > 0 => {
+                        retries -= 1;
+                    }
+                    Err(error) => panic!("{layer} listener failed: {error}"),
+                }
+            };
+            let config: crate::config::ResolvedClientConfig =
+                crate::config::test_support::from_json(
+                    json!({"address":address,"protocol":client}),
+                )
+                .unwrap();
+            let socket = SocketConnectorImpl::from_config(&config, Some(&config.address)).unwrap();
+            let proxy = ProxyConnectorImpl::from_config(config, resolver.clone())
+                .unwrap()
+                .unwrap();
+            assert_eq!(proxy.needs_carrier_dialer(), layer.starts_with("xhttp"));
+            let mut subsequent: Vec<Vec<Box<dyn ProxyConnector>>> = Vec::new();
+            if layer == "xhttp-socks" {
+                let config = crate::config::test_support::from_json(json!({
+                    "address":peer.local_addr().unwrap().to_string(),"protocol":http
+                }))
+                .unwrap();
+                let h2 = ProxyConnectorImpl::from_config(config, resolver.clone())
+                    .unwrap()
+                    .unwrap();
+                subsequent.push(vec![Box::new(h2)]);
+            }
+            let chain = ClientProxyChain::new(
+                vec![InitialHopEntry::Proxy {
+                    socket: Arc::new(socket),
+                    proxy: Box::new(proxy),
+                }],
+                subsequent,
+            );
+            // Each completed outer handshake forwards one carrier to this H2 peer.
+            let handshakes = Arc::new(AtomicUsize::new(0));
+            let count = handshakes.clone();
+            let mut tasks = tokio::task::JoinSet::new();
+            tasks.spawn(async move {
+                let mut sessions = tokio::task::JoinSet::new();
+                loop {
+                    let (stream, _) = peer.accept().await.unwrap();
+                    let count = count.clone();
+                    sessions.spawn(async move {
+                        let mut h2 = h2::server::handshake(stream).await.unwrap();
+                        count.fetch_add(1, Ordering::Relaxed);
+                        while let Some(Ok((request, mut reply))) = h2.accept().await {
+                            assert_eq!(request.method(), http::Method::CONNECT);
+                            let marker = request.uri().port_u16().unwrap() as u8;
+                            let mut send =
+                                reply.send_response(http::Response::new(()), false).unwrap();
+                            send.send_data(vec![marker].into(), true).unwrap();
+                        }
+                    });
+                }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                for port in [80u8, 81] {
+                    let target =
+                        NetLocation::from_str(&format!("example.com:{port}"), None).unwrap();
+                    let mut tunnel = chain
+                        .connect_tcp(target.into(), &resolver)
+                        .await
+                        .unwrap()
+                        .client_stream;
+                    assert_eq!(tunnel.read_u8().await.unwrap(), port, "{layer}");
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{layer} stalled"));
+            assert_eq!(handshakes.load(Ordering::Relaxed), 1, "{layer}");
+            for handle in handles {
+                handle.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "manual HTTP/2 setup and reuse measurement"]
+    async fn measure_h2_chain_setup() {
+        use crate::client_proxy_chain::{ClientProxyChain, InitialHopEntry};
+        use crate::http_handler::{HttpTcpClientHandler, h2_tests::marker_carrier};
+        let target: ResolvedLocation = NetLocation::from_str("example.com:443", None)
+            .unwrap()
+            .into();
+        let resolver = mock_resolver();
+        let mut cold = std::time::Duration::ZERO;
+        let mut warm = std::time::Duration::ZERO;
+        for _ in 0..20 {
+            let (client, server) = marker_carrier(1000, b'A', false);
+            let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let chain = ClientProxyChain::new(
+                vec![InitialHopEntry::Proxy {
+                    socket: Arc::new(OneTransport {
+                        stream: std::sync::Mutex::new(Some(client)),
+                        connects: connects.clone(),
+                    }),
+                    proxy: Box::new(ProxyConnectorImpl {
+                        xhttp: None,
+                        location: NetLocation::from_str("127.0.0.1:443", None).unwrap(),
+                        client_handler: Box::new(HttpTcpClientHandler::new(
+                            None,
+                            None,
+                            crate::config::HttpVersion::H2,
+                        )),
+                    }),
+                }],
+                vec![],
+            );
+            let start = std::time::Instant::now();
+            let first = chain.connect_tcp(target.clone(), &resolver).await.unwrap();
+            cold += start.elapsed();
+            let start = std::time::Instant::now();
+            for _ in 0..100 {
+                let mut result = chain.connect_tcp(target.clone(), &resolver).await.unwrap();
+                assert_eq!(result.client_stream.read_u8().await.unwrap(), b'A');
+            }
+            warm += start.elapsed();
+            assert_eq!(connects.load(std::sync::atomic::Ordering::Relaxed), 1);
+            drop(first);
+            server.abort();
+        }
+        eprintln!(
+            "cold {:?}, warm {} requests/s",
+            cold / 20,
+            2000.0 / warm.as_secs_f64()
+        );
     }
 
     #[tokio::test]

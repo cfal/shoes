@@ -21,7 +21,7 @@ use std::time::Duration;
 
 /// Test: Shoes SS server + SS client chain with UDP support
 ///
-/// This tests the newly implemented client UDP support in ShadowsocksTcpHandler.
+/// This tests the newly implemented client UDP support in ShadowsocksTcpClientHandler.
 /// Architecture:
 ///   sing-box SOCKS5 (UoT client) -> shoes SS server -> shoes SS client (UoT) -> sing-box SS server -> UDP echo
 ///

@@ -174,15 +174,6 @@ pub trait TcpClientHandler: Send + Sync + Debug {
         Ok(())
     }
 
-    /// Opens a logical stream on an existing session without acquiring a new transport.
-    /// Only a miss permits cold setup; an open error must not retry the request.
-    async fn try_reuse_tcp_stream(
-        &self,
-        _target: &ResolvedLocation,
-    ) -> std::io::Result<Option<TcpClientSetupResult>> {
-        Ok(None)
-    }
-
     /// Setup a client connection through this proxy.
     ///
     /// # Arguments
@@ -223,5 +214,87 @@ pub trait TcpClientHandler: Send + Sync + Debug {
             std::io::ErrorKind::Unsupported,
             "UDP-over-TCP not supported by this protocol",
         ))
+    }
+}
+
+pub(crate) trait Layered: Debug + Send + Sync {
+    fn inner(&self) -> &dyn TcpClientHandler;
+    fn wrap_stream(
+        &self,
+        stream: Box<dyn AsyncStream>,
+    ) -> impl Future<Output = std::io::Result<Box<dyn AsyncStream>>> + Send;
+
+    fn wrap_transport<'a>(&'a self, transport: ClientTransport<'a>) -> ClientTransport<'a> {
+        ClientTransport {
+            route: transport.route,
+            open: Box::pin(async move { self.wrap_stream(transport.open.await?).await }),
+        }
+    }
+
+    fn validate_outer_alpn(&self, _alpn: Option<&[u8]>) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl<L: Layered> TcpClientHandler for L {
+    fn has_session_pool(&self) -> bool {
+        self.inner().has_session_pool()
+    }
+
+    async fn connect_client_tcp(
+        &self,
+        transport: ClientTransport<'_>,
+        target: ResolvedLocation,
+    ) -> std::io::Result<TcpClientSetupResult> {
+        self.inner()
+            .connect_client_tcp(self.wrap_transport(transport), target)
+            .await
+    }
+
+    async fn connect_client_udp(
+        &self,
+        transport: ClientTransport<'_>,
+        target: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        self.inner()
+            .connect_client_udp(self.wrap_transport(transport), target)
+            .await
+    }
+
+    async fn prepare_target(
+        &self,
+        target: ResolvedLocation,
+        resolver: &Arc<dyn crate::resolver::Resolver>,
+    ) -> std::io::Result<ResolvedLocation> {
+        self.inner().prepare_target(target, resolver).await
+    }
+
+    fn validate_alpn(&self, alpn: Option<&[u8]>) -> std::io::Result<()> {
+        self.validate_outer_alpn(alpn)
+    }
+
+    async fn setup_client_tcp_stream(
+        &self,
+        stream: Box<dyn AsyncStream>,
+        target: ResolvedLocation,
+    ) -> std::io::Result<TcpClientSetupResult> {
+        self.inner()
+            .setup_client_tcp_stream(self.wrap_stream(stream).await?, target)
+            .await
+    }
+
+    fn supports_udp_over_tcp(&self) -> bool {
+        self.inner().supports_udp_over_tcp()
+    }
+
+    async fn setup_client_udp_bidirectional(
+        &self,
+        stream: Box<dyn AsyncStream>,
+        target: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        self.inner()
+            .setup_client_udp_bidirectional(self.wrap_stream(stream).await?, target)
+            .await
     }
 }

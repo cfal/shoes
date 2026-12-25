@@ -3,7 +3,7 @@
 //! A Session manages multiple Streams over a single TLS connection,
 //! handling framing, multiplexing, padding, and stream routing.
 
-use crate::address::{Address, NetLocation};
+use crate::address::NetLocation;
 use crate::anytls::anytls_padding::PaddingFactory;
 use crate::anytls::anytls_stream::{AnyTlsStream, STREAM_CHANNEL_BUFFER};
 use crate::anytls::anytls_types::{Command, FRAME_HEADER_SIZE, Frame, FrameCodec, StringMap};
@@ -13,8 +13,11 @@ use crate::copy_bidirectional_message::copy_bidirectional_message;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
 use crate::socks_handler::read_location_direct;
+use crate::special_destination::{
+    SpecialDestinationAction as Action, SpecialDestinationProtocol, special_destination_action,
+};
 use crate::tcp::relay::{Interrupted, copy_spliceable, send_initial, send_prefix};
-use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS, UotV1ServerStream};
+use crate::uot::UotV1ServerStream;
 use crate::vless::VlessMessageStream;
 use bytes::{Bytes, BytesMut};
 use parking_lot::{Mutex as SyncMutex, RwLock};
@@ -575,13 +578,11 @@ impl AnyTlsSession {
             destination
         );
 
-        // Check for UoT magic addresses
-        if let Address::Hostname(host) = destination.address() {
-            if host == UOT_V2_MAGIC_ADDRESS {
-                return self.handle_uot_v2(stream).await;
-            } else if host == UOT_V1_MAGIC_ADDRESS {
-                return self.handle_uot_v1(stream).await;
-            }
+        // Only the UDP-over-TCP names select a mode; a mux name is forwarded as written.
+        match special_destination_action(SpecialDestinationProtocol::AnyTls, &destination) {
+            Action::UotV1 => return self.handle_uot_v1(stream).await,
+            Action::UotV2 => return self.handle_uot_v2(stream).await,
+            Action::Forward | Action::H2Mux | Action::RejectH2Mux => {}
         }
 
         // Regular TCP forwarding with proper routing

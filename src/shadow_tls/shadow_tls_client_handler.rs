@@ -2,19 +2,16 @@ use std::io::Cursor;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
-use async_trait::async_trait;
 use rand::Rng;
 use tokio::io::AsyncWriteExt;
 
-use crate::address::ResolvedLocation;
-use crate::async_stream::AsyncMessageStream;
 use crate::async_stream::AsyncStream;
 use crate::buf_reader::BufReader;
 use crate::rustls_connection_util::feed_rustls_client_connection;
 use crate::shadow_tls::shadow_tls_hmac::ShadowTlsHmac;
 use crate::shadow_tls::shadow_tls_stream::ShadowTlsStream;
 use crate::stream_reader::StreamReader;
-use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupResult};
+use crate::tcp::tcp_handler::{Layered, TcpClientHandler};
 use crate::tls::wire::{
     CONTENT_TYPE_ALERT, CONTENT_TYPE_APPLICATION_DATA, CONTENT_TYPE_HANDSHAKE,
     HANDSHAKE_TYPE_CLIENT_HELLO, TLS_FRAME_MAX_LEN, TLS_HEADER_LEN, parse_validated_server_hello,
@@ -184,62 +181,15 @@ impl ShadowTlsClientHandler {
     }
 }
 
-#[async_trait]
-impl TcpClientHandler for ShadowTlsClientHandler {
-    fn has_session_pool(&self) -> bool {
-        self.handler.has_session_pool()
+impl Layered for ShadowTlsClientHandler {
+    fn inner(&self) -> &dyn TcpClientHandler {
+        self.handler.as_ref()
     }
-
-    async fn connect_client_tcp(
+    async fn wrap_stream(
         &self,
-        transport: ClientTransport<'_>,
-        target: ResolvedLocation,
-    ) -> std::io::Result<TcpClientSetupResult> {
-        let transport = transport.wrap(|stream| self.setup_client_stream_common(stream));
-        self.handler.connect_client_tcp(transport, target).await
-    }
-
-    async fn connect_client_udp(
-        &self,
-        transport: ClientTransport<'_>,
-        target: ResolvedLocation,
-    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        let transport = transport.wrap(|stream| self.setup_client_stream_common(stream));
-        self.handler.connect_client_udp(transport, target).await
-    }
-
-    async fn prepare_target(
-        &self,
-        target: ResolvedLocation,
-        resolver: &std::sync::Arc<dyn crate::resolver::Resolver>,
-    ) -> std::io::Result<ResolvedLocation> {
-        self.handler.prepare_target(target, resolver).await
-    }
-
-    async fn setup_client_tcp_stream(
-        &self,
-        client_stream: Box<dyn AsyncStream>,
-        remote_location: ResolvedLocation,
-    ) -> std::io::Result<TcpClientSetupResult> {
-        let shadow_tls_stream = self.setup_client_stream_common(client_stream).await?;
-        self.handler
-            .setup_client_tcp_stream(Box::new(shadow_tls_stream), remote_location)
-            .await
-    }
-
-    fn supports_udp_over_tcp(&self) -> bool {
-        self.handler.supports_udp_over_tcp()
-    }
-
-    async fn setup_client_udp_bidirectional(
-        &self,
-        client_stream: Box<dyn AsyncStream>,
-        target: ResolvedLocation,
-    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        let shadow_tls_stream = self.setup_client_stream_common(client_stream).await?;
-        self.handler
-            .setup_client_udp_bidirectional(Box::new(shadow_tls_stream), target)
-            .await
+        stream: Box<dyn AsyncStream>,
+    ) -> std::io::Result<Box<dyn AsyncStream>> {
+        Ok(Box::new(self.setup_client_stream_common(stream).await?))
     }
 }
 

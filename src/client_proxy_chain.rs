@@ -502,10 +502,11 @@ impl SelectedPath {
             }
             InitialHopEntry::Proxy { socket, proxy } => {
                 let first_target = proxy.prepare_target(first_target, resolver).await?;
-                if self.subsequent.is_empty()
-                    && let Some(result) = proxy.try_reuse_tcp_stream(&first_target).await?
-                {
-                    return Ok(result);
+                if self.subsequent.is_empty() {
+                    let dialer = self
+                        .selected_route(resolver)
+                        .prefix(proxy.proxy_location().into());
+                    return proxy.connect_tcp_with_dialer(dialer, &first_target).await;
                 }
                 debug!(
                     "Initial hop: Proxy {} -> {}",
@@ -689,12 +690,6 @@ impl SelectedRoute {
         match self.last_proxy() {
             Some(proxy) => {
                 let target = proxy.prepare_target(target, &self.resolver).await?;
-                if self.subsequent.is_empty()
-                    && !proxy.needs_carrier_dialer()
-                    && let Some(result) = proxy.try_reuse_tcp_stream(&target).await?
-                {
-                    return Ok(result);
-                }
                 proxy
                     .connect_tcp_with_dialer(self.prefix(proxy.proxy_location().into()), &target)
                     .await

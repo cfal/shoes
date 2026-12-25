@@ -163,16 +163,6 @@ impl TcpClientHandler for TlsClientHandler {
         }
     }
 
-    async fn try_reuse_tcp_stream(
-        &self,
-        target: &ResolvedLocation,
-    ) -> std::io::Result<Option<TcpClientSetupResult>> {
-        match &self.handler {
-            TlsInnerClientHandler::Default(handler) => handler.try_reuse_tcp_stream(target).await,
-            TlsInnerClientHandler::VisionVless { .. } => Ok(None),
-        }
-    }
-
     async fn setup_client_tcp_stream(
         &self,
         client_stream: Box<dyn AsyncStream>,
@@ -493,10 +483,11 @@ mod tests {
             ))
         }
 
-        async fn try_reuse_tcp_stream(
+        async fn connect_client_tcp(
             &self,
-            _: &ResolvedLocation,
-        ) -> std::io::Result<Option<TcpClientSetupResult>> {
+            _: ClientTransport<'_>,
+            _: ResolvedLocation,
+        ) -> std::io::Result<TcpClientSetupResult> {
             Err(std::io::Error::other("CONNECT rejected"))
         }
         async fn setup_client_tcp_stream(
@@ -516,9 +507,10 @@ mod tests {
                 .with_root_certificates(rustls::RootCertStore::empty())
                 .with_no_client_auth(),
         );
-        let target = crate::address::NetLocation::from_str("example.com:443", None)
-            .unwrap()
-            .into();
+        let target: ResolvedLocation =
+            crate::address::NetLocation::from_str("example.com:443", None)
+                .unwrap()
+                .into();
         let defaults: Vec<Box<dyn TcpClientHandler>> = vec![
             Box::new(TlsClientHandler::new(
                 config.clone(),
@@ -539,7 +531,10 @@ mod tests {
         for handler in &defaults {
             assert_eq!(
                 handler
-                    .try_reuse_tcp_stream(&target)
+                    .connect_client_tcp(
+                        crate::http_handler::h2_tests::transport(1, None),
+                        target.clone()
+                    )
                     .await
                     .err()
                     .unwrap()
@@ -599,12 +594,17 @@ mod tests {
                     .location(),
                 target.location()
             );
-            assert!(
+            assert_eq!(
                 handler
-                    .try_reuse_tcp_stream(&target)
+                    .connect_client_tcp(
+                        crate::http_handler::h2_tests::transport(1, None),
+                        target.clone()
+                    )
                     .await
+                    .err()
                     .unwrap()
-                    .is_none()
+                    .to_string(),
+                "cold dial"
             );
         }
     }

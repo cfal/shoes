@@ -5,11 +5,14 @@ use log::debug;
 use subtle::ConstantTimeEq;
 use tokio::io::AsyncWriteExt;
 
-use crate::address::{Address, NetLocation};
+use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session};
+use crate::h2mux::handle_h2mux_session;
 use crate::resolver::Resolver;
+use crate::special_destination::{
+    SpecialDestinationAction as Action, SpecialDestinationProtocol, special_destination_action,
+};
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
 use crate::util::write_all;
@@ -231,35 +234,38 @@ impl TcpServerHandler for VlessTcpServerHandler {
                     parse_remote_location_from_reader(&mut stream_reader, &mut server_stream)
                         .await?;
 
-                // Check for h2mux magic destination
-                if let Address::Hostname(host) = remote_location.address()
-                    && host == MUX_DESTINATION_HOST
-                    && remote_location.port() == MUX_DESTINATION_PORT
-                {
-                    // Send VLESS success response before spawning h2mux session
-                    write_all(&mut server_stream, SERVER_RESPONSE_HEADER).await?;
-                    server_stream.flush().await?;
+                match special_destination_action(
+                    SpecialDestinationProtocol::Vless,
+                    &remote_location,
+                ) {
+                    Action::H2Mux => {
+                        // Send VLESS success response before spawning h2mux session
+                        write_all(&mut server_stream, SERVER_RESPONSE_HEADER).await?;
+                        server_stream.flush().await?;
 
-                    let proxy_selector = self.proxy_selector.clone();
-                    let resolver = self.resolver.clone();
-                    let udp_enabled = self.udp_enabled;
+                        let proxy_selector = self.proxy_selector.clone();
+                        let resolver = self.resolver.clone();
+                        let udp_enabled = self.udp_enabled;
 
-                    // Pass any unparsed data for the h2mux session
-                    let initial_data = stream_reader.unparsed_data_owned();
+                        // Pass any unparsed data for the h2mux session
+                        let initial_data = stream_reader.unparsed_data_owned();
 
-                    return Ok(TcpServerSetupResult::Session(Box::pin(async move {
-                        if let Err(e) = handle_h2mux_session(
-                            server_stream,
-                            initial_data,
-                            udp_enabled,
-                            proxy_selector,
-                            resolver,
-                        )
-                        .await
-                        {
-                            debug!("H2MUX session ended: {}", e);
-                        }
-                    })));
+                        return Ok(TcpServerSetupResult::Session(Box::pin(async move {
+                            if let Err(e) = handle_h2mux_session(
+                                server_stream,
+                                initial_data,
+                                udp_enabled,
+                                proxy_selector,
+                                resolver,
+                            )
+                            .await
+                            {
+                                debug!("H2MUX session ended: {}", e);
+                            }
+                        })));
+                    }
+                    // VLESS carries UDP in its own command, so the UDP-over-TCP names are forwarded as written.
+                    Action::Forward | Action::RejectH2Mux | Action::UotV1 | Action::UotV2 => {}
                 }
 
                 let unparsed_data = stream_reader.unparsed_data();
@@ -408,8 +414,10 @@ async fn setup_vision_vless_server_stream<S: VisionTransport + 'static>(
             let remote_location =
                 parse_remote_location_from_reader(&mut stream_reader, &mut tls_stream).await?;
             if native_encryption
-                && matches!(remote_location.address(), Address::Hostname(host) if host == MUX_DESTINATION_HOST)
-                && remote_location.port() == MUX_DESTINATION_PORT
+                && special_destination_action(
+                    SpecialDestinationProtocol::VlessNativeVision,
+                    &remote_location,
+                ) == Action::RejectH2Mux
             {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -528,7 +536,9 @@ async fn setup_vision_vless_server_stream<S: VisionTransport + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::address::Address;
     use crate::async_stream::AsyncPing;
+    use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT};
     use crate::resolver::NativeResolver;
     use std::future::Future;
     use std::io;

@@ -172,7 +172,7 @@ fn basic_and_socks() {
 #[test]
 fn derived_keys() {
     use crate::{
-        anytls::*, shadowsocks::*, snell::snell_handler::*, trojan_handler::TrojanTcpHandler,
+        anytls::*, shadowsocks::*, snell::snell_handler::*, trojan_handler::TrojanTcpClientHandler,
     };
     use aws_lc_rs::digest::{SHA224, SHA256, digest};
     use md5::{Digest, Md5};
@@ -203,7 +203,7 @@ fn derived_keys() {
         secrets,
     );
     check(
-        &ShadowsocksTcpHandler::new_aead2022_client(
+        &ShadowsocksTcpClientHandler::new_aead2022_client(
             cipher,
             &[0xab; 16],
             vec![Box::new([0xcd; 16])],
@@ -213,7 +213,7 @@ fn derived_keys() {
     );
     check(&DefaultKey::new(PASSWORD, 16), secrets);
     check(
-        &ShadowsocksTcpHandler::new_client(cipher, PASSWORD, false),
+        &ShadowsocksTcpClientHandler::new_client(cipher, PASSWORD, false),
         secrets,
     );
     check(&SnellClientHandler::new(cipher, PASSWORD, false), secrets);
@@ -222,7 +222,7 @@ fn derived_keys() {
         secrets,
     );
     check(
-        &TrojanTcpHandler::new_client(
+        &TrojanTcpClientHandler::new_client(
             PASSWORD,
             &Some(ShadowsocksConfig::Legacy {
                 cipher,
@@ -387,7 +387,7 @@ fn wireguard() {
 #[test]
 fn tls_handlers() {
     use crate::{
-        shadow_tls::*, tls_client_handler::TlsClientHandler, trojan_handler::TrojanTcpHandler,
+        shadow_tls::*, tls_client_handler::TlsClientHandler, trojan_handler::TrojanTcpServerHandler,
     };
     let config = Arc::new(
         rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -427,7 +427,7 @@ fn tls_handlers() {
         &ShadowTlsServerTarget::new(
             PASSWORD.into(),
             handshake,
-            Box::new(TrojanTcpHandler::new_server(
+            Box::new(TrojanTcpServerHandler::new_server(
                 PASSWORD,
                 &None,
                 Arc::new(ClientProxySelector::new(vec![])),

@@ -95,6 +95,7 @@ mod socket_policy;
 mod socket_util;
 mod socks5_udp_relay;
 mod socks_handler;
+mod special_destination;
 #[cfg(target_os = "linux")]
 mod splice;
 #[cfg(test)]

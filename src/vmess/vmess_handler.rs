@@ -24,8 +24,11 @@ use super::vmess_stream::{ReadHeaderInfo, VmessStream};
 use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session};
+use crate::h2mux::handle_h2mux_session;
 use crate::resolver::Resolver;
+use crate::special_destination::{
+    SpecialDestinationAction as Action, SpecialDestinationProtocol, special_destination_action,
+};
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{
     TcpClientHandler, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
@@ -525,45 +528,48 @@ impl VmessTcpServerHandler {
 
         match command {
             COMMAND_TCP => {
-                // Check for h2mux magic destination
-                if let Address::Hostname(host) = remote_location.address()
-                    && host == MUX_DESTINATION_HOST
-                    && remote_location.port() == MUX_DESTINATION_PORT
-                {
-                    // Create VMess stream with response header for h2mux
-                    let mut vmess_stream = VmessStream::new(
-                        server_stream,
-                        false,
-                        data_keys,
-                        read_length_shake_reader,
-                        write_length_shake_reader,
-                        enable_global_padding,
-                        Some(prefix_bytes),
-                        None,
-                    );
+                match special_destination_action(
+                    SpecialDestinationProtocol::Vmess,
+                    &remote_location,
+                ) {
+                    Action::H2Mux => {
+                        // Create VMess stream with response header for h2mux
+                        let mut vmess_stream = VmessStream::new(
+                            server_stream,
+                            false,
+                            data_keys,
+                            read_length_shake_reader,
+                            write_length_shake_reader,
+                            enable_global_padding,
+                            Some(prefix_bytes),
+                            None,
+                        );
 
-                    let unparsed_data = stream_reader.unparsed_data();
-                    if !unparsed_data.is_empty() {
-                        vmess_stream.feed_initial_read_data(unparsed_data)?;
-                    }
-
-                    let proxy_selector = self.proxy_selector.clone();
-                    let resolver = self.resolver.clone();
-                    let udp_enabled = self.udp_enabled;
-
-                    return Ok(TcpServerSetupResult::Session(Box::pin(async move {
-                        if let Err(e) = handle_h2mux_session(
-                            Box::new(vmess_stream),
-                            None, // initial data already fed to vmess_stream
-                            udp_enabled,
-                            proxy_selector,
-                            resolver,
-                        )
-                        .await
-                        {
-                            log::debug!("VMess h2mux session ended: {}", e);
+                        let unparsed_data = stream_reader.unparsed_data();
+                        if !unparsed_data.is_empty() {
+                            vmess_stream.feed_initial_read_data(unparsed_data)?;
                         }
-                    })));
+
+                        let proxy_selector = self.proxy_selector.clone();
+                        let resolver = self.resolver.clone();
+                        let udp_enabled = self.udp_enabled;
+
+                        return Ok(TcpServerSetupResult::Session(Box::pin(async move {
+                            if let Err(e) = handle_h2mux_session(
+                                Box::new(vmess_stream),
+                                None, // initial data already fed to vmess_stream
+                                udp_enabled,
+                                proxy_selector,
+                                resolver,
+                            )
+                            .await
+                            {
+                                log::debug!("VMess h2mux session ended: {}", e);
+                            }
+                        })));
+                    }
+                    // VMess carries UDP in its own command, so the UDP-over-TCP names are forwarded as written.
+                    Action::Forward | Action::RejectH2Mux | Action::UotV1 | Action::UotV2 => {}
                 }
 
                 let mut vmess_stream = VmessStream::new(
@@ -1094,6 +1100,41 @@ mod header_tests {
         let auth_id = rand::random();
         super::super::replay::admit(identity, auth_id, timestamp).unwrap();
         assert!(super::super::replay::admit(identity, auth_id, timestamp).is_err());
+    }
+
+    #[tokio::test]
+    async fn mux_destination_starts_h2mux_session() {
+        use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT};
+
+        let uuid = crate::uuid_util::generate_uuid();
+        let client = VmessTcpClientHandler::new("none", &uuid, true).unwrap();
+        let server = VmessTcpServerHandler::new(
+            "none",
+            &uuid,
+            true,
+            Arc::new(ClientProxySelector::new(vec![])),
+            Arc::new(crate::resolver::NativeResolver::new()),
+        )
+        .unwrap();
+        let target = ResolvedLocation::new(NetLocation::new(
+            Address::Hostname(MUX_DESTINATION_HOST.to_owned()),
+            MUX_DESTINATION_PORT,
+        ));
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (client_result, server_result) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(
+                    client.setup_client_tcp_stream(Box::new(client_io), target),
+                    server.setup_server_stream(Box::new(server_io))
+                )
+            })
+            .await
+            .unwrap();
+        drop(client_result.unwrap());
+        let TcpServerSetupResult::Session(session) = server_result.unwrap() else {
+            panic!("expected H2MUX session");
+        };
+        drop(session);
     }
 
     #[test]

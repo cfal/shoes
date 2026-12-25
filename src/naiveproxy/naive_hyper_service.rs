@@ -23,18 +23,21 @@ use rand::RngExt;
 use tokio::task::JoinSet;
 use tokio_util::io::ReaderStream;
 
-use crate::address::{Address, NetLocation};
+use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::crypto::CryptoTlsStream;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
 use crate::socks_handler::read_location_direct;
+use crate::special_destination::{
+    SpecialDestinationAction as Action, SpecialDestinationProtocol, special_destination_action,
+};
 use crate::tcp::relay::{copy_buffered, exchange_separately};
 use crate::tcp::tcp_handler::TcpServerSetupResult;
 use crate::tcp::tcp_server::run_udp_copy;
 use crate::tls_server_handler::NaiveConfig;
-use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS, UotV1ServerStream, UotV2Stream};
+use crate::uot::{UotV1ServerStream, UotV2Stream};
 
 use tokio::io::AsyncReadExt;
 
@@ -474,21 +477,25 @@ async fn naive_service(
             .unwrap());
     };
 
-    let prepared = match destination.address().hostname() {
-        Some(UOT_V1_MAGIC_ADDRESS | UOT_V2_MAGIC_ADDRESS) => None,
-        _ => match crate::tcp::ingress::PreparedTcp::new(
-            &config.proxy_selector,
-            destination.clone(),
-            Vec::new(),
-        ) {
-            Ok(prepared) => Some(prepared.with_source(config.peer)),
-            Err(_) => {
-                return Ok(Response::builder()
-                    .status(StatusCode::BAD_GATEWAY)
-                    .body(empty_body())
-                    .unwrap());
+    // Naive has no multiplexing to offer, so a mux name is an ordinary destination.
+    let prepared = match special_destination_action(SpecialDestinationProtocol::Naive, &destination)
+    {
+        Action::UotV1 | Action::UotV2 => None,
+        Action::Forward | Action::H2Mux | Action::RejectH2Mux => {
+            match crate::tcp::ingress::PreparedTcp::new(
+                &config.proxy_selector,
+                destination.clone(),
+                Vec::new(),
+            ) {
+                Ok(prepared) => Some(prepared.with_source(config.peer)),
+                Err(_) => {
+                    return Ok(Response::builder()
+                        .status(StatusCode::BAD_GATEWAY)
+                        .body(empty_body())
+                        .unwrap());
+                }
             }
-        },
+        }
     };
 
     // Get upgrade future before moving the request
@@ -668,6 +675,7 @@ async fn serve_fallback(
 #[cfg(test)]
 mod sniff_tests {
     use super::*;
+    use crate::uot::UOT_V2_MAGIC_ADDRESS;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -895,15 +903,17 @@ async fn handle_naive_stream<S: AsyncStream + 'static>(
     udp_enabled: bool,
     user_name: &str,
 ) -> io::Result<()> {
-    if let Address::Hostname(host) = remote_location.address() {
-        if host == UOT_V1_MAGIC_ADDRESS {
-            if !udp_enabled {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "UDP-over-TCP not enabled",
-                ));
-            }
-
+    // Naive has no multiplexing to offer, so a mux name is an ordinary destination.
+    match special_destination_action(SpecialDestinationProtocol::Naive, &remote_location) {
+        Action::Forward | Action::H2Mux | Action::RejectH2Mux => {}
+        // The V2 header is not read when UDP is off, so both versions are refused alike.
+        Action::UotV1 | Action::UotV2 if !udp_enabled => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "UDP-over-TCP not enabled",
+            ));
+        }
+        Action::UotV1 => {
             debug!("NaiveProxy stream (user: {}): UoT V1 mode", user_name);
             let uot_stream = UotV1ServerStream::new_uot(stream);
 
@@ -914,14 +924,8 @@ async fn handle_naive_stream<S: AsyncStream + 'static>(
                 false,
             )
             .await;
-        } else if host == UOT_V2_MAGIC_ADDRESS {
-            if !udp_enabled {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "UDP-over-TCP not enabled",
-                ));
-            }
-
+        }
+        Action::UotV2 => {
             // UoT V2 header: destination uses SOCKS5 address format
             let (is_connect, destination) = crate::util::timeout_stream_setup(async {
                 let is_connect = stream.read_u8().await?;

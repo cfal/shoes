@@ -12,14 +12,17 @@ use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncMessageStream;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session};
+use crate::h2mux::handle_h2mux_session;
 use crate::resolver::Resolver;
 use crate::socks_handler::{read_location, write_location_to_vec};
+use crate::special_destination::{
+    SpecialDestinationAction as Action, SpecialDestinationProtocol, special_destination_action,
+};
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{
     TcpClientHandler, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
 };
-use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS, UotV1ServerStream, UotV2Stream};
+use crate::uot::{UotV1ServerStream, UotV2Stream};
 use crate::util::write_all;
 
 use super::blake3_key::Blake3Key;
@@ -30,19 +33,18 @@ use super::shadowsocks_stream::ShadowsocksStream;
 use super::shadowsocks_stream_type::ShadowsocksStreamType;
 
 #[derive(Debug)]
-pub struct ShadowsocksTcpHandler {
+pub struct ShadowsocksTcpServerHandler {
     cipher: ShadowsocksCipher,
     key: Arc<Box<dyn ShadowsocksKey>>,
     aead2022: bool,
     salt_checker: Option<Arc<Mutex<dyn SaltChecker>>>,
     udp_enabled: bool,
-    /// Proxy selector for server handler use. None when used as client handler.
-    proxy_selector: Option<Arc<ClientProxySelector>>,
-    /// DNS resolver for h2mux sessions. None when used as client handler.
-    resolver: Option<Arc<dyn Resolver>>,
+    proxy_selector: Arc<ClientProxySelector>,
+    /// Resolves the destinations of H2MUX sessions.
+    resolver: Arc<dyn Resolver>,
 }
 
-impl ShadowsocksTcpHandler {
+impl ShadowsocksTcpServerHandler {
     /// Create a new handler for server use (with proxy_selector for routing)
     pub fn new_server(
         cipher: ShadowsocksCipher,
@@ -61,25 +63,8 @@ impl ShadowsocksTcpHandler {
             aead2022: false,
             salt_checker: Some(Arc::new(Mutex::new(TimedSaltChecker::new(60)))),
             udp_enabled,
-            proxy_selector: Some(proxy_selector),
-            resolver: Some(resolver),
-        }
-    }
-
-    /// Create a new handler for client use (no proxy_selector needed)
-    pub fn new_client(cipher: ShadowsocksCipher, password: &str, udp_enabled: bool) -> Self {
-        let key: Arc<Box<dyn ShadowsocksKey>> = Arc::new(Box::new(DefaultKey::new(
-            password,
-            cipher.algorithm().key_len(),
-        )));
-        Self {
-            cipher,
-            key,
-            aead2022: false,
-            salt_checker: Some(Arc::new(Mutex::new(TimedSaltChecker::new(60)))),
-            udp_enabled,
-            proxy_selector: None,
-            resolver: None,
+            proxy_selector,
+            resolver,
         }
     }
 
@@ -101,8 +86,34 @@ impl ShadowsocksTcpHandler {
             aead2022: true,
             salt_checker: Some(Arc::new(Mutex::new(TimedSaltChecker::new(61)))),
             udp_enabled,
-            proxy_selector: Some(proxy_selector),
-            resolver: Some(resolver),
+            proxy_selector,
+            resolver,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ShadowsocksTcpClientHandler {
+    cipher: ShadowsocksCipher,
+    key: Arc<Box<dyn ShadowsocksKey>>,
+    aead2022: bool,
+    salt_checker: Option<Arc<Mutex<dyn SaltChecker>>>,
+    udp_enabled: bool,
+}
+
+impl ShadowsocksTcpClientHandler {
+    /// Create a new handler for client use
+    pub fn new_client(cipher: ShadowsocksCipher, password: &str, udp_enabled: bool) -> Self {
+        let key: Arc<Box<dyn ShadowsocksKey>> = Arc::new(Box::new(DefaultKey::new(
+            password,
+            cipher.algorithm().key_len(),
+        )));
+        Self {
+            cipher,
+            key,
+            aead2022: false,
+            salt_checker: Some(Arc::new(Mutex::new(TimedSaltChecker::new(60)))),
+            udp_enabled,
         }
     }
 
@@ -126,14 +137,12 @@ impl ShadowsocksTcpHandler {
             aead2022: true,
             salt_checker: Some(Arc::new(Mutex::new(TimedSaltChecker::new(61)))),
             udp_enabled,
-            proxy_selector: None,
-            resolver: None,
         }
     }
 }
 
 #[async_trait]
-impl TcpServerHandler for ShadowsocksTcpHandler {
+impl TcpServerHandler for ShadowsocksTcpServerHandler {
     async fn setup_server_stream(
         &self,
         server_stream: Box<dyn AsyncStream>,
@@ -174,44 +183,37 @@ impl TcpServerHandler for ShadowsocksTcpHandler {
             }
         }
 
-        // Checks for h2mux magic destination
-        if let Address::Hostname(host) = remote_location.address()
-            && host == MUX_DESTINATION_HOST
-            && remote_location.port() == MUX_DESTINATION_PORT
+        match special_destination_action(SpecialDestinationProtocol::Shadowsocks, &remote_location)
         {
-            let proxy_selector = self
-                .proxy_selector
-                .clone()
-                .expect("proxy_selector required for server handler");
-            let resolver = self.resolver.clone().expect("resolver required for h2mux");
-            let udp_enabled = self.udp_enabled;
+            Action::H2Mux => {
+                let proxy_selector = self.proxy_selector.clone();
+                let resolver = self.resolver.clone();
+                let udp_enabled = self.udp_enabled;
 
-            let initial_data = stream_reader.unparsed_data_owned();
+                let initial_data = stream_reader.unparsed_data_owned();
 
-            return Ok(TcpServerSetupResult::Session(Box::pin(async move {
-                if let Err(e) = handle_h2mux_session(
-                    server_stream,
-                    initial_data,
-                    udp_enabled,
-                    proxy_selector,
-                    resolver,
-                )
-                .await
-                {
-                    debug!("Shadowsocks h2mux session ended: {}", e);
-                }
-            })));
-        }
-
-        // Checks for UDP-over-TCP (UoT) magic addresses
-        if let Address::Hostname(host) = remote_location.address() {
-            if !self.udp_enabled && (host == UOT_V1_MAGIC_ADDRESS || host == UOT_V2_MAGIC_ADDRESS) {
+                return Ok(TcpServerSetupResult::Session(Box::pin(async move {
+                    if let Err(e) = handle_h2mux_session(
+                        server_stream,
+                        initial_data,
+                        udp_enabled,
+                        proxy_selector,
+                        resolver,
+                    )
+                    .await
+                    {
+                        debug!("Shadowsocks h2mux session ended: {}", e);
+                    }
+                })));
+            }
+            // The V2 header is not read on a server without UDP, so both versions are refused alike.
+            Action::UotV1 | Action::UotV2 if !self.udp_enabled => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "UDP-over-TCP is disabled for this Shadowsocks server",
                 ));
             }
-            if host == UOT_V1_MAGIC_ADDRESS {
+            Action::UotV1 => {
                 // UoT V1: Multi-destination UDP
                 // Each packet has: ATYP + address + port + length + data
                 let mut uot_stream = UotV1ServerStream::new_uot(server_stream);
@@ -229,12 +231,10 @@ impl TcpServerHandler for ShadowsocksTcpHandler {
                 return Ok(TcpServerSetupResult::MultiDirectionalUdp {
                     stream: Box::new(uot_stream),
                     need_initial_flush: false,
-                    proxy_selector: self
-                        .proxy_selector
-                        .clone()
-                        .expect("proxy_selector required for server handler"),
+                    proxy_selector: self.proxy_selector.clone(),
                 });
-            } else if host == UOT_V2_MAGIC_ADDRESS {
+            }
+            Action::UotV2 => {
                 // UoT V2: Read request header first
                 // Request: isConnect(u8) + ATYP + address + port
                 // Note: V2 uses SOCKS address format (0x01=IPv4, 0x03=Domain, 0x04=IPv6),
@@ -259,10 +259,7 @@ impl TcpServerHandler for ShadowsocksTcpHandler {
                         remote_location: destination,
                         stream: Box::new(uot_v2_stream),
                         need_initial_flush: false,
-                        proxy_selector: self
-                            .proxy_selector
-                            .clone()
-                            .expect("proxy_selector required for server handler"),
+                        proxy_selector: self.proxy_selector.clone(),
                     });
                 } else {
                     // V2 Non-connect mode: Same as V1 (multi-destination)
@@ -279,13 +276,11 @@ impl TcpServerHandler for ShadowsocksTcpHandler {
                     return Ok(TcpServerSetupResult::MultiDirectionalUdp {
                         stream: Box::new(uot_stream),
                         need_initial_flush: false,
-                        proxy_selector: self
-                            .proxy_selector
-                            .clone()
-                            .expect("proxy_selector required for server handler"),
+                        proxy_selector: self.proxy_selector.clone(),
                     });
                 }
             }
+            Action::Forward | Action::RejectH2Mux => {}
         }
 
         Ok(TcpServerSetupResult::TcpForward {
@@ -296,16 +291,13 @@ impl TcpServerHandler for ShadowsocksTcpHandler {
             connection_success_response: None,
             connection_failure_response: None,
             initial_remote_data: stream_reader.unparsed_data_owned(),
-            proxy_selector: self
-                .proxy_selector
-                .clone()
-                .expect("proxy_selector required for server handler"),
+            proxy_selector: self.proxy_selector.clone(),
         })
     }
 }
 
 #[async_trait]
-impl TcpClientHandler for ShadowsocksTcpHandler {
+impl TcpClientHandler for ShadowsocksTcpClientHandler {
     async fn setup_client_tcp_stream(
         &self,
         client_stream: Box<dyn AsyncStream>,
@@ -415,7 +407,7 @@ mod replay_tests {
 
     #[tokio::test]
     async fn classic_client_rejects_authenticated_response_replays() {
-        let handler = ShadowsocksTcpHandler::new_client(
+        let handler = ShadowsocksTcpClientHandler::new_client(
             ShadowsocksCipher::try_from("aes-128-gcm").unwrap(),
             "test",
             false,

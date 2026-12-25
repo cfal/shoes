@@ -22,7 +22,7 @@ use crate::reality::RealityServerTarget;
 use crate::resolver::Resolver;
 use crate::rustls_config_util::try_create_server_config;
 use crate::shadow_tls::{ShadowTlsServerTarget, ShadowTlsServerTargetHandshake};
-use crate::shadowsocks::ShadowsocksTcpHandler;
+use crate::shadowsocks::ShadowsocksTcpServerHandler;
 use crate::snell::snell_handler::SnellServerHandler;
 use crate::socks_handler::SocksTcpServerHandler;
 use crate::tcp::chain_builder::try_build_client_proxy_chain;
@@ -31,7 +31,7 @@ use crate::tls_server_handler::NaiveConfig;
 use crate::tls_server_handler::{
     InnerProtocol, TlsServerHandler, TlsServerTarget, VisionVlessConfig,
 };
-use crate::trojan_handler::TrojanTcpHandler;
+use crate::trojan_handler::TrojanTcpServerHandler;
 use crate::vless::vless_server_handler::VlessTcpServerHandler;
 use crate::vmess::VmessTcpServerHandler;
 use crate::websocket::{WebsocketServerTarget, WebsocketTcpServerHandler};
@@ -70,14 +70,18 @@ fn create_auth_credentials(
     }
 }
 
+/// Returns the parent itself when there are no override rules, so that a target without rules
+/// shares its selector with the handlers around it.
 fn create_override_selector(
     override_rules: NoneOrSome<ResolvedRuleConfig>,
     parent: &Arc<ClientProxySelector>,
     resolver: &Arc<dyn Resolver>,
 ) -> std::io::Result<Arc<ClientProxySelector>> {
-    let rules = override_rules.into_vec();
+    if override_rules.is_empty() {
+        return Ok(Arc::clone(parent));
+    }
     Ok(Arc::new(
-        create_tcp_client_proxy_selector(rules, resolver.clone())?
+        create_tcp_client_proxy_selector(override_rules.into_vec(), resolver.clone())?
             .inherit_inbound_policy(parent)?,
     ))
 }
@@ -199,7 +203,7 @@ fn create_handler(
             udp_enabled,
         } => match config {
             ShadowsocksConfig::Legacy { cipher, password } => {
-                Box::new(ShadowsocksTcpHandler::new_server(
+                Box::new(ShadowsocksTcpServerHandler::new_server(
                     cipher,
                     &password,
                     udp_enabled,
@@ -209,7 +213,7 @@ fn create_handler(
             }
             ShadowsocksConfig::Aead2022 {
                 cipher, key_bytes, ..
-            } => Box::new(ShadowsocksTcpHandler::new_aead2022_server(
+            } => Box::new(ShadowsocksTcpServerHandler::new_aead2022_server(
                 cipher,
                 &key_bytes,
                 udp_enabled,
@@ -270,7 +274,7 @@ fn create_handler(
         ResolvedServerProxyConfig::Trojan {
             password,
             shadowsocks,
-        } => Box::new(TrojanTcpHandler::new_server(
+        } => Box::new(TrojanTcpServerHandler::new_server(
             &password,
             &shadowsocks,
             client_proxy_selector.clone(),
@@ -452,6 +456,45 @@ fn create_vision_vless_config(
     })
 }
 
+/// Wraps the protocol behind a TLS or REALITY target. Naive serves HTTP itself and Vision needs
+/// the TLS transport, so neither is built as a stream handler.
+fn create_inner_protocol(
+    protocol: ResolvedServerProxyConfig,
+    vision: bool,
+    selector: &Arc<ClientProxySelector>,
+    resolver: &Arc<dyn Resolver>,
+    bind_ip: Option<IpAddr>,
+    scope: &mut ServiceScope<'_>,
+) -> std::io::Result<InnerProtocol> {
+    if let ResolvedServerProxyConfig::Naiveproxy {
+        users,
+        padding,
+        fallback,
+        udp_enabled,
+    } = protocol
+    {
+        let users: Vec<(String, String, String)> = users
+            .into_vec()
+            .into_iter()
+            .map(|u| (u.name, u.username, u.password))
+            .collect();
+        return Ok(InnerProtocol::Naive(NaiveConfig {
+            users: Arc::new(UserLookup::new(users)),
+            fallback_path: fallback.map(|f| f.0),
+            udp_enabled,
+            padding_enabled: padding,
+        }));
+    }
+    if vision {
+        return Ok(InnerProtocol::VisionVless(create_vision_vless_config(
+            &protocol,
+        )?));
+    }
+    Ok(InnerProtocol::Normal(create_handler(
+        protocol, selector, resolver, bind_ip, scope,
+    )?))
+}
+
 fn create_tls_server_target(
     tls_server_config: ResolvedTlsServerConfig,
     client_proxy_selector: &Arc<ClientProxySelector>,
@@ -520,39 +563,17 @@ fn create_tls_server_target(
         )?,
     );
 
-    let effective_selector = if !override_rules.is_empty() {
-        create_override_selector(override_rules, client_proxy_selector, resolver)?
-    } else {
-        client_proxy_selector.clone()
-    };
+    let effective_selector =
+        create_override_selector(override_rules, client_proxy_selector, resolver)?;
 
-    // Create inner_protocol based on protocol type
-    let inner_protocol = if let ResolvedServerProxyConfig::Naiveproxy {
-        users,
-        padding,
-        fallback,
-        udp_enabled,
-    } = protocol
-    {
-        // NaiveProxy uses hyper-based handler
-        let users_vec: Vec<(String, String, String)> = users
-            .into_vec()
-            .into_iter()
-            .map(|u| (u.name, u.username, u.password))
-            .collect();
-
-        InnerProtocol::Naive(NaiveConfig {
-            users: Arc::new(UserLookup::new(users_vec)),
-            fallback_path: fallback.map(|f| f.0),
-            udp_enabled,
-            padding_enabled: padding,
-        })
-    } else if vision {
-        InnerProtocol::VisionVless(create_vision_vless_config(&protocol)?)
-    } else {
-        let handler = create_handler(protocol, &effective_selector, resolver, bind_ip, scope)?;
-        InnerProtocol::Normal(handler)
-    };
+    let inner_protocol = create_inner_protocol(
+        protocol,
+        vision,
+        &effective_selector,
+        resolver,
+        bind_ip,
+        scope,
+    )?;
 
     Ok(TlsServerTarget::Tls {
         certificate_source: certificate_binding,
@@ -608,11 +629,8 @@ fn create_shadow_tls_server_target(
         }
     };
 
-    let effective_selector = if !override_rules.is_empty() {
-        create_override_selector(override_rules, client_proxy_selector, resolver)?
-    } else {
-        client_proxy_selector.clone()
-    };
+    let effective_selector =
+        create_override_selector(override_rules, client_proxy_selector, resolver)?;
 
     let handler = create_handler(protocol, &effective_selector, resolver, bind_ip, scope)?;
 
@@ -652,39 +670,17 @@ fn create_reality_server_target(
         ));
     }
 
-    let effective_selector = if !override_rules.is_empty() {
-        create_override_selector(override_rules, client_proxy_selector, resolver)?
-    } else {
-        client_proxy_selector.clone()
-    };
+    let effective_selector =
+        create_override_selector(override_rules, client_proxy_selector, resolver)?;
 
-    // Create inner_protocol based on protocol type
-    let inner_protocol = if let ResolvedServerProxyConfig::Naiveproxy {
-        users,
-        padding,
-        fallback,
-        udp_enabled,
-    } = protocol
-    {
-        // NaiveProxy uses hyper-based handler
-        let users_vec: Vec<(String, String, String)> = users
-            .into_vec()
-            .into_iter()
-            .map(|u| (u.name, u.username, u.password))
-            .collect();
-
-        InnerProtocol::Naive(NaiveConfig {
-            users: Arc::new(UserLookup::new(users_vec)),
-            fallback_path: fallback.map(|f| f.0),
-            udp_enabled,
-            padding_enabled: padding,
-        })
-    } else if vision {
-        InnerProtocol::VisionVless(create_vision_vless_config(&protocol)?)
-    } else {
-        let handler = create_handler(protocol, &effective_selector, resolver, bind_ip, scope)?;
-        InnerProtocol::Normal(handler)
-    };
+    let inner_protocol = create_inner_protocol(
+        protocol,
+        vision,
+        &effective_selector,
+        resolver,
+        bind_ip,
+        scope,
+    )?;
 
     // Build dest client chain: if specified use it, otherwise default to direct
     let dest_client_chain = {
@@ -752,11 +748,8 @@ fn create_websocket_server_target(
             .collect::<FxHashMap<_, _>>()
     });
 
-    let effective_selector = if !override_rules.is_empty() {
-        create_override_selector(override_rules, client_proxy_selector, resolver)?
-    } else {
-        client_proxy_selector.clone()
-    };
+    let effective_selector =
+        create_override_selector(override_rules, client_proxy_selector, resolver)?;
 
     let handler = create_handler(protocol, &effective_selector, resolver, bind_ip, scope)?;
 
@@ -793,6 +786,14 @@ mod tests {
                 .with_fake_dns_context(Some(context.clone()))
                 .unwrap(),
         );
+        for rules in [
+            NoneOrSome::Unspecified,
+            NoneOrSome::None,
+            NoneOrSome::Some(Vec::new()),
+        ] {
+            let child = create_override_selector(rules, &parent, &resolver).unwrap();
+            assert!(Arc::ptr_eq(&child, &parent));
+        }
         for (mask, should_sniff) in [("0.0.0.0/0", false), ("child.example", true)] {
             let mut rule = ResolvedRuleConfig {
                 criteria: crate::config::rules::RuleCriteria {
@@ -847,6 +848,43 @@ mod tests {
             error.to_string(),
             "synthetic address cannot be an outbound target"
         );
+    }
+
+    #[test]
+    fn naive_inner_protocol_preserves_users_fallback_and_options() {
+        let selector = Arc::new(ClientProxySelector::new(vec![]));
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let protocol = crate::config::test_support::from_json(json!({
+            "type": "naive",
+            "users": [{"name": "named", "username": "user", "password": "pass"}],
+            "fallback": "/srv/www",
+            "udp_enabled": false,
+            "padding": false
+        }))
+        .unwrap();
+        let mut services = HandlerServices::default();
+        let inner = create_inner_protocol(
+            protocol,
+            false,
+            &selector,
+            &resolver,
+            None,
+            &mut ServiceScope {
+                services: &mut services,
+                path: Vec::new(),
+            },
+        )
+        .unwrap();
+        let InnerProtocol::Naive(config) = inner else {
+            panic!("expected Naive inner protocol");
+        };
+        assert_eq!(config.users.validate("Basic dXNlcjpwYXNz"), Some("named"));
+        assert_eq!(
+            config.fallback_path,
+            Some(std::path::PathBuf::from("/srv/www"))
+        );
+        assert!(!config.udp_enabled);
+        assert!(!config.padding_enabled);
     }
 
     #[test]

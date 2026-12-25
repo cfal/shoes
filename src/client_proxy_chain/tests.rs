@@ -69,18 +69,19 @@ impl ProxyConnector for ReusableProxy {
     fn supports_udp(&self) -> bool {
         false
     }
-    async fn try_reuse_tcp_stream(
+    async fn connect_tcp_with_dialer(
         &self,
+        _: Arc<dyn CarrierDialer>,
         target: &ResolvedLocation,
-    ) -> std::io::Result<Option<TcpClientSetupResult>> {
+    ) -> std::io::Result<TcpClientSetupResult> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         if self.fail {
             return Err(std::io::Error::other("CONNECT rejected"));
         }
-        Ok(Some(TcpClientSetupResult {
+        Ok(TcpClientSetupResult {
             client_stream: Box::new(tokio::io::duplex(8).0),
             early_data: Some(target.to_string().into_bytes()),
-        }))
+        })
     }
     async fn setup_tcp_stream(
         &self,

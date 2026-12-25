@@ -1,5 +1,6 @@
 use super::*;
 use crate::async_stream::test_streams::FlushGatedStream;
+use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn peer(io: tokio::io::DuplexStream, client: &SnellClientHandler) -> ShadowsocksStream {
@@ -86,6 +87,51 @@ async fn tcp_headers() {
         assert!(decode(&client, &server, &bad).await.is_err());
     }
 }
+
+#[tokio::test]
+async fn mux_destination_starts_session_after_tunnel_reply() {
+    let cipher = || ShadowsocksCipher::try_from("aes-128-gcm").unwrap();
+    let client = SnellClientHandler::new(cipher(), "test", true);
+    let server = SnellServerHandler::new(
+        cipher(),
+        "test",
+        true,
+        Arc::new(ClientProxySelector::new(vec![])),
+        Arc::new(crate::resolver::NativeResolver::new()),
+    );
+    let wire = [
+        &[1, 1, 0, MUX_DESTINATION_HOST.len() as u8][..],
+        MUX_DESTINATION_HOST.as_bytes(),
+        &MUX_DESTINATION_PORT.to_be_bytes(),
+    ]
+    .concat();
+    let (local, remote) = tokio::io::duplex(2048);
+    let mut remote = peer(remote, &client);
+    remote.write_all(&wire).await.unwrap();
+    remote.flush().await.unwrap();
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        server.setup_server_stream(Box::new(local)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut reply = [0xff];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        remote.read_exact(&mut reply),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply, [0]);
+    let TcpServerSetupResult::Session(session) = result else {
+        panic!("expected H2MUX session");
+    };
+    drop(session);
+}
+
 async fn decode(
     client: &SnellClientHandler,
     server: &SnellServerHandler,

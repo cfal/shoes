@@ -393,12 +393,17 @@ mod tests {
             let (c, _peer_c) = tokio::io::duplex(8192);
             let third = handler.session_for(transport(3, Some(c))).await.unwrap();
             assert!(!first.same_generation(&third));
-            assert!(
+            assert_eq!(
                 handler
-                    .try_reuse_tcp_stream(&target())
+                    .connect_client_tcp(
+                        crate::http_handler::h2_tests::transport(99, None),
+                        target()
+                    )
                     .await
+                    .err()
                     .unwrap()
-                    .is_none()
+                    .to_string(),
+                "cold dial"
             );
         })
         .await
@@ -558,12 +563,14 @@ mod tests {
         let target = crate::address::NetLocation::from_str("example.com:443", None)
             .unwrap()
             .into();
-        assert!(
+        assert_eq!(
             handler
-                .try_reuse_tcp_stream(&target)
+                .connect_client_tcp(crate::http_handler::h2_tests::transport(99, None), target)
                 .await
+                .err()
                 .unwrap()
-                .is_none()
+                .to_string(),
+            "cold dial"
         );
         let (client, _peer) = tokio::io::duplex(8192);
         let second = handler
@@ -670,12 +677,17 @@ mod tests {
             } else {
                 None
             };
-            assert!(
+            assert_eq!(
                 handler
-                    .try_reuse_tcp_stream(&target())
+                    .connect_client_tcp(
+                        crate::http_handler::h2_tests::transport(99, None),
+                        target()
+                    )
                     .await
+                    .err()
                     .unwrap()
-                    .is_none()
+                    .to_string(),
+                "cold dial"
             );
             let (b, peer_b) = tokio::io::duplex(8192);
             let peer = tokio::spawn(async move {

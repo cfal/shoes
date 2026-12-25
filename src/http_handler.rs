@@ -1,5 +1,6 @@
+use crate::tcp::carrier_dialer::CarrierDialer;
+use crate::tcp::tcp_handler::ClientTransport;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -41,7 +42,7 @@ async fn authentication_challenge(
 
 #[cfg(test)]
 #[path = "http2/client_proxy_tests.rs"]
-mod h2_tests;
+pub(crate) mod h2_tests;
 
 fn create_http_auth_token(username: &str, password: &str) -> String {
     BASE64.encode(format!("{username}:{password}"))
@@ -343,8 +344,12 @@ pub struct HttpTcpClientHandler {
     auth_header: Option<String>,
     resolver: Option<Arc<dyn Resolver>>,
     version: HttpVersion,
-    session: parking_lot::Mutex<Option<H2ClientSession>>,
-    reuse_enabled: AtomicBool,
+    sessions: parking_lot::Mutex<Vec<CachedSession>>,
+}
+
+struct CachedSession {
+    route: Arc<dyn CarrierDialer>,
+    session: H2ClientSession,
 }
 
 impl std::fmt::Debug for HttpTcpClientHandler {
@@ -373,8 +378,7 @@ impl HttpTcpClientHandler {
             auth_header,
             resolver,
             version,
-            session: parking_lot::Mutex::new(None),
-            reuse_enabled: AtomicBool::new(false),
+            sessions: parking_lot::Mutex::new(Vec::new()),
         }
     }
 
@@ -442,13 +446,15 @@ impl HttpTcpClientHandler {
         let (response, stream) = match result {
             Ok(result) => result,
             Err(error) => {
-                let mut slot = self.session.lock();
-                if !error.error.is_reset()
-                    && slot
-                        .as_ref()
-                        .is_some_and(|current| current.same_generation(&session))
-                {
-                    *slot = None;
+                if !error.error.is_reset() {
+                    let retired = {
+                        let mut sessions = self.sessions.lock();
+                        sessions
+                            .iter()
+                            .position(|entry| entry.session.same_generation(&session))
+                            .map(|index| sessions.remove(index))
+                    };
+                    drop(retired);
                 }
                 // A pre-send miss is safe to redial, but submitted CONNECTs are never replayed.
                 if warm && !error.sent {
@@ -501,23 +507,58 @@ impl TcpClientHandler for HttpTcpClientHandler {
         }
     }
 
-    async fn try_reuse_tcp_stream(
+    // HTTP/2 can use a lazy carrier without requiring recursive multihop dialing.
+    async fn connect_client_tcp(
         &self,
-        target: &ResolvedLocation,
-    ) -> std::io::Result<Option<TcpClientSetupResult>> {
+        transport: ClientTransport<'_>,
+        target: ResolvedLocation,
+    ) -> std::io::Result<TcpClientSetupResult> {
         if self.version != HttpVersion::H2 {
-            return Ok(None);
+            return self
+                .setup_client_tcp_stream(transport.open.await?, target)
+                .await;
         }
-        self.reuse_enabled.store(true, Ordering::Relaxed);
-        let session = self.session.lock().clone();
-        let Some(session) = session else {
-            return Ok(None);
+        let cached = {
+            let mut sessions = self.sessions.lock();
+            sessions
+                .iter()
+                .position(|entry| entry.route.route_key() == transport.route.route_key())
+                .map(|index| {
+                    let entry = sessions.remove(index);
+                    let session = entry.session.clone();
+                    sessions.push(entry);
+                    session
+                })
         };
-        let Some(reservation) = session.try_reserve() else {
-            return Ok(None);
-        };
-        self.open_h2(session, reservation, target.clone(), true)
+        if let Some(session) = cached
+            && let Some(reservation) = session.try_reserve()
+            && let Some(result) = self
+                .open_h2(session, reservation, target.clone(), true)
+                .await?
+        {
+            return Ok(result);
+        }
+        let session = H2ClientSession::new(transport.open.await?).await?;
+        let reservation = session.reserve();
+        let mut retired = Vec::new();
+        {
+            const MAX_ROUTES: usize = 16;
+            let mut sessions = self.sessions.lock();
+            retired.extend(sessions.extract_if(.., |entry| {
+                entry.route.route_key() == transport.route.route_key() || !entry.session.is_ready()
+            }));
+            if sessions.len() == MAX_ROUTES {
+                retired.push(sessions.remove(0));
+            }
+            sessions.push(CachedSession {
+                route: transport.route,
+                session: session.clone(),
+            });
+        }
+        drop(retired);
+        self.open_h2(session, reservation, target, false)
             .await
+            .map(|result| result.expect("cold CONNECT cannot be a reuse miss"))
     }
 
     async fn setup_client_tcp_stream(
@@ -529,10 +570,6 @@ impl TcpClientHandler for HttpTcpClientHandler {
             // The supplied carrier already embodies the selected route and wrappers.
             let session = H2ClientSession::new(client_stream).await?;
             let reservation = session.reserve();
-            // Only eligible first-hop routes probe reuse before building a carrier.
-            if self.reuse_enabled.load(Ordering::Relaxed) {
-                *self.session.lock() = Some(session.clone());
-            }
             return self
                 .open_h2(session, reservation, remote_location, false)
                 .await

@@ -13,11 +13,14 @@ use crate::client_proxy_selector::ClientProxySelector;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
 use crate::socks5_udp_relay::Socks5UdpRelayStream;
+use crate::special_destination::{
+    SpecialDestinationAction as Action, SpecialDestinationProtocol, special_destination_action,
+};
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{
     ConnectFailure, TcpClientHandler, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
 };
-use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS, UotV1ServerStream, UotV2Stream};
+use crate::uot::{UotV1ServerStream, UotV2Stream};
 use crate::util::write_all;
 
 pub const VER_SOCKS5: u8 = 0x05;
@@ -297,16 +300,17 @@ pub async fn setup_socks_server_stream_inner(
 
     let location = read_location(&mut server_stream, &mut stream_reader).await?;
 
-    // Checks for UDP-over-TCP (UoT) magic addresses.
-    if let Address::Hostname(host) = location.address() {
-        if host == UOT_V1_MAGIC_ADDRESS {
-            if udp_bind_ip.is_none() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "UDP-over-TCP not enabled",
-                ));
-            }
-
+    match special_destination_action(SpecialDestinationProtocol::Socks, &location) {
+        // SOCKS has no multiplexing to offer, so a mux name is forwarded as written.
+        Action::Forward | Action::H2Mux | Action::RejectH2Mux => {}
+        // The V2 header is not read when UDP is off, so both versions are refused alike.
+        Action::UotV1 | Action::UotV2 if udp_bind_ip.is_none() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "UDP-over-TCP not enabled",
+            ));
+        }
+        Action::UotV1 => {
             // UoT V1: Multi-destination UDP (ATYP + address + port + length + data per packet).
             write_all(&mut server_stream, connection_success_response).await?;
             server_stream.flush().await?;
@@ -328,14 +332,8 @@ pub async fn setup_socks_server_stream_inner(
                 need_initial_flush: false,
                 proxy_selector: proxy_selector.clone(),
             });
-        } else if host == UOT_V2_MAGIC_ADDRESS {
-            if udp_bind_ip.is_none() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "UDP-over-TCP not enabled",
-                ));
-            }
-
+        }
+        Action::UotV2 => {
             // UoT V2: Request format is isConnect(u8) + ATYP + address + port.
             write_all(&mut server_stream, connection_success_response).await?;
             server_stream.flush().await?;

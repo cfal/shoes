@@ -8,9 +8,11 @@ use std::time::Duration;
 use futures::task::{ArcWake, waker};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
+use crate::address::ResolvedLocation;
 use crate::async_stream::AsyncPing;
 use crate::async_stream::test_streams::FlushGatedStream;
 use crate::client_proxy_selector::ClientProxySelector;
+use crate::tcp::tcp_handler::TcpClientSetupResult;
 
 const BAD_REQUEST_RESPONSE: &str =
     "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
