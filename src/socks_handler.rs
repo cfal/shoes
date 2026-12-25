@@ -481,21 +481,10 @@ fn connect_failure_response(failure: ConnectFailure) -> Vec<u8> {
 
 /// Build a SOCKS5 UDP ASSOCIATE success response.
 fn build_udp_associate_response(bound_addr: SocketAddr) -> Vec<u8> {
-    let mut response = vec![VER_SOCKS5, REPLY_SUCCESS, 0x00];
-
-    match SocketAddr::new(bound_addr.ip().to_canonical(), bound_addr.port()) {
-        SocketAddr::V4(v4) => {
-            response.push(SOCKS.ipv4);
-            response.extend_from_slice(&v4.ip().octets());
-            response.extend_from_slice(&v4.port().to_be_bytes());
-        }
-        SocketAddr::V6(v6) => {
-            response.push(SOCKS.ipv6);
-            response.extend_from_slice(&v6.ip().octets());
-            response.extend_from_slice(&v6.port().to_be_bytes());
-        }
-    }
-
+    let bound = NetLocation::from_ip_addr(bound_addr.ip().to_canonical(), bound_addr.port());
+    let mut response = Vec::with_capacity(3 + location_len(&bound));
+    response.extend_from_slice(&[VER_SOCKS5, REPLY_SUCCESS, 0]);
+    SOCKS.put(&mut response, &bound);
     response
 }
 
@@ -738,6 +727,20 @@ mod tests {
     use std::io;
     use std::time::Duration;
     use tokio::io::DuplexStream;
+
+    #[test]
+    fn udp_bind_reply_canonicalizes_mapped_ipv4_and_keeps_ipv6() {
+        assert_eq!(
+            build_udp_associate_response("[::ffff:192.0.2.1]:4660".parse().unwrap()),
+            [5, 0, 0, 1, 192, 0, 2, 1, 0x12, 0x34]
+        );
+        assert_eq!(
+            build_udp_associate_response("[::1]:4660".parse().unwrap()),
+            [
+                5, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x12, 0x34
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn wildcard_udp_replies_use_control_local_address_through_wrappers() {
