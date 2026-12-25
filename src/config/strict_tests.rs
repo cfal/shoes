@@ -59,7 +59,6 @@ fn check_fields(
                         | "headers"
                         | "hosts"
                         | "tls_targets"
-                        | "sni_targets"
                         | "shadowtls_targets"
                         | "reality_targets"
                 )
@@ -70,7 +69,13 @@ fn check_fields(
                     .err()
                     .map(|e| e.to_string())
                     .unwrap_or_default();
-                if !error.contains("misspelled_setting") {
+                // Errors inside tendns name no fields, because a misplaced key could be one.
+                let expected = if path.contains(&Value::from("tendns")) {
+                    "invalid tendns settings"
+                } else {
+                    "misspelled_setting"
+                };
+                if !error.contains(expected) {
                     failures.push(format!("{path:?}: {error}"));
                 }
             }

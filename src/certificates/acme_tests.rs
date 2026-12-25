@@ -35,7 +35,7 @@ async fn existing_client_reads_the_resolver_for_each_request() {
         state_dir: Default::default(),
         terms_of_service: None,
         contacts: vec![],
-        challenge: ChallengeConfig::TlsAlpn01,
+        challenge: ChallengeConfig::TlsAlpn01 {},
         ca_cert: None,
     };
     let slot = ResolverSlot::default();

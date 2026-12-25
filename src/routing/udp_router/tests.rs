@@ -1262,7 +1262,7 @@ async fn xudp_isolates_direct_lookups_and_leaves_proxy_names_unresolved() {
     use crate::client_proxy_selector::{ConnectAction, ConnectRule};
     use crate::config::{ResolvedClientHop, test_support};
     use crate::option_util::OneOrSome;
-    use crate::tcp::chain_builder::{build_client_proxy_chain, build_direct_chain_group};
+    use crate::tcp_factory::chain_builder::{build_client_proxy_chain, build_direct_chain_group};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[derive(Debug, Default)]

@@ -402,22 +402,24 @@ impl ProxyConnector for Proxy {
             .push(format!("prepare {} -> {}", self.location, target));
         Ok(target)
     }
-    async fn try_reuse_tcp_stream(
+    async fn connect_tcp_with_prefix(
         &self,
+        _: &(dyn for<'k> Fn(&'k [usize]) -> bool + Sync),
+        dial: &(dyn Fn() -> Arc<dyn CarrierDialer> + Sync),
         target: &ResolvedLocation,
-    ) -> std::io::Result<Option<TcpClientSetupResult>> {
+    ) -> std::io::Result<TcpClientSetupResult> {
         private_targets::assert_public(target);
         if !self.reusable {
-            return Ok(None);
+            return self.connect_tcp_with_dialer(dial(), target).await;
         }
         self.calls
             .lock()
             .unwrap()
             .push(format!("reuse {} -> {}", self.location, target));
-        Ok(Some(TcpClientSetupResult {
+        Ok(TcpClientSetupResult {
             client_stream: Box::new(tokio::io::duplex(64).0),
             early_data: None,
-        }))
+        })
     }
     async fn setup_tcp_stream(
         &self,
@@ -440,11 +442,6 @@ impl ProxyConnector for Proxy {
         target: &ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
         private_targets::assert_public(target);
-        if self.lazy
-            && let Some(stream) = self.try_reuse_tcp_stream(target).await?
-        {
-            return Ok(stream);
-        }
         if self.lazy {
             drop(dialer.open_stream().await?);
         }
