@@ -48,12 +48,6 @@ pub struct H2MuxClientStream {
     session: H2MuxClientSession,
 }
 
-impl Drop for H2MuxClientStream {
-    fn drop(&mut self) {
-        self.session.release_stream();
-    }
-}
-
 impl H2MuxClientStream {
     /// Create a new client stream with lazy response resolution.
     ///
@@ -371,7 +365,7 @@ impl AsyncWrite for H2MuxClientStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.shutdown_sent {
             let last = if self.is_tcp {
                 self.request_bytes.clone().unwrap_or_default()
@@ -392,10 +386,7 @@ impl AsyncWrite for H2MuxClientStream {
             }
         }
 
-        match self.send.poll_reset(cx) {
-            Poll::Ready(Ok(_)) | Poll::Ready(Err(_)) => Poll::Ready(Ok(())),
-            Poll::Pending => Poll::Ready(Ok(())),
-        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -409,7 +400,7 @@ impl AsyncStream for H2MuxClientStream {}
 mod tests {
     use super::*;
     use crate::h2mux::H2MuxOptions;
-    use crate::h2mux::h2mux_protocol::{SessionRequest, StreamResponse};
+    use crate::h2mux::h2mux_protocol::{SessionRequest, encode_error_response};
     use tokio::io::AsyncReadExt;
 
     async fn read_response(frames: Vec<Bytes>) -> io::Result<Vec<u8>> {
@@ -513,7 +504,7 @@ mod tests {
             .unwrap();
         let server_task = tokio::spawn(async move { while server.accept().await.is_some() {} });
         if window == 1 {
-            let error = StreamResponse::error("denied".to_owned()).encode().freeze();
+            let error = encode_error_response("denied").freeze();
             for byte in error.chunks(1) {
                 reply
                     .send_data(Bytes::copy_from_slice(byte), false)
@@ -580,12 +571,16 @@ mod tests {
     #[tokio::test]
     async fn valid_and_truncated_responses_work_across_frames() {
         for len in [0, 127, 128, 4096] {
-            let encoded = StreamResponse::error("x".repeat(len)).encode().freeze();
-            let frames = encoded.chunks(1).map(Bytes::copy_from_slice).collect();
-            assert_eq!(
-                read_response(frames).await.unwrap_err().kind(),
-                io::ErrorKind::Other
-            );
+            let message = "x".repeat(len);
+            let encoded = encode_error_response(&message);
+            // More small frames would make h2 close the connection for excessive load.
+            let frames = encoded
+                .chunks(1 + len / 64)
+                .map(Bytes::copy_from_slice)
+                .collect();
+            let error = read_response(frames).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert!(error.to_string().ends_with(&message), "{len}: {error}");
         }
         for payload in [
             vec![STATUS_ERROR],
@@ -932,9 +927,7 @@ mod write_tests {
                     .unwrap();
                 if !forbidden {
                     send.send_data(
-                        crate::h2mux::h2mux_protocol::StreamResponse::error("denied")
-                            .encode()
-                            .freeze(),
+                        crate::h2mux::h2mux_protocol::encode_error_response("denied").freeze(),
                         false,
                     )
                     .unwrap();

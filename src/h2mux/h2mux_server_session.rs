@@ -5,7 +5,6 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use http::Response;
@@ -57,17 +56,13 @@ pub struct H2MuxServerSession {
     driver: AbortHandle,
     /// Receiver for incoming streams
     inbound_rx: mpsc::Receiver<InboundStream>,
-    /// Session closed flag (shared with accept loop)
-    is_closed: Arc<AtomicBool>,
-    /// Session protocol
-    protocol: MuxProtocol,
     /// Padding enabled
     padding_enabled: bool,
 }
 
 impl Drop for H2MuxServerSession {
     fn drop(&mut self) {
-        self.close();
+        self.driver.abort();
     }
 }
 
@@ -101,24 +96,19 @@ impl H2MuxServerSession {
         // Apply padding layer and perform handshake
         if session_req.padding {
             let padded = H2MuxPaddingStream::new(conn);
-            Self::handshake_and_spawn(padded, session_req.protocol, session_req.padding).await
+            Self::handshake_and_spawn(padded, session_req.padding).await
         } else {
-            Self::handshake_and_spawn(conn, session_req.protocol, session_req.padding).await
+            Self::handshake_and_spawn(conn, session_req.padding).await
         }
     }
 
     /// Perform HTTP/2 handshake and spawn acceptor task.
-    async fn handshake_and_spawn<IO>(
-        conn: IO,
-        protocol: MuxProtocol,
-        padding_enabled: bool,
-    ) -> io::Result<Self>
+    async fn handshake_and_spawn<IO>(conn: IO, padding_enabled: bool) -> io::Result<Self>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         // Create channel for inbound streams
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_BUFFER);
-        let is_closed = Arc::new(AtomicBool::new(false));
 
         // Create activity tracker for idle timeout.
         // Wrap the connection with ActivityTrackedStream so that ALL HTTP/2 frames
@@ -144,16 +134,12 @@ impl H2MuxServerSession {
         debug!("H2MuxServerSession: H2 handshake complete");
 
         // Spawn acceptor task with idle timeout monitoring
-        let is_closed_clone = Arc::clone(&is_closed);
-        let driver = crate::network_tasks::spawn(async move {
-            Self::accept_loop(connection, inbound_tx, is_closed_clone, activity).await;
-        });
+        let driver =
+            crate::network_tasks::spawn(Self::accept_loop(connection, inbound_tx, activity));
 
         Ok(Self {
             driver: driver.abort_handle(),
             inbound_rx,
-            is_closed,
-            protocol,
             padding_enabled,
         })
     }
@@ -165,7 +151,6 @@ impl H2MuxServerSession {
     async fn accept_loop(
         mut connection: h2::server::Connection<impl AsyncRead + AsyncWrite + Unpin, Bytes>,
         inbound_tx: mpsc::Sender<InboundStream>,
-        is_closed: Arc<AtomicBool>,
         activity: ActivityTracker,
     ) {
         // Check idle timeout periodically (6 times per timeout period)
@@ -204,10 +189,6 @@ impl H2MuxServerSession {
 
                 // Check for idle timeout
                 _ = idle_timer.tick() => {
-                    if is_closed.load(Ordering::Relaxed) {
-                        break;
-                    }
-
                     if activity.is_idle(IDLE_TIMEOUT) {
                         debug!("H2MuxServerSession: idle timeout, initiating graceful shutdown");
                         // Send GOAWAY and allow existing streams to complete
@@ -250,7 +231,6 @@ impl H2MuxServerSession {
             }
         }
 
-        is_closed.store(true, Ordering::Relaxed);
         debug!("H2MuxServerSession: accept loop ended");
     }
 
@@ -325,17 +305,6 @@ impl H2MuxServerSession {
         self.inbound_rx.recv().await
     }
 
-    /// Close the session.
-    pub fn close(&self) {
-        self.is_closed.store(true, Ordering::Relaxed);
-        self.driver.abort();
-    }
-
-    /// Get the protocol being used
-    pub fn protocol(&self) -> MuxProtocol {
-        self.protocol
-    }
-
     /// Check if padding is enabled
     pub fn padding_enabled(&self) -> bool {
         self.padding_enabled
@@ -366,7 +335,7 @@ where
 
     info!(
         "H2MUX: Session established (protocol={:?}, padding={})",
-        session.protocol(),
+        MuxProtocol::H2Mux,
         session.padding_enabled()
     );
 
@@ -855,20 +824,14 @@ mod tests {
         let mut server = server.unwrap();
         let mut ping = server.ping_pong().unwrap();
         let (inbound_tx, mut inbound_rx) = mpsc::channel(8);
-        let closed = Arc::new(AtomicBool::new(false));
         let mut drivers = JoinSet::new();
-        let closed_flag = closed.clone();
-        drivers.spawn(async move {
-            // Synthetic inactivity isolates the idle branch from control-frame
-            // activity; the real-peer test covers normal PING keepalive.
-            H2MuxServerSession::accept_loop(
-                server,
-                inbound_tx,
-                closed_flag,
-                ActivityTracker::already_idle(),
-            )
-            .await;
-        });
+        // Synthetic inactivity isolates the idle branch from control-frame
+        // activity; the real-peer test covers normal PING keepalive.
+        let driver = drivers.spawn(H2MuxServerSession::accept_loop(
+            server,
+            inbound_tx,
+            ActivityTracker::already_idle(),
+        ));
         drivers.spawn(async move { client.await.unwrap() });
 
         let location = crate::address::NetLocation::from_str("echo.test:1234", None).unwrap();
@@ -901,7 +864,7 @@ mod tests {
         let error = sender.ready().await.unwrap_err();
         assert!(error.is_go_away());
         assert_eq!(error.reason(), Some(h2::Reason::NO_ERROR));
-        assert!(!closed.load(Ordering::Relaxed));
+        assert!(!driver.is_finished());
 
         if finish_stream {
             stream.write_all(b"after").await.unwrap();
@@ -920,7 +883,7 @@ mod tests {
         } else {
             let before_deadline = SHUTDOWN_DRAIN_TIMEOUT - Duration::from_millis(1);
             tokio::time::advance(before_deadline).await;
-            assert!(!closed.load(Ordering::Relaxed));
+            assert!(!driver.is_finished());
             let mut byte = [0];
             let read = inbound.stream.read(&mut byte);
             tokio::pin!(read);
@@ -934,7 +897,6 @@ mod tests {
         while let Some(result) = drivers.join_next().await {
             result.unwrap();
         }
-        assert!(closed.load(Ordering::Relaxed));
         writes.assert_graceful_goaway();
     }
 

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::address::NetLocation;
-use crate::h2mux::{H2MuxOptions, MuxProtocol};
+use crate::h2mux::H2MuxOptions;
 use crate::option_util::{NoneOrOne, NoneOrSome};
 
 use super::common::{
@@ -31,7 +31,6 @@ impl H2MuxConfig {
     /// Converts this config to H2MuxOptions for the client handler.
     pub fn to_options(&self) -> H2MuxOptions {
         H2MuxOptions {
-            protocol: MuxProtocol::H2Mux,
             padding: self.padding,
         }
     }

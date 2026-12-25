@@ -72,7 +72,7 @@ impl AsyncWrite for H2MuxStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         // Send END_STREAM if we haven't already
         if !self.shutdown_sent {
             match self.send.send_data(Bytes::new(), true) {
@@ -85,11 +85,7 @@ impl AsyncWrite for H2MuxStream {
             }
         }
 
-        // Check for immediate reset
-        match self.send.poll_reset(cx) {
-            Poll::Ready(Ok(_)) | Poll::Ready(Err(_)) => Poll::Ready(Ok(())),
-            Poll::Pending => Poll::Ready(Ok(())),
-        }
+        Poll::Ready(Ok(()))
     }
 }
 

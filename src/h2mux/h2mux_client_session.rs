@@ -6,7 +6,7 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use h2::{Ping, PingPong};
@@ -20,13 +20,13 @@ use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::http2::transport::TransportErrors;
 
-use super::H2MuxOptions;
 use super::activity_tracker::{
     PING_INTERVAL, PING_TIMEOUT, SHUTDOWN_DRAIN_TIMEOUT, STREAM_OPEN_TIMEOUT,
 };
 use super::h2mux_client_stream::H2MuxClientStream;
 use super::h2mux_padding::H2MuxPaddingStream;
 use super::h2mux_protocol::SessionRequest;
+use super::{H2MuxOptions, MuxProtocol};
 
 /// HTTP/2 window and frame size configuration.
 const STREAM_WINDOW_SIZE: u32 = 256 * 1024; // 256 KB per stream
@@ -44,8 +44,6 @@ pub struct H2MuxClientSession {
     pub(super) errors: TransportErrors,
     send_request: h2::client::SendRequest<Bytes>,
     _driver_handle: Arc<DriverHandle>,
-    padding_enabled: bool,
-    active_streams: Arc<AtomicU32>,
     /// Closed flag - set by ping failure or connection error
     is_closed: Arc<AtomicBool>,
 }
@@ -53,11 +51,6 @@ pub struct H2MuxClientSession {
 impl std::fmt::Debug for H2MuxClientSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("H2MuxClientSession")
-            .field("padding_enabled", &self.padding_enabled)
-            .field(
-                "active_streams",
-                &self.active_streams.load(Ordering::Relaxed),
-            )
             .field("is_closed", &self.is_closed.load(Ordering::Relaxed))
             .finish()
     }
@@ -89,20 +82,20 @@ impl H2MuxClientSession {
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         // Send session request header on RAW stream (before padding)
-        let session_req = SessionRequest::new(options.protocol, options.padding);
+        let session_req = SessionRequest::new(MuxProtocol::H2Mux, options.padding);
         session_req.write(&mut conn).await?;
 
         // Apply padding and perform handshake
         if options.padding {
             let padded = H2MuxPaddingStream::new(conn);
-            Self::handshake_and_spawn(padded, options.padding).await
+            Self::handshake_and_spawn(padded).await
         } else {
-            Self::handshake_and_spawn(conn, options.padding).await
+            Self::handshake_and_spawn(conn).await
         }
     }
 
     /// Perform HTTP/2 handshake and spawn driver + timeout tasks.
-    async fn handshake_and_spawn<IO>(conn: IO, padding_enabled: bool) -> io::Result<Self>
+    async fn handshake_and_spawn<IO>(conn: IO) -> io::Result<Self>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -152,8 +145,6 @@ impl H2MuxClientSession {
                 _drain: drain_tx,
                 ping,
             }),
-            padding_enabled,
-            active_streams: Arc::new(AtomicU32::new(0)),
             is_closed,
         })
     }
@@ -205,16 +196,6 @@ impl H2MuxClientSession {
     /// Check if the session is still usable.
     pub fn is_ready(&self) -> bool {
         !self.is_closed.load(Ordering::Relaxed)
-    }
-
-    /// Get the number of active streams.
-    #[cfg(test)]
-    pub fn active_streams(&self) -> u32 {
-        self.active_streams.load(Ordering::Relaxed)
-    }
-
-    pub(super) fn release_stream(&self) {
-        self.active_streams.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Open a new TCP stream to the specified destination.
@@ -293,8 +274,6 @@ impl H2MuxClientSession {
             self.clone(),
         )?;
 
-        self.active_streams.fetch_add(1, Ordering::Relaxed);
-
         debug!("H2MuxClientSession: opened stream to {}", destination);
 
         Ok(client_stream)
@@ -323,10 +302,7 @@ mod tests {
                             accepted_tx.send(inbound).ok().unwrap();
                             while session.accept().await.is_some() {}
                         });
-                        let options = H2MuxOptions {
-                            padding,
-                            ..Default::default()
-                        };
+                        let options = H2MuxOptions { padding };
                         let mut session = H2MuxClientSession::new(fault.wrap(client), &options)
                             .await
                             .unwrap();
@@ -382,7 +358,6 @@ mod tests {
             let closed = Arc::clone(&session.is_closed);
             let destination = NetLocation::from_str("example.com:443", None).unwrap();
             let mut stream = session.open_tcp(&destination).await.unwrap();
-            assert_eq!(session.active_streams(), 1);
             drop(session);
             tokio::time::timeout(std::time::Duration::from_secs(1), async {
                 stream.write_all(b"abc").await.unwrap();
@@ -444,10 +419,7 @@ mod tests {
                 }
             }
         });
-        let options = H2MuxOptions {
-            padding: false,
-            ..Default::default()
-        };
+        let options = H2MuxOptions { padding: false };
         let mut session = H2MuxClientSession::new(client, &options).await.unwrap();
         let destination = NetLocation::from_str("example.com:443", None).unwrap();
         let mut stream = session.open_tcp(&destination).await.unwrap();

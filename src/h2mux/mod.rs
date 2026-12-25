@@ -67,19 +67,8 @@ impl MuxProtocol {
 }
 
 /// Configuration options for h2mux.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct H2MuxOptions {
-    /// Protocol to use (default: H2Mux)
-    pub protocol: MuxProtocol,
     /// Enable padding
     pub padding: bool,
-}
-
-impl Default for H2MuxOptions {
-    fn default() -> Self {
-        Self {
-            protocol: MuxProtocol::H2Mux,
-            padding: false,
-        }
-    }
 }

@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::async_stream::{AsyncPing, AsyncStream};
 use crate::util::write_all;
 
-use super::h2mux_protocol::{STATUS_SUCCESS, StreamResponse};
+use super::h2mux_protocol::{STATUS_SUCCESS, encode_error_response};
 use super::h2mux_stream::H2MuxStream;
 
 /// Server stream wrapper that prepends status response to first write.
@@ -50,9 +50,7 @@ impl H2MuxServerStream {
             ));
         }
 
-        let response = StreamResponse::error(message);
-        let encoded = response.encode();
-        write_all(&mut self.inner, &encoded).await?;
+        write_all(&mut self.inner, &encode_error_response(message)).await?;
         self.response_written = true;
         Ok(())
     }

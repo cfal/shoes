@@ -199,71 +199,22 @@ impl StreamRequest {
     }
 }
 
-/// Stream response (status).
-#[derive(Debug, Clone)]
-pub struct StreamResponse {
-    pub status: u8,
-    pub message: Option<String>,
-}
-
-impl StreamResponse {
-    #[cfg(test)]
-    pub fn success() -> Self {
-        Self {
-            status: STATUS_SUCCESS,
-            message: None,
-        }
+/// Encodes a rejection: the error status and the message, cut to the length that peers accept.
+pub fn encode_error_response(message: &str) -> BytesMut {
+    let mut len = message.len().min(MAX_ERROR_MESSAGE_LEN);
+    while !message.is_char_boundary(len) {
+        len -= 1;
     }
-
-    pub fn error(message: impl Into<String>) -> Self {
-        Self {
-            status: STATUS_ERROR,
-            message: Some(message.into()),
-        }
+    let mut buf = BytesMut::with_capacity(1 + 2 + len);
+    buf.put_u8(STATUS_ERROR);
+    if len < 128 {
+        buf.put_u8(len as u8);
+    } else {
+        buf.put_u8((len & 0x7F) as u8 | 0x80);
+        buf.put_u8((len >> 7) as u8);
     }
-
-    /// Encode stream response to bytes
-    pub fn encode(&self) -> BytesMut {
-        let mut buf = BytesMut::with_capacity(64);
-        buf.put_u8(self.status);
-
-        if self.status == STATUS_ERROR {
-            let message = self.message.as_deref().unwrap_or_default();
-            let mut len = message.len().min(MAX_ERROR_MESSAGE_LEN);
-            while !message.is_char_boundary(len) {
-                len -= 1;
-            }
-            if len < 128 {
-                buf.put_u8(len as u8);
-            } else {
-                buf.put_u8((len & 0x7F) as u8 | 0x80);
-                buf.put_u8((len >> 7) as u8);
-            }
-            buf.put_slice(&message.as_bytes()[..len]);
-        }
-        buf
-    }
-
-    #[cfg(test)]
-    /// Decode stream response from reader
-    pub async fn decode<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Self> {
-        let status = reader.read_u8().await?;
-
-        let message = if status == STATUS_ERROR {
-            let len = read_error_length(reader).await?;
-            if len > 0 {
-                let mut msg_buf = vec![0u8; len];
-                reader.read_exact(&mut msg_buf).await?;
-                Some(String::from_utf8_lossy(&msg_buf).to_string())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        Ok(Self { status, message })
-    }
+    buf.put_slice(&message.as_bytes()[..len]);
+    buf
 }
 
 /// Encode a NetLocation to SOCKS5 address format.
@@ -313,37 +264,11 @@ pub async fn decode_socks_address_async<R: AsyncRead + Unpin>(
 }
 
 #[cfg(test)]
-async fn read_error_length<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<usize> {
-    let mut prefix = [0; 2];
-    for end in 1..=prefix.len() {
-        prefix[end - 1] = reader.read_u8().await?;
-        if let Some((len, _)) = decode_error_length(&prefix[..end])? {
-            return Ok(len);
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "invalid h2mux error length",
-    ))
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn absent_and_empty_error_messages_have_identical_encoding() {
-        for message in [None, Some(String::new())] {
-            let response = StreamResponse {
-                status: STATUS_ERROR,
-                message,
-            };
-            assert_eq!(response.encode().as_ref(), &[STATUS_ERROR, 0]);
-        }
-    }
-
-    #[tokio::test]
-    async fn error_lengths_are_bounded_before_reading_bodies() {
+    fn error_lengths_are_bounded() {
         for prefix in [
             vec![0x81, 0x20], // 4097
             vec![0x80, 0x80, 0],
@@ -354,44 +279,28 @@ mod tests {
                 decode_error_length(&prefix).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
-            let mut response = vec![STATUS_ERROR];
-            response.extend(prefix);
-            assert_eq!(
-                StreamResponse::decode(&mut response.as_slice())
-                    .await
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::InvalidData
-            );
         }
         assert_eq!(decode_error_length(&[]).unwrap(), None);
         assert_eq!(decode_error_length(&[0x80]).unwrap(), None);
         assert_eq!(decode_error_length(&[0x80, 0x20]).unwrap(), Some((4096, 2)));
         assert_eq!(decode_error_length(&[0]).unwrap(), Some((0, 1)));
-        for bytes in [vec![STATUS_ERROR, 0x80], vec![STATUS_ERROR, 1]] {
-            assert_eq!(
-                StreamResponse::decode(&mut bytes.as_slice())
-                    .await
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::UnexpectedEof
-            );
-        }
     }
 
-    #[tokio::test]
-    async fn encoded_errors_truncate_at_a_utf8_boundary() {
-        for message in [
-            "x".repeat(4096),
-            "x".repeat(4097),
-            format!("{}\u{20ac}", "x".repeat(4095)),
+    #[test]
+    fn encoded_errors_truncate_at_a_utf8_boundary() {
+        for (message, kept) in [
+            (String::new(), 0),
+            ("x".repeat(127), 127),
+            ("x".repeat(128), 128),
+            ("x".repeat(4096), 4096),
+            ("x".repeat(4097), 4096),
+            (format!("{}\u{20ac}", "x".repeat(4095)), 4095),
         ] {
-            let encoded = StreamResponse::error(&message).encode();
-            assert!(encoded.len() <= MAX_ERROR_RESPONSE_LEN);
-            let response = StreamResponse::decode(&mut encoded.as_ref()).await.unwrap();
-            let decoded = response.message.unwrap();
-            assert!(decoded.len() <= MAX_ERROR_MESSAGE_LEN);
-            assert!(message.starts_with(&decoded));
+            let encoded = encode_error_response(&message);
+            assert_eq!(encoded[0], STATUS_ERROR);
+            let (len, prefix) = decode_error_length(&encoded[1..]).unwrap().unwrap();
+            assert_eq!(len, kept);
+            assert_eq!(&encoded[1 + prefix..], &message.as_bytes()[..kept]);
         }
     }
 
@@ -460,68 +369,6 @@ mod tests {
         assert_eq!(decoded.network, "udp");
         assert!(decoded.packet_addr);
         assert_eq!(decoded.destination.port(), 53);
-    }
-
-    #[test]
-    fn test_stream_response_success() {
-        let resp = StreamResponse::success();
-        let encoded = resp.encode();
-        assert_eq!(encoded.len(), 1);
-        assert_eq!(encoded[0], STATUS_SUCCESS);
-    }
-
-    #[test]
-    fn test_stream_response_error() {
-        let resp = StreamResponse::error("connection refused");
-        let encoded = resp.encode();
-        assert_eq!(encoded[0], STATUS_ERROR);
-        // Check that message is encoded
-        assert!(encoded.len() > 2);
-    }
-
-    #[tokio::test]
-    async fn test_stream_response_error_roundtrip() {
-        let message = "connection refused by server";
-        let resp = StreamResponse::error(message);
-        let encoded = resp.encode();
-
-        let mut cursor = std::io::Cursor::new(encoded);
-        let decoded = StreamResponse::decode(&mut cursor).await.unwrap();
-
-        assert_eq!(decoded.status, STATUS_ERROR);
-        assert_eq!(decoded.message.as_deref(), Some(message));
-    }
-
-    #[tokio::test]
-    async fn test_stream_response_error_long_message() {
-        // Message > 128 chars to test multi-byte varint encoding
-        let message = "x".repeat(200);
-        let resp = StreamResponse::error(&message);
-        let encoded = resp.encode();
-
-        // Verify varint is multi-byte (message len 200 requires 2 bytes)
-        assert!(
-            encoded[1] & 0x80 != 0,
-            "varint should be multi-byte for len > 127"
-        );
-
-        let mut cursor = std::io::Cursor::new(encoded);
-        let decoded = StreamResponse::decode(&mut cursor).await.unwrap();
-
-        assert_eq!(decoded.status, STATUS_ERROR);
-        assert_eq!(decoded.message.as_deref(), Some(message.as_str()));
-    }
-
-    #[tokio::test]
-    async fn test_stream_response_success_roundtrip() {
-        let resp = StreamResponse::success();
-        let encoded = resp.encode();
-
-        let mut cursor = std::io::Cursor::new(encoded);
-        let decoded = StreamResponse::decode(&mut cursor).await.unwrap();
-
-        assert_eq!(decoded.status, STATUS_SUCCESS);
-        assert!(decoded.message.is_none());
     }
 
     #[test]
