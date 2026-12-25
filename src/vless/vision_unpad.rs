@@ -64,6 +64,21 @@ enum UnpadState {
     Done,
 }
 
+/// Names the state only: it holds the user ID and proxied content.
+impl std::fmt::Debug for UnpadState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Initial { .. } => "Initial",
+            Self::ReadingCommand => "ReadingCommand",
+            Self::ReadingContentLength { .. } => "ReadingContentLength",
+            Self::ReadingPaddingLength { .. } => "ReadingPaddingLength",
+            Self::ReadingContent { .. } => "ReadingContent",
+            Self::ReadingPadding { .. } => "ReadingPadding",
+            Self::Done => "Done",
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct VisionUnpadder {
     state: UnpadState,
@@ -372,6 +387,14 @@ impl VisionUnpadder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_debug_output_omits_the_user_id() {
+        let state = UnpadState::Initial {
+            expected_uuid: [0xa7; 16],
+        };
+        assert_eq!(format!("{state:?}"), "Initial");
+    }
 
     #[test]
     fn test_padding_state_basic() {

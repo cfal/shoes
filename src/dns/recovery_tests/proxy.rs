@@ -162,15 +162,17 @@ async fn doh_over_xhttp_recovers_after_blackhole_and_uses_current_selector() {
         assert_eq!(resolver.exchange(query(1)).await.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
         assert_eq!(xhttp.relay.opens.load(Ordering::SeqCst), 1);
         // Real sockets carry the nested protocols; only watchdog time is accelerated.
-        tokio::time::pause();
-        let closed = xhttp.relay.closed.notified();
-        tokio::pin!(closed);
-        let observed = tokio::time::timeout(Duration::from_secs(60), &mut closed).await;
-        tokio::time::resume();
-        if observed.is_err() {
-            // Allows the real socket to deliver EOF after the virtual watchdog expires.
-            tokio::time::timeout(Duration::from_secs(5), closed)
-                .await.expect("watchdog did not close blackholed carrier");
+        {
+            tokio::time::pause();
+            let closed = xhttp.relay.closed.notified();
+            tokio::pin!(closed);
+            let observed = tokio::time::timeout(Duration::from_secs(60), &mut closed).await;
+            tokio::time::resume();
+            if observed.is_err() {
+                // Allows the real socket to deliver EOF after the virtual watchdog expires.
+                tokio::time::timeout(Duration::from_secs(5), closed)
+                    .await.expect("watchdog did not close blackholed carrier");
+            }
         }
         xhttp.relay.blackhole.store(false, Ordering::SeqCst);
         resolver.exchange(query(2)).await.unwrap();
