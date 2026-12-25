@@ -70,11 +70,7 @@ impl AsyncWrite for QuicStream {
     }
 }
 
-impl AsyncPing for QuicStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-}
+impl AsyncPing for QuicStream {}
 
 impl AsyncStream for QuicStream {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {

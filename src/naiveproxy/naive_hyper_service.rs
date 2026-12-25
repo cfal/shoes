@@ -183,18 +183,7 @@ impl tokio::io::AsyncWrite for HyperUpgradedStream {
     }
 }
 
-impl crate::async_stream::AsyncPing for HyperUpgradedStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<bool>> {
-        std::task::Poll::Ready(Ok(false))
-    }
-}
+impl crate::async_stream::AsyncPing for HyperUpgradedStream {}
 
 impl AsyncStream for HyperUpgradedStream {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {

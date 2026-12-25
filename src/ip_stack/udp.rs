@@ -168,14 +168,7 @@ impl AsyncShutdownMessage for UdpConnection {
         Poll::Ready(Ok(()))
     }
 }
-impl AsyncPing for UdpConnection {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for UdpConnection {}
 impl AsyncMessageStream for UdpConnection {}
 
 #[cfg(test)]

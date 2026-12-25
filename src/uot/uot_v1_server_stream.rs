@@ -291,15 +291,7 @@ impl<S: AsyncStream> AsyncShutdownMessage for PacketAddrStream<S> {
     }
 }
 
-impl<S: AsyncStream> AsyncPing for PacketAddrStream<S> {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl<S: AsyncStream> AsyncPing for PacketAddrStream<S> {}
 
 impl<S: AsyncStream> AsyncTargetedMessageStream for PacketAddrStream<S> {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {

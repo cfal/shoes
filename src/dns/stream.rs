@@ -143,14 +143,7 @@ impl AsyncShutdownMessage for UdpDnsStream {
     }
 }
 
-impl AsyncPing for UdpDnsStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for UdpDnsStream {}
 
 impl AsyncMessageStream for UdpDnsStream {}
 
@@ -221,14 +214,7 @@ impl AsyncWrite for TcpDnsStream {
     }
 }
 
-impl AsyncPing for TcpDnsStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for TcpDnsStream {}
 
 impl AsyncStream for TcpDnsStream {}
 

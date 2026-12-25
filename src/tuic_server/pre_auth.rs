@@ -312,14 +312,7 @@ impl AsyncWrite for BufferedStream {
     }
 }
 
-impl AsyncPing for BufferedStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for BufferedStream {}
 
 impl AsyncStream for BufferedStream {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {

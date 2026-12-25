@@ -74,11 +74,7 @@ impl AsyncWrite for Input {
     }
 }
 
-impl AsyncPing for Input {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-}
+impl AsyncPing for Input {}
 
 impl AsyncStream for Input {}
 

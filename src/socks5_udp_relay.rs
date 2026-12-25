@@ -301,15 +301,7 @@ impl AsyncShutdownMessage for Socks5UdpRelayStream {
     }
 }
 
-impl AsyncPing for Socks5UdpRelayStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for Socks5UdpRelayStream {}
 
 impl AsyncTargetedMessageStream for Socks5UdpRelayStream {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {

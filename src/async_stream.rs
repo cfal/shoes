@@ -12,7 +12,9 @@ use tokio::net::UnixStream;
 use crate::address::NetLocation;
 
 pub trait AsyncPing {
-    fn supports_ping(&self) -> bool;
+    fn supports_ping(&self) -> bool {
+        false
+    }
 
     // Write a ping message to the stream, if supported.
     // This should end up calling the highest level stream abstraction that supports
@@ -274,11 +276,7 @@ pub trait AsyncSessionMessageStream:
     }
 }
 
-impl AsyncPing for TcpStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-}
+impl AsyncPing for TcpStream {}
 
 impl AsyncStream for TcpStream {
     fn local_addr(&self) -> Option<std::net::SocketAddr> {
@@ -294,368 +292,193 @@ impl AsyncStream for TcpStream {
 }
 
 #[cfg(test)]
-impl AsyncPing for tokio::io::DuplexStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for tokio::io::DuplexStream {}
 
 #[cfg(test)]
 impl AsyncStream for tokio::io::DuplexStream {}
 
 #[cfg(target_family = "unix")]
-impl AsyncPing for UnixStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-}
+impl AsyncPing for UnixStream {}
 
 #[cfg(target_family = "unix")]
 impl AsyncStream for UnixStream {}
 
-impl AsyncPing for UdpSocket {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-}
+impl AsyncPing for UdpSocket {}
 
 impl AsyncMessageStream for UdpSocket {}
 
 // pattern copied from deref_async_read macro: https://docs.rs/tokio/latest/src/tokio/io/async_read.rs.html#60
-impl<T: ?Sized + AsyncPing + Unpin> AsyncPing for Box<T> {
-    fn supports_ping(&self) -> bool {
-        (**self).supports_ping()
-    }
+/// Forwards the listed methods of a stream trait from a boxed or borrowed stream to the stream
+/// inside. A method with a default must be listed as well, or `Box<dyn Trait>` and `&mut dyn Trait`
+/// answer with the default instead of what the inner stream says.
+///
+/// Each method is written with the signature its trait declares.
+macro_rules! forward_stream_trait {
+    (
+        $trait_:ident {
+            $( $(#[$attr:meta])* fn $method:ident ($($args:tt)*) -> $ret:ty; )*
+        }
+    ) => {
+        impl<T: ?Sized + $trait_ + Unpin> $trait_ for Box<T> {
+            $(forward_stream_trait!(@method $(#[$attr])* $method ($($args)*), $ret);)*
+        }
+        impl<T: ?Sized + $trait_ + Unpin> $trait_ for &mut T {
+            $(forward_stream_trait!(@method $(#[$attr])* $method ($($args)*), $ret);)*
+        }
+    };
+    (@method $(#[$attr:meta])* $method:ident (&self $(, $arg:ident : $ty:ty)* $(,)?), $ret:ty) => {
+        $(#[$attr])*
+        fn $method(&self $(, $arg: $ty)*) -> $ret {
+            (**self).$method($($arg),*)
+        }
+    };
+    (@method $(#[$attr:meta])* $method:ident (&mut self $(, $arg:ident : $ty:ty)* $(,)?), $ret:ty) => {
+        $(#[$attr])*
+        fn $method(&mut self $(, $arg: $ty)*) -> $ret {
+            (**self).$method($($arg),*)
+        }
+    };
+    (@method $(#[$attr:meta])* $method:ident (self: Pin<&mut Self> $(, $arg:ident : $ty:ty)* $(,)?), $ret:ty) => {
+        $(#[$attr])*
+        fn $method(mut self: Pin<&mut Self> $(, $arg: $ty)*) -> $ret {
+            Pin::new(&mut **self).$method($($arg),*)
+        }
+    };
+}
 
-    fn poll_write_ping(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<bool>> {
-        Pin::new(&mut **self).poll_write_ping(cx)
+forward_stream_trait! {
+    AsyncPing {
+        fn supports_ping(&self) -> bool;
+        fn poll_write_ping(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<bool>>;
     }
 }
 
-impl<T: ?Sized + AsyncPing + Unpin> AsyncPing for &mut T {
-    fn supports_ping(&self) -> bool {
-        (**self).supports_ping()
-    }
-
-    fn poll_write_ping(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<bool>> {
-        Pin::new(&mut **self).poll_write_ping(cx)
+forward_stream_trait! {
+    AsyncReadMessage {
+        fn read_message_eof_on_empty(&self) -> bool;
+        fn poll_read_message(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>>;
     }
 }
 
-impl<T: ?Sized + AsyncReadMessage + Unpin> AsyncReadMessage for Box<T> {
-    fn read_message_eof_on_empty(&self) -> bool {
-        (**self).read_message_eof_on_empty()
-    }
-    fn poll_read_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut **self).poll_read_message(cx, buf)
+forward_stream_trait! {
+    AsyncWriteMessage {
+        fn poll_write_message(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<()>>;
     }
 }
 
-impl<T: ?Sized + AsyncReadMessage + Unpin> AsyncReadMessage for &mut T {
-    fn read_message_eof_on_empty(&self) -> bool {
-        (**self).read_message_eof_on_empty()
-    }
-    fn poll_read_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut **self).poll_read_message(cx, buf)
+forward_stream_trait! {
+    AsyncFlushMessage {
+        fn poll_flush_message(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>>;
     }
 }
 
-impl<T: ?Sized + AsyncWriteMessage + Unpin> AsyncWriteMessage for Box<T> {
-    fn poll_write_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut **self).poll_write_message(cx, buf)
+forward_stream_trait! {
+    AsyncShutdownMessage {
+        fn poll_shutdown_message(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>>;
     }
 }
 
-impl<T: ?Sized + AsyncWriteMessage + Unpin> AsyncWriteMessage for &mut T {
-    fn poll_write_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut **self).poll_write_message(cx, buf)
+forward_stream_trait! {
+    AsyncReadTargetedMessage {
+        fn targeted_eof_on_empty(&self) -> bool;
+        fn poll_read_targeted_message(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<NetLocation>>;
     }
 }
 
-impl<T: ?Sized + AsyncFlushMessage + Unpin> AsyncFlushMessage for Box<T> {
-    fn poll_flush_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut **self).poll_flush_message(cx)
+forward_stream_trait! {
+    AsyncWriteTargetedMessage {
+        fn poll_write_targeted_message(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+            target: &NetLocation,
+        ) -> Poll<std::io::Result<()>>;
     }
 }
 
-impl<T: ?Sized + AsyncFlushMessage + Unpin> AsyncFlushMessage for &mut T {
-    fn poll_flush_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut **self).poll_flush_message(cx)
+forward_stream_trait! {
+    AsyncReadSourcedMessage {
+        fn poll_read_sourced_message(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<SocketAddr>>;
     }
 }
 
-impl<T: ?Sized + AsyncShutdownMessage + Unpin> AsyncShutdownMessage for Box<T> {
-    fn poll_shutdown_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut **self).poll_shutdown_message(cx)
+forward_stream_trait! {
+    AsyncWriteSourcedMessage {
+        fn supports_hostname_source(&self) -> bool;
+        fn poll_write_sourced_message(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+            source: &NetLocation,
+        ) -> Poll<std::io::Result<()>>;
     }
 }
 
-impl<T: ?Sized + AsyncShutdownMessage + Unpin> AsyncShutdownMessage for &mut T {
-    fn poll_shutdown_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut **self).poll_shutdown_message(cx)
+forward_stream_trait! {
+    AsyncStream {
+        fn local_addr(&self) -> Option<std::net::SocketAddr>;
+        fn peer_addr(&self) -> Option<std::net::SocketAddr>;
+        fn flow(&self) -> Option<&std::sync::Arc<crate::control::flows::FlowEntry>>;
+        #[cfg(target_os = "linux")]
+        fn plain_tcp(&self) -> Option<&TcpStream>;
+        fn preferred_write_size(&self) -> Option<std::num::NonZeroUsize>;
     }
 }
 
-impl<T: ?Sized + AsyncReadTargetedMessage + Unpin> AsyncReadTargetedMessage for Box<T> {
-    fn targeted_eof_on_empty(&self) -> bool {
-        (**self).targeted_eof_on_empty()
-    }
-    fn poll_read_targeted_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<NetLocation>> {
-        Pin::new(&mut **self).poll_read_targeted_message(cx, buf)
+forward_stream_trait! {
+    AsyncMessageStream {
+        fn flow(&self) -> Option<&std::sync::Arc<crate::control::flows::FlowEntry>>;
     }
 }
 
-impl<T: ?Sized + AsyncReadTargetedMessage + Unpin> AsyncReadTargetedMessage for &mut T {
-    fn targeted_eof_on_empty(&self) -> bool {
-        (**self).targeted_eof_on_empty()
-    }
-    fn poll_read_targeted_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<NetLocation>> {
-        Pin::new(&mut **self).poll_read_targeted_message(cx, buf)
+forward_stream_trait! {
+    AsyncTargetedMessageStream {
+        fn peer_addr(&self) -> Option<std::net::SocketAddr>;
     }
 }
 
-impl<T: ?Sized + AsyncWriteTargetedMessage + Unpin> AsyncWriteTargetedMessage for Box<T> {
-    fn poll_write_targeted_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-        target: &NetLocation,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut **self).poll_write_targeted_message(cx, buf, target)
+forward_stream_trait! {
+    AsyncSourcedMessageStream {}
+}
+
+forward_stream_trait! {
+    AsyncReadSessionMessage {
+        fn poll_read_session_message(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<(MessageSessionId, NetLocation)>>;
+        fn take_closed_session(&mut self) -> Option<MessageSessionId>;
     }
 }
 
-impl<T: ?Sized + AsyncWriteTargetedMessage + Unpin> AsyncWriteTargetedMessage for &mut T {
-    fn poll_write_targeted_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-        target: &NetLocation,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut **self).poll_write_targeted_message(cx, buf, target)
+forward_stream_trait! {
+    AsyncWriteSessionMessage {
+        fn poll_write_session_message(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            session_id: MessageSessionId,
+            buf: &[u8],
+            target: &NetLocation,
+        ) -> Poll<std::io::Result<()>>;
     }
 }
 
-impl<T: ?Sized + AsyncReadSourcedMessage + Unpin> AsyncReadSourcedMessage for Box<T> {
-    fn poll_read_sourced_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<SocketAddr>> {
-        Pin::new(&mut **self).poll_read_sourced_message(cx, buf)
-    }
-}
-
-impl<T: ?Sized + AsyncReadSourcedMessage + Unpin> AsyncReadSourcedMessage for &mut T {
-    fn poll_read_sourced_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<SocketAddr>> {
-        Pin::new(&mut **self).poll_read_sourced_message(cx, buf)
-    }
-}
-
-impl<T: ?Sized + AsyncWriteSourcedMessage + Unpin> AsyncWriteSourcedMessage for Box<T> {
-    fn supports_hostname_source(&self) -> bool {
-        (**self).supports_hostname_source()
-    }
-
-    fn poll_write_sourced_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-        source: &NetLocation,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut **self).poll_write_sourced_message(cx, buf, source)
-    }
-}
-
-impl<T: ?Sized + AsyncWriteSourcedMessage + Unpin> AsyncWriteSourcedMessage for &mut T {
-    fn supports_hostname_source(&self) -> bool {
-        (**self).supports_hostname_source()
-    }
-
-    fn poll_write_sourced_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-        source: &NetLocation,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut **self).poll_write_sourced_message(cx, buf, source)
-    }
-}
-
-impl<T: ?Sized + AsyncStream + Unpin> AsyncStream for Box<T> {
-    fn local_addr(&self) -> Option<std::net::SocketAddr> {
-        (**self).local_addr()
-    }
-    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
-        (**self).peer_addr()
-    }
-    fn flow(&self) -> Option<&std::sync::Arc<crate::control::flows::FlowEntry>> {
-        (**self).flow()
-    }
-    #[cfg(target_os = "linux")]
-    fn plain_tcp(&self) -> Option<&TcpStream> {
-        (**self).plain_tcp()
-    }
-
-    fn preferred_write_size(&self) -> Option<std::num::NonZeroUsize> {
-        (**self).preferred_write_size()
-    }
-}
-impl<T: ?Sized + AsyncStream + Unpin> AsyncStream for &mut T {
-    fn local_addr(&self) -> Option<std::net::SocketAddr> {
-        (**self).local_addr()
-    }
-    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
-        (**self).peer_addr()
-    }
-    fn flow(&self) -> Option<&std::sync::Arc<crate::control::flows::FlowEntry>> {
-        (**self).flow()
-    }
-    #[cfg(target_os = "linux")]
-    fn plain_tcp(&self) -> Option<&TcpStream> {
-        (**self).plain_tcp()
-    }
-
-    fn preferred_write_size(&self) -> Option<std::num::NonZeroUsize> {
-        (**self).preferred_write_size()
-    }
-}
-
-impl<T: ?Sized + AsyncMessageStream + Unpin> AsyncMessageStream for Box<T> {
-    fn flow(&self) -> Option<&std::sync::Arc<crate::control::flows::FlowEntry>> {
-        (**self).flow()
-    }
-}
-impl<T: ?Sized + AsyncMessageStream + Unpin> AsyncMessageStream for &mut T {
-    fn flow(&self) -> Option<&std::sync::Arc<crate::control::flows::FlowEntry>> {
-        (**self).flow()
-    }
-}
-
-impl<T: ?Sized + AsyncTargetedMessageStream + Unpin> AsyncTargetedMessageStream for Box<T> {
-    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
-        (**self).peer_addr()
-    }
-}
-impl<T: ?Sized + AsyncTargetedMessageStream + Unpin> AsyncTargetedMessageStream for &mut T {
-    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
-        (**self).peer_addr()
-    }
-}
-
-impl<T: ?Sized + AsyncSourcedMessageStream + Unpin> AsyncSourcedMessageStream for Box<T> {}
-impl<T: ?Sized + AsyncSourcedMessageStream + Unpin> AsyncSourcedMessageStream for &mut T {}
-
-impl<T: ?Sized + AsyncReadSessionMessage + Unpin> AsyncReadSessionMessage for Box<T> {
-    fn poll_read_session_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<(MessageSessionId, NetLocation)>> {
-        Pin::new(&mut **self).poll_read_session_message(cx, buf)
-    }
-
-    fn take_closed_session(&mut self) -> Option<MessageSessionId> {
-        (**self).take_closed_session()
-    }
-}
-
-impl<T: ?Sized + AsyncReadSessionMessage + Unpin> AsyncReadSessionMessage for &mut T {
-    fn poll_read_session_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<(MessageSessionId, NetLocation)>> {
-        Pin::new(&mut **self).poll_read_session_message(cx, buf)
-    }
-
-    fn take_closed_session(&mut self) -> Option<MessageSessionId> {
-        (**self).take_closed_session()
-    }
-}
-
-impl<T: ?Sized + AsyncWriteSessionMessage + Unpin> AsyncWriteSessionMessage for Box<T> {
-    fn poll_write_session_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        session_id: MessageSessionId,
-        buf: &[u8],
-        target: &NetLocation,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut **self).poll_write_session_message(cx, session_id, buf, target)
-    }
-}
-
-impl<T: ?Sized + AsyncWriteSessionMessage + Unpin> AsyncWriteSessionMessage for &mut T {
-    fn poll_write_session_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        session_id: MessageSessionId,
-        buf: &[u8],
-        target: &NetLocation,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut **self).poll_write_session_message(cx, session_id, buf, target)
-    }
-}
-
-impl<T: ?Sized + AsyncSessionMessageStream + Unpin> AsyncSessionMessageStream for Box<T> {
-    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
-        (**self).peer_addr()
-    }
-}
-impl<T: ?Sized + AsyncSessionMessageStream + Unpin> AsyncSessionMessageStream for &mut T {
-    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
-        (**self).peer_addr()
+forward_stream_trait! {
+    AsyncSessionMessageStream {
+        fn peer_addr(&self) -> Option<std::net::SocketAddr>;
     }
 }
 
@@ -721,18 +544,7 @@ pub mod test_streams {
         }
     }
 
-    impl AsyncPing for FlushGatedStream {
-        fn supports_ping(&self) -> bool {
-            false
-        }
-
-        fn poll_write_ping(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-        ) -> Poll<std::io::Result<bool>> {
-            Poll::Ready(Ok(false))
-        }
-    }
+    impl AsyncPing for FlushGatedStream {}
 
     impl AsyncStream for FlushGatedStream {}
 }
@@ -756,9 +568,11 @@ mod tests {
         assert!(matches!(poll_ping(&mut tcp), Poll::Ready(Ok(false))));
 
         let mut boxed_tcp = Box::new(tcp);
+        assert!(!boxed_tcp.supports_ping());
         assert!(matches!(poll_ping(&mut boxed_tcp), Poll::Ready(Ok(false))));
 
         let mut borrowed_tcp: &mut TcpStream = &mut boxed_tcp;
+        assert!(!borrowed_tcp.supports_ping());
         assert!(matches!(
             Pin::new(&mut borrowed_tcp)
                 .poll_write_ping(&mut Context::from_waker(std::task::Waker::noop())),
@@ -777,9 +591,13 @@ mod tests {
         }
 
         let mut duplex = tokio::io::duplex(64).0;
+        assert!(!duplex.supports_ping());
         assert!(matches!(poll_ping(&mut duplex), Poll::Ready(Ok(false))));
     }
 }
+
+#[cfg(test)]
+mod forwarding_tests;
 
 #[cfg(test)]
 crate::stream_contract::contract!(

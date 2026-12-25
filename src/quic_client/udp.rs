@@ -318,14 +318,7 @@ impl AsyncShutdownMessage for Association {
         poll_pending(&mut self.pending_shutdown, cx)
     }
 }
-impl AsyncPing for Association {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for Association {}
 impl AsyncMessageStream for Association {}
 
 #[cfg(test)]

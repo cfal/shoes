@@ -956,14 +956,7 @@ impl AsyncWrite for Stream {
         Pin::new(&mut self.write).poll_shutdown(cx)
     }
 }
-impl AsyncPing for Stream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for Stream {}
 impl AsyncStream for Stream {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         self.peer

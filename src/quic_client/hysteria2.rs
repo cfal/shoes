@@ -243,14 +243,7 @@ impl AsyncWrite for Stream {
         Pin::new(&mut self.send).poll_shutdown(cx)
     }
 }
-impl AsyncPing for Stream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for Stream {}
 impl AsyncStream for Stream {}
 
 pub(super) fn decode(mut input: &[u8]) -> io::Result<Fragment<'_>> {

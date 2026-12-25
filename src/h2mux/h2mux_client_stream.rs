@@ -399,15 +399,7 @@ impl AsyncWrite for H2MuxClientStream {
     }
 }
 
-impl AsyncPing for H2MuxClientStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for H2MuxClientStream {}
 
 impl Unpin for H2MuxClientStream {}
 

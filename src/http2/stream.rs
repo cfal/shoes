@@ -110,15 +110,7 @@ impl AsyncWrite for H2MultiStream {
     }
 }
 
-impl AsyncPing for H2MultiStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for H2MultiStream {}
 
 impl Unpin for H2MultiStream {}
 

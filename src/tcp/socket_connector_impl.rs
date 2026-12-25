@@ -678,15 +678,7 @@ impl crate::async_stream::AsyncShutdownMessage for UnconnectedUdpSocket {
     }
 }
 
-impl crate::async_stream::AsyncPing for UnconnectedUdpSocket {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl crate::async_stream::AsyncPing for UnconnectedUdpSocket {}
 
 impl crate::async_stream::AsyncMessageStream for UnconnectedUdpSocket {}
 
