@@ -1,7 +1,7 @@
 //! H2MUX Client Handler
 //!
 //! Wraps an inner TcpClientHandler to multiplex multiple streams over h2mux.
-//! Each supplied transport belongs to its returned stream; idle sessions are not retained.
+//! Connections are pooled by route. A transport supplied without its route is never pooled.
 
 use std::io;
 use std::pin::Pin;
@@ -17,10 +17,14 @@ use crate::async_stream::{
     AsyncFlushMessage, AsyncMessageStream, AsyncPing, AsyncReadMessage, AsyncShutdownMessage,
     AsyncStream, AsyncWriteMessage,
 };
-use crate::tcp::tcp_handler::{TcpClientHandler, TcpClientSetupResult};
+use crate::tcp::tcp_handler::{
+    ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpTransport,
+};
 
+use super::h2mux_client_pool::{Checkout, DIAL_TIMEOUT, SessionPool, publish};
 use super::h2mux_client_session::H2MuxClientSession;
-use super::{H2MuxOptions, MUX_DESTINATION_HOST, MUX_DESTINATION_PORT};
+use super::h2mux_client_stream::H2MuxClientStream;
+use super::{H2MuxOptions, MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, ReuseLimits};
 
 /// H2MUX client handler that multiplexes streams over HTTP/2.
 ///
@@ -32,12 +36,21 @@ pub struct H2MuxClientHandler {
     inner: Box<dyn TcpClientHandler>,
     /// H2MUX configuration options
     options: H2MuxOptions,
+    pub(super) pool: SessionPool,
 }
 
 impl H2MuxClientHandler {
     /// Create a new H2MUX client handler wrapping the given inner handler.
-    pub fn new(inner: Box<dyn TcpClientHandler>, options: H2MuxOptions) -> Self {
-        Self { inner, options }
+    pub fn new(
+        inner: Box<dyn TcpClientHandler>,
+        options: H2MuxOptions,
+        limits: ReuseLimits,
+    ) -> Self {
+        Self {
+            inner,
+            options,
+            pool: SessionPool::new(limits),
+        }
     }
 
     async fn create_session(&self, stream: Box<dyn AsyncStream>) -> io::Result<H2MuxClientSession> {
@@ -56,10 +69,74 @@ impl H2MuxClientHandler {
         // then applies padding layer before HTTP/2 handshake.
         H2MuxClientSession::new(inner_result.client_stream, &self.options).await
     }
+
+    async fn open_pooled(
+        &self,
+        mut transport: TcpTransport<'_>,
+        target: &NetLocation,
+        is_tcp: bool,
+    ) -> io::Result<H2MuxClientStream> {
+        loop {
+            match self.pool.checkout(transport) {
+                Checkout::Reuse(lease, unused) => {
+                    transport = unused;
+                    let Some(mut session) = lease.session().await? else {
+                        continue;
+                    };
+                    match session.open_stream(target, is_tcp).await {
+                        // The connection ended before it took the request, so another one can.
+                        Err(_) if !session.is_ready() => {}
+                        result => return result.map(|stream| stream.with_lease(lease)),
+                    }
+                }
+                Checkout::Dial(lease, dialed, open) => {
+                    let connect = async { self.create_session(open.await?).await };
+                    let session = tokio::time::timeout(DIAL_TIMEOUT, connect)
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "H2MUX connection setup timed out",
+                            ))
+                        });
+                    let mut session = publish(dialed, session)?;
+                    let stream = session.open_stream(target, is_tcp).await?;
+                    return Ok(stream.with_lease(lease));
+                }
+            }
+        }
+    }
 }
 
 #[async_trait]
 impl TcpClientHandler for H2MuxClientHandler {
+    fn has_session_pool(&self) -> bool {
+        true
+    }
+
+    async fn connect_client_tcp(
+        &self,
+        transport: TcpTransport<'_>,
+        target: ResolvedLocation,
+    ) -> io::Result<TcpClientSetupResult> {
+        let stream = self.open_pooled(transport, target.location(), true).await?;
+        Ok(TcpClientSetupResult {
+            client_stream: Box::new(stream),
+            early_data: None,
+        })
+    }
+
+    async fn connect_client_udp(
+        &self,
+        transport: ClientTransport<'_>,
+        target: ResolvedLocation,
+    ) -> io::Result<Box<dyn AsyncMessageStream>> {
+        let stream = self
+            .open_pooled(transport.into(), target.location(), false)
+            .await?;
+        Ok(Box::new(H2MuxUdpMessageStream::new(Box::new(stream))))
+    }
+
     async fn setup_client_tcp_stream(
         &self,
         client_stream: Box<dyn AsyncStream>,

@@ -17,6 +17,7 @@ use crate::address::NetLocation;
 use crate::async_stream::{AsyncPing, AsyncStream};
 use crate::http2::stream::credit;
 
+use super::h2mux_client_pool::Lease;
 use super::h2mux_client_session::H2MuxClientSession;
 use super::h2mux_protocol::{
     MAX_ERROR_RESPONSE_LEN, STATUS_ERROR, STATUS_SUCCESS, StreamRequest, decode_error_length,
@@ -46,6 +47,8 @@ pub struct H2MuxClientStream {
     /// Whether we've read the status response
     response_read: bool,
     session: H2MuxClientSession,
+    /// Set for streams of pooled connections
+    _lease: Option<Lease>,
 }
 
 impl H2MuxClientStream {
@@ -77,7 +80,13 @@ impl H2MuxClientStream {
             destination,
             response_read: false,
             session,
+            _lease: None,
         })
+    }
+
+    pub(super) fn with_lease(mut self, lease: Lease) -> Self {
+        self._lease = Some(lease);
+        self
     }
 
     /// Resolve the pending receiver into a RecvStream.
