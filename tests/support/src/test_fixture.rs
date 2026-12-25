@@ -370,16 +370,6 @@ impl ShadowsocksCipher {
             | ShadowsocksCipher::Blake3ChaCha20Poly1305 => 32,
         }
     }
-
-    /// Returns true if this is a 2022 cipher that requires base64 key
-    pub fn is_2022(&self) -> bool {
-        matches!(
-            self,
-            ShadowsocksCipher::Blake3Aes128Gcm
-                | ShadowsocksCipher::Blake3Aes256Gcm
-                | ShadowsocksCipher::Blake3ChaCha20Poly1305
-        )
-    }
 }
 
 /// Inner protocol for REALITY
@@ -464,9 +454,6 @@ pub enum ProxyType {
         upstream_port: u16,
     },
 
-    // HTTP
-    ShoesHttpProxy,
-
     // Sing-box
     SingboxVisionServer,
     SingboxVisionClient {
@@ -484,9 +471,6 @@ pub enum ProxyType {
         upstream_port: u16,
     },
     SingboxRealityVlessServer {
-        config: RealityConfig,
-    },
-    SingboxRealityTrojanServer {
         config: RealityConfig,
     },
     SingboxRealityVlessClient {
@@ -525,10 +509,6 @@ pub enum ProxyType {
     },
     SingboxSocksServer,
     SingboxSocksClient {
-        upstream_ip: String,
-        upstream_port: u16,
-    },
-    SingboxHttpProxy {
         upstream_ip: String,
         upstream_port: u16,
     },
@@ -582,15 +562,6 @@ pub enum ProxyType {
         upstream_port: u16,
         cipher: ShadowsocksCipher,
         password: String,
-    },
-
-    // Shadowsocks with UDP-over-TCP
-    SingboxShadowsocksUotClient {
-        upstream_ip: String,
-        upstream_port: u16,
-        cipher: ShadowsocksCipher,
-        password: String,
-        uot_version: u8, // 1 or 2
     },
 
     // Snell (uses Shadowsocks ciphers but different key derivation)
@@ -680,9 +651,6 @@ pub enum ProxyType {
         upstream_port: u16,
         password: String,
     },
-    SingboxHysteria2Server {
-        password: String,
-    },
 
     // TUIC v5 (QUIC-based)
     ShoesTuicServer {
@@ -691,9 +659,6 @@ pub enum ProxyType {
     SingboxTuicClient {
         upstream_ip: String,
         upstream_port: u16,
-        password: String,
-    },
-    SingboxTuicServer {
         password: String,
     },
 
@@ -1033,11 +998,6 @@ impl ProxyTestFixture {
         self
     }
 
-    /// Add a shoes HTTP proxy
-    pub fn with_shoes_http_proxy(self) -> Self {
-        self.add_proxy(ProxyType::ShoesHttpProxy, PortKind::Tcp)
-    }
-
     /// Add a shoes Shadowsocks server
     pub fn with_shoes_shadowsocks_server(self, cipher: ShadowsocksCipher, password: &str) -> Self {
         self.add_proxy(
@@ -1089,25 +1049,6 @@ impl ProxyTestFixture {
                 upstream_port: 0,
                 cipher,
                 password: password.to_string(),
-            },
-            PortKind::Tcp,
-        )
-    }
-
-    /// Add a sing-box Shadowsocks client with UDP-over-TCP enabled
-    pub fn with_singbox_shadowsocks_uot_client(
-        self,
-        cipher: ShadowsocksCipher,
-        password: &str,
-        uot_version: u8,
-    ) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxShadowsocksUotClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                cipher,
-                password: password.to_string(),
-                uot_version,
             },
             PortKind::Tcp,
         )
@@ -1407,17 +1348,6 @@ impl ProxyTestFixture {
         )
     }
 
-    /// Add a sing-box HTTP proxy (routes to next proxy in chain automatically)
-    pub fn with_singbox_http_proxy(self) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxHttpProxy {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-            },
-            PortKind::Tcp,
-        )
-    }
-
     /// Add a sing-box VLESS+Vision client (connects to next proxy in chain automatically)
     pub fn with_singbox_vision_client(self) -> Self {
         self.add_proxy(
@@ -1581,26 +1511,6 @@ impl ProxyTestFixture {
         };
         self.add_proxy(
             ProxyType::SingboxRealityVlessServer { config },
-            PortKind::Tcp,
-        )
-    }
-
-    /// Add a sing-box REALITY+Trojan server
-    pub fn with_singbox_reality_trojan_server(self, password: &str) -> Self {
-        let (private_key, public_key) = generate_reality_keypair();
-
-        let config = RealityConfig {
-            private_key,
-            public_key,
-            server_name: "www.google.com".to_string(),
-            short_id: "0123456789abcdef".to_string(),
-            dest: "www.google.com:443".to_string(),
-            inner_protocol: RealityInnerProtocol::Trojan {
-                password: password.to_string(),
-            },
-        };
-        self.add_proxy(
-            ProxyType::SingboxRealityTrojanServer { config },
             PortKind::Tcp,
         )
     }
@@ -1843,21 +1753,6 @@ impl ProxyTestFixture {
         )
     }
 
-    /// Add a sing-box Hysteria2 server with default password
-    pub fn with_singbox_hysteria2_server(self) -> Self {
-        self.with_singbox_hysteria2_server_with_password("test_hysteria2_password")
-    }
-
-    /// Add a sing-box Hysteria2 server with custom password
-    pub fn with_singbox_hysteria2_server_with_password(self, password: &str) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxHysteria2Server {
-                password: password.to_string(),
-            },
-            PortKind::Quic,
-        )
-    }
-
     // ==================== TUIC v5 (QUIC-based) ====================
 
     /// Add a shoes TUIC v5 server with default password
@@ -1889,21 +1784,6 @@ impl ProxyTestFixture {
                 password: password.to_string(),
             },
             PortKind::Tcp,
-        )
-    }
-
-    /// Add a sing-box TUIC v5 server with default password
-    pub fn with_singbox_tuic_server(self) -> Self {
-        self.with_singbox_tuic_server_with_password("test_tuic_password")
-    }
-
-    /// Add a sing-box TUIC v5 server with custom password
-    pub fn with_singbox_tuic_server_with_password(self, password: &str) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxTuicServer {
-                password: password.to_string(),
-            },
-            PortKind::Quic,
         )
     }
 
@@ -2053,12 +1933,10 @@ impl ProxyTestFixture {
                 ProxyType::SingboxVmessClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxVmessTlsClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxSocksClient { upstream_port, .. } => *upstream_port == 0,
-                ProxyType::SingboxHttpProxy { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::ShoesShadowTlsClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxShadowTlsClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::ShoesShadowsocksClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxShadowsocksClient { upstream_port, .. } => *upstream_port == 0,
-                ProxyType::SingboxShadowsocksUotClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::SingboxAnyTlsClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::ShoesAnyTlsClient { upstream_port, .. } => *upstream_port == 0,
                 ProxyType::ShoesSnellClient { upstream_port, .. } => *upstream_port == 0,
@@ -2087,7 +1965,6 @@ impl ProxyTestFixture {
                         ProxyType::ShoesRealityVisionServer { config } => Some(config.clone()),
                         ProxyType::SingboxRealityVlessServer { config } => Some(config.clone()),
                         ProxyType::SingboxRealityVisionServer { config } => Some(config.clone()),
-                        ProxyType::SingboxRealityTrojanServer { config } => Some(config.clone()),
                         _ => None,
                     };
 
@@ -2245,13 +2122,6 @@ impl ProxyTestFixture {
                             *upstream_ip = next_ip.clone();
                             *upstream_port = next_port
                         }
-                        ProxyType::SingboxHttpProxy {
-                            upstream_ip,
-                            upstream_port,
-                        } => {
-                            *upstream_ip = next_ip.clone();
-                            *upstream_port = next_port
-                        }
                         ProxyType::ShoesShadowTlsClient {
                             upstream_ip,
                             upstream_port,
@@ -2277,14 +2147,6 @@ impl ProxyTestFixture {
                             *upstream_port = next_port
                         }
                         ProxyType::SingboxShadowsocksClient {
-                            upstream_ip,
-                            upstream_port,
-                            ..
-                        } => {
-                            *upstream_ip = next_ip.clone();
-                            *upstream_port = next_port
-                        }
-                        ProxyType::SingboxShadowsocksUotClient {
                             upstream_ip,
                             upstream_port,
                             ..
@@ -2847,12 +2709,6 @@ impl ProxyTestFixture {
     client_chain: default"#,
                     upstream_ip, upstream_port, proxy.ip, proxy.port
                 )),
-                ProxyType::ShoesHttpProxy => Some(format!(
-                    r#"- address: "{}:{}"
-  protocol:
-    type: http"#,
-                    proxy.ip, proxy.port
-                )),
                 ProxyType::ShoesRealityServer { config } => {
                     let protocol_config = match &config.inner_protocol {
                         RealityInnerProtocol::Vless => format!(
@@ -3362,31 +3218,6 @@ impl ProxyTestFixture {
         proxy: &ProxyConfig,
     ) -> Result<Option<String>, Box<dyn std::error::Error>> {
         let config = match &proxy.proxy_type {
-            ProxyType::SingboxHttpProxy { .. } => Some(format!(
-                r#"{{
-  "log": {{
-    "level": "debug"
-  }},
-  "inbounds": [
-    {{
-      "type": "http",
-      "tag": "http-in",
-      "listen": "{}",
-      "listen_port": {}
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "direct",
-      "tag": "direct-out"
-    }}
-  ],
-  "route": {{
-    "final": "direct-out"
-  }}
-}}"#,
-                proxy.ip, proxy.port
-            )),
             ProxyType::SingboxVisionClient {
                 upstream_ip,
                 upstream_port,
@@ -4033,64 +3864,6 @@ impl ProxyTestFixture {
                 config.private_key,
                 config.short_id
             )),
-            ProxyType::SingboxRealityTrojanServer { config } => {
-                let password = match &config.inner_protocol {
-                    RealityInnerProtocol::Trojan { password } => password,
-                    _ => "",
-                };
-
-                Some(format!(
-                    r#"{{
-  "log": {{
-    "level": "debug"
-  }},
-  "inbounds": [
-    {{
-      "type": "trojan",
-      "tag": "trojan-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "password": "{}"
-        }}
-      ],
-      "tls": {{
-        "enabled": true,
-        "server_name": "{}",
-        "reality": {{
-          "enabled": true,
-          "handshake": {{
-            "server": "{}",
-            "server_port": 443
-          }},
-          "private_key": "{}",
-          "short_id": [
-            "{}"
-          ]
-        }}
-      }}
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "direct",
-      "tag": "direct"
-    }}
-  ],
-  "route": {{
-    "final": "direct"
-  }}
-}}"#,
-                    proxy.ip,
-                    proxy.port,
-                    password,
-                    config.server_name,
-                    config.dest.split(':').next().unwrap_or(&config.dest),
-                    config.private_key,
-                    config.short_id
-                ))
-            }
             ProxyType::SingboxRealityVisionClient {
                 upstream_ip,
                 upstream_port,
@@ -4383,53 +4156,6 @@ impl ProxyTestFixture {
                 cipher.singbox_method(),
                 password
             )),
-            ProxyType::SingboxShadowsocksUotClient {
-                upstream_ip,
-                upstream_port,
-                cipher,
-                password,
-                uot_version,
-            } => Some(format!(
-                r#"{{
-  "log": {{
-    "level": "debug"
-  }},
-  "inbounds": [
-    {{
-      "type": "tun",
-      "tag": "tun-in",
-      "interface_name": "tun-ss-uot-{}",
-      "inet4_address": "172.19.{}.1/30",
-      "auto_route": false,
-      "stack": "system"
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "shadowsocks",
-      "tag": "ss-out",
-      "server": "{}",
-      "server_port": {},
-      "method": "{}",
-      "password": "{}",
-      "udp_over_tcp": {{
-        "enabled": true,
-        "version": {}
-      }}
-    }}
-  ],
-  "route": {{
-    "final": "ss-out"
-  }}
-}}"#,
-                proxy.port,
-                proxy.port % 256,
-                upstream_ip,
-                upstream_port,
-                cipher.singbox_method(),
-                password,
-                uot_version
-            )),
 
             // AnyTLS client (sing-box)
             ProxyType::SingboxAnyTlsClient {
@@ -4605,46 +4331,6 @@ impl ProxyTestFixture {
                 proxy.ip, proxy.port, upstream_ip, upstream_port, password
             )),
 
-            // Hysteria2 server (sing-box)
-            ProxyType::SingboxHysteria2Server { password } => {
-                let (cert, key) = generate_test_cert()?;
-                let cfg = format!(
-                    r#"{{
-  "log": {{"level": "debug"}},
-  "inbounds": [{{
-    "type": "hysteria2",
-    "tag": "hy2-in",
-    "listen": "{}",
-    "listen_port": {},
-    "users": [{{
-      "password": "{}"
-    }}],
-    "tls": {{
-      "enabled": true,
-      "server_name": "test.local",
-      "alpn": ["h3"],
-      "certificate_path": "{}",
-      "key_path": "{}"
-    }}
-  }}],
-  "outbounds": [{{
-    "type": "direct",
-    "tag": "direct"
-  }}],
-  "route": {{
-    "final": "direct"
-  }}
-}}"#,
-                    proxy.ip,
-                    proxy.port,
-                    password,
-                    AsRef::<Path>::as_ref(&cert).to_str().unwrap(),
-                    AsRef::<Path>::as_ref(&key).to_str().unwrap()
-                );
-                self.certs.push((cert, key));
-                Some(cfg)
-            }
-
             // TUIC v5 client (sing-box connects to shoes TUIC server)
             ProxyType::SingboxTuicClient {
                 upstream_ip,
@@ -4680,48 +4366,6 @@ impl ProxyTestFixture {
 }}"#,
                 proxy.ip, proxy.port, upstream_ip, upstream_port, TEST_UUID, password
             )),
-
-            // TUIC v5 server (sing-box)
-            ProxyType::SingboxTuicServer { password } => {
-                let (cert, key) = generate_test_cert()?;
-                let cfg = format!(
-                    r#"{{
-  "log": {{"level": "debug"}},
-  "inbounds": [{{
-    "type": "tuic",
-    "tag": "tuic-in",
-    "listen": "{}",
-    "listen_port": {},
-    "users": [{{
-      "uuid": "{}",
-      "password": "{}"
-    }}],
-    "congestion_control": "cubic",
-    "tls": {{
-      "enabled": true,
-      "server_name": "test.local",
-      "certificate_path": "{}",
-      "key_path": "{}"
-    }}
-  }}],
-  "outbounds": [{{
-    "type": "direct",
-    "tag": "direct"
-  }}],
-  "route": {{
-    "final": "direct"
-  }}
-}}"#,
-                    proxy.ip,
-                    proxy.port,
-                    TEST_UUID,
-                    password,
-                    AsRef::<Path>::as_ref(&cert).to_str().unwrap(),
-                    AsRef::<Path>::as_ref(&key).to_str().unwrap()
-                );
-                self.certs.push((cert, key));
-                Some(cfg)
-            }
 
             _ => None,
         };
