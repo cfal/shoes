@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::address::NetLocation;
 use crate::async_stream::{AsyncPing, AsyncStream};
+use crate::http2::stream::credit;
 
 use super::h2mux_client_session::H2MuxClientSession;
 use super::h2mux_protocol::{
@@ -197,58 +198,24 @@ impl H2MuxClientStream {
         Ok(message)
     }
 
-    /// Poll the h2 stream directly for new data, bypassing recv_buf.
-    /// Returns Ok(None) on EOF.
-    fn poll_h2_stream(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>> {
-        let recv = self.recv.as_mut().expect("recv should be resolved");
-        match Pin::new(recv).poll_data(cx) {
-            Poll::Ready(Some(Ok(data))) => {
-                let len = data.len();
-                let _ = self
-                    .recv
-                    .as_mut()
-                    .unwrap()
-                    .flow_control()
-                    .release_capacity(len);
-                Poll::Ready(Ok(Some(data)))
-            }
-            Poll::Ready(Some(Err(e))) => {
-                Poll::Ready(Err(self.session.errors.map_with("H2 recv error", e)))
-            }
-            Poll::Ready(None) => Poll::Ready(Ok(None)),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    /// Poll for data from the h2 RecvStream, returning buffered data first.
-    fn poll_recv_data(
-        &mut self,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        // Return buffered data first
-        if !self.recv_buf.is_empty() {
-            let to_copy = self.recv_buf.len().min(buf.remaining());
-            buf.put_slice(&self.recv_buf[..to_copy]);
-            self.recv_buf = self.recv_buf.slice(to_copy..);
-            return Poll::Ready(Ok(()));
-        }
-
-        match self.poll_h2_stream(cx) {
-            Poll::Ready(Ok(Some(data))) => {
-                let to_copy = data.len().min(buf.remaining());
-                buf.put_slice(&data[..to_copy]);
-
-                if to_copy < data.len() {
-                    self.recv_buf = data.slice(to_copy..);
-                }
-
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Ok(None)) => Poll::Ready(Ok(())), // EOF
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
-        }
+    fn poll_status_data(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>> {
+        let recv = self.recv.as_mut().expect("resolved response");
+        let Some(data) = std::task::ready!(credit::poll_data(recv, cx))
+            .map_err(|e| self.session.errors.map_with("H2 recv error", e))?
+        else {
+            return Poll::Ready(Ok(None));
+        };
+        // Successful responses may share a frame with payload. Releases fragmented
+        // rejection bodies immediately so even a one-byte window can progress.
+        let consumed = if self.recv_buf.is_empty() && data[0] == STATUS_SUCCESS {
+            1
+        } else {
+            data.len()
+        };
+        recv.flow_control()
+            .release_capacity(consumed)
+            .map_err(|e| self.session.errors.map_with("H2 recv error", e))?;
+        Poll::Ready(Ok(Some(data)))
     }
 }
 
@@ -258,9 +225,11 @@ impl AsyncRead for H2MuxClientStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         // Queues only the bounded request so reads never replace a writer's credit waker.
         if self.is_tcp
-            && buf.remaining() != 0
             && let Some(header) = self.request_bytes.take()
         {
             // The response path preserves rejections and the underlying transport error.
@@ -287,18 +256,9 @@ impl AsyncRead for H2MuxClientStream {
                 }
             }
 
-            // Poll h2 stream directly for NEW data in a loop until we have enough
-            // or get Pending. We use poll_h2_stream (not poll_recv_data) because
-            // poll_recv_data returns recv_buf contents first, which would cause an
-            // infinite loop when recv_buf has partial status data.
             while !self.response_read {
-                match self.poll_h2_stream(cx) {
+                match self.poll_status_data(cx) {
                     Poll::Ready(Ok(Some(data))) => {
-                        // Skip empty data frames to avoid infinite loop
-                        if data.is_empty() {
-                            continue;
-                        }
-
                         let total_len =
                             self.recv_buf.len().checked_add(data.len()).ok_or_else(|| {
                                 io::Error::new(
@@ -340,7 +300,14 @@ impl AsyncRead for H2MuxClientStream {
             }
         }
 
-        self.poll_recv_data(cx, buf)
+        let this = self.get_mut();
+        credit::poll_read(
+            this.recv.as_mut().expect("resolved response"),
+            &mut this.recv_buf,
+            cx,
+            buf,
+        )
+        .map_err(|e| this.session.errors.map_with("H2 recv error", e))
     }
 }
 
@@ -371,10 +338,9 @@ impl AsyncWrite for H2MuxClientStream {
         let header_len = this.request_bytes.as_ref().map_or(0, Bytes::len);
         this.send.reserve_capacity(header_len + buf.len());
         loop {
-            let capacity =
-                std::task::ready!(super::h2mux_stream::poll_credit(&mut this.send, cx, |e| {
-                    this.session.errors.map_with("H2 poll_capacity error", e)
-                }))?;
+            let capacity = std::task::ready!(credit::poll_credit(&mut this.send, cx, |e| {
+                this.session.errors.map_with("H2 poll_capacity error", e)
+            }))?;
             let header_len = this.request_bytes.as_ref().map_or(0, Bytes::len);
             let n = capacity.saturating_sub(header_len).min(buf.len());
             let data = match &this.request_bytes {
@@ -529,6 +495,96 @@ mod tests {
         );
     }
 
+    async fn check_response_credit(window: u32) {
+        // Keeps session accounting intact while substituting a connection with a tiny receive window.
+        let (owner, _peer) = tokio::io::duplex(65536);
+        let mut session = H2MuxClientSession::new(owner, &H2MuxOptions::default())
+            .await
+            .unwrap();
+        let dest = NetLocation::from_str("example.com:443", None).unwrap();
+        let mut stream = session.open_stream(&dest, true).await.unwrap();
+        let (client, peer) = tokio::io::duplex(65536);
+        let (client, driver) = h2::client::Builder::new()
+            .initial_window_size(window)
+            .handshake::<_, Bytes>(client)
+            .await
+            .unwrap();
+        let client_task = tokio::spawn(driver);
+        let mut server = h2::server::handshake(peer).await.unwrap();
+        let mut client = client.ready().await.unwrap();
+        let (response, send) = client.send_request(http::Request::new(()), false).unwrap();
+        stream.send = send;
+        stream.recv_pending = Some(response);
+        let (_req, mut respond) = server.accept().await.unwrap().unwrap();
+        let mut reply = respond
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        let server_task = tokio::spawn(async move { while server.accept().await.is_some() {} });
+        if window == 1 {
+            let error = StreamResponse::error("denied".to_owned()).encode().freeze();
+            for byte in error.chunks(1) {
+                reply
+                    .send_data(Bytes::copy_from_slice(byte), false)
+                    .unwrap();
+            }
+            let err = stream.read_u8().await.unwrap_err();
+            assert!(err.to_string().ends_with("rejected: denied"), "{err}");
+        } else {
+            reply
+                .send_data(
+                    Bytes::from_static(&[STATUS_SUCCESS, b'a', b'b', b'c']),
+                    false,
+                )
+                .unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), b'a');
+            assert_eq!(
+                stream.recv.as_mut().unwrap().flow_control().used_capacity(),
+                2
+            );
+            reply
+                .send_data(Bytes::from_static(b"defghijklmnop"), true)
+                .unwrap();
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.unwrap();
+            assert_eq!(rest, b"bcdefghijklmnop");
+        }
+        assert_eq!(
+            stream.recv.as_mut().unwrap().flow_control().used_capacity(),
+            0
+        );
+        client_task.abort();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn split_window_credit_coalesced_success() {
+        for window in [4, 6, 8] {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                check_response_credit(window),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn split_window_credit_fragmented_rejection() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), check_response_credit(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn split_window_credit_skips_empty_payload_frames() {
+        let frames = vec![
+            Bytes::from_static(&[STATUS_SUCCESS, b'a']),
+            Bytes::new(),
+            Bytes::from_static(b"bc"),
+        ];
+        assert_eq!(read_response(frames).await.unwrap(), b"abc");
+    }
+
     #[tokio::test]
     async fn valid_and_truncated_responses_work_across_frames() {
         for len in [0, 127, 128, 4096] {
@@ -673,6 +729,7 @@ mod write_tests {
                     assert_eq!(stream.write(&[]).await.unwrap(), 0);
                 } else if credit {
                     assert_eq!(stream.send.capacity(), window);
+                    crate::http2::stream::credit::tests::consume_grant(&mut stream.send);
                     stream.write_all(b"a").await.unwrap();
                     assert_eq!(stream.send.capacity(), 0);
                     stream.write_all(b"b").await.unwrap();

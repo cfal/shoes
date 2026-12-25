@@ -1,5 +1,7 @@
 //! H2MultiStream - H2 stream for multiplexed connections
 
+pub(crate) mod credit;
+
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -53,32 +55,13 @@ impl H2MultiStream {
 
 impl AsyncRead for H2MultiStream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        // Empty DATA is not EOF. Bound work per poll even for a padding-only peer.
-        for _ in 0..32 {
-            if !self.recv_buf.is_empty() {
-                let count = self.recv_buf.len().min(buf.remaining());
-                buf.put_slice(&self.recv_buf.split_to(count));
-                self.recv
-                    .flow_control()
-                    .release_capacity(count)
-                    .map_err(|error| self.map_error(error))?;
-                return Poll::Ready(Ok(()));
-            }
-            match std::task::ready!(self.recv.poll_data(cx)) {
-                Some(Ok(data)) => self.recv_buf = data,
-                Some(Err(e)) => return Poll::Ready(Err(self.map_error(e))),
-                None => return Poll::Ready(Ok(())),
-            }
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
+        let this = self.get_mut();
+        credit::poll_read(&mut this.recv, &mut this.recv_buf, cx, buf)
+            .map_err(|e| this.map_error(e))
     }
 }
 
@@ -95,22 +78,9 @@ impl AsyncWrite for H2MultiStream {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let wanted = buf.len().min(16 * 1024);
-        let mut send = self.send.lock();
-        send.reserve_capacity(wanted);
-        loop {
-            let capacity = send.capacity();
-            if capacity != 0 {
-                let count = wanted.min(capacity);
-                send.send_data(Bytes::copy_from_slice(&buf[..count]), false)
-                    .map_err(|error| self.map_error(error))?;
-                return Poll::Ready(Ok(count));
-            }
-            match std::task::ready!(send.poll_capacity(cx)) {
-                Some(Ok(_)) => continue,
-                Some(Err(e)) => return Poll::Ready(Err(self.map_error(e))),
-                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            }
-        }
+        credit::poll_write(&mut self.send.lock(), cx, &buf[..wanted], |_, e| {
+            self.map_error(e)
+        })
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -158,6 +128,40 @@ impl AsyncStream for H2MultiStream {}
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn cancelled_writes_do_not_strand_credit_on_multiplexed_streams() {
+        crate::http2::stream::credit::tests::cancelled(
+            H2MultiStream::new,
+            |s| s.send.lock().capacity(),
+            |s| crate::http2::stream::credit::tests::consume_grant(&mut s.send.lock()),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn split_window_credit() {
+        for window in [4, 6, 8] {
+            crate::http2::stream::credit::tests::transfer(H2MultiStream::new, window, None, |s| {
+                s.recv.flow_control().used_capacity()
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "manual throughput measurement"]
+    async fn credit_throughput() {
+        for size in [16384, 256] {
+            crate::http2::stream::credit::tests::transfer(
+                H2MultiStream::new,
+                65535,
+                Some(size),
+                |s| s.recv.flow_control().used_capacity(),
+            )
+            .await;
+        }
+    }
 
     async fn pair() -> (H2MultiStream, H2MultiStream, tokio::task::JoinHandle<()>) {
         let (client, server) = tokio::io::duplex(8192);

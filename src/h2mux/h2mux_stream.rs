@@ -12,6 +12,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::async_stream::{AsyncPing, AsyncStream};
+use crate::http2::stream::credit;
 
 /// H2 stream for multiplexed connections (server side).
 ///
@@ -39,73 +40,13 @@ impl H2MuxStream {
 
 impl AsyncRead for H2MuxStream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        // Return buffered data first
-        if !self.recv_buf.is_empty() {
-            let to_copy = self.recv_buf.len().min(buf.remaining());
-            buf.put_slice(&self.recv_buf[..to_copy]);
-            self.recv_buf = self.recv_buf.slice(to_copy..);
-            log::trace!("H2MuxStream: returning {} buffered bytes", to_copy);
-            return Poll::Ready(Ok(()));
-        }
-
-        // Poll for more data
-        match Pin::new(&mut self.recv).poll_data(cx) {
-            Poll::Ready(Some(Ok(data))) => {
-                // Release capacity so the sender can send more
-                let len = data.len();
-                let _ = self.recv.flow_control().release_capacity(len);
-
-                let to_copy = data.len().min(buf.remaining());
-                buf.put_slice(&data[..to_copy]);
-
-                if to_copy < data.len() {
-                    self.recv_buf = data.slice(to_copy..);
-                }
-
-                log::trace!("H2MuxStream: poll_data returned {} bytes", len);
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Some(Err(e))) => {
-                log::trace!("H2MuxStream: poll_data error: {}", e);
-                Poll::Ready(Err(io::Error::other(format!("H2 recv error: {e}"))))
-            }
-            Poll::Ready(None) => {
-                log::trace!("H2MuxStream: poll_data returned EOF");
-                Poll::Ready(Ok(()))
-            }
-            Poll::Pending => {
-                log::trace!("H2MuxStream: poll_data pending");
-                Poll::Pending
-            }
-        }
-    }
-}
-
-pub(super) fn poll_credit(
-    send: &mut h2::SendStream<Bytes>,
-    cx: &mut Context<'_>,
-    map_error: impl FnOnce(h2::Error) -> io::Error,
-) -> Poll<io::Result<usize>> {
-    loop {
-        // h2 only notifies on increases, including after a cancelled reservation.
-        let capacity = send.capacity();
-        if capacity > 0 {
-            return Poll::Ready(Ok(capacity));
-        }
-        match std::task::ready!(send.poll_capacity(cx)) {
-            Some(Ok(_)) => continue,
-            Some(Err(e)) => return Poll::Ready(Err(map_error(e))),
-            None => {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "H2 stream closed",
-                )));
-            }
-        }
+        let this = self.get_mut();
+        credit::poll_read(&mut this.recv, &mut this.recv_buf, cx, buf)
+            .map_err(|e| io::Error::other(format!("H2 recv error: {e}")))
     }
 }
 
@@ -121,15 +62,9 @@ impl AsyncWrite for H2MuxStream {
         if self.shutdown_sent {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        self.send.reserve_capacity(buf.len());
-        let capacity = std::task::ready!(poll_credit(&mut self.send, cx, |e| io::Error::other(
-            format!("H2 poll_capacity error: {e}")
-        )))?;
-        let n = capacity.min(buf.len());
-        self.send
-            .send_data(Bytes::copy_from_slice(&buf[..n]), false)
-            .map_err(|e| io::Error::other(format!("H2 send_data failed: {e}")))?;
-        Poll::Ready(Ok(n))
+        credit::poll_write(&mut self.send, cx, buf, |label, e| {
+            io::Error::other(format!("{label}: {e}"))
+        })
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -203,98 +138,36 @@ mod credit_tests {
 
     #[tokio::test]
     async fn cancelled_writes_do_not_strand_credit_on_multiplexed_streams() {
-        use tokio::io::AsyncWriteExt;
-        use tokio::sync::{mpsc, oneshot};
-        use tokio::task::JoinSet;
-        use tokio::time::{Duration, timeout};
+        crate::http2::stream::credit::tests::cancelled(
+            H2MuxStream::new,
+            |s| s.send.capacity(),
+            |s| crate::http2::stream::credit::tests::consume_grant(&mut s.send),
+        )
+        .await;
+    }
 
-        timeout(Duration::from_secs(5), async {
-            let (client, server) = tokio::io::duplex(8192);
-            let (accepted_tx, mut accepted_rx) = mpsc::channel(3);
-            let (release_tx, release_rx) = oneshot::channel();
-            let (updated_tx, updated_rx) = oneshot::channel();
-            let mut drivers = JoinSet::new();
-            drivers.spawn(async move {
-                let mut connection = h2::server::Builder::new()
-                    .initial_window_size(0)
-                    .handshake::<_, Bytes>(server)
-                    .await
-                    .unwrap();
-                for _ in 0..3 {
-                    let (request, mut response) = connection.accept().await.unwrap().unwrap();
-                    let send = response
-                        .send_response(http::Response::new(()), false)
-                        .unwrap();
-                    accepted_tx.send((send, request.into_body())).await.unwrap();
-                }
-                tokio::select! {
-                    result = release_rx => result.unwrap(),
-                    _ = connection.accept() => panic!("unexpected stream"),
-                }
-                connection.set_initial_window_size(64).unwrap();
-                updated_tx.send(()).unwrap();
-                while connection.accept().await.is_some() {}
-            });
-            let (mut request, mut connection) = h2::client::handshake(client).await.unwrap();
-            let mut ping = connection.ping_pong().unwrap();
-            drivers.spawn(async move { connection.await.unwrap() });
-            let mut streams = Vec::new();
-            let mut peers = Vec::new();
-            for _ in 0..3 {
-                request = request.ready().await.unwrap();
-                let (response, send) = request
-                    .send_request(
-                        http::Request::builder()
-                            .method("CONNECT")
-                            .uri("example.com:443")
-                            .body(())
-                            .unwrap(),
-                        false,
-                    )
-                    .unwrap();
-                let recv = response.await.unwrap().into_body();
-                peers.push(accepted_rx.recv().await.unwrap());
-                let mut stream = H2MuxStream::new(send, recv);
-                std::future::poll_fn(|cx| {
-                    assert!(Pin::new(&mut stream).poll_write(cx, &[42; 64]).is_pending());
-                    Poll::Ready(())
-                })
-                .await;
-                streams.push(stream);
-            }
+    #[tokio::test]
+    async fn split_window_credit() {
+        for window in [4, 6, 8] {
+            crate::http2::stream::credit::tests::transfer(H2MuxStream::new, window, None, |s| {
+                s.recv.flow_control().used_capacity()
+            })
+            .await;
+        }
+    }
 
-            release_tx.send(()).unwrap();
-            updated_rx.await.unwrap();
-            // The PING reply fences the server's window update before smaller retries.
-            ping.ping(h2::Ping::opaque()).await.unwrap();
-            for stream in &mut streams {
-                assert_eq!(stream.send.capacity(), 64);
-                stream.write_all(b"a").await.unwrap();
-                assert_eq!(stream.send.capacity(), 0, "surplus credit was not returned");
-                timeout(Duration::from_secs(1), stream.write_all(b"b"))
-                    .await
-                    .expect("write stalled despite unused capacity")
-                    .unwrap();
-                assert_eq!(stream.write(&[]).await.unwrap(), 0);
-                stream.shutdown().await.unwrap();
-                assert_eq!(
-                    stream.write(b"after shutdown").await.unwrap_err().kind(),
-                    io::ErrorKind::BrokenPipe
-                );
-            }
-            for (_send, mut recv) in peers {
-                let mut received = Vec::new();
-                while let Some(data) = recv.data().await {
-                    let data = data.unwrap();
-                    received.extend_from_slice(&data);
-                    recv.flow_control().release_capacity(data.len()).unwrap();
-                }
-                assert_eq!(received, b"ab");
-            }
-            drivers.shutdown().await;
-        })
-        .await
-        .unwrap();
+    #[tokio::test]
+    #[ignore = "manual throughput measurement"]
+    async fn credit_throughput() {
+        for size in [16384, 256] {
+            crate::http2::stream::credit::tests::transfer(
+                H2MuxStream::new,
+                65535,
+                Some(size),
+                |s| s.recv.flow_control().used_capacity(),
+            )
+            .await;
+        }
     }
 }
 
