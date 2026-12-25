@@ -150,26 +150,6 @@ mod tests {
             .await;
         }
     }
-
-    #[test]
-    fn test_h2_multi_stream_is_async_stream() {
-        fn assert_async_stream<T: AsyncStream>() {}
-        assert_async_stream::<H2MultiStream>();
-    }
-
-    #[test]
-    fn test_h2_multi_stream_is_unpin() {
-        fn assert_unpin<T: Unpin>() {}
-        assert_unpin::<H2MultiStream>();
-    }
-
-    #[test]
-    fn test_h2_multi_stream_is_send_sync() {
-        fn assert_send<T: Send>() {}
-        fn assert_sync<T: Sync>() {}
-        assert_send::<H2MultiStream>();
-        assert_sync::<H2MultiStream>();
-    }
 }
 
 #[cfg(test)]

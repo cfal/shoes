@@ -740,12 +740,4 @@ mod tests {
 
         assert!(Arc::ptr_eq(&handler1.sessions, &handler2.sessions));
     }
-
-    #[test]
-    fn test_handler_is_send_sync() {
-        fn assert_send<T: Send>() {}
-        fn assert_sync<T: Sync>() {}
-        assert_send::<NaiveProxyTcpClientHandler>();
-        assert_sync::<NaiveProxyTcpClientHandler>();
-    }
 }

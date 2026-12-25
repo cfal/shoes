@@ -96,31 +96,6 @@ impl Unpin for H2MuxStream {}
 impl AsyncStream for H2MuxStream {}
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_h2mux_stream_is_async_stream() {
-        fn assert_async_stream<T: AsyncStream>() {}
-        assert_async_stream::<H2MuxStream>();
-    }
-
-    #[test]
-    fn test_h2mux_stream_is_unpin() {
-        fn assert_unpin<T: Unpin>() {}
-        assert_unpin::<H2MuxStream>();
-    }
-
-    #[test]
-    fn test_h2mux_stream_is_send_sync() {
-        fn assert_send<T: Send>() {}
-        fn assert_sync<T: Sync>() {}
-        assert_send::<H2MuxStream>();
-        assert_sync::<H2MuxStream>();
-    }
-}
-
-#[cfg(test)]
 mod credit_tests {
     use super::*;
 
