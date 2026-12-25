@@ -830,13 +830,16 @@ impl<L, F: Future<Output = Completion<L>>> Uploader<L, F> {
         while let Some(item) = event {
             match item {
                 Event::Allocated(mut data) => {
-                    let len = data.len().min(self.max_packet_bytes - size);
-                    data.split_to(len).retain(&mut chunks);
-                    size += len;
-                    if data.len() != 0 {
+                    let room = self.max_packet_bytes - size;
+                    let part = if data.len() > room {
+                        let prefix = data.split_to(room);
                         self.pending = Some(Event::Allocated(data));
-                        break;
-                    }
+                        prefix
+                    } else {
+                        data
+                    };
+                    size += part.len();
+                    part.retain(&mut chunks);
                 }
                 Event::Flush(ack) => {
                     let _ = ack.send(());
@@ -1019,12 +1022,18 @@ impl Packet {
     ) -> io::Result<Request<Body>> {
         let size = self.size;
         Ok(if client.config.inline_uplink_data() {
-            let mut payload = Vec::with_capacity(size);
-            for chunk in &self.chunks {
-                payload.extend_from_slice(chunk.as_ref());
-            }
+            let mut joined;
+            let payload = if let [only] = self.chunks.as_slice() {
+                only.as_ref()
+            } else {
+                joined = Vec::with_capacity(size);
+                for chunk in &self.chunks {
+                    joined.extend_from_slice(chunk.as_ref());
+                }
+                &joined
+            };
             let mut request = client.request(session, Some(sequence), true, Body::Empty)?;
-            wire::inline_payload(&client.config, request.headers_mut(), &payload)?;
+            wire::inline_payload(&client.config, request.headers_mut(), payload)?;
             request
         } else {
             let chunks = std::mem::take(&mut self.chunks)
