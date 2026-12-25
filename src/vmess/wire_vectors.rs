@@ -845,3 +845,35 @@ fn check_first_frame(case: &Case, header: &[u8], frame: &[u8]) {
         .unwrap();
     assert_eq!(plaintext, PAYLOAD);
 }
+
+#[tokio::test]
+async fn malformed_buffered_udp_frame_fails_setup_without_reply() {
+    const CHILD: &str = "SHOES_VMESS_BUFFERED_UDP_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        shoes_test_support::isolated::run_isolated(
+            "vmess::wire_vectors::malformed_buffered_udp_frame_fails_setup_without_reply",
+            CHILD,
+            "1",
+        );
+        return;
+    }
+    let now = unix_time_secs(SystemTime::now()).unwrap();
+    let _clock = crate::clock::test_offset((TIMESTAMP as i64 - now as i64) * 1_000_000);
+    let case = CASES
+        .iter()
+        .find(|case| case.name == "aes_udp_plain")
+        .unwrap();
+    let (io, mut peer) = tokio::io::duplex(4096);
+    let mut wire = hex(case.header);
+    wire.extend(hex(case.body));
+    // The second frame is too short to contain its authentication tag.
+    wire.extend_from_slice(&[0, 1, 0]);
+    peer.write_all(&wire).await.unwrap();
+    peer.shutdown().await.unwrap();
+    let Err(err) = server(case).setup_server_stream(Box::new(io)).await else {
+        panic!("accepted malformed buffered UDP frame");
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("smaller than tag length"));
+    assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+}

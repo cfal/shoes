@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -75,6 +76,7 @@ enum ShutdownState {
 pub struct VmessStream {
     stream: Box<dyn AsyncStream>,
 
+    initial_message_lengths: Option<VecDeque<u16>>,
     read_header_state: ReadHeaderState,
     read_header_info: Option<ReadHeaderInfo>,
 
@@ -200,6 +202,7 @@ impl VmessStream {
 
         Self {
             stream,
+            initial_message_lengths: is_udp.then(VecDeque::new),
             read_header_state,
             read_header_info,
             opening_key,
@@ -246,25 +249,7 @@ impl VmessStream {
             }
         }
 
-        loop {
-            match self.try_decrypt()? {
-                DecryptState::NeedData => {
-                    break;
-                }
-                DecryptState::ReceivedEof => {
-                    self.is_eof = true;
-                    break;
-                }
-                DecryptState::BufferFull => {
-                    break;
-                }
-                DecryptState::Success => {
-                    continue;
-                }
-            }
-        }
-
-        Ok(())
+        self.decrypt_available()
     }
 
     fn process_read_header(&mut self) -> std::io::Result<()> {
@@ -512,7 +497,11 @@ impl VmessStream {
             "called without any processed data"
         );
 
-        let available_len = self.processed_buf.len();
+        let available_len = self
+            .initial_message_lengths
+            .as_ref()
+            .and_then(|lengths| lengths.front())
+            .map_or(self.processed_buf.len(), |&len| usize::from(len));
 
         let unfilled_len = buf.remaining();
 
@@ -524,6 +513,17 @@ impl VmessStream {
 
         buf.put_slice(&self.processed_buf.as_slice()[..write_amount]);
         self.processed_buf.consume(write_amount);
+        if let Some(lengths) = &mut self.initial_message_lengths
+            && let Some(remaining) = lengths.front_mut()
+        {
+            *remaining -= write_amount as u16;
+            if *remaining == 0 {
+                lengths.pop_front();
+                if lengths.is_empty() {
+                    self.initial_message_lengths = None;
+                }
+            }
+        }
     }
 
     fn create_write_packet(&mut self) -> bool {
@@ -665,6 +665,7 @@ impl VmessStream {
 impl VmessStream {
     fn decrypt_available(&mut self) -> std::io::Result<()> {
         loop {
+            let before = self.processed_buf.len();
             match self.try_decrypt()? {
                 DecryptState::NeedData => {
                     break;
@@ -678,7 +679,10 @@ impl VmessStream {
                     break;
                 }
                 DecryptState::Success => {
-                    continue;
+                    // Setup validates all buffered frames before routing but delivers each datagram separately.
+                    if let Some(lengths) = &mut self.initial_message_lengths {
+                        lengths.push_back((self.processed_buf.len() - before) as u16);
+                    }
                 }
             }
         }

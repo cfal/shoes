@@ -597,3 +597,58 @@ async fn response_header_and_two_replies_preserve_datagram_boundaries() {
 
 #[cfg(test)]
 include!("tests_contract.rs");
+
+#[tokio::test]
+async fn initial_request_datagrams_are_read_separately() {
+    let (transport, _) = tokio::io::duplex(128);
+    let mut server = VmessStream::new(
+        Box::new(transport),
+        true,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
+    );
+    server
+        .feed_initial_read_data(b"\x00\x01A\x00\x04AAAA")
+        .unwrap();
+    for expected in [b"A".as_slice(), b"AAAA"] {
+        let mut data = [0; 32];
+        let mut buf = ReadBuf::new(&mut data);
+        std::future::poll_fn(|cx| Pin::new(&mut server).poll_read_message(cx, &mut buf))
+            .await
+            .unwrap();
+        assert_eq!(buf.filled(), expected);
+    }
+}
+
+#[tokio::test]
+async fn partial_initial_datagram_resumes_after_buffered_messages() {
+    use tokio::io::AsyncWriteExt;
+    let (transport, mut peer) = tokio::io::duplex(128);
+    let mut server = VmessStream::new(
+        Box::new(transport),
+        true,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
+    );
+    server
+        .feed_initial_read_data(b"\x00\x03abc\x00\x01d\x00\x03e")
+        .unwrap();
+    peer.write_all(b"fg").await.unwrap();
+    drop(peer);
+    for (capacity, expected) in [(1, b"a".as_slice()), (32, b"bc"), (32, b"d"), (32, b"efg")] {
+        let mut data = [0; 32];
+        let mut buf = ReadBuf::new(&mut data[..capacity]);
+        std::future::poll_fn(|cx| Pin::new(&mut server).poll_read_message(cx, &mut buf))
+            .await
+            .unwrap();
+        assert_eq!(buf.filled(), expected);
+    }
+}
