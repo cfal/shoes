@@ -1369,6 +1369,42 @@ async fn tendns_registry_reads_one_encrypted_owner_per_resolver() {
     }
 }
 
+/// Resolvers share the first server's route, so clients with different credentials must not pool.
+#[tokio::test]
+async fn compiled_security_settings_isolate_dns_pools() {
+    use serde_json::json;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let [first, second] = ["client.example", "other.example"].map(|name| {
+        let params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
+        params.self_signed(&key).unwrap().pem()
+    });
+    let public_key = || crate::reality::generate_keypair().unwrap().1;
+    let tls = json!({"type":"tls","verify":true,"sni_hostname":"first.example",
+        "cert":first,"key":key.serialize_pem(),"protocol":{"type":"socks"}});
+    let reality = json!({"type":"reality","public_key":public_key(),"short_id":"ab",
+        "protocol":{"type":"socks"}});
+    for (protocol, field, value) in [
+        (&tls, "verify", json!(false)),
+        (&tls, "sni_hostname", json!("second.example")),
+        (&tls, "cert", json!(second)),
+        (&reality, "public_key", json!(public_key())),
+    ] {
+        let mut changed = protocol.clone();
+        changed[field] = value;
+        for (other, pooled) in [(protocol, true), (&changed, false)] {
+            let specs = [protocol, other].map(|protocol| {
+                json!({"url":"tcp://192.0.2.1","client_chain":{"address":"localhost:443","protocol":protocol}})
+            });
+            let configs =
+                serde_json::from_value(json!([{"dns_group":"test","dns_servers":specs}])).unwrap();
+            let validated = crate::config::create_server_configs(configs).unwrap();
+            let plans = test_plans(&validated.dns_groups[0].specs).await;
+            let pool = try_build_hickory_pool_from_plans(&plans).await.unwrap();
+            assert_eq!(pool.is_some(), pooled, "{field}");
+        }
+    }
+}
+
 #[test]
 fn tendns_rejects_private_native_settings() {
     for (extra, setting) in [

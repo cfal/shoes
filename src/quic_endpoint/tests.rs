@@ -111,8 +111,22 @@ async fn network_reset_retires_external_quinn_runtime_through_dns_socket() {
     .unwrap();
 }
 
+/// Runs a test that rebinds its port in a child process, where no other test can take the port.
+fn owns_its_port(test: &str) -> bool {
+    const CHILD: &str = "SHOES_QUIC_REBIND_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let test = format!("quic_endpoint::tests::{test}");
+    shoes_test_support::isolated::run_isolated(&test, CHILD, "1");
+    false
+}
+
 #[tokio::test]
 async fn endpoint_cancellation_wakes_retained_handles_before_releasing_memory() {
+    if !owns_its_port("endpoint_cancellation_wakes_retained_handles_before_releasing_memory") {
+        return;
+    }
     let (client_config, server_config) = configs();
     let (server, mut released) = QuicEndpoint::listen(
         server_config,
@@ -167,6 +181,9 @@ async fn endpoint_cancellation_wakes_retained_handles_before_releasing_memory() 
 
 #[tokio::test]
 async fn socket_release_waits_for_delegated_poller() {
+    if !owns_its_port("socket_release_waits_for_delegated_poller") {
+        return;
+    }
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
     let (release, mut released) = oneshot::channel();

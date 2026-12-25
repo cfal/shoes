@@ -234,6 +234,26 @@ fn release_non_string_server_key() {
 }
 
 #[test]
+fn release_non_string_keys_beside_chain_wrappers() {
+    for key in ["{password: canary-password}", "!custom canary-password"] {
+        let extra = format!("? {key}\n: true\n");
+        for error in [
+            serde_yaml::from_str::<super::ClientChain>(&format!("chain: [direct]\n{extra}"))
+                .unwrap_err(),
+            serde_yaml::from_str::<super::ClientChainHop>(&format!("pool: [direct]\n{extra}"))
+                .unwrap_err(),
+        ] {
+            let error = error.to_string();
+            assert!(
+                error.contains("unknown field `<non-string key>` beside "),
+                "{error}"
+            );
+            assert!(!error.contains("canary-password"));
+        }
+    }
+}
+
+#[test]
 fn release_optional_shapes_and_errors() {
     use super::TcpConfig;
     use crate::option_util::{NoneOrOne, NoneOrSome, OneOrSome};

@@ -214,6 +214,10 @@ mod tests {
             "protocol.matching_headers.Authorization",
             json!("Bearer b"),
         );
+        let xhttp = source(
+            json!({"type":"xhttp","headers":{"Authorization":"Bearer a"},"protocol":{"type":"socks"}}),
+        );
+        assert_field(&xhttp, "protocol.headers.Authorization", json!("Bearer b"));
     }
 
     #[test]

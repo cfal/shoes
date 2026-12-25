@@ -647,4 +647,20 @@ mod tests {
             "unexpected result: {invalid_threads:?}"
         );
     }
+
+    #[test]
+    fn generator_names_after_a_config_stay_config_paths() {
+        for name in [
+            "generate-reality-keypair",
+            "generate-shadowsocks-2022-password",
+            "generate-vless-user-id",
+            "generate-vless-encryption",
+        ] {
+            let tail = ["a.yaml", name, "2022-blake3-aes-256-gcm"];
+            assert_eq!(parse_args(strings(&tail)), run_case(false, 0, &tail));
+            let mut check = vec!["check"];
+            check.extend(&tail[1..]);
+            assert_eq!(parse_args(strings(&check)), run_case(true, 0, &tail[1..]));
+        }
+    }
 }
