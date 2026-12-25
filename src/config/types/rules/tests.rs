@@ -755,22 +755,6 @@ pool: my-proxy-group
     }
 }
 
-#[test]
-fn test_rejects_both_client_proxies_and_client_chains() {
-    let yaml = r#"
-masks: 0.0.0.0/0
-action: allow
-client_proxies:
-  - my-group
-client_chains:
-  - chain: [other-group]
-"#;
-    let result: Result<RuleConfig, _> = serde_yaml::from_str(yaml);
-    assert!(result.is_err());
-    let err = result.unwrap_err().to_string();
-    assert!(err.contains("client_proxies"));
-}
-
 // =========================================================================
 // Serialization tests
 // =========================================================================

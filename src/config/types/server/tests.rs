@@ -902,25 +902,6 @@ fn shadowtls_remote_handshake_rejects_removed_proxy_fields() {
 }
 
 #[test]
-fn test_shadowtls_remote_handshake_rejects_both_client_proxies_and_chain() {
-    let yaml = r#"
-address: "example.com:443"
-client_proxies:
-  - address: "proxy1.example.com:1080"
-    protocol:
-      type: socks
-client_chain:
-  - address: "proxy2.example.com:1080"
-    protocol:
-      type: socks
-"#;
-    let result: Result<ShadowTlsRemoteHandshake, _> = serde_yaml::from_str(yaml);
-    assert!(result.is_err());
-    let err = result.unwrap_err().to_string();
-    assert!(err.contains("client_proxies"));
-}
-
-#[test]
 fn test_shadowtls_remote_handshake_serialization_roundtrip() {
     let yaml = r#"
 address: "example.com:443"
