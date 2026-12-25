@@ -426,8 +426,8 @@ async fn later_hop_mixed_pool_preserves_masks_and_carrier_reuse() {
     for (index, (captures, _)) in taps.iter().enumerate() {
         let captures = captures.lock().unwrap();
         let active: Vec<_> = captures.iter().filter(|bytes| !bytes.is_empty()).collect();
-        // Eight round-robin sessions: H2MUX uses each supplied transport; H2 reuses one.
-        assert_eq!(active.len(), if index == 0 { 4 } else { 1 }, "pool {index}");
+        // H2MUX and XHTTP each carry their four round-robin sessions on one connection.
+        assert_eq!(active.len(), 1, "pool {index}");
         assert!(active.iter().all(|bytes| {
             bytes
                 .iter()

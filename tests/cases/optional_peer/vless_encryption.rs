@@ -1251,8 +1251,9 @@ async fn native_h2mux_preserves_concurrent_connections() {
         .await
         .unwrap();
         assert_eq!(connections.load(Ordering::SeqCst), 16);
-        // Shoes intentionally creates one H2MUX session per supplied transport.
-        assert_eq!(captures.lock().unwrap().len(), 16);
+        // Streams that finish early can leave the default four connections partly unused.
+        let carriers = captures.lock().unwrap().len();
+        assert!((1..=4).contains(&carriers), "{carriers} H2MUX connections");
         drop((client, server));
         tap_task.stop().await;
         target_task.stop().await;
