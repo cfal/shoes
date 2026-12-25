@@ -704,14 +704,7 @@ mod sniff_tests {
                         PacketMode::Uot
                     };
                     let streams = Arc::new(Mutex::new(JoinSet::new()));
-                    let config = Arc::new(NaiveServiceConfig {
-                        peer: None,
-                        users: Arc::new(UserLookup::new(vec![("test".into(), "user".into(), "pass".into())])),
-                        fallback_path: None, resolver: fixture.resolver.clone(), proxy_selector: fixture.selector.clone(),
-                        udp_enabled: true, padding_enabled: true,
-                        executor: ConnectionExecutor(Arc::downgrade(&streams)),
-                        slots: Arc::new(crate::resources::Budget::new(None)),
-                    });
+                    let config = test_config(fixture.selector.clone(), fixture.resolver.clone(), true, true, &streams);
                     let (server, mut peer) = tokio::io::duplex(32);
                     let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
                         let service = hyper::service::service_fn(move |req| naive_service(req, config.clone()));
@@ -745,14 +738,7 @@ mod sniff_tests {
                     let mut upstreams = JoinSet::new();
                     let (selector, resolver, target, payload) = case.fixture(&mut upstreams).await;
                     let tasks = Arc::new(Mutex::new(JoinSet::new()));
-                    let config = Arc::new(NaiveServiceConfig {
-                        peer: None,
-                        users: Arc::new(UserLookup::new(vec![("test".into(), "user".into(), "pass".into())])),
-                        fallback_path: None, resolver, proxy_selector: selector,
-                        udp_enabled: true, padding_enabled: padded,
-                        executor: ConnectionExecutor(Arc::downgrade(&tasks)),
-                        slots: Arc::new(crate::resources::Budget::new(None)),
-                    });
+                    let config = test_config(selector, resolver, true, padded, &tasks);
                     let (server, mut peer) = tokio::io::duplex(8192);
                     let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
                         let service = hyper::service::service_fn(move |req| naive_service(req, config.clone()));
@@ -797,19 +783,7 @@ mod sniff_tests {
                 ("198.18.0.1:53".into(), "200"),
             ] {
                 let tasks = Arc::new(Mutex::new(JoinSet::new()));
-                let config = Arc::new(NaiveServiceConfig {
-                    peer: None,
-                    users: Arc::new(UserLookup::new(vec![(
-                        "test".into(), "user".into(), "pass".into(),
-                    )])),
-                    fallback_path: None,
-                    resolver: resolver.clone(),
-                    proxy_selector: selector.clone(),
-                    udp_enabled: false,
-                    padding_enabled: false,
-                    executor: ConnectionExecutor(Arc::downgrade(&tasks)),
-                    slots: Arc::new(crate::resources::Budget::new(None)),
-                });
+                let config = test_config(selector.clone(), resolver.clone(), false, false, &tasks);
                 let (server, mut peer) = tokio::io::duplex(8192);
                 let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
                     let service = hyper::service::service_fn(move |req| {
@@ -1003,13 +977,14 @@ async fn handle_naive_stream<S: AsyncStream + 'static>(
 include!("naive_hyper_service_contract.rs");
 
 #[cfg(test)]
-pub(crate) async fn contract_server(
-    server: tokio::io::DuplexStream,
+fn test_config(
     proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
-) {
-    let tasks = Arc::new(Mutex::new(JoinSet::new()));
-    let config = Arc::new(NaiveServiceConfig {
+    udp_enabled: bool,
+    padding_enabled: bool,
+    tasks: &Arc<Mutex<JoinSet<()>>>,
+) -> Arc<NaiveServiceConfig> {
+    Arc::new(NaiveServiceConfig {
         peer: None,
         users: Arc::new(UserLookup::new(vec![(
             "test".into(),
@@ -1019,11 +994,21 @@ pub(crate) async fn contract_server(
         fallback_path: None,
         resolver,
         proxy_selector,
-        udp_enabled: false,
-        padding_enabled: false,
-        executor: ConnectionExecutor(Arc::downgrade(&tasks)),
+        udp_enabled,
+        padding_enabled,
+        executor: ConnectionExecutor(Arc::downgrade(tasks)),
         slots: Arc::new(crate::resources::Budget::new(None)),
-    });
+    })
+}
+
+#[cfg(test)]
+pub(crate) async fn contract_server(
+    server: tokio::io::DuplexStream,
+    proxy_selector: Arc<ClientProxySelector>,
+    resolver: Arc<dyn Resolver>,
+) {
+    let tasks = Arc::new(Mutex::new(JoinSet::new()));
+    let config = test_config(proxy_selector, resolver, false, false, &tasks);
     let service = hyper::service::service_fn(move |req| naive_service(req, config.clone()));
     hyper::server::conn::http1::Builder::new()
         .serve_connection(TokioIo::new(server), service)
