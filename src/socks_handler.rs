@@ -748,7 +748,12 @@ mod tests {
                         .parse()
                         .unwrap();
                     let loopback: IpAddr = if ipv6 { "::1" } else { "127.0.0.1" }.parse().unwrap();
-                    let listener = tokio::net::TcpListener::bind((wildcard, 0)).await.unwrap();
+                    let listener = crate::socket_util::new_tcp_listener(
+                        std::net::SocketAddr::new(wildcard, 0),
+                        16,
+                        None,
+                    )
+                    .unwrap();
                     let echo = tokio::net::UdpSocket::bind((loopback, 0)).await.unwrap();
                     let target = echo.local_addr().unwrap();
                     let resolver: Arc<dyn Resolver> =

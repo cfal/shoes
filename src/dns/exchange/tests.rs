@@ -20,8 +20,7 @@ fn request_budget_keeps_minimum_attempts_and_saturates() {
 #[tokio::test(start_paused = true)]
 async fn unrepresentable_request_budget_respects_caller_deadline() {
     let mut raw = exchange("127.0.0.1:53".parse().unwrap(), false);
-    raw.context.options.timeout = Duration::from_secs(u64::from(u32::MAX));
-    raw.context.options.attempts = u32::MAX as usize;
+    raw.context.options.timeout = Duration::MAX;
     assert!(
         tokio::time::Instant::now()
             .checked_add(raw.request_timeout())

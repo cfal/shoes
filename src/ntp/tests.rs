@@ -220,7 +220,15 @@ async fn malformed_responses_never_produce_offsets() {
     let cases: &[(PacketMutation, sntpc::Error)] = &[
         (|p| p.truncate(47), IncorrectPayload),
         (|p| p.resize(49, 0), IncorrectPayload),
-        (|p| p.resize(2048, 0), IncorrectPayload),
+        // Windows reports a datagram larger than the buffer as a receive error.
+        (
+            |p| p.resize(2048, 0),
+            if cfg!(windows) {
+                Network
+            } else {
+                IncorrectPayload
+            },
+        ),
         (|p| p[24] ^= 1, IncorrectOriginTimestamp),
         (|p| p[0] = 0x23, IncorrectMode),
         (|p| p[0] = 4, IncorrectResponseVersion),

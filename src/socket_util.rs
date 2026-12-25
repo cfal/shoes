@@ -319,6 +319,12 @@ pub fn new_tcp_listener(
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     crate::socket_policy::apply(socket2::SockRef::from(&socket), bind_interface.as_deref())?;
 
+    // Windows accepts only IPv6 on `[::]` unless told otherwise; other platforms accept both.
+    #[cfg(windows)]
+    if bind_address.is_ipv6() {
+        socket.set_only_v6(false)?;
+    }
+
     socket.set_nonblocking(true)?;
     #[cfg(not(windows))]
     socket.set_reuse_address(true)?;
