@@ -101,11 +101,10 @@ async fn address_boundaries() {
         assert_eq!(reader.unparsed_data(), b"*");
     }
     for bad in [&[9, 0, 53][..], &[0, 1, 255, 0, 53]] {
-        assert!(
-            read_address(&mut &bad[..], &mut StreamReader::new())
-                .await
-                .is_err()
-        );
+        let error = read_address(&mut &bad[..], &mut StreamReader::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
     assert_eq!(
         read_address(&mut &[255u8][..], &mut StreamReader::new())

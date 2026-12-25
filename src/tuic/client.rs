@@ -1,25 +1,26 @@
-use crate::address_codec::TUIC;
 use std::{io, sync::Arc, time::Duration};
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
-use super::{
-    session::{Generation, SETUP_TIMEOUT},
-    udp::Fragment,
-};
+use super::wire;
+
 use crate::{
     address::{Address, NetLocation, ResolvedLocation},
     config::quic_client::ResolvedTuicClientConfig,
+    quic_client::{
+        session::{Generation, SETUP_TIMEOUT},
+        udp::Fragment,
+    },
     quic_stream::QuicStream,
     tcp::tcp_handler::TcpClientSetupResult,
 };
 
-pub(super) const MAX_PACKET: usize = 10 + 259 + 65535;
+pub(crate) const MAX_PACKET: usize = wire::MAX_HEADER_LEN + 65535;
 const MAX_COMMAND_WRITERS: usize = 64;
 
 #[derive(Clone)]
-pub(super) struct CommandWriter {
+pub(crate) struct CommandWriter {
     connection: quinn::Connection,
     slots: Arc<Semaphore>,
 }
@@ -58,7 +59,7 @@ impl CommandWriter {
     }
 }
 
-pub(super) async fn authenticate(
+pub(crate) async fn authenticate(
     commands: &CommandWriter,
     config: &ResolvedTuicClientConfig,
 ) -> io::Result<()> {
@@ -68,18 +69,18 @@ pub(super) async fn authenticate(
         .connection
         .export_keying_material(&mut token, &uuid, config.password.0.as_bytes())
         .map_err(|_| io::Error::other("TUIC TLS exporter failed"))?;
-    let mut request = BytesMut::from(&[5, 0][..]);
+    let mut request = BytesMut::from(&[wire::VERSION, wire::COMMAND_TYPE_AUTHENTICATE][..]);
     request.extend_from_slice(&uuid);
     request.extend_from_slice(&token);
     commands.send(request.freeze()).await
 }
 
-pub(super) struct Dissociate {
+pub(crate) struct Dissociate {
     pub id: u16,
     pub completed: Option<oneshot::Sender<io::Result<()>>>,
 }
 
-pub(super) async fn request_dissociate(
+pub(crate) async fn request_dissociate(
     sender: mpsc::Sender<Dissociate>,
     id: u16,
 ) -> io::Result<()> {
@@ -99,7 +100,7 @@ pub(super) async fn request_dissociate(
     .await?
 }
 
-pub(super) async fn dissociate_loop(
+pub(crate) async fn dissociate_loop(
     writer: CommandWriter,
     mut commands: mpsc::Receiver<Dissociate>,
 ) {
@@ -111,7 +112,12 @@ pub(super) async fn dissociate_loop(
         let Some(command) = command else { return };
         let id = command.id.to_be_bytes();
         let result = writer
-            .send(Bytes::copy_from_slice(&[5, 3, id[0], id[1]]))
+            .send(Bytes::copy_from_slice(&[
+                wire::VERSION,
+                wire::COMMAND_TYPE_DISSOCIATE,
+                id[0],
+                id[1],
+            ]))
             .await;
         if let Some(completed) = command.completed {
             let _ = completed.send(result);
@@ -119,14 +125,14 @@ pub(super) async fn dissociate_loop(
     }
 }
 
-pub(super) async fn heartbeat(connection: quinn::Connection, seconds: u64) {
+pub(crate) async fn heartbeat(connection: quinn::Connection, seconds: u64) {
     let mut tick = tokio::time::interval(Duration::from_secs(seconds));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
     loop {
         tokio::select! {
             _ = connection.closed() => return,
-            _ = tick.tick() => if connection.send_datagram(Bytes::from_static(&[5, 4])).is_err() {
+            _ = tick.tick() => if connection.send_datagram(Bytes::from_static(&[wire::VERSION, wire::COMMAND_TYPE_HEARTBEAT])).is_err() {
                 connection.close(0u32.into(), b"heartbeat failed");
                 return;
             },
@@ -134,11 +140,11 @@ pub(super) async fn heartbeat(connection: quinn::Connection, seconds: u64) {
     }
 }
 
-pub(super) async fn connect(
+pub(crate) async fn connect(
     generation: Arc<Generation>,
     target: &ResolvedLocation,
 ) -> io::Result<TcpClientSetupResult> {
-    let mut request = BytesMut::from(&[5, 1][..]);
+    let mut request = BytesMut::from(&[wire::VERSION, wire::COMMAND_TYPE_CONNECT][..]);
     encode_address(&mut request, target.location())?;
     let (mut send, recv) =
         tokio::time::timeout(SETUP_TIMEOUT, generation.connection().open_bi()).await??;
@@ -161,7 +167,7 @@ fn encode_address(out: &mut BytesMut, location: &NetLocation) -> io::Result<()> 
             ));
         }
     }
-    TUIC.put(out, location);
+    wire::encode_address(out, location);
     Ok(())
 }
 
@@ -169,67 +175,24 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn take<'a>(input: &mut &'a [u8], count: usize) -> io::Result<&'a [u8]> {
-    if input.len() < count {
-        return Err(invalid("truncated TUIC packet"));
-    }
-    let (value, rest) = input.split_at(count);
-    *input = rest;
-    Ok(value)
-}
-
+#[cfg(test)]
 fn decode_address(input: &mut &[u8]) -> io::Result<Option<NetLocation>> {
-    let kind = take(input, 1)?[0];
-    if kind == 0xff {
-        return Ok(None);
-    }
-    let field = TUIC
-        .field(kind)
-        .ok_or_else(|| invalid("invalid TUIC address type"))?;
-    let address = field.take(
-        input,
-        || invalid("truncated TUIC packet"),
-        |bytes| {
-            if bytes.is_empty() {
-                return Err(invalid("empty TUIC hostname"));
-            }
-            Address::from(std::str::from_utf8(bytes).map_err(io::Error::other)?)
-        },
-    )?;
-    let port = u16::from_be_bytes(take(input, 2)?.try_into().unwrap());
-    Ok(Some(NetLocation::new(address, port)))
+    wire::decode_address(input, wire::EmptyHostnames::Reject)
 }
 
-pub(super) fn decode(mut input: &[u8]) -> io::Result<Fragment<'_>> {
-    if take(&mut input, 2)? != [5, 2] {
-        return Err(invalid("invalid TUIC packet command"));
-    }
-    if input.len() < 8 {
-        return Err(invalid("short TUIC packet"));
-    }
-    let session = input.get_u16() as u32;
-    let packet = input.get_u16();
-    let count = input.get_u8();
-    let index = input.get_u8();
-    let size = input.get_u16() as usize;
-    let location = decode_address(&mut input)?;
-    if input.len() != size {
-        return Err(invalid("TUIC payload size mismatch"));
-    }
-    if index == 0 && location.is_none() {
-        return Err(invalid("TUIC first fragment has no address"));
-    }
+pub(crate) fn decode(input: &[u8]) -> io::Result<Fragment<'_>> {
+    let packet = wire::decode_datagram(input, wire::CLIENT_DECODE)?;
     Ok(Fragment {
-        session,
-        packet,
-        count,
-        index,
-        location,
-        payload: input,
+        session: packet.assoc_id as u32,
+        packet: packet.packet_id,
+        count: packet.frag_total,
+        index: packet.frag_id,
+        location: packet.remote_location,
+        payload: packet.payload_fragment,
     })
 }
 
-pub(super) fn encode(
+pub(crate) fn encode(
     session: u32,
     packet: u16,
     target: &NetLocation,
@@ -238,37 +201,15 @@ pub(super) fn encode(
 ) -> io::Result<Vec<Bytes>> {
     let mut address = BytesMut::new();
     encode_address(&mut address, target)?;
-    let chunk = mtu
-        .checked_sub(10 + address.len())
-        .filter(|n| *n > 0)
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "TUIC datagram MTU too small")
-        })?;
-    let count = payload.len().div_ceil(chunk).max(1);
-    if count > 255 || payload.len() > 65535 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "TUIC packet too large",
-        ));
-    }
-    let mut packets = Vec::with_capacity(count);
-    for index in 0..count {
-        let part = &payload[index * chunk..payload.len().min((index + 1) * chunk)];
-        let mut data = BytesMut::from(&[5, 2][..]);
-        data.put_u16(session as u16);
-        data.put_u16(packet);
-        data.put_u8(count as u8);
-        data.put_u8(index as u8);
-        data.put_u16(part.len() as u16);
-        if index == 0 {
-            data.extend_from_slice(&address);
-        } else {
-            data.put_u8(0xff);
-        }
-        data.extend_from_slice(part);
-        packets.push(data.freeze());
-    }
-    Ok(packets)
+    Ok(wire::encode_datagram(
+        session as u16,
+        packet,
+        &address,
+        payload,
+        mtu,
+        wire::CLIENT_ENCODE,
+    )?
+    .collect())
 }
 
 #[cfg(test)]

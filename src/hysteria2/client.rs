@@ -6,20 +6,26 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
-use quinn_proto::coding::Codec;
+use bytes::Bytes;
+#[cfg(test)]
+use bytes::{BufMut, BytesMut};
 use rand::RngExt;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+#[cfg(test)]
+use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::task::AbortOnDropHandle;
 
-use super::{
-    session::{Generation, SETUP_TIMEOUT},
-    udp::Fragment,
-};
+use super::wire;
+#[cfg(test)]
+use crate::address::Address;
 use crate::{
-    address::{Address, NetLocation, ResolvedLocation},
+    address::{NetLocation, ResolvedLocation},
     async_stream::{AsyncPing, AsyncStream},
     config::quic_client::Hysteria2ClientConfig,
+    quic_client::{
+        session::{Generation, SETUP_TIMEOUT},
+        udp::Fragment,
+    },
     tcp::tcp_handler::TcpClientSetupResult,
 };
 
@@ -69,7 +75,7 @@ fn auth_response(response: &http::Response<()>) -> io::Result<bool> {
     ))
 }
 
-pub(super) async fn authenticate(
+pub(crate) async fn authenticate(
     connection: &quinn::Connection,
     config: &Hysteria2ClientConfig,
 ) -> io::Result<(bool, AbortOnDropHandle<()>)> {
@@ -96,10 +102,7 @@ pub(super) async fn authenticate(
 }
 
 fn authority(location: &NetLocation) -> io::Result<String> {
-    let address = match location.address() {
-        Address::Ipv6(ip) => format!("[{ip}]:{}", location.port()),
-        address => format!("{address}:{}", location.port()),
-    };
+    let address = wire::authority(location);
     if address.len() > 2048 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -109,65 +112,17 @@ fn authority(location: &NetLocation) -> io::Result<String> {
     Ok(address)
 }
 
+#[cfg(test)]
 fn put_varint(out: &mut BytesMut, value: usize) -> io::Result<()> {
-    let value = quinn::VarInt::from_u64(value as u64).map_err(io::Error::other)?;
-    value.encode(out);
-    Ok(())
-}
-
-fn take_varint(input: &mut &[u8]) -> io::Result<usize> {
-    quinn::VarInt::decode(input)
-        .map_err(|_| invalid("truncated HY2 varint"))?
-        .into_inner()
-        .try_into()
-        .map_err(|_| invalid("HY2 length overflow"))
-}
-
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+    wire::put_varint(out, value as u64)
 }
 
 fn request(target: &NetLocation) -> io::Result<Bytes> {
-    let address = authority(target)?;
-    let padding = padding(64, 512);
-    let mut bytes = BytesMut::new();
-    put_varint(&mut bytes, 0x401)?;
-    put_varint(&mut bytes, address.len())?;
-    bytes.extend_from_slice(address.as_bytes());
-    put_varint(&mut bytes, padding.len())?;
-    bytes.extend_from_slice(padding.as_bytes());
-    Ok(bytes.freeze())
+    wire::tcp_request(&authority(target)?, &padding(64, 512))
 }
 
-async fn read_varint(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<usize> {
-    let mut bytes = [0; 8];
-    stream.read_exact(&mut bytes[..1]).await?;
-    let size = 1 << (bytes[0] >> 6);
-    stream.read_exact(&mut bytes[1..size]).await?;
-    take_varint(&mut &bytes[..size])
-}
-
-pub(super) async fn response(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
-    let status = stream.read_u8().await?;
-    let length = read_varint(stream).await?;
-    if length > 2048 {
-        return Err(invalid("HY2 response message too long"));
-    }
-    let mut message = vec![0; length];
-    stream.read_exact(&mut message).await?;
-    let length = read_varint(stream).await?;
-    if length > 4096 {
-        return Err(invalid("HY2 response padding too long"));
-    }
-    let mut padding = vec![0; length];
-    stream.read_exact(&mut padding).await?;
-    if status != 0 {
-        return Err(io::Error::other(format!(
-            "HY2 target refused: {}",
-            String::from_utf8_lossy(&message)
-        )));
-    }
-    Ok(())
+pub(crate) async fn response(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
+    wire::response(stream).await
 }
 
 type Response = Pin<Box<dyn Future<Output = io::Result<quinn::RecvStream>> + Send + Sync>>;
@@ -179,7 +134,7 @@ struct Stream {
     _generation: Arc<Generation>,
 }
 
-pub(super) async fn connect(
+pub(crate) async fn connect(
     generation: Arc<Generation>,
     target: &ResolvedLocation,
 ) -> io::Result<TcpClientSetupResult> {
@@ -246,65 +201,26 @@ impl AsyncWrite for Stream {
 impl AsyncPing for Stream {}
 impl AsyncStream for Stream {}
 
-pub(super) fn decode(mut input: &[u8]) -> io::Result<Fragment<'_>> {
-    if input.len() < 9 {
-        return Err(invalid("short HY2 packet"));
-    }
-    let session = input.get_u32();
-    let packet = input.get_u16();
-    let index = input.get_u8();
-    let count = input.get_u8();
-    let length = take_varint(&mut input)?;
-    if length == 0 || length > 2048 || input.len() < length {
-        return Err(invalid("invalid HY2 UDP address"));
-    }
-    let address = std::str::from_utf8(&input[..length]).map_err(io::Error::other)?;
-    let location = NetLocation::from_str(address, None)?;
+pub(crate) fn decode(input: &[u8]) -> io::Result<Fragment<'_>> {
+    let packet = wire::decode_datagram(input, wire::CLIENT_DECODE)?;
     Ok(Fragment {
-        session,
-        packet,
-        // HY2 assigns no meaning to fragment IDs on unfragmented packets.
-        index: if count == 1 { 0 } else { index },
-        count,
-        location: Some(location),
-        payload: &input[length..],
+        session: packet.session_id,
+        packet: packet.packet_id,
+        index: packet.fragment_id,
+        count: packet.fragment_count,
+        location: Some(packet.location),
+        payload: packet.payload,
     })
 }
 
-pub(super) fn encode(
+pub(crate) fn encode(
     session: u32,
     packet: u16,
     target: &NetLocation,
     payload: &[u8],
     mtu: usize,
 ) -> io::Result<Vec<Bytes>> {
-    let address = authority(target)?;
-    let mut suffix = BytesMut::new();
-    put_varint(&mut suffix, address.len())?;
-    suffix.extend_from_slice(address.as_bytes());
-    let chunk = mtu
-        .checked_sub(8 + suffix.len())
-        .filter(|n| *n > 0)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "HY2 datagram MTU too small"))?;
-    let count = payload.len().div_ceil(chunk).max(1);
-    if count > 255 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "too many HY2 fragments",
-        ));
-    }
-    let mut packets = Vec::with_capacity(count);
-    for index in 0..count {
-        let mut data = BytesMut::new();
-        data.put_u32(session);
-        data.put_u16(packet);
-        data.put_u8(index as u8);
-        data.put_u8(count as u8);
-        data.extend_from_slice(&suffix);
-        data.extend_from_slice(&payload[index * chunk..payload.len().min((index + 1) * chunk)]);
-        packets.push(data.freeze());
-    }
-    Ok(packets)
+    Ok(wire::encode_datagram(session, packet, &authority(target)?, payload, mtu)?.collect())
 }
 
 #[cfg(test)]

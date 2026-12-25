@@ -76,7 +76,7 @@ impl Peer {
             Tuic | Hy2 => {
                 tasks.spawn(async move {
                     let _ = if path == Tuic {
-                        crate::tuic_server::relay_tcp_stream(
+                        crate::tuic::server::relay_tcp_stream(
                             Box::new(FlushGatedStream::new(server)),
                             target,
                             prefix,
@@ -85,7 +85,7 @@ impl Peer {
                         )
                         .await
                     } else {
-                        crate::hysteria2_server::relay_tcp_stream(
+                        crate::hysteria2::server::relay_tcp_stream(
                             Box::new(FlushGatedStream::new(server)),
                             target,
                             prefix,

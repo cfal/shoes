@@ -749,9 +749,9 @@ async fn quic_rejections_finish_and_release_admission() {
             LOCAL.set(Some(budget.clone()));
             let task = tokio::spawn(async move {
                 if path == Tuic {
-                    crate::tuic_server::contract_loop(accepted, selector, resolver).await
+                    crate::tuic::server::contract_loop(accepted, selector, resolver).await
                 } else {
-                    crate::hysteria2_server::run_tcp_loop(accepted, selector, resolver).await
+                    crate::hysteria2::server::run_tcp_loop(accepted, selector, resolver).await
                 }
             });
             for _ in 0..2 {

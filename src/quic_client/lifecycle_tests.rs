@@ -14,8 +14,10 @@ use super::{Protocol, session::Pool, udp::Association};
 use crate::{
     async_stream::{AsyncReadMessage, AsyncStream},
     config::quic_client::{Secret, TuicClientConfig, TuicUdpMode},
+    hysteria2::client as hysteria2,
     quic_endpoint::QuicEndpoint,
     tcp::carrier_dialer::{CarrierDialer, QuicCarrier, RouteKey},
+    tuic::client as tuic,
 };
 
 #[derive(Debug)]
@@ -163,7 +165,7 @@ async fn exhausted_udp_ids_replace_the_connection_without_migrating_live_associa
             (&old_peer, &mut old_udp, b"old"),
             (&new_peer, &mut new_udp, b"new"),
         ] {
-            let packet = super::tuic::encode(0, 0, &target, data, 1200).unwrap();
+            let packet = tuic::encode(0, 0, &target, data, 1200).unwrap();
             peer.send_datagram(packet[0].clone()).unwrap();
             let mut buffer = [0; 8];
             let mut read = tokio::io::ReadBuf::new(&mut buffer);
@@ -378,7 +380,7 @@ async fn last_retired_tcp_lease_drains_fin_and_unacknowledged_tail() {
         let generation = pool.get(dialer, &protocol(), false).await.unwrap();
         let connection = received.await.unwrap();
         let target = crate::address::NetLocation::from_str("127.0.0.1:1234", None).unwrap();
-        let mut stream = super::tuic::connect(generation, &target.into())
+        let mut stream = tuic::connect(generation, &target.into())
             .await
             .unwrap()
             .client_stream;

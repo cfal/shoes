@@ -10,7 +10,7 @@ use std::{
 use bytes::Bytes;
 use tokio::{io::ReadBuf, sync::mpsc};
 
-use super::{Protocol, hysteria2, session::Generation, tuic};
+use super::{Protocol, session::Generation};
 use crate::{
     address::NetLocation,
     async_stream::{
@@ -20,10 +20,11 @@ use crate::{
     config::quic_client::TuicUdpMode,
     udp_fragments::{MAX_UDP_PAYLOAD, UdpFragments},
 };
+use crate::{hysteria2::client as hysteria2, tuic::client as tuic};
 
 const QUEUE_SIZE: usize = 64;
 
-pub(super) struct Fragment<'a> {
+pub(crate) struct Fragment<'a> {
     pub session: u32,
     pub packet: u16,
     pub index: u8,

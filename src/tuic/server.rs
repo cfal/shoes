@@ -1,20 +1,26 @@
-use crate::address_codec::{TUIC, location_len};
 use futures::FutureExt;
 use std::net::SocketAddr;
-use std::str;
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(test)]
 use tokio::io::AsyncWriteExt;
 
-use bytes::BytesMut;
 use dashmap::DashMap;
 use log::{debug, error};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use crate::address::{Address, NetLocation};
+#[cfg(test)]
+use super::wire::UdpPacket;
+use super::wire::{
+    self, COMMAND_TYPE_AUTHENTICATE, COMMAND_TYPE_CONNECT, COMMAND_TYPE_DISSOCIATE,
+    COMMAND_TYPE_HEARTBEAT, COMMAND_TYPE_PACKET, MAX_HEADER_LEN,
+};
+
+#[cfg(test)]
+use crate::address::Address;
+use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::quic_server::{StreamHandler, configure_datagram_transport, serve_quic_listeners};
@@ -29,16 +35,6 @@ use crate::util::write_all;
 #[cfg(feature = "fuzzing")]
 pub(crate) mod fuzzing;
 mod pre_auth;
-
-const COMMAND_TYPE_AUTHENTICATE: u8 = 0x00;
-const COMMAND_TYPE_CONNECT: u8 = 0x01;
-const COMMAND_TYPE_PACKET: u8 = 0x02;
-const COMMAND_TYPE_DISSOCIATE: u8 = 0x03;
-const COMMAND_TYPE_HEARTBEAT: u8 = 0x04;
-
-// hostname case: type (1) + hostname length (1) + hostname bytes (255) + port (2)
-const MAX_ADDRESS_BYTES_LEN: usize = 1 + 1 + 255 + 2;
-const MAX_HEADER_LEN: usize = 2 + 2 + 2 + 1 + 1 + 2 + MAX_ADDRESS_BYTES_LEN;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -298,39 +294,11 @@ async fn read_address<R: tokio::io::AsyncRead + Unpin>(
     recv: &mut R,
     stream_reader: &mut StreamReader,
 ) -> std::io::Result<Option<NetLocation>> {
-    let address_type = stream_reader.read_u8(recv).await?;
-    if address_type == 0xff {
-        return Ok(None);
-    }
-    let field = TUIC.field(address_type).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("invalid address type: {address_type}"),
-        )
-    })?;
-    let len = match field.fixed_len() {
-        Some(n) => n,
-        None => stream_reader.read_u8(recv).await? as usize,
-    };
-    let address = field.decode(stream_reader.read_slice(recv, len).await?, |bytes| {
-        let name = str::from_utf8(bytes).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("invalid address: {e}"),
-            )
-        })?;
-        Address::from(name)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
-    })?;
-    let port = stream_reader.read_u16_be(recv).await?;
-
-    Ok(Some(NetLocation::new(address, port)))
+    wire::read_address(recv, stream_reader, wire::EmptyHostnames::Allow).await
 }
 
 fn serialize_address(location: &NetLocation) -> Vec<u8> {
-    let mut out = Vec::with_capacity(location_len(location));
-    TUIC.put(&mut out, location);
-    out
+    wire::serialize_address(location)
 }
 
 async fn process_tcp_stream(
@@ -525,7 +493,6 @@ async fn run_udp_remote_to_local_stream_loop(
             _ = cancel_token.cancelled() => return Ok(()),
             result = socket.recv() => result?,
         };
-        let payload_len = payload.len();
 
         // Yield periodically to allow quinn's internal tasks to run (keepalives, ACKs, etc.)
         loop_count = loop_count.wrapping_add(1);
@@ -537,15 +504,7 @@ async fn run_udp_remote_to_local_stream_loop(
         next_packet_id = next_packet_id.wrapping_add(1);
 
         let address_bytes = serialize_address(&src_addr);
-
-        let mut frame = BytesMut::with_capacity(MAX_HEADER_LEN + payload_len);
-        frame.extend_from_slice(&[5, COMMAND_TYPE_PACKET]);
-        frame.extend_from_slice(&assoc_id.to_be_bytes());
-        frame.extend_from_slice(&packet_id.to_be_bytes());
-        frame.extend_from_slice(&[1, 0]);
-        frame.extend_from_slice(&(payload_len as u16).to_be_bytes());
-        frame.extend_from_slice(&address_bytes);
-        frame.extend_from_slice(&payload);
+        let frame = wire::put_packet(assoc_id, packet_id, 1, 0, Some(&address_bytes), &payload);
         let mut send_stream = connection.open_uni().await?;
         write_all(&mut send_stream, &frame).await?;
         send_stream.finish()?;
@@ -558,8 +517,6 @@ async fn run_udp_remote_to_local_datagram_loop(
     client_socket: Arc<UdpRelay>,
     cancel_token: CancellationToken,
 ) -> std::io::Result<()> {
-    use bytes::BufMut;
-
     let max_datagram_size = connection
         .max_datagram_size()
         .ok_or_else(|| std::io::Error::other("datagram not supported by remote endpoint"))?;
@@ -572,7 +529,6 @@ async fn run_udp_remote_to_local_datagram_loop(
             _ = cancel_token.cancelled() => return Ok(()),
             result = client_socket.recv() => result?,
         };
-        let payload_len = payload.len();
 
         // Yield periodically to allow quinn's internal tasks to run (keepalives, ACKs, etc.)
         loop_count = loop_count.wrapping_add(1);
@@ -584,78 +540,17 @@ async fn run_udp_remote_to_local_datagram_loop(
         next_packet_id = next_packet_id.wrapping_add(1);
 
         let address_bytes = serialize_address(&src_addr);
-        let address_bytes_len = address_bytes.len();
-
-        // Header format:
-        // tuic_version (1 byte) + command_type (1 byte)
-        // + assoc_id (2 bytes) + packet_id (2 bytes)
-        // + frag_total (1 byte) + frag_id (1 byte)
-        // + payload_size (2 bytes) + address_bytes
-        let header_overhead = 1 + 1 + 2 + 2 + 1 + 1 + 2 + address_bytes_len;
-
-        if header_overhead + payload_len <= max_datagram_size {
-            let mut datagram = BytesMut::with_capacity(header_overhead + payload_len);
-            datagram.put_u8(5); // tuic version
-            datagram.put_u8(COMMAND_TYPE_PACKET); // command type
-            datagram.extend_from_slice(&assoc_id.to_be_bytes());
-            datagram.extend_from_slice(&packet_id.to_be_bytes());
-            datagram.put_u8(1); // frag_total = 1
-            datagram.put_u8(0); // frag_id = 0
-            datagram.extend_from_slice(&(payload_len as u16).to_be_bytes());
-            datagram.extend_from_slice(&address_bytes);
-            datagram.extend_from_slice(&payload);
-
+        for datagram in wire::encode_datagram(
+            assoc_id,
+            packet_id,
+            &address_bytes,
+            &payload,
+            max_datagram_size,
+            wire::SERVER_ENCODE,
+        )? {
             connection
-                .send_datagram(datagram.freeze())
+                .send_datagram(datagram)
                 .map_err(|e| std::io::Error::other(format!("Failed to send datagram: {e}")))?;
-        } else {
-            // Calculate header sizes for first fragment and subsequent fragments.
-            let first_overhead = header_overhead; // full address included in the first fragment
-            let other_overhead = 1 + 1 + 2 + 2 + 1 + 1 + 2 + 1; // 0xff marker instead of full address
-            if max_datagram_size <= first_overhead || max_datagram_size <= other_overhead {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "QUIC datagram cannot fit UDP header",
-                ));
-            }
-            let first_capacity = max_datagram_size - first_overhead;
-            let other_capacity = max_datagram_size - other_overhead;
-
-            let remaining = payload_len.saturating_sub(first_capacity);
-            let additional_fragments = remaining.div_ceil(other_capacity);
-            let fragment_count = u8::try_from(1 + additional_fragments).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "too many UDP fragments")
-            })? as usize;
-
-            let mut offset = 0;
-            for fragment_id in 0..fragment_count {
-                let (fragment_payload_len, header_size) = if fragment_id == 0 {
-                    let len = std::cmp::min(first_capacity, payload_len);
-                    (len, first_overhead)
-                } else {
-                    let len = std::cmp::min(other_capacity, payload_len - offset);
-                    (len, other_overhead)
-                };
-
-                let mut datagram = BytesMut::with_capacity(header_size + fragment_payload_len);
-                datagram.extend_from_slice(&[5, COMMAND_TYPE_PACKET]);
-                datagram.extend_from_slice(&assoc_id.to_be_bytes());
-                datagram.extend_from_slice(&packet_id.to_be_bytes());
-                datagram.extend_from_slice(&[fragment_count as u8, fragment_id as u8]);
-                datagram.extend_from_slice(&(fragment_payload_len as u16).to_be_bytes());
-                if fragment_id == 0 {
-                    datagram.extend_from_slice(&address_bytes);
-                } else {
-                    datagram.put_u8(0xff);
-                }
-                datagram.extend_from_slice(&payload[offset..offset + fragment_payload_len]);
-                connection.send_datagram(datagram.freeze()).map_err(|e| {
-                    std::io::Error::other(format!(
-                        "Failed to send datagram fragment {fragment_id}: {e}"
-                    ))
-                })?;
-                offset += fragment_payload_len;
-            }
         }
     }
 }
@@ -828,11 +723,11 @@ async fn process_udp_packet(
     client_proxy_selector: &Arc<ClientProxySelector>,
     resolver: &Arc<dyn Resolver>,
     udp_session_map: &UdpSessionMap,
-    packet: UdpPacket<'_>,
+    packet: wire::UdpPacket<'_>,
     is_uni_stream: bool,
     cancel_token: &CancellationToken,
 ) -> std::io::Result<()> {
-    let UdpPacket {
+    let wire::UdpPacket {
         assoc_id,
         packet_id,
         frag_total,
@@ -911,76 +806,8 @@ async fn process_udp_packet(
     Ok(())
 }
 
-struct UdpPacket<'a> {
-    assoc_id: u16,
-    packet_id: u16,
-    frag_total: u8,
-    frag_id: u8,
-    remote_location: Option<NetLocation>,
-    payload_fragment: &'a [u8],
-}
-
-fn parse_udp_packet(data: &[u8]) -> std::io::Result<UdpPacket<'_>> {
-    let data_len = data.len();
-    if data_len < 11 {
-        return Err(std::io::Error::other("decode UDP message: too short"));
-    }
-
-    let assoc_id = u16::from_be_bytes([data[2], data[3]]);
-    let packet_id = u16::from_be_bytes([data[4], data[5]]);
-    let frag_total = data[6];
-    let frag_id = data[7];
-    let payload_size = u16::from_be_bytes([data[8], data[9]]) as usize;
-
-    let address_type = data[10];
-
-    let (remote_location, offset) = if address_type == 0xff {
-        (None, 11)
-    } else {
-        // Reserves the declared payload before validating the name, allowing trailing bytes.
-        let end = data_len.saturating_sub(payload_size).max(11);
-        let (location, len) = TUIC
-            .parse(
-                &data[10..end],
-                |tag| {
-                    std::io::Error::other(format!(
-                        "decode UDP message: invalid address type: {tag}"
-                    ))
-                },
-                |bytes| {
-                    let name = str::from_utf8(bytes).map_err(|e| {
-                        std::io::Error::other(format!("decode UDP message: invalid UTF-8: {e}"))
-                    })?;
-                    Address::from(name).map_err(|e| {
-                        std::io::Error::other(format!("decode UDP message: invalid address: {e}"))
-                    })
-                },
-            )?
-            .ok_or_else(|| std::io::Error::other("decode UDP message: truncated address"))?;
-        (Some(location), 10 + len)
-    };
-
-    if frag_total == 0 || frag_id >= frag_total {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid TUIC fragment index",
-        ));
-    }
-    let payload_fragment = data.get(offset..offset + payload_size).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "truncated TUIC UDP payload",
-        )
-    })?;
-
-    Ok(UdpPacket {
-        assoc_id,
-        packet_id,
-        frag_total,
-        frag_id,
-        remote_location,
-        payload_fragment,
-    })
+fn parse_udp_packet(data: &[u8]) -> std::io::Result<wire::UdpPacket<'_>> {
+    wire::decode_datagram(data, wire::SERVER_DECODE)
 }
 
 async fn run_datagram_loop(
@@ -1884,7 +1711,7 @@ mod auth_tests {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "tuic_server::auth_tests::pre_auth_pressure_and_cleanup_release_stream_permits",
+                    "tuic::server::auth_tests::pre_auth_pressure_and_cleanup_release_stream_permits",
                     "--quiet",
                 ])
                 .env("SHOES_TUIC_PRESSURE_CHILD", "1")

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     address::{NetLocation, ResolvedLocation},
-    quic_client::tuic,
+    tuic::client as tuic,
     wire_vectors::DATAGRAMS,
 };
 

@@ -27,7 +27,7 @@ crate::stream_contract::contract!(
             suite::send(&mut udp, &data).await?;
             suite::flush(&mut udp).await?;
             let first = peer.read_datagram().await.unwrap();
-            let count = super::tuic::decode(&first)?.count;
+            let count = tuic::decode(&first)?.count;
             peer.send_datagram(first).unwrap();
             for _ in 1..count {
                 peer.send_datagram(peer.read_datagram().await.unwrap())
@@ -40,7 +40,7 @@ crate::stream_contract::contract!(
         udp.shutdown_message().await?;
         assert!(suite::send(&mut udp, b"late").await.is_err());
         // The Hysteria stream owns a QUIC lease. Framing below the response is protocol-independent.
-        let stream = super::hysteria2::connect(generation, &target.into())
+        let stream = hysteria2::connect(generation, &target.into())
             .await?
             .client_stream;
         let (mut send, mut recv) = peer.accept_bi().await.unwrap();

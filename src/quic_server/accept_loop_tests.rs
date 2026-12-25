@@ -108,12 +108,12 @@ impl User {
         }
     }
 
-    /// The module that logged for this user before the listeners shared their accept loop.
+    /// The module that logs for this protocol through the shared accept loop.
     fn module(self) -> &'static str {
         match self {
             Self::Generic | Self::Xhttp => "shoes::quic_server",
-            Self::Hysteria2 => "shoes::hysteria2_server",
-            Self::Tuic => "shoes::tuic_server",
+            Self::Hysteria2 => "shoes::hysteria2::server",
+            Self::Tuic => "shoes::tuic::server",
         }
     }
 }

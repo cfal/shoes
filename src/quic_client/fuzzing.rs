@@ -2,9 +2,10 @@ use std::io;
 
 use bytes::Bytes;
 
-use super::{hysteria2, tuic, udp::Fragment};
+use super::udp::Fragment;
 use crate::address::NetLocation;
 use crate::fuzzing::{Datagram, now};
+use crate::{hysteria2::client as hysteria2, tuic::client as tuic};
 
 fn datagram(fragment: Fragment<'_>) -> Datagram<'_> {
     Datagram {

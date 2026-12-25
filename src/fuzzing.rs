@@ -15,7 +15,7 @@ use crate::async_stream::{AsyncPing, AsyncStream};
 use crate::tls::wire::{ParsedClientHello, read_client_hello};
 use crate::udp_fragments::{MAX_UDP_PAYLOAD, UdpFragments};
 use crate::xudp::frame::{FrameMetadata, SessionStatus, decode_frame};
-use crate::{hysteria2_server, quic_client, rule_set, tuic_server, uot};
+use crate::{hysteria2, quic_client, rule_set, tuic, uot};
 
 /// Heap available to one rule set, enough for the fixed 64 MiB regex reserve.
 pub const RULE_SET_MEMORY: usize = 128 * 1024 * 1024;
@@ -287,10 +287,10 @@ fn datagram_round_trip(
 }
 
 pub fn tuic(data: &[u8]) {
-    let server = tuic_server::fuzzing::decode(data);
+    let server = tuic::server::fuzzing::decode(data);
     if let Ok(client) = quic_client::fuzzing::decode_tuic(data) {
         assert_eq!(
-            tuic_server::fuzzing::command_len(data).unwrap(),
+            tuic::server::fuzzing::command_len(data).unwrap(),
             Some(data.len())
         );
         // Only the server checks the fragment index while parsing.
@@ -308,21 +308,21 @@ pub fn tuic(data: &[u8]) {
                 quic_client::fuzzing::encode_tuic,
                 &[
                     quic_client::fuzzing::decode_tuic,
-                    tuic_server::fuzzing::decode,
+                    tuic::server::fuzzing::decode,
                 ],
             );
         }
     }
 
-    match tuic_server::fuzzing::read_address(data) {
+    match tuic::server::fuzzing::read_address(data) {
         Ok((Some(location), rest)) => {
             assert!(data.ends_with(&rest));
             let used = data.len() - rest.len();
-            assert!(tuic_server::fuzzing::read_address(&data[..used - 1]).is_err());
-            let mut encoded = tuic_server::fuzzing::encode_address(&location);
+            assert!(tuic::server::fuzzing::read_address(&data[..used - 1]).is_err());
+            let mut encoded = tuic::server::fuzzing::encode_address(&location);
             encoded.extend_from_slice(&rest);
             assert_eq!(
-                tuic_server::fuzzing::read_address(&encoded).unwrap(),
+                tuic::server::fuzzing::read_address(&encoded).unwrap(),
                 (Some(location), rest)
             );
         }
@@ -332,12 +332,12 @@ pub fn tuic(data: &[u8]) {
 }
 
 pub fn hysteria2(data: &[u8]) {
-    let server = hysteria2_server::fuzzing::decode(data);
+    let server = hysteria2::server::fuzzing::decode(data);
     let client = quic_client::fuzzing::decode_hysteria2(data);
     let mut decoders: Vec<Decode> = vec![quic_client::fuzzing::decode_hysteria2];
     if let Ok(server) = &server {
         assert_eq!(client.as_ref().ok(), Some(server));
-        decoders.push(hysteria2_server::fuzzing::decode);
+        decoders.push(hysteria2::server::fuzzing::decode);
     }
     if let Ok(message) = &client {
         assert!(data.ends_with(message.payload));
@@ -351,14 +351,14 @@ pub fn hysteria2(data: &[u8]) {
         }
     }
 
-    if let Ok((location, rest)) = hysteria2_server::fuzzing::read_tcp_request(data) {
+    if let Ok((location, rest)) = hysteria2::server::fuzzing::read_tcp_request(data) {
         assert!(data.ends_with(&rest));
         let used = data.len() - rest.len();
-        assert!(hysteria2_server::fuzzing::read_tcp_request(&data[..used - 1]).is_err());
-        let mut encoded = hysteria2_server::fuzzing::tcp_request(&location);
+        assert!(hysteria2::server::fuzzing::read_tcp_request(&data[..used - 1]).is_err());
+        let mut encoded = hysteria2::server::fuzzing::tcp_request(&location);
         encoded.extend_from_slice(&rest);
         assert_eq!(
-            hysteria2_server::fuzzing::read_tcp_request(&encoded).unwrap(),
+            hysteria2::server::fuzzing::read_tcp_request(&encoded).unwrap(),
             (location, rest)
         );
     }

@@ -1,19 +1,23 @@
 use std::collections::hash_map::Entry;
 use std::net::SocketAddr;
-use std::str;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(any(test, feature = "fuzzing"))]
 use bytes::BytesMut;
 use log::{debug, error};
+use rand::RngExt;
 use rand::distr::Alphanumeric;
-use rand::{Rng, RngExt};
 use rustc_hash::FxHashMap;
 use subtle::ConstantTimeEq;
 use tokio::io::AsyncWriteExt;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+
+use super::wire;
+#[cfg(any(test, feature = "fuzzing"))]
+use super::wire::FRAME_TYPE_TCP_REQUEST;
 
 /// Authentication timeout - close connection if client doesn't authenticate within this time.
 /// Default is 3 seconds per sing-box reference implementation.
@@ -23,7 +27,9 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 /// Per official hysteria reference: https://github.com/apernet/hysteria/blob/master/core/server/server.go#L20
 const CLOSE_ERR_CODE_OK: u32 = 0x100; // HTTP3 ErrCodeNoError
 
-use crate::address::{Address, NetLocation};
+#[cfg(test)]
+use crate::address::Address;
+use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::quic_server::{StreamHandler, configure_datagram_transport, serve_quic_listeners};
@@ -316,7 +322,6 @@ async fn run_udp_remote_to_local_loop(
             _ = cancel_token.cancelled() => return Ok(()),
             result = socket.recv() => result?,
         };
-        let payload_len = payload.len();
 
         // Yield periodically to allow quinn's internal tasks to run (keepalives, ACKs, etc.)
         // This prevents starvation during heavy UDP traffic.
@@ -328,100 +333,19 @@ async fn run_udp_remote_to_local_loop(
         let packet_id = next_packet_id;
         next_packet_id = next_packet_id.wrapping_add(1);
 
-        let address_bytes = wire_address(&src_addr).into_bytes();
-        let address_len_bytes = encode_varint(address_bytes.len() as u64)?;
-
-        // session_id(4) + packet_id(2) + fragment id(1) + fragment count(1) + address length varint + address bytes
-        let header_overhead = 4 + 2 + 1 + 1 + address_len_bytes.len() + address_bytes.len();
-
-        if max_datagram_size <= header_overhead {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "QUIC datagram cannot fit UDP header",
-            ));
-        }
-
-        if header_overhead + payload_len <= max_datagram_size {
-            let mut datagram = BytesMut::with_capacity(header_overhead + payload_len);
-            datagram.extend_from_slice(&session_id.to_be_bytes());
-            datagram.extend_from_slice(&packet_id.to_be_bytes());
-            // fragment id = 0, fragment count = 0
-            datagram.extend_from_slice(&[0, 1]);
-            datagram.extend_from_slice(&address_len_bytes);
-            datagram.extend_from_slice(&address_bytes);
-            datagram.extend_from_slice(&payload);
-
+        let address = wire_address(&src_addr);
+        for datagram in
+            wire::encode_datagram(session_id, packet_id, &address, &payload, max_datagram_size)?
+        {
             connection
-                .send_datagram(datagram.freeze())
+                .send_datagram(datagram)
                 .map_err(|e| std::io::Error::other(format!("Failed to send datagram: {e}")))?;
-        } else {
-            let available_payload = max_datagram_size - header_overhead;
-            let fragment_count =
-                u8::try_from(payload_len.div_ceil(available_payload)).map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, "too many UDP fragments")
-                })?;
-            for fragment_id in 0..fragment_count {
-                let start = (fragment_id as usize) * available_payload;
-                let end = std::cmp::min(start + available_payload, payload_len);
-                let mut datagram = BytesMut::with_capacity(header_overhead + (end - start));
-                datagram.extend_from_slice(&session_id.to_be_bytes());
-                datagram.extend_from_slice(&packet_id.to_be_bytes());
-                datagram.extend_from_slice(&[fragment_id, fragment_count]);
-                datagram.extend_from_slice(&address_len_bytes);
-                datagram.extend_from_slice(&address_bytes);
-                datagram.extend_from_slice(&payload[start..end]);
-
-                connection.send_datagram(datagram.freeze()).map_err(|e| {
-                    std::io::Error::other(format!(
-                        "Failed to send datagram fragment {fragment_id}: {e}"
-                    ))
-                })?;
-            }
         }
     }
 }
 
-struct UdpPacket<'a> {
-    session_id: u32,
-    packet_id: u16,
-    fragment_id: u8,
-    fragment_count: u8,
-    location: NetLocation,
-    payload: &'a [u8],
-}
-
-fn parse_udp_packet(data: &[u8]) -> std::io::Result<UdpPacket<'_>> {
-    let invalid = || {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid Hysteria UDP datagram",
-        )
-    };
-    if data.len() < 9 || data[7] == 0 || data[6] >= data[7] {
-        return Err(invalid());
-    }
-    let length = 1usize << (data[8] >> 6);
-    let encoded = data.get(8..8 + length).ok_or_else(invalid)?;
-    let address_len = encoded[1..]
-        .iter()
-        .fold((encoded[0] & 63) as u64, |value, byte| {
-            (value << 8) | *byte as u64
-        });
-    if address_len == 0 || address_len > 2048 {
-        return Err(invalid());
-    }
-    let end = 8 + length + address_len as usize;
-    let address = data.get(8 + length..end).ok_or_else(invalid)?;
-    let location =
-        NetLocation::from_authority(str::from_utf8(address).map_err(|_| invalid())?, None)?;
-    Ok(UdpPacket {
-        session_id: u32::from_be_bytes(data[..4].try_into().unwrap()),
-        packet_id: u16::from_be_bytes(data[4..6].try_into().unwrap()),
-        fragment_id: data[6],
-        fragment_count: data[7],
-        location,
-        payload: &data[end..],
-    })
+fn parse_udp_packet(data: &[u8]) -> std::io::Result<wire::UdpPacket<'_>> {
+    wire::decode_datagram(data, wire::SERVER_DECODE)
 }
 
 async fn run_udp_local_to_remote_loop(
@@ -563,62 +487,18 @@ pub(crate) async fn run_tcp_loop(
     Ok(())
 }
 
-/// TCP request frame type constant from Hysteria2 protocol.
-/// See: https://github.com/apernet/hysteria/blob/master/core/internal/protocol/proxy.go#L15
-const FRAME_TYPE_TCP_REQUEST: u64 = 0x401;
-
 async fn handle_tcp_header(
     recv: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> std::io::Result<(NetLocation, StreamReader)> {
-    let mut stream_reader = StreamReader::new_with_buffer_size(8192);
-
-    // Read the TCP request frame type as a QUIC varint per protocol spec.
-    // The value 0x401 can be encoded in multiple valid ways (e.g., [0x44, 0x01] as 2-byte form).
-    let tcp_request_id = read_varint(recv, &mut stream_reader).await?;
-    if tcp_request_id != FRAME_TYPE_TCP_REQUEST {
-        return Err(std::io::Error::other(format!(
-            "invalid tcp request id: expected {:#x}, got {:#x}",
-            FRAME_TYPE_TCP_REQUEST, tcp_request_id
-        )));
-    }
-
-    // max lengths from https://github.com/apernet/hysteria/blob/5520bcc405ee11a47c164c75bae5c40fc2b1d99d/core/internal/protocol/proxy.go#L19
-    let address_len = read_varint(recv, &mut stream_reader).await?;
-    if address_len > 2048 {
-        return Err(std::io::Error::other("invalid address length"));
-    }
-    let address_bytes = stream_reader.read_slice(recv, address_len as usize).await?;
-    let address = std::str::from_utf8(address_bytes)
-        .map_err(|e| std::io::Error::other(format!("invalid address encoding: {e}")))?;
-    let remote_location = NetLocation::from_authority(address, None)?;
-
-    let padding_len = read_varint(recv, &mut stream_reader).await?;
-    if padding_len > 4096 {
-        return Err(std::io::Error::other("invalid padding length"));
-    }
-    stream_reader.read_slice(recv, padding_len as usize).await?;
-
-    Ok((remote_location, stream_reader))
+    wire::read_tcp_request(recv).await
 }
 
 fn wire_address(location: &NetLocation) -> String {
-    match location.address() {
-        Address::Ipv6(ip) => format!("[{ip}]:{}", location.port()),
-        _ => location.to_string(),
-    }
+    wire::authority(location)
 }
 
 fn tcp_response(success: bool, message: &str) -> Vec<u8> {
-    assert!(message.len() <= 2048);
-    let mut response = vec![u8::from(!success)];
-    response.extend_from_slice(&encode_varint(message.len() as u64).unwrap());
-    response.extend_from_slice(message.as_bytes());
-    let padding_len = rand::rng().random_range(0..=63);
-    response.push(padding_len);
-    let start = response.len();
-    response.resize(start + padding_len as usize, 0);
-    rand::rng().fill_bytes(&mut response[start..]);
-    response
+    wire::tcp_response(success, message)
 }
 
 #[cfg(test)]
@@ -773,56 +653,11 @@ pub(crate) async fn relay_tcp_stream(
     Ok(())
 }
 
-#[inline]
+#[cfg(any(test, feature = "fuzzing"))]
 fn encode_varint(value: u64) -> std::io::Result<Box<[u8]>> {
-    if value <= 0b00111111 {
-        Ok(Box::new([value as u8]))
-    } else if value < (1 << 14) {
-        let mut bytes = (value as u16).to_be_bytes();
-        bytes[0] |= 0b01000000;
-        Ok(Box::new(bytes))
-    } else if value < (1 << 30) {
-        let mut bytes = (value as u32).to_be_bytes();
-        bytes[0] |= 0b10000000;
-        Ok(Box::new(bytes))
-    } else if value < (1 << 62) {
-        let mut bytes = value.to_be_bytes();
-        bytes[0] |= 0b11000000;
-        Ok(Box::new(bytes))
-    } else {
-        Err(std::io::Error::other("value too large to encode as varint"))
-    }
-}
-
-async fn read_varint(
-    recv: &mut (impl tokio::io::AsyncRead + Unpin),
-    stream_reader: &mut StreamReader,
-) -> std::io::Result<u64> {
-    let first_byte = stream_reader.read_u8(recv).await?;
-
-    let length = first_byte >> 6;
-    let mut value: u64 = (first_byte & 0b00111111) as u64;
-
-    let num_bytes = match length {
-        0 => 1,
-        1 => 2,
-        2 => 4,
-        3 => 8,
-        _ => {
-            // impossible since we only have 2 bits
-            panic!("invalid num bytes value");
-        }
-    };
-
-    if num_bytes > 1 {
-        let remaining_bytes = stream_reader.read_slice(recv, num_bytes - 1).await?;
-        for byte in remaining_bytes {
-            value <<= 8; // Shift left by 8 bits for each subsequent byte
-            value |= *byte as u64; // Add the next byte
-        }
-    }
-
-    Ok(value)
+    let mut bytes = BytesMut::new();
+    wire::put_varint(&mut bytes, value)?;
+    Ok(bytes.to_vec().into_boxed_slice())
 }
 
 pub async fn start_hysteria2_server(
