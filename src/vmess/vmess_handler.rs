@@ -24,7 +24,7 @@ use super::vmess_stream::{ReadHeaderInfo, VmessStream};
 use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::h2mux::handle_h2mux_session;
+use crate::h2mux::h2mux_session;
 use crate::resolver::Resolver;
 use crate::special_destination::{
     SpecialDestinationAction as Action, SpecialDestinationProtocol, special_destination_action,
@@ -526,69 +526,42 @@ impl VmessTcpServerHandler {
 
         let prefix_bytes = BytesMut::from(&encrypted_response_header[..]);
 
+        let make_stream = || -> std::io::Result<_> {
+            let mut vmess_stream = VmessStream::new(
+                server_stream,
+                command == COMMAND_UDP,
+                data_keys,
+                read_length_shake_reader,
+                write_length_shake_reader,
+                enable_global_padding,
+                Some(prefix_bytes),
+                None,
+            );
+
+            let unparsed_data = stream_reader.unparsed_data();
+            if !unparsed_data.is_empty() {
+                vmess_stream.feed_initial_read_data(unparsed_data)?;
+            }
+
+            Ok(Box::new(vmess_stream))
+        };
+
         match command {
             COMMAND_TCP => {
-                match special_destination_action(
-                    SpecialDestinationProtocol::Vmess,
-                    &remote_location,
-                ) {
-                    Action::H2Mux => {
-                        // Create VMess stream with response header for h2mux
-                        let mut vmess_stream = VmessStream::new(
-                            server_stream,
-                            false,
-                            data_keys,
-                            read_length_shake_reader,
-                            write_length_shake_reader,
-                            enable_global_padding,
-                            Some(prefix_bytes),
-                            None,
-                        );
-
-                        let unparsed_data = stream_reader.unparsed_data();
-                        if !unparsed_data.is_empty() {
-                            vmess_stream.feed_initial_read_data(unparsed_data)?;
-                        }
-
-                        let proxy_selector = self.proxy_selector.clone();
-                        let resolver = self.resolver.clone();
-                        let udp_enabled = self.udp_enabled;
-
-                        return Ok(TcpServerSetupResult::Session(Box::pin(async move {
-                            if let Err(e) = handle_h2mux_session(
-                                Box::new(vmess_stream),
-                                None, // initial data already fed to vmess_stream
-                                udp_enabled,
-                                proxy_selector,
-                                resolver,
-                            )
-                            .await
-                            {
-                                log::debug!("VMess h2mux session ended: {}", e);
-                            }
-                        })));
-                    }
-                    // VMess carries UDP in its own command, so the UDP-over-TCP names are forwarded as written.
-                    Action::Forward | Action::RejectH2Mux | Action::UotV1 | Action::UotV2 => {}
+                let server_stream = make_stream()?;
+                if special_destination_action(SpecialDestinationProtocol::Vmess, &remote_location)
+                    == Action::H2Mux
+                {
+                    return Ok(h2mux_session(
+                        server_stream,
+                        None,
+                        self.udp_enabled,
+                        self.proxy_selector.clone(),
+                        self.resolver.clone(),
+                        module_path!(),
+                        "VMess h2mux",
+                    ));
                 }
-
-                let mut vmess_stream = VmessStream::new(
-                    server_stream,
-                    false, // is_udp = false
-                    data_keys,
-                    read_length_shake_reader,
-                    write_length_shake_reader,
-                    enable_global_padding,
-                    Some(prefix_bytes),
-                    None,
-                );
-
-                let unparsed_data = stream_reader.unparsed_data();
-                if !unparsed_data.is_empty() {
-                    vmess_stream.feed_initial_read_data(unparsed_data)?;
-                }
-
-                let server_stream = Box::new(vmess_stream);
 
                 Ok(TcpServerSetupResult::TcpForward {
                     remote_location,
@@ -609,27 +582,9 @@ impl VmessTcpServerHandler {
                     ));
                 }
 
-                let mut vmess_stream = VmessStream::new(
-                    server_stream,
-                    true, // is_udp = true
-                    data_keys,
-                    read_length_shake_reader,
-                    write_length_shake_reader,
-                    enable_global_padding,
-                    Some(prefix_bytes),
-                    None,
-                );
-
-                let unparsed_data = stream_reader.unparsed_data();
-                if !unparsed_data.is_empty() {
-                    vmess_stream.feed_initial_read_data(unparsed_data)?;
-                }
-
-                let server_stream = Box::new(vmess_stream);
-
                 Ok(TcpServerSetupResult::BidirectionalUdp {
                     remote_location,
-                    stream: server_stream,
+                    stream: make_stream()?,
                     need_initial_flush: false,
                     proxy_selector: self.proxy_selector.clone(),
                 })
@@ -642,31 +597,8 @@ impl VmessTcpServerHandler {
                     ));
                 }
 
-                // For XUDP mode, use is_udp=false since XUDP wraps the stream
-                let mut vmess_stream = VmessStream::new(
-                    server_stream,
-                    false, // XUDP handles UDP multiplexing, VmessStream sees it as TCP-like
-                    data_keys,
-                    read_length_shake_reader,
-                    write_length_shake_reader,
-                    enable_global_padding,
-                    Some(prefix_bytes),
-                    None,
-                );
-
-                let unparsed_data = stream_reader.unparsed_data();
-                if !unparsed_data.is_empty() {
-                    vmess_stream.feed_initial_read_data(unparsed_data)?;
-                }
-
-                // Wrap VmessStream with XudpMessageStream for session multiplexing
-                let xudp_stream = XudpMessageStream::new(Box::new(vmess_stream));
-
-                // No unparsed data to feed since VmessStream already consumed it
-                // (XUDP framing starts after VMess header)
-
                 Ok(TcpServerSetupResult::SessionBasedUdp {
-                    stream: Box::new(xudp_stream),
+                    stream: Box::new(XudpMessageStream::new(make_stream()?)),
                     need_initial_flush: false,
                     proxy_selector: self.proxy_selector.clone(),
                 })

@@ -311,6 +311,24 @@ impl H2MuxServerSession {
     }
 }
 
+pub(crate) fn h2mux_session<S: crate::async_stream::AsyncStream + 'static>(
+    stream: S,
+    initial_data: Option<Box<[u8]>>,
+    udp_enabled: bool,
+    proxy_selector: Arc<ClientProxySelector>,
+    resolver: Arc<dyn Resolver>,
+    target: &'static str,
+    label: &'static str,
+) -> crate::tcp::tcp_handler::TcpServerSetupResult {
+    crate::tcp::tcp_handler::TcpServerSetupResult::Session(Box::pin(async move {
+        if let Err(e) =
+            handle_h2mux_session(stream, initial_data, udp_enabled, proxy_selector, resolver).await
+        {
+            debug!(target: target, "{label} session ended: {e}");
+        }
+    }))
+}
+
 /// Handle an H2MUX session on a stream.
 ///
 /// This function is called when a protocol handler detects the h2mux magic address.

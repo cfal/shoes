@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use log::debug;
 use parking_lot::Mutex;
 use rand::{Rng, RngExt};
 use tokio::io::AsyncWriteExt;
@@ -12,7 +11,7 @@ use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncMessageStream;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::h2mux::handle_h2mux_session;
+use crate::h2mux::h2mux_session;
 use crate::resolver::Resolver;
 use crate::socks_handler::{read_location, write_location_to_vec};
 use crate::special_destination::{
@@ -186,25 +185,15 @@ impl TcpServerHandler for ShadowsocksTcpServerHandler {
         match special_destination_action(SpecialDestinationProtocol::Shadowsocks, &remote_location)
         {
             Action::H2Mux => {
-                let proxy_selector = self.proxy_selector.clone();
-                let resolver = self.resolver.clone();
-                let udp_enabled = self.udp_enabled;
-
-                let initial_data = stream_reader.unparsed_data_owned();
-
-                return Ok(TcpServerSetupResult::Session(Box::pin(async move {
-                    if let Err(e) = handle_h2mux_session(
-                        server_stream,
-                        initial_data,
-                        udp_enabled,
-                        proxy_selector,
-                        resolver,
-                    )
-                    .await
-                    {
-                        debug!("Shadowsocks h2mux session ended: {}", e);
-                    }
-                })));
+                return Ok(h2mux_session(
+                    server_stream,
+                    stream_reader.unparsed_data_owned(),
+                    self.udp_enabled,
+                    self.proxy_selector.clone(),
+                    self.resolver.clone(),
+                    module_path!(),
+                    "Shadowsocks h2mux",
+                ));
             }
             // The V2 header is not read on a server without UDP, so both versions are refused alike.
             Action::UotV1 | Action::UotV2 if !self.udp_enabled => {

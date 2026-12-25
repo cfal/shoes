@@ -35,6 +35,8 @@ mod h2mux_stream;
 
 // Re-exports for external use
 pub use h2mux_client_handler::H2MuxClientHandler;
+pub(crate) use h2mux_server_session::h2mux_session;
+#[cfg(test)]
 pub use h2mux_server_session::handle_h2mux_session;
 
 #[cfg(test)]

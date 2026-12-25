@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use aws_lc_rs::digest::SHA224;
-use log::debug;
 use subtle::ConstantTimeEq;
 use tokio::io::AsyncWriteExt;
 
@@ -10,7 +9,7 @@ use crate::address::ResolvedLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::config::ShadowsocksConfig;
-use crate::h2mux::handle_h2mux_session;
+use crate::h2mux::h2mux_session;
 use crate::resolver::Resolver;
 use crate::shadowsocks::{
     DefaultKey, ShadowsocksCipher, ShadowsocksKey, ShadowsocksStream, ShadowsocksStreamType,
@@ -258,29 +257,18 @@ impl TcpServerHandler for TrojanTcpServerHandler {
             )));
         }
 
-        match special_destination_action(SpecialDestinationProtocol::Trojan, &remote_location) {
-            Action::H2Mux => {
-                let proxy_selector = self.proxy_selector.clone();
-                let resolver = self.resolver.clone();
-
-                let initial_data = stream_reader.unparsed_data_owned();
-
-                return Ok(TcpServerSetupResult::Session(Box::pin(async move {
-                    if let Err(e) = handle_h2mux_session(
-                        server_stream,
-                        initial_data,
-                        false,
-                        proxy_selector,
-                        resolver,
-                    )
-                    .await
-                    {
-                        debug!("Trojan h2mux session ended: {}", e);
-                    }
-                })));
-            }
-            // Trojan has no UDP-over-TCP, so those names are forwarded as written.
-            Action::Forward | Action::RejectH2Mux | Action::UotV1 | Action::UotV2 => {}
+        if special_destination_action(SpecialDestinationProtocol::Trojan, &remote_location)
+            == Action::H2Mux
+        {
+            return Ok(h2mux_session(
+                server_stream,
+                stream_reader.unparsed_data_owned(),
+                false,
+                self.proxy_selector.clone(),
+                self.resolver.clone(),
+                module_path!(),
+                "Trojan h2mux",
+            ));
         }
 
         Ok(TcpServerSetupResult::TcpForward {

@@ -4,7 +4,6 @@ use std::task::{Context, Poll};
 
 use argon2::{Config as Argon2Config, ThreadMode, Variant, Version};
 use async_trait::async_trait;
-use log::debug;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 
 use super::snell_fixed_target_stream::SnellFixedTargetStream;
@@ -13,7 +12,7 @@ use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncStream;
 use crate::async_stream::{AsyncMessageStream, AsyncReadMessage};
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::h2mux::handle_h2mux_session;
+use crate::h2mux::h2mux_session;
 use crate::resolver::Resolver;
 use crate::shadowsocks::{
     ShadowsocksCipher, ShadowsocksKey, ShadowsocksStream, ShadowsocksStreamType,
@@ -208,34 +207,22 @@ impl TcpServerHandler for SnellServerHandler {
 
             let remote_location = NetLocation::new(Address::from(hostname_str)?, port);
 
-            match special_destination_action(SpecialDestinationProtocol::Snell, &remote_location) {
-                Action::H2Mux => {
-                    // Send Snell success response before spawning h2mux session
-                    write_all(&mut server_stream, TCP_TUNNEL_RESPONSE).await?;
-                    server_stream.flush().await?;
+            if special_destination_action(SpecialDestinationProtocol::Snell, &remote_location)
+                == Action::H2Mux
+            {
+                // Send Snell success response before spawning h2mux session
+                write_all(&mut server_stream, TCP_TUNNEL_RESPONSE).await?;
+                server_stream.flush().await?;
 
-                    let proxy_selector = self.proxy_selector.clone();
-                    let resolver = self.resolver.clone();
-                    let udp_enabled = self.udp_enabled;
-
-                    let initial_data = stream_reader.unparsed_data_owned();
-
-                    return Ok(TcpServerSetupResult::Session(Box::pin(async move {
-                        if let Err(e) = handle_h2mux_session(
-                            server_stream,
-                            initial_data,
-                            udp_enabled,
-                            proxy_selector,
-                            resolver,
-                        )
-                        .await
-                        {
-                            debug!("Snell h2mux session ended: {}", e);
-                        }
-                    })));
-                }
-                // Snell carries UDP in its own command, so the UDP-over-TCP names are forwarded as written.
-                Action::Forward | Action::RejectH2Mux | Action::UotV1 | Action::UotV2 => {}
+                return Ok(h2mux_session(
+                    server_stream,
+                    stream_reader.unparsed_data_owned(),
+                    self.udp_enabled,
+                    self.proxy_selector.clone(),
+                    self.resolver.clone(),
+                    module_path!(),
+                    "Snell h2mux",
+                ));
             }
 
             Ok(TcpServerSetupResult::TcpForward {
