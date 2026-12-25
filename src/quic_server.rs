@@ -1,19 +1,145 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures::{FutureExt, TryFutureExt};
 use log::{debug, error};
 use tokio::task::JoinHandle;
 
 use crate::config::{
     BindLocation, ResolvedServerConfig, ResolvedServerProxyConfig, ServerQuicConfig,
 };
+use crate::listener_tasks::{ListenerTasks, QuicListener};
+use crate::quic_endpoint::Incoming;
 use crate::quic_stream::QuicStream;
 use crate::resolver::Resolver;
 use crate::rustls_config_util::try_create_server_config_with_source;
 use crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector;
 use crate::tcp::tcp_handler::TcpServerHandler;
 use crate::tcp::tcp_server_handler_factory::{HandlerServices, create_tcp_server_handler_shared};
+
+/// Serves the connections that one QUIC listener admits.
+pub(crate) trait QuicConnectionHandler: Send + Sync + 'static {
+    /// Prepares an admitted connection on the accept loop and returns the work of its task.
+    /// Returns None when the endpoint refused the handshake, so that no task starts.
+    fn prepare(&self, incoming: Incoming) -> Option<impl Future<Output = ()> + Send + 'static>;
+}
+
+/// Starts the accept loop of one listener on a tracked task.
+///
+/// A connection beyond the connection limits is refused. Every other connection holds its permit
+/// while its handler runs in a task that is cancelled when the loop task stops.
+pub(crate) fn serve_quic<H: QuicConnectionHandler>(
+    endpoint: QuicListener,
+    handler: Arc<H>,
+) -> JoinHandle<()> {
+    crate::network_tasks::spawn(async move {
+        let mut tasks = ListenerTasks::immediate();
+        loop {
+            let incoming = tokio::select! {
+                incoming = endpoint.accept() => incoming,
+                _ = tasks.join_next(), if !tasks.is_empty() => continue,
+            };
+            let Some(incoming) = incoming else {
+                break;
+            };
+            let Some(permit) =
+                crate::resources::try_connection(Some(incoming.remote_address().ip()))
+            else {
+                incoming.refuse();
+                continue;
+            };
+            // A refused handshake releases its permit here, before the next connection is admitted.
+            let Some(connection) = handler.prepare(incoming) else {
+                continue;
+            };
+            // Mapping the permit avoids nesting the connection future in another async block.
+            tasks.spawn(connection.map(move |()| drop(permit)));
+        }
+    })
+}
+
+/// Binds the reuse-port endpoints of one address and starts the accept loop of each.
+pub(crate) fn serve_quic_listeners<H: QuicConnectionHandler>(
+    bind_address: SocketAddr,
+    server_config: quinn::ServerConfig,
+    num_endpoints: usize,
+    memory_bytes: usize,
+    handler: Arc<H>,
+) -> std::io::Result<Vec<JoinHandle<()>>> {
+    let listeners =
+        QuicListener::bind_all(bind_address, server_config, num_endpoints, memory_bytes)?;
+    Ok(listeners
+        .into_iter()
+        .map(|endpoint| serve_quic(endpoint, handler.clone()))
+        .collect())
+}
+
+/// Serves each handshake with one connection function and logs under the module that created it.
+pub(crate) struct StreamHandler<F> {
+    target: &'static str,
+    connection: F,
+}
+
+impl<F> StreamHandler<F> {
+    /// `target` keeps the log filter and output of the calling module in effect.
+    pub(crate) fn new(target: &'static str, connection: F) -> Self {
+        Self { target, connection }
+    }
+}
+
+impl<F, Fut> QuicConnectionHandler for StreamHandler<F>
+where
+    F: Send + Sync + 'static + Fn(quinn::Connecting) -> Fut,
+    Fut: Future<Output = std::io::Result<()>> + Send + 'static,
+{
+    fn prepare(&self, incoming: Incoming) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let conn = match incoming.accept() {
+            Ok(conn) => conn,
+            Err(e) => {
+                log::debug!(target: self.target, "QUIC accept failed: {e}");
+                return None;
+            }
+        };
+        let target = self.target;
+        // The combinator stores the connection future once, unlike a wrapping async block.
+        Some((self.connection)(conn).unwrap_or_else(
+            move |e| log::error!(target: target, "Connection ended with error: {e}"),
+        ))
+    }
+}
+
+/// Applies the MTU, offload and RTT settings that Hysteria2 and TUIC share.
+pub(crate) fn configure_datagram_transport(transport: &mut quinn::TransportConfig) {
+    // MTU settings per official TUIC reference
+    transport
+        .initial_mtu(1200)
+        .min_mtu(1200)
+        // Enable MTU discovery for larger packets on capable networks
+        .mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()))
+        // Enable GSO (Generic Segmentation Offload) for better throughput
+        .enable_segmentation_offload(true)
+        // Lower initial RTT estimate for faster initial window growth
+        .initial_rtt(Duration::from_millis(100));
+}
+
+struct XhttpH3Handler(Arc<crate::xhttp::XhttpServer>);
+
+impl QuicConnectionHandler for XhttpH3Handler {
+    fn prepare(&self, incoming: Incoming) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let service = self.0.clone();
+        Some(async move {
+            if let Ok(connecting) = incoming.accept()
+                && let Ok(connection) = connecting.await
+                && let Err(error) = service.serve_h3(connection).await
+            {
+                log::debug!("XHTTP H3 carrier ended: {error}");
+            }
+        })
+    }
+}
 
 async fn start_quic_server(
     bind_address: SocketAddr,
@@ -22,53 +148,17 @@ async fn start_quic_server(
     server_handler: Arc<dyn TcpServerHandler>,
     num_endpoints: usize,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
-    let mut join_handles = vec![];
     let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
     let memory_bytes = crate::resources::configure_quic(&mut server_config, 100, 0);
-    for endpoint in crate::listener_tasks::QuicListener::bind_all(
+    serve_quic_listeners(
         bind_address,
         server_config,
         num_endpoints,
         memory_bytes,
-    )? {
-        let resolver = resolver.clone();
-        let server_handler = server_handler.clone();
-        let join_handle = crate::network_tasks::spawn(async move {
-            let mut tasks = crate::listener_tasks::ListenerTasks::immediate();
-            loop {
-                let conn = tokio::select! {
-                    conn = endpoint.accept() => conn,
-                    _ = tasks.join_next(), if !tasks.is_empty() => continue,
-                };
-                let Some(conn) = conn else { break };
-                let Some(permit) =
-                    crate::resources::try_connection(Some(conn.remote_address().ip()))
-                else {
-                    conn.refuse();
-                    continue;
-                };
-                let conn = match conn.accept() {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        debug!("QUIC accept failed: {e}");
-                        continue;
-                    }
-                };
-                let resolver = resolver.clone();
-                let server_handler = server_handler.clone();
-                tasks.spawn(async move {
-                    let _permit = permit;
-                    if let Err(e) = process_connection(resolver, server_handler, conn).await {
-                        error!("Connection ended with error: {e}");
-                    }
-                });
-            }
-        });
-
-        join_handles.push(join_handle);
-    }
-
-    Ok(join_handles)
+        Arc::new(StreamHandler::new(module_path!(), move |conn| {
+            process_connection(resolver.clone(), server_handler.clone(), conn)
+        })),
+    )
 }
 
 async fn process_connection(
@@ -257,36 +347,9 @@ pub async fn start_quic_servers(
                     memory_bytes,
                 )?);
             }
+            let handler = Arc::new(XhttpH3Handler(service));
             for endpoint in endpoints {
-                let service = service.clone();
-                handles.push(crate::network_tasks::spawn(async move {
-                    let mut tasks = crate::listener_tasks::ListenerTasks::immediate();
-                    loop {
-                        let incoming = tokio::select! {
-                            incoming = endpoint.accept() => incoming,
-                            _ = tasks.join_next(), if !tasks.is_empty() => continue,
-                        };
-                        let Some(incoming) = incoming else {
-                            break;
-                        };
-                        let Some(permit) =
-                            crate::resources::try_connection(Some(incoming.remote_address().ip()))
-                        else {
-                            incoming.refuse();
-                            continue;
-                        };
-                        let service = service.clone();
-                        tasks.spawn(async move {
-                            let _permit = permit;
-                            if let Ok(connecting) = incoming.accept()
-                                && let Ok(connection) = connecting.await
-                                && let Err(error) = service.serve_h3(connection).await
-                            {
-                                log::debug!("XHTTP H3 carrier ended: {error}");
-                            }
-                        });
-                    }
-                }));
+                handles.push(serve_quic(endpoint, handler.clone()));
             }
         }
         ResolvedServerProxyConfig::Hysteria2 {
@@ -402,13 +465,19 @@ async fn collect_started_listeners(
 }
 
 #[cfg(test)]
+mod accept_loop_tests;
+
+#[cfg(test)]
 mod tests {
+    use super::accept_loop_tests::{CHILD, LIMIT, client_config, is_refusal, runtime};
     use super::*;
     use crate::address::NetLocation;
-    use crate::config::{ResolvedRuleConfig, Transport};
+    use crate::config::{GlobalLimits, ResolvedRuleConfig, Transport};
     use crate::option_util::{NoneOrSome, OneOrSome};
     use crate::resolver::NativeResolver;
+    use crate::resources::snapshot;
     use std::time::Duration;
+    use tokio::time::timeout;
 
     async fn assert_partial_startup_cleanup(protocol: ResolvedServerProxyConfig) {
         let first = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
@@ -490,5 +559,65 @@ mod tests {
             password: None,
         })
         .await;
+    }
+
+    #[test]
+    fn refused_handshake_prepares_no_work_for_a_stream_handler() {
+        if std::env::var_os(CHILD).is_none() {
+            shoes_test_support::isolated::run_isolated(
+                "quic_server::tests::refused_handshake_prepares_no_work_for_a_stream_handler",
+                CHILD,
+                "1",
+            );
+            return;
+        }
+        runtime().block_on(async {
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert.cert.der().clone()).unwrap();
+            let mut server_config = quinn::ServerConfig::with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
+            let memory_bytes = crate::resources::configure_quic(&mut server_config, 100, 0);
+            let listener = QuicListener::bind_all(
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                server_config,
+                1,
+                memory_bytes,
+            )
+            .unwrap()
+            .pop()
+            .unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            client.set_default_client_config(client_config(roots));
+            let handler = StreamHandler::new(module_path!(), |_: quinn::Connecting| async {
+                Ok::<(), std::io::Error>(())
+            });
+
+            // Preparation accepts while it runs, so the work exists before any task does.
+            let _first = client.connect(address, "localhost").unwrap();
+            let incoming = listener.accept().await.unwrap();
+            assert!(handler.prepare(incoming).is_some());
+
+            crate::resources::configure(GlobalLimits {
+                quic_memory_bytes: Some(1),
+                ..GlobalLimits::default()
+            })
+            .unwrap();
+            let second = client.connect(address, "localhost").unwrap();
+            let incoming = listener.accept().await.unwrap();
+            let refusals = snapshot().quic_buffer_bytes.rejected;
+            assert!(handler.prepare(incoming).is_none());
+            assert_eq!(snapshot().quic_buffer_bytes.rejected, refusals + 1);
+            let error = timeout(LIMIT, second)
+                .await
+                .expect("handshake did not end")
+                .expect_err("handshake succeeded");
+            assert!(is_refusal(&error), "{error}");
+        });
     }
 }

@@ -26,6 +26,7 @@ const CLOSE_ERR_CODE_OK: u32 = 0x100; // HTTP3 ErrCodeNoError
 use crate::address::{Address, NetLocation};
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
+use crate::quic_server::{StreamHandler, configure_datagram_transport, serve_quic_listeners};
 use crate::quic_stream::QuicStream;
 use crate::resolver::Resolver;
 use crate::routing::udp_relay::UdpRelay;
@@ -833,79 +834,32 @@ pub async fn start_hysteria2_server(
     num_endpoints: usize,
     udp_enabled: bool,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
-    let mut join_handles = vec![];
     let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
 
     let memory_bytes = crate::resources::configure_quic(&mut server_config, 4096, 1024);
-    Arc::get_mut(&mut server_config.transport)
-        .unwrap()
-        // HTTP/3 control and QPACK streams are independent of application stream limits.
+    let transport = Arc::get_mut(&mut server_config.transport).unwrap();
+    // HTTP/3 control and QPACK streams are independent of application stream limits.
+    transport
         .max_concurrent_uni_streams(1024u32.into())
         .max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()))
-        .keep_alive_interval(Some(Duration::from_secs(10)))
-        // MTU settings per official TUIC reference
-        .initial_mtu(1200)
-        .min_mtu(1200)
-        // Enable MTU discovery for larger packets on capable networks
-        .mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()))
-        // Enable GSO (Generic Segmentation Offload) for better throughput
-        .enable_segmentation_offload(true)
-        // Lower initial RTT estimate for faster initial window growth
-        .initial_rtt(Duration::from_millis(100));
+        .keep_alive_interval(Some(Duration::from_secs(10)));
+    configure_datagram_transport(transport);
 
-    for endpoint in crate::listener_tasks::QuicListener::bind_all(
+    serve_quic_listeners(
         bind_address,
         server_config,
         num_endpoints,
         memory_bytes,
-    )? {
-        let resolver = resolver.clone();
-        let client_proxy_selector = client_proxy_selector.clone();
-        let hysteria2_password = hysteria2_password.clone();
-        let join_handle = crate::network_tasks::spawn(async move {
-            let mut tasks = crate::listener_tasks::ListenerTasks::immediate();
-            loop {
-                let conn = tokio::select! {
-                    conn = endpoint.accept() => conn,
-                    _ = tasks.join_next(), if !tasks.is_empty() => continue,
-                };
-                let Some(conn) = conn else { break };
-                let Some(permit) =
-                    crate::resources::try_connection(Some(conn.remote_address().ip()))
-                else {
-                    conn.refuse();
-                    continue;
-                };
-                let conn = match conn.accept() {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        debug!("QUIC accept failed: {e}");
-                        continue;
-                    }
-                };
-                let cloned_selector = client_proxy_selector.clone();
-                let cloned_resolver = resolver.clone();
-                let hysteria2_password = hysteria2_password.clone();
-                tasks.spawn(async move {
-                    let _permit = permit;
-                    if let Err(e) = process_connection(
-                        cloned_selector,
-                        cloned_resolver,
-                        hysteria2_password,
-                        conn,
-                        udp_enabled,
-                    )
-                    .await
-                    {
-                        error!("Connection ended with error: {e}");
-                    }
-                });
-            }
-        });
-        join_handles.push(join_handle);
-    }
-
-    Ok(join_handles)
+        Arc::new(StreamHandler::new(module_path!(), move |conn| {
+            process_connection(
+                client_proxy_selector.clone(),
+                resolver.clone(),
+                hysteria2_password.clone(),
+                conn,
+                udp_enabled,
+            )
+        })),
+    )
 }
 
 #[cfg(test)]

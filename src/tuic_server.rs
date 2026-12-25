@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::address::{Address, NetLocation};
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
+use crate::quic_server::{StreamHandler, configure_datagram_transport, serve_quic_listeners};
 use crate::resolver::Resolver;
 use crate::routing::udp_relay::UdpRelay;
 use crate::stream_reader::StreamReader;
@@ -1045,21 +1046,13 @@ fn configure_transport(
         UNI_STREAM_WINDOW,
         limits,
     );
-    Arc::get_mut(&mut server_config.transport)
-        .unwrap()
-        // AUTH has its own transport slot, even when application admission is one stream.
+    let transport = Arc::get_mut(&mut server_config.transport).unwrap();
+    // AUTH has its own transport slot, even when application admission is one stream.
+    transport
         .max_concurrent_uni_streams(((settings.uni_streams + 1) as u32).into())
         .max_idle_timeout(Some(Duration::from_secs(60).try_into().unwrap()))
-        .keep_alive_interval(Some(Duration::from_secs(15)))
-        // MTU settings per official TUIC reference
-        .initial_mtu(1200)
-        .min_mtu(1200)
-        // Enable MTU discovery for larger packets on capable networks
-        .mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()))
-        // Enable GSO (Generic Segmentation Offload) for better throughput
-        .enable_segmentation_offload(true)
-        // Lower initial RTT estimate for faster initial window growth
-        .initial_rtt(Duration::from_millis(100));
+        .keep_alive_interval(Some(Duration::from_secs(15)));
+    configure_datagram_transport(transport);
     (memory_bytes, settings)
 }
 
@@ -1074,69 +1067,28 @@ pub async fn start_tuic_server(
     num_endpoints: usize,
     zero_rtt_handshake: bool,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
-    let mut join_handles = vec![];
     let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
 
     let (memory_bytes, pre_auth_settings) =
         configure_transport(&mut server_config, crate::resources::limits());
 
-    for endpoint in crate::listener_tasks::QuicListener::bind_all(
+    serve_quic_listeners(
         bind_address,
         server_config,
         num_endpoints,
         memory_bytes,
-    )? {
-        let resolver = resolver.clone();
-        let client_proxy_selector = client_proxy_selector.clone();
-        let uuid = uuid.clone();
-        let password = password.clone();
-        let join_handle = crate::network_tasks::spawn(async move {
-            let mut tasks = crate::listener_tasks::ListenerTasks::immediate();
-            loop {
-                let conn = tokio::select! {
-                    conn = endpoint.accept() => conn,
-                    _ = tasks.join_next(), if !tasks.is_empty() => continue,
-                };
-                let Some(conn) = conn else { break };
-                let Some(permit) =
-                    crate::resources::try_connection(Some(conn.remote_address().ip()))
-                else {
-                    conn.refuse();
-                    continue;
-                };
-                let conn = match conn.accept() {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        debug!("QUIC accept failed: {e}");
-                        continue;
-                    }
-                };
-                let cloned_selector = client_proxy_selector.clone();
-                let cloned_resolver = resolver.clone();
-                let uuid = uuid.clone();
-                let password = password.clone();
-                tasks.spawn(async move {
-                    let _permit = permit;
-                    if let Err(e) = process_connection(
-                        cloned_selector,
-                        cloned_resolver,
-                        uuid,
-                        password,
-                        conn,
-                        zero_rtt_handshake,
-                        pre_auth_settings,
-                    )
-                    .await
-                    {
-                        error!("Connection ended with error: {e}");
-                    }
-                });
-            }
-        });
-        join_handles.push(join_handle);
-    }
-
-    Ok(join_handles)
+        Arc::new(StreamHandler::new(module_path!(), move |conn| {
+            process_connection(
+                client_proxy_selector.clone(),
+                resolver.clone(),
+                uuid.clone(),
+                password.clone(),
+                conn,
+                zero_rtt_handshake,
+                pre_auth_settings,
+            )
+        })),
+    )
 }
 
 #[cfg(test)]
