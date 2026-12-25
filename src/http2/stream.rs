@@ -121,25 +121,9 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[tokio::test]
-    async fn cancelled_writes_do_not_strand_credit_on_multiplexed_streams() {
-        crate::http2::stream::credit::tests::cancelled(
-            H2MultiStream::new,
-            |s| s.send.lock().capacity(),
-            |s| crate::http2::stream::credit::tests::consume_grant(&mut s.send.lock()),
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn split_window_credit() {
-        for window in [4, 6, 8] {
-            crate::http2::stream::credit::tests::transfer(H2MultiStream::new, window, |s| {
-                s.recv.flow_control().used_capacity()
-            })
-            .await;
-        }
-    }
+    credit::tests::suite!(H2MultiStream, |s| s.send.lock().capacity(), |s| {
+        credit::tests::consume_grant(&mut s.send.lock())
+    });
 
     async fn pair() -> (H2MultiStream, H2MultiStream, tokio::task::JoinHandle<()>) {
         let (client, server) = tokio::io::duplex(8192);

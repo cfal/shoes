@@ -83,6 +83,27 @@ pub(crate) mod tests {
     use std::{io, pin::Pin, task::Poll};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+    macro_rules! suite {
+        ($stream:ident, $capacity:expr, $consume:expr) => {
+            #[tokio::test]
+            async fn cancelled_writes_do_not_strand_credit_on_multiplexed_streams() {
+                $crate::http2::stream::credit::tests::cancelled($stream::new, $capacity, $consume)
+                    .await;
+            }
+
+            #[tokio::test]
+            async fn split_window_credit() {
+                for window in [4, 6, 8] {
+                    $crate::http2::stream::credit::tests::transfer($stream::new, window, |s| {
+                        s.recv.flow_control().used_capacity()
+                    })
+                    .await;
+                }
+            }
+        };
+    }
+    pub(crate) use suite;
+
     type Make<S> = fn(h2::SendStream<Bytes>, h2::RecvStream) -> S;
 
     pub(crate) fn consume_grant(send: &mut h2::SendStream<Bytes>) {

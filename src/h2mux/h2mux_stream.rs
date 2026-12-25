@@ -99,25 +99,9 @@ impl AsyncStream for H2MuxStream {}
 mod credit_tests {
     use super::*;
 
-    #[tokio::test]
-    async fn cancelled_writes_do_not_strand_credit_on_multiplexed_streams() {
-        crate::http2::stream::credit::tests::cancelled(
-            H2MuxStream::new,
-            |s| s.send.capacity(),
-            |s| crate::http2::stream::credit::tests::consume_grant(&mut s.send),
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn split_window_credit() {
-        for window in [4, 6, 8] {
-            crate::http2::stream::credit::tests::transfer(H2MuxStream::new, window, |s| {
-                s.recv.flow_control().used_capacity()
-            })
-            .await;
-        }
-    }
+    credit::tests::suite!(H2MuxStream, |s| s.send.capacity(), |s| {
+        credit::tests::consume_grant(&mut s.send)
+    });
 }
 
 #[cfg(test)]
