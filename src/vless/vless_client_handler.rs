@@ -96,7 +96,6 @@ impl TcpClientHandler for VlessTcpClientHandler {
             Some(remote_location.location()),
         )
         .await?;
-        client_stream.flush().await?;
         let client_stream = Box::new(VlessResponseStream::new(client_stream));
 
         Ok(TcpClientSetupResult {
@@ -135,7 +134,6 @@ impl TcpClientHandler for VlessTcpClientHandler {
             Some(target.location()),
         )
         .await?;
-        client_stream.flush().await?;
         let response_stream = Box::new(VlessResponseStream::new(client_stream));
         let message_stream = VlessMessageStream::new(response_stream);
         Ok(Box::new(message_stream))
@@ -166,7 +164,6 @@ where
         None,
     )
     .await?;
-    stream.flush().await?;
     let vision = VisionStream::new_client(stream, uuid)?
         .with_write_error_policy(policy)
         .with_xudp();
@@ -208,7 +205,6 @@ async fn setup_vision_vless_client_stream<S: VisionTransport + 'static>(
         Some(remote_location),
     )
     .await?;
-    tls_stream.flush().await?;
 
     let mut user_uuid = [0u8; 16];
     user_uuid.copy_from_slice(user_id);
@@ -236,8 +232,10 @@ fn encode_request_header(
         ));
     }
 
-    // Version, user ID, addons and command, then port, address type and an IPv6 address.
-    let mut header = Vec::with_capacity(19 + addon_data.len() + 3 + 16);
+    let destination_len = remote_location
+        .map_or(0, crate::address_codec::location_len)
+        .min(259);
+    let mut header = Vec::with_capacity(19 + addon_data.len() + destination_len);
     header.push(0); // protocol version
     header.extend_from_slice(user_id);
     header.push(addon_data.len() as u8);
@@ -258,7 +256,9 @@ async fn write_request_header<S: AsyncWriteExt + Unpin>(
     remote_location: Option<&NetLocation>,
 ) -> std::io::Result<()> {
     let header = encode_request_header(user_id, addon_data, command, remote_location)?;
-    write_all(stream, &header).await
+    write_all(stream, &header).await?;
+    drop(header);
+    stream.flush().await
 }
 
 #[cfg(test)]
