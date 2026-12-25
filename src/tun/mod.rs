@@ -67,7 +67,7 @@ use log::{debug, info, warn};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::address::{Address, NetLocation};
+use crate::address::NetLocation;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::config::ResolvedTunConfig;
 use crate::resolver::Resolver;
@@ -197,7 +197,7 @@ async fn run_tun_server_inner(
 
                 crate::network_tasks::spawn_in(&mut connections, async move {
                     let remote_addr = new_conn.remote_addr;
-                    let target = socket_addr_to_net_location(remote_addr);
+                    let target = NetLocation::from_ip_addr(remote_addr.ip(), remote_addr.port());
 
                     debug!("Handling TCP connection to {:?}", target);
 
@@ -260,15 +260,6 @@ async fn run_tun_server_inner(
 
     info!("TUN server stopped");
     result
-}
-
-/// Convert a SocketAddr to a NetLocation.
-fn socket_addr_to_net_location(addr: SocketAddr) -> NetLocation {
-    let address = match addr.ip() {
-        std::net::IpAddr::V4(v4) => Address::Ipv4(v4),
-        std::net::IpAddr::V6(v6) => Address::Ipv6(v6),
-    };
-    NetLocation::new(address, addr.port())
 }
 
 /// Handle a TCP connection by forwarding it through the proxy chain.

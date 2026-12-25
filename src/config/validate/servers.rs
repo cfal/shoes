@@ -303,7 +303,7 @@ pub(super) fn validate_server_auth(protocol: &ServerProxyConfig) -> std::io::Res
     Ok(())
 }
 
-pub(super) fn validate_server_proxy_scalars(
+fn validate_server_proxy_scalars(
     server_proxy_config: &mut ServerProxyConfig,
     context: ServerProtocolContext,
 ) -> std::io::Result<()> {
@@ -806,7 +806,7 @@ pub(super) fn resolve_tls_server(
 }
 
 /// Validates a TUN configuration.
-pub(super) fn resolve_tun_config(
+fn resolve_tun_config(
     config: TunConfig,
     client_groups: &compiler::Groups,
     rule_groups: &HashMap<String, Vec<RuleConfig>>,

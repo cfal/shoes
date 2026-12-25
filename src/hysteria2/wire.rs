@@ -76,7 +76,7 @@ fn take_varint(input: &mut &[u8]) -> io::Result<u64> {
         .into_inner())
 }
 
-pub(crate) async fn read_varint(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<u64> {
+async fn read_varint(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<u64> {
     let mut bytes = [0; 8];
     stream.read_exact(&mut bytes[..1]).await?;
     let size = 1 << (bytes[0] >> 6);

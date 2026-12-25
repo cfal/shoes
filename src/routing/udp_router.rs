@@ -34,7 +34,7 @@ use crate::async_stream::{
 };
 use crate::client_proxy_selector::{ClientProxySelector, IngressTarget};
 use crate::resolver::Resolver;
-use crate::util::allocate_vec;
+use crate::util::{SHUTDOWN_TIMEOUT, allocate_vec};
 
 /// Timeout for inactive sessions
 const SESSION_TIMEOUT_SECS: u64 = 200;
@@ -64,7 +64,6 @@ const MAX_STARTUP_PACKETS: usize = MAX_PENDING_CREATES * MAX_STARTUP_PACKETS_PER
 const MAX_STARTUP_BYTES: usize = MAX_PENDING_CREATES * MAX_UDP_PACKET_SIZE;
 const MAX_PENDING_SHUTDOWNS: usize = 16;
 const SESSION_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often to check if pings are needed

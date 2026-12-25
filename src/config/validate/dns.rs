@@ -44,7 +44,7 @@ pub(super) struct ComposedDnsGroup {
 }
 
 /// Expands DNS group references and inherits static hosts in reference order.
-pub(super) fn expand_dns_groups_composition(
+fn expand_dns_groups_composition(
     dns_groups: HashMap<String, DnsConfigGroup>,
 ) -> std::io::Result<HashMap<String, ComposedDnsGroup>> {
     // Build composition dependency graph and validate references
@@ -105,9 +105,9 @@ pub(super) fn expand_dns_groups_composition(
     Ok(expanded)
 }
 
-/// Phase 2: Topological sort on expanded DNS groups based on bootstrap_url dependencies.
+/// Sorts expanded DNS groups by their bootstrap_url dependencies.
 /// Returns groups in order such that bootstrap dependencies come before dependents.
-pub(super) fn topological_sort_dns_groups_by_bootstrap(
+fn topological_sort_dns_groups_by_bootstrap(
     expanded_groups: &HashMap<String, ComposedDnsGroup>,
 ) -> std::io::Result<Vec<String>> {
     // Build dependency graph: for each group, collect which groups it references via bootstrap_url

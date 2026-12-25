@@ -201,7 +201,7 @@ async fn relay_tests_wireguard_stack_resets_on_upstream_error() {
         let flow = accepted.recv().await.unwrap();
         let task = tokio::spawn(handle_tcp_connection(
             flow.connection,
-            socket_addr_to_net_location(flow.target),
+            NetLocation::from_ip_addr(flow.target.ip(), flow.target.port()),
             selector,
             resolver,
             Some(flow.source),

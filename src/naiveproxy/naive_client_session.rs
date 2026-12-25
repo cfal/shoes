@@ -21,9 +21,9 @@ use log::debug;
 use rand::RngExt;
 use tokio::sync::oneshot;
 
-use crate::address::{Address, NetLocation};
+use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
-use crate::http2::transport::TransportErrors;
+use crate::http2::{client::format_authority, transport::TransportErrors};
 
 use super::h2_multi_stream::H2MultiStream;
 use super::naive_padding_stream::{
@@ -196,15 +196,6 @@ impl NaiveClientSession {
     }
 }
 
-/// Format authority for CONNECT request
-fn format_authority(location: &NetLocation) -> String {
-    match location.address() {
-        Address::Ipv6(addr) => format!("[{}]:{}", addr, location.port()),
-        Address::Ipv4(addr) => format!("{}:{}", addr, location.port()),
-        Address::Hostname(host) => format!("{}:{}", host, location.port()),
-    }
-}
-
 #[cfg(test)]
 mod transport_tests {
     use super::*;
@@ -249,6 +240,7 @@ mod transport_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::address::Address;
 
     #[tokio::test(start_paused = true)]
     async fn last_owner_drain_is_bounded_when_peer_stalls() {

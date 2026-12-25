@@ -17,7 +17,7 @@ crate::stream_contract::contract!(
         let mut udp = Association::new(generation.clone(), target.clone())?.unwrap();
         assert!(suite::send(&mut udp, &vec![0; 65536]).await.is_err());
         // Native TUIC enqueues datagrams directly. The separate uni-stream command
-        // writer has its own cancellation tests in tuic.rs.
+        // writer has its own cancellation tests in src/tuic/client.rs.
         for data in [
             vec![],
             (0..65535).map(|i| i as u8).collect::<Vec<_>>(),

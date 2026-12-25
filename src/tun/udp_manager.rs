@@ -21,7 +21,7 @@ use tokio::io::ReadBuf;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, interval};
 
-use crate::address::{Address, NetLocation};
+use crate::address::NetLocation;
 use crate::async_stream::AsyncMessageStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::config::tun::TunResourceLimits;
@@ -95,15 +95,6 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(120);
 /// the connection as dead. Bounds orphan lifetime if the underlying
 /// stream stalls (e.g. unresponsive remote, full TCP send buffer).
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Convert a SocketAddr to a NetLocation.
-fn socket_addr_to_net_location(addr: SocketAddr) -> NetLocation {
-    let address = match addr.ip() {
-        std::net::IpAddr::V4(v4) => Address::Ipv4(v4),
-        std::net::IpAddr::V6(v6) => Address::Ipv6(v6),
-    };
-    NetLocation::new(address, addr.port())
-}
 
 #[cfg(test)]
 type SetupGate = mpsc::UnboundedSender<(u16, tokio::sync::oneshot::Sender<()>)>;
@@ -438,7 +429,7 @@ async fn session_task<
                     break;
                 };
 
-                let dest = socket_addr_to_net_location(dest_addr);
+                let dest = NetLocation::from_ip_addr(dest_addr.ip(), dest_addr.port());
 
                 // Remove dead destination entry so we recreate below
                 if let Some(entry) = destinations.get(&dest)

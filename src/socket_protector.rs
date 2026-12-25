@@ -1,7 +1,7 @@
 //! Platform-specific socket protection for outbound connections.
 //!
-//! This module provides traits and types for platform-specific functionality
-//! required by the TUN server, particularly for mobile platforms (Android/iOS).
+//! Used for every outbound socket. It matters on mobile platforms, where an unprotected
+//! socket would be routed back into the VPN.
 //!
 //! # Android Socket Protection
 //!

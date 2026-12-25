@@ -83,14 +83,7 @@ impl AsyncRead for ShortWriter {
 }
 
 #[cfg(test)]
-impl AsyncPing for ShortWriter {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for ShortWriter {}
 
 #[cfg(test)]
 impl AsyncStream for ShortWriter {}

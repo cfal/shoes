@@ -119,9 +119,7 @@ pub(crate) fn validate_rule_bootstrap(
     Ok((limits, resolved))
 }
 
-pub(super) fn direct_client(
-    catalog: Option<&crate::control::catalog::CatalogDraft>,
-) -> ClientConfig {
+fn direct_client(catalog: Option<&crate::control::catalog::CatalogDraft>) -> ClientConfig {
     let mut direct = ClientConfig::default();
     if let Some(catalog) = catalog {
         direct.control = Some(crate::control::catalog::MemberOrigin {
@@ -154,12 +152,9 @@ pub(in crate::config) fn refresh_catalog_clients(
 
 /// Resolves client group references using topological sort.
 ///
-/// Groups can reference other groups, forming a dependency graph.
-/// This function:
-/// 1. Builds the dependency graph
-/// 2. Detects cycles
-/// 3. Resolves groups in topological order
-pub(super) fn resolve_client_groups_topologically(
+/// Groups can reference other groups. Cycles are rejected, and every group is resolved after
+/// the groups that it references.
+fn resolve_client_groups_topologically(
     mut raw_groups: HashMap<
         String,
         (
@@ -229,7 +224,7 @@ pub(super) fn resolve_client_groups_topologically(
     Ok(resolved)
 }
 
-pub(super) fn prepend_origin(
+fn prepend_origin(
     hop: &mut HopPlan<DraftClient>,
     group: &str,
     member: &str,
