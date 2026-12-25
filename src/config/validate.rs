@@ -18,10 +18,11 @@ use super::resolved::*;
 use super::pem::{embed_optional_pem_from_map, embed_pem_from_map};
 use super::types::{
     BindLocation, ClientChain, ClientChainHop, ClientConfig, ClientProxyConfig, Config,
-    ConfigSelection, DEFAULT_REALITY_SHORT_ID, DnsConfig, DnsConfigGroup, DnsServerSpec,
-    ExpandedDnsGroup, ExpandedDnsSpec, GlobalLimits, PemSource, RuleActionConfig, RuleConfig,
-    ServerConfig, ServerProxyConfig, ServerQuicConfig, ShadowTlsServerHandshakeConfig,
-    ShadowsocksConfig, TlsServerConfig, Transport, TunConfig, direct_allow_rule,
+    ConfigSelection, DEFAULT_REALITY_SHORT_ID, DnsConfig, DnsConfigGroup, DnsRuleConfig,
+    DnsServerSpec, ExpandedDnsGroup, ExpandedDnsRule, ExpandedDnsSpec, GlobalLimits, PemSource,
+    RuleActionConfig, RuleConfig, ServerConfig, ServerProxyConfig, ServerQuicConfig,
+    ShadowTlsServerHandshakeConfig, ShadowsocksConfig, TlsServerConfig, Transport, TunConfig,
+    direct_allow_rule,
 };
 
 const MIN_TLS_BUFFER_SIZE: usize = 16 * 1024;
@@ -36,7 +37,7 @@ pub struct ValidatedConfigs {
     pub global_limits: GlobalLimits,
     pub ntp: Option<super::NtpConfig>,
     pub configs: Vec<ResolvedConfig>,
-    /// Expanded DNS groups in topological order (bootstrap deps first).
+    /// Expanded DNS groups in topological order (bootstrap and `dns_rules` dependencies first).
     pub dns_groups: Vec<ExpandedDnsGroup>,
     pub wireguard_endpoints: Vec<super::types::wireguard::WireguardDeviceConfig>,
     pub(crate) remote_rules: Vec<crate::rule_set::ResolvedRuleSource>,
@@ -369,7 +370,7 @@ pub(super) fn create_server_configs_with_memory(
     // Topological sort by bootstrap dependencies and detect errors
     // This is necessary if we have a DNS group A with bootstrap set to DNS group B, we need
     // to know to build DNS group B first.
-    let dns_group_order = topological_sort_dns_groups_by_bootstrap(&expanded_dns_groups)?;
+    let dns_group_order = topological_sort_dns_groups(&expanded_dns_groups)?;
 
     // Expand and validate DNS specs (client chains, protocol compatibility).
     let mut final_dns_groups: Vec<ExpandedDnsGroup> = Vec::new();
@@ -380,6 +381,11 @@ pub(super) fn create_server_configs_with_memory(
         "global_settings.default_dns",
     )?;
 
+    let fake_ip_group_names: HashSet<String> = fake_policies
+        .iter()
+        .filter_map(|(group_name, policy)| policy.as_ref().map(|_| group_name.clone()))
+        .collect();
+
     for name in dns_group_order {
         let group = expanded_dns_groups.get(&name).unwrap();
         let expanded_specs = expand_dns_specs(
@@ -389,12 +395,15 @@ pub(super) fn create_server_configs_with_memory(
             &group_names,
             global_limits,
         )?;
+        let expanded_rules =
+            expand_dns_rules(&name, &group.dns_rules, &group_names, &fake_ip_group_names)?;
         final_dns_groups.push(ExpandedDnsGroup {
             hosts: group.hosts.clone(),
             fake_ip: fake_policies.remove(&name).flatten(),
             use_default_resolver: default_dns_groups.contains(&name),
             name,
             specs: expanded_specs,
+            dns_rules: expanded_rules,
         });
     }
 
@@ -651,18 +660,32 @@ pub(super) fn refresh_catalog_clients(
     Ok(())
 }
 
+/// Return the set of DNS group names that directly or transitively (via `bootstrap_url` or
+/// `dns_rules`) depend on a WireGuard `client_chain`.
+///
+/// Requires `dns_groups` to be topologically ordered (dependencies before dependents).
+pub(super) fn transitive_wireguard_dns_groups(dns_groups: &[ExpandedDnsGroup]) -> HashSet<&str> {
+    let mut tunnel_dns: HashSet<&str> = HashSet::new();
+    for group in dns_groups {
+        let uses_wg = group.specs.iter().any(|spec| {
+            spec.client_chains.iter().any(chain_uses_wireguard)
+                || spec
+                    .bootstrap_url
+                    .as_deref()
+                    .is_some_and(|name| tunnel_dns.contains(name))
+        }) || group
+            .dns_rules
+            .iter()
+            .any(|rule| tunnel_dns.contains(rule.dns_group.as_str()));
+        if uses_wg {
+            tunnel_dns.insert(group.name.as_str());
+        }
+    }
+    tunnel_dns
+}
+
 fn validate_wireguard_dns(validated: &ValidatedConfigs) -> std::io::Result<()> {
-    let tunnel_dns: HashSet<_> = validated
-        .dns_groups
-        .iter()
-        .filter(|group| {
-            group
-                .specs
-                .iter()
-                .any(|spec| spec.client_chains.iter().any(chain_uses_wireguard))
-        })
-        .map(|group| group.name.as_str())
-        .collect();
+    let tunnel_dns = transitive_wireguard_dns_groups(&validated.dns_groups);
     if validated
         .remote_rules
         .iter()
@@ -874,6 +897,7 @@ fn topological_sort(dependencies: &HashMap<String, Vec<String>>) -> std::io::Res
 struct ComposedDnsGroup {
     specs: Vec<DnsServerSpec>,
     hosts: crate::dns::StaticHosts,
+    dns_rules: Vec<DnsRuleConfig>,
 }
 
 /// Expands DNS group references and inherits static hosts in reference order.
@@ -922,49 +946,145 @@ fn expand_dns_groups_composition(
         let group = dns_groups.get(&name).unwrap();
         let mut hosts = group.hosts.clone();
         let mut specs = Vec::new();
+        let mut dns_rules = group.dns_rules.clone();
         for spec in group.dns_servers.iter() {
             match spec.as_group_ref() {
                 Some(ref_name) => {
                     let referenced = expanded.get(ref_name).unwrap();
                     hosts.inherit(&referenced.hosts);
                     specs.extend_from_slice(&referenced.specs);
+                    for rule in &referenced.dns_rules {
+                        if !dns_rules.contains(rule) {
+                            dns_rules.push(rule.clone());
+                        }
+                    }
                 }
                 None => specs.push(spec.clone()),
             }
         }
-        expanded.insert(name, ComposedDnsGroup { specs, hosts });
+        expanded.insert(
+            name,
+            ComposedDnsGroup {
+                specs,
+                hosts,
+                dns_rules,
+            },
+        );
     }
 
     Ok(expanded)
 }
 
-/// Phase 2: Topological sort on expanded DNS groups based on bootstrap_url dependencies.
-/// Returns groups in order such that bootstrap dependencies come before dependents.
-fn topological_sort_dns_groups_by_bootstrap(
+/// Phase 2: Topological sort on expanded DNS groups based on `bootstrap_url` and `dns_rules` dependencies.
+/// Returns groups in order such that dependencies come before dependents.
+fn topological_sort_dns_groups(
     expanded_groups: &HashMap<String, ComposedDnsGroup>,
 ) -> std::io::Result<Vec<String>> {
-    // Build dependency graph: for each group, collect which groups it references via bootstrap_url
-    let dependencies: HashMap<String, Vec<String>> = expanded_groups
-        .iter()
-        .map(|(group_name, group)| {
-            let deps: Vec<String> = group
-                .specs
-                .iter()
-                .filter_map(|spec| spec.bootstrap_url())
-                .filter(|url| expanded_groups.contains_key(*url))
-                .map(String::from)
-                .collect();
-            (group_name.clone(), deps)
-        })
-        .collect();
+    // Build dependency graph across both bootstrap_url and dns_rules group references.
+    let mut dependencies: HashMap<String, Vec<String>> = HashMap::new();
+    for (group_name, group) in expanded_groups {
+        let mut deps: Vec<String> = group
+            .specs
+            .iter()
+            .filter_map(|spec| spec.bootstrap_url())
+            .filter(|url| expanded_groups.contains_key(*url))
+            .map(String::from)
+            .collect();
+        for rule in &group.dns_rules {
+            let target = rule.dns_group.as_str();
+            if !expanded_groups.contains_key(target) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "DNS group '{group_name}' dns_rules references unknown group '{target}'"
+                    ),
+                ));
+            }
+            if !deps.iter().any(|existing| existing == target) {
+                deps.push(target.to_string());
+            }
+        }
+        dependencies.insert(group_name.clone(), deps);
+    }
 
     topological_sort(&dependencies).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             e.to_string()
-                .replace("client groups", "DNS groups (bootstrap)"),
+                .replace("client groups", "DNS groups (bootstrap/dns_rules)"),
         )
     })
+}
+
+/// Validate and normalize split-horizon `dns_rules` for a single DNS group.
+fn expand_dns_rules(
+    group_name: &str,
+    rules: &[DnsRuleConfig],
+    dns_group_names: &HashSet<&str>,
+    fake_ip_group_names: &HashSet<String>,
+) -> std::io::Result<Vec<ExpandedDnsRule>> {
+    let normalize_list = |entries: &[String], field: &str| -> std::io::Result<Vec<String>> {
+        let mut seen = HashSet::with_capacity(entries.len());
+        let mut normalized = Vec::with_capacity(entries.len());
+        for raw in entries {
+            let canonical = crate::rules::domain::normalize(raw).map_err(|err| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "DNS group '{group_name}' dns_rules.{field} contains invalid hostname '{raw}': {err}"
+                    ),
+                )
+            })?;
+            if canonical.parse::<std::net::IpAddr>().is_ok() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "DNS group '{group_name}' dns_rules.{field} entry '{raw}' cannot be an IP address"
+                    ),
+                ));
+            }
+            let owned = canonical.into_owned();
+            if seen.insert(owned.clone()) {
+                normalized.push(owned);
+            }
+        }
+        Ok(normalized)
+    };
+
+    let mut out = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let target = rule.dns_group.as_str();
+        debug_assert!(
+            dns_group_names.contains(target),
+            "dns_rules target '{target}' must be validated before topological sort"
+        );
+        if fake_ip_group_names.contains(target) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "DNS group '{group_name}' dns_rules cannot target fake_ip group '{target}'"
+                ),
+            ));
+        }
+        let domain = normalize_list(&rule.domain, "domain")?;
+        let domain_suffix = normalize_list(&rule.domain_suffix, "domain_suffix")?;
+        let subdomains = normalize_list(&rule.subdomains, "subdomains")?;
+        if domain.is_empty() && domain_suffix.is_empty() && subdomains.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "DNS group '{group_name}' dns_rules entry for '{target}' must specify at least one of domain, domain_suffix, or subdomains"
+                ),
+            ));
+        }
+        out.push(ExpandedDnsRule {
+            domain,
+            domain_suffix,
+            subdomains,
+            dns_group: target.to_string(),
+        });
+    }
+    Ok(out)
 }
 
 /// Extracts inline DNS specs from a config into dns_groups with a generated name.
@@ -1018,6 +1138,7 @@ fn extract_inline_dns(
     let group = DnsConfigGroup {
         hosts: std::mem::take(&mut config.hosts),
         fake_ip: config.fake_ip.take(),
+        dns_rules: Vec::new(),
         dns_group: generated_name.clone(),
         dns_servers: if servers.is_empty() {
             NoneOrSome::One(DnsServerSpec::Simple("system".into()))

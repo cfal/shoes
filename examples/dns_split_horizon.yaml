@@ -1,0 +1,30 @@
+# Route internal corporate zones through a dedicated resolver group while all
+# other queries fall back to the default DoH upstream.
+- client_group: corp-tunnel
+  client_proxy:
+    address: 192.0.2.10:8443
+    protocol:
+      type: tls
+      protocol:
+        type: http
+
+- dns_group: corp-dns
+  dns_servers:
+    - url: tcp://192.0.2.53
+      client_chain: corp-tunnel
+
+- dns_group: main-dns
+  dns_rules:
+    - domain:
+        - status.example.test
+      domain_suffix:
+        - corp.example
+      subdomains:
+        - app.example
+      dns_group: corp-dns
+  dns_servers:
+    - url: https://1.1.1.1/dns-query
+
+- address: "127.0.0.1:1080"
+  protocol: {type: socks}
+  dns: {servers: main-dns}

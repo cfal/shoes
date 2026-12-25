@@ -185,6 +185,23 @@ impl DnsServerSpec {
     }
 }
 
+/// Domain-routed split-horizon DNS rule directing matching queries to another `dns_group`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsRuleConfig {
+    /// Exact hostnames matched case-insensitively (trailing dot stripped).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domain: Vec<String>,
+    /// Domain suffixes matching both the apex domain and any child subdomain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domain_suffix: Vec<String>,
+    /// Parent domains matching strictly child subdomains (excluding the apex domain itself).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subdomains: Vec<String>,
+    /// Target `dns_group` name that resolves matching queries.
+    pub dns_group: String,
+}
+
 /// DNS group configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -194,6 +211,8 @@ pub struct DnsConfigGroup {
     pub hosts: crate::dns::StaticHosts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fake_ip: Option<crate::dns::fake_ip::FakeIpConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_rules: Vec<DnsRuleConfig>,
     #[serde(alias = "dns_server")]
     pub dns_servers: NoneOrSome<DnsServerSpec>,
 }
@@ -251,12 +270,22 @@ pub struct ExpandedDnsSpec {
     pub native_cache_secs: u32,
 }
 
+/// A validated and normalized split-horizon DNS routing rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpandedDnsRule {
+    pub domain: Vec<String>,
+    pub domain_suffix: Vec<String>,
+    pub subdomains: Vec<String>,
+    pub dns_group: String,
+}
+
 /// A DNS group with all specs expanded.
 #[derive(Debug, Clone)]
 pub struct ExpandedDnsGroup {
     pub name: String,
     pub hosts: crate::dns::StaticHosts,
     pub specs: Vec<ExpandedDnsSpec>,
+    pub dns_rules: Vec<ExpandedDnsRule>,
     pub fake_ip: Option<crate::dns::fake_ip::FakeIpOptions>,
     pub use_default_resolver: bool,
 }

@@ -145,4 +145,4 @@ address. Snell's reply format supports only IP addresses: hostname-addressed
 DNS requires a real lookup for its reply identity and fails if that lookup
 fails. Literal-address DNS interception remains fully local on Snell.
 
-See [the shared-pool example](/examples/fake_dns/).
+When a Fake DNS group also configures `dns_rules`, `bypass_domains` controls whether intercepted port-53 queries skip synthesis and forward into `dns_rules`, while real connection lookups always honor `dns_rules`; target groups cannot enable `fake_ip`. See [Split-Horizon DNS Rules](/dns/configuration/#split-horizon-dns-rules) and [the shared-pool example](/examples/fake_dns/).

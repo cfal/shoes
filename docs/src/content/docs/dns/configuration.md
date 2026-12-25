@@ -164,3 +164,52 @@ or make an invalid upstream configuration valid.
 Reloading installs the new map for new work. Existing connections and application
 DNS caches may retain old addresses. Remove `hosts` and reload to restore normal
 resolution; no system hosts file or Hickory dependency changes are required.
+
+## Split-Horizon DNS Rules
+
+A named `dns_group` can define an ordered `dns_rules` list to dispatch matching
+queries to another named `dns_group` before falling back to the group's own
+`dns_servers`.
+
+**Complete example:** [dns_split_horizon.yaml](/examples/dns_split_horizon/).
+
+```yaml
+- dns_group: corp-dns
+  dns_servers:
+    - url: tcp://192.0.2.53
+      client_chain: corp-tunnel
+
+- dns_group: main-dns
+  dns_rules:
+    - domain:
+        - status.example.test
+      domain_suffix:
+        - corp.example
+      subdomains:
+        - app.example
+      dns_group: corp-dns
+  dns_servers:
+    - url: https://1.1.1.1/dns-query
+```
+
+Rules are evaluated in order (first match wins):
+
+- `domain`: exact hostname match.
+- `domain_suffix`: matches the apex domain and all of its subdomains.
+- `subdomains`: matches strict subdomains only, excluding the apex domain.
+- `dns_group`: target named DNS group. Target groups cannot have `fake_ip` enabled.
+
+Entries use canonical ASCII A-label hostnames (case-insensitive, optional
+trailing dot stripped, underscore labels preserved so `SRV`, `TXT`, and
+`HTTPS`/`SVCB` split-horizon queries do not leak to the default resolver); IP
+literals, wildcards, and empty rules are rejected. Cycles across `dns_rules`,
+`bootstrap_url`, and `dns_servers` group composition are rejected at validation
+time, and WireGuard and `system` resolver checks propagate transitively across
+`dns_rules`.
+
+Group composition inherits `dns_rules`: local rules run before rules inherited
+from referenced groups. Local `hosts` entries on the receiving group still take
+precedence over `dns_rules`. When `fake_ip` is enabled on the receiving group,
+`fake_ip` and its `bypass_domains` continue to control port-53 synthesis versus
+forwarding, while `dns_rules` selects the real resolver for `resolve_location`
+lookups and forwarded raw DNS exchanges.

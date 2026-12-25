@@ -26,6 +26,7 @@ mod parsed;
 mod proxy_runtime;
 #[cfg(test)]
 mod recovery_tests;
+mod routed_resolver;
 mod stream;
 mod system;
 #[allow(

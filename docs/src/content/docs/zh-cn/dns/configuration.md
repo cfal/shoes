@@ -110,3 +110,47 @@ DNS 上游自身的主机名及其代理链使用独立的 `bootstrap_url` 策�
 
 重新加载配置后，新请求使用新映射；已有连接及应用 DNS 缓存可能继续使用旧地址。
 删除 `hosts` 并重新加载即可恢复正常解析，无需修改系统 hosts 文件或 Hickory 依赖。
+
+<a id="split-horizon-dns-rules"></a>
+## 分流 DNS 规则
+
+命名 `dns_group` 可配置有序的 `dns_rules` 列表，在回落到本组 `dns_servers`
+之前，将匹配域名的查询分派至另一个命名 `dns_group`。
+
+**完整示例：** [dns_split_horizon.yaml](/zh-cn/examples/dns_split_horizon/)。
+
+```yaml
+- dns_group: corp-dns
+  dns_servers:
+    - url: tcp://192.0.2.53
+      client_chain: corp-tunnel
+
+- dns_group: main-dns
+  dns_rules:
+    - domain:
+        - status.example.test
+      domain_suffix:
+        - corp.example
+      subdomains:
+        - app.example
+      dns_group: corp-dns
+  dns_servers:
+    - url: https://1.1.1.1/dns-query
+```
+
+规则按顺序匹配（首次命中生效）：
+
+- `domain`：主机名精确匹配。
+- `domain_suffix`：匹配根域名及其所有子域名。
+- `subdomains`：仅匹配严格子域名，不含根域名本身。
+- `dns_group`：目标命名 DNS 组；目标组不可启用 `fake_ip`。
+
+条目使用规范 ASCII A-label 主机名（不区分大小写、自动移除可选末尾点，并保留下划线标签，
+确保 `SRV`、`TXT`、`HTTPS`/`SVCB` 等分流查询不会泄漏至默认解析器）；IP 字面量、
+通配符及空规则会被拒绝。校验阶段会拒绝跨越 `dns_rules`、`bootstrap_url` 和
+`dns_servers` 组组合的循环依赖，并沿 `dns_rules` 传递检查 WireGuard 与 `system` 解析器限制。
+
+组组合会继承 `dns_rules`：本组规则优先于被引用组的规则。接收组自身的 `hosts` 条目仍优先于
+`dns_rules`。当接收组启用 `fake_ip` 时，`fake_ip` 及其 `bypass_domains` 仍控制 53 端口
+查询是否合成假 IP 或直接转发，而 `dns_rules` 负责为 `resolve_location` 查找及被转发的原始
+DNS 报文选择真实解析器。
