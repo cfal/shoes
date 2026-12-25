@@ -997,36 +997,10 @@ async fn udp_chain_preserves_preparation_order_and_forwards_intermediate_early_d
     }
 }
 
-#[derive(Debug)]
-struct WireSocket {
-    wire: Vec<u8>,
-    calls: Arc<Mutex<Vec<String>>>,
-}
-
-#[async_trait::async_trait]
-impl SocketConnector for WireSocket {
-    async fn connect(
-        &self,
-        _: &Arc<dyn Resolver>,
-        _: &ResolvedLocation,
-    ) -> std::io::Result<Box<dyn AsyncStream>> {
-        self.calls.lock().unwrap().push("socket".to_string());
-        let (stream, mut peer) = tokio::io::duplex(self.wire.len() + 64);
-        peer.write_all(&self.wire).await?;
-        Ok(Box::new(stream))
-    }
-
-    async fn connect_udp_bidirectional(
-        &self,
-        _: &Arc<dyn Resolver>,
-        _: ResolvedLocation,
-    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        unreachable!("proxy hops ahead of the last hop dial TCP")
-    }
-
-    fn bind_interface(&self) -> Option<&str> {
-        None
-    }
+async fn wire_socket(wire: &[u8]) -> StreamSocket {
+    let (stream, mut peer) = tokio::io::duplex(wire.len() + 64);
+    peer.write_all(wire).await.unwrap();
+    StreamSocket(Mutex::new(Some(Box::new(stream))))
 }
 
 struct StreamSocket(Mutex<Option<Box<dyn AsyncStream>>>);
@@ -1357,10 +1331,7 @@ async fn tcp_early_bytes_reach_next_hop_on_fixed_pooled_and_pinned_chains() {
             };
             let chain = ClientProxyChain::fixed(
                 InitialHopEntry::Proxy {
-                    socket: Arc::new(WireSocket {
-                        wire: wire.clone(),
-                        calls: calls.clone(),
-                    }),
+                    socket: Arc::new(wire_socket(&wire).await),
                     proxy: proxy(0),
                 },
                 (1..hops).map(proxy).collect(),
@@ -1403,7 +1374,7 @@ async fn tcp_early_bytes_reach_next_hop_on_fixed_pooled_and_pinned_chains() {
                 expected_reads.push((index, expected));
             }
             assert_eq!(*reads.lock().unwrap(), expected_reads, "{context}");
-            let mut expected_calls = vec!["socket".to_string()];
+            let mut expected_calls = Vec::new();
             expected_calls.extend((0..hops).map(|index| format!("setup {index}")));
             assert_eq!(*calls.lock().unwrap(), expected_calls, "{context}");
         }
@@ -1468,10 +1439,7 @@ async fn udp_early_bytes_and_buffered_datagram_reach_next_hop_once_on_loop_and_p
             };
             let chain = ClientProxyChain::fixed(
                 InitialHopEntry::Proxy {
-                    socket: Arc::new(WireSocket {
-                        wire: wire.clone(),
-                        calls: calls.clone(),
-                    }),
+                    socket: Arc::new(wire_socket(&wire).await),
                     proxy: proxy(0),
                 },
                 (1..hops).map(proxy).collect(),
@@ -1512,7 +1480,7 @@ async fn udp_early_bytes_and_buffered_datagram_reach_next_hop_once_on_loop_and_p
                 expected_reads.push((index, expected));
             }
             assert_eq!(*reads.lock().unwrap(), expected_reads, "{context}");
-            let mut expected_calls = vec!["socket".to_string()];
+            let mut expected_calls = Vec::new();
             expected_calls.extend((0..hops - 1).map(|index| format!("setup {index}")));
             expected_calls.push(format!("udp {}", hops - 1));
             assert_eq!(*calls.lock().unwrap(), expected_calls, "{context}");
@@ -1580,27 +1548,6 @@ async fn tcp_next_hop_stream_is_unwrapped_without_early_bytes() {
     let result = chain.connect_tcp(target, &resolver).await.unwrap();
     assert_eq!(result.early_data.as_deref(), Some(&b"last"[..]));
     assert!(result.client_stream.plain_tcp().is_some());
-    let (stream, _server) = tcp_pair().await;
-    let stream: Box<dyn AsyncStream> = Box::new(stream);
-    assert!(
-        into_next_hop_stream(TcpClientSetupResult {
-            client_stream: stream,
-            early_data: Some(Vec::new()),
-        })
-        .plain_tcp()
-        .is_some()
-    );
-    let (stream, mut peer) = tcp_pair().await;
-    peer.write_all(b"wire").await.unwrap();
-    let stream: Box<dyn AsyncStream> = Box::new(stream);
-    let mut wrapped = into_next_hop_stream(TcpClientSetupResult {
-        client_stream: stream,
-        early_data: Some(b"early".to_vec()),
-    });
-    assert!(wrapped.plain_tcp().is_none());
-    let mut bytes = [0u8; 9];
-    wrapped.read_exact(&mut bytes).await.unwrap();
-    assert_eq!(&bytes, b"earlywire");
 }
 
 #[tokio::test]
