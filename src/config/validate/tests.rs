@@ -264,10 +264,12 @@ fn sudoku_mask_rejects_non_tcp_transports_even_inside_xhttp() {
             .unwrap();
             let error = resolve_server_config(
                 config,
-                &HashMap::new(),
-                &HashMap::new(),
-                &HashMap::new(),
-                GlobalLimits::default(),
+                Scope {
+                    clients: &HashMap::new(),
+                    rules: &HashMap::new(),
+                    pems: &HashMap::new(),
+                    limits: GlobalLimits::default(),
+                },
             )
             .unwrap_err();
             assert!(
@@ -312,10 +314,12 @@ fn sudoku_mask_preserves_sni_and_existing_immediate_child_constraints() {
     let protocol = serde_json::from_value(mask(naive.clone())).unwrap();
     let error = resolve_server_proxy_config(
         protocol,
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashMap::new(),
-        GlobalLimits::default(),
+        Scope {
+            clients: &HashMap::new(),
+            rules: &HashMap::new(),
+            pems: &HashMap::new(),
+            limits: GlobalLimits::default(),
+        },
         ServerProtocolContext::Tls,
     )
     .unwrap_err();
@@ -394,10 +398,12 @@ fn sudoku_mask_rejects_inner_server_placements_in_every_target_branch() {
             .unwrap();
             let error = resolve_server_config(
                 config,
-                &HashMap::new(),
-                &HashMap::new(),
-                &HashMap::new(),
-                GlobalLimits::default(),
+                Scope {
+                    clients: &HashMap::new(),
+                    rules: &HashMap::new(),
+                    pems: &HashMap::new(),
+                    limits: GlobalLimits::default(),
+                },
             )
             .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
@@ -570,10 +576,12 @@ fn native_vless_configuration_rejects_ambiguous_vision_and_secrets() {
         let config = serde_json::from_value(value).unwrap();
         let config = resolve_server_proxy_config(
             config,
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            GlobalLimits::default(),
+            Scope {
+                clients: &HashMap::new(),
+                rules: &HashMap::new(),
+                pems: &HashMap::new(),
+                limits: GlobalLimits::default(),
+            },
             ServerProtocolContext::Stream,
         )?;
         Ok::<_, std::io::Error>(config)
@@ -801,10 +809,12 @@ fn server_protocol_context_enforces_transport_and_termination() {
             let protocol = serde_json::from_value(value.clone()).unwrap();
             let result = resolve_server_proxy_config(
                 protocol,
-                &HashMap::new(),
-                &HashMap::new(),
-                &HashMap::new(),
-                GlobalLimits::default(),
+                Scope {
+                    clients: &HashMap::new(),
+                    rules: &HashMap::new(),
+                    pems: &HashMap::new(),
+                    limits: GlobalLimits::default(),
+                },
                 context,
             );
             assert_eq!(result.is_ok(), context == valid_context);
@@ -1028,10 +1038,12 @@ fn hybrid_only_rejects_vision_and_tuic_early_handshakes() {
         let server: ServerProxyConfig = serde_json::from_value(protocol).unwrap();
         let error = resolve_server_proxy_config(
             server,
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            GlobalLimits::default(),
+            Scope {
+                clients: &HashMap::new(),
+                rules: &HashMap::new(),
+                pems: &HashMap::new(),
+                limits: GlobalLimits::default(),
+            },
             ServerProtocolContext::Stream,
         )
         .unwrap_err();
@@ -1056,10 +1068,12 @@ fn hybrid_only_rejects_vision_and_tuic_early_handshakes() {
     assert!(
         resolve_server_config(
             server,
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            GlobalLimits::default(),
+            Scope {
+                clients: &HashMap::new(),
+                rules: &HashMap::new(),
+                pems: &HashMap::new(),
+                limits: GlobalLimits::default()
+            },
         )
         .unwrap_err()
         .to_string()

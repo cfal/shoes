@@ -2,10 +2,7 @@ use super::*;
 
 pub(super) fn resolve_server_config(
     mut server_config: ServerConfig,
-    client_groups: &compiler::Groups,
-    rule_groups: &HashMap<String, Vec<RuleConfig>>,
-    named_pems: &HashMap<String, String>,
-    global_limits: GlobalLimits,
+    scope: Scope<'_>,
 ) -> std::io::Result<ResolvedServerConfig> {
     if server_config.path_permissions.is_some() {
         ServerConfig::check_permission_context(
@@ -31,7 +28,7 @@ pub(super) fn resolve_server_config(
         let peer_client_chain = config
             .peer_client_chain
             .map(|chain| {
-                compiler::compile_chain(chain.hops, client_groups, named_pems, global_limits)
+                compiler::compile_chain(chain.hops, scope.clients, scope.pems, scope.limits)
             })
             .transpose()?;
         if let Some(chain) = &peer_client_chain
@@ -41,20 +38,13 @@ pub(super) fn resolve_server_config(
                 "WireGuard peer_client_chain does not support UDP",
             ));
         }
-        ConfigSelection::replace_none_or_some_groups(&mut server_config.rules, rule_groups)?;
-        if server_config.rules.is_empty() {
+        let rules = resolve_rules(server_config.rules, scope)?;
+        if rules.is_empty() {
             return Err(crate::config::types::wireguard::invalid(
                 "WireGuard server requires nonempty explicit rules",
             ));
         }
-        let rules = plan_ops::map_some(server_config.rules, &mut |rule| {
-            resolve_rule_config(
-                rule.unwrap_config(),
-                client_groups,
-                named_pems,
-                global_limits,
-            )
-        })?;
+
         let protocol =
             ResolvedServerProxyConfig::Wireguard(Box::new(ResolvedWireguardServerConfig {
                 wireguard_name: config.wireguard_name,
@@ -118,10 +108,10 @@ pub(super) fn resolve_server_config(
                 .key_exchange_groups
                 .validate_zero_rtt(*zero_rtt_handshake)?;
         }
-        embed_pem_from_map(&mut quic_settings.cert, named_pems);
-        embed_pem_from_map(&mut quic_settings.key, named_pems);
+        embed_pem_from_map(&mut quic_settings.cert, scope.pems);
+        embed_pem_from_map(&mut quic_settings.key, scope.pems);
         for cert in quic_settings.client_ca_certs.iter_mut() {
-            embed_pem_from_map(cert, named_pems);
+            embed_pem_from_map(cert, scope.pems);
         }
         validate_server_certificates(
             &quic_settings.cert,
@@ -173,26 +163,14 @@ pub(super) fn resolve_server_config(
         ));
     }
 
-    ConfigSelection::replace_none_or_some_groups(&mut server_config.rules, rule_groups)?;
-
     if server_config.rules.is_empty() {
         server_config.rules = direct_allow_rule();
     }
 
-    let rules = plan_ops::map_some(server_config.rules, &mut |rule| {
-        resolve_rule_config(
-            rule.unwrap_config(),
-            client_groups,
-            named_pems,
-            global_limits,
-        )
-    })?;
+    let rules = resolve_rules(server_config.rules, scope)?;
     let protocol = resolve_server_proxy_config(
         server_config.protocol,
-        client_groups,
-        rule_groups,
-        named_pems,
-        global_limits,
+        scope,
         if server_config.transport == Transport::Quic {
             ServerProtocolContext::Quic
         } else {
@@ -363,10 +341,7 @@ fn validate_server_proxy_scalars(
 
 pub(super) fn resolve_server_proxy_config(
     mut source: ServerProxyConfig,
-    groups: &compiler::Groups,
-    rules: &HashMap<String, Vec<RuleConfig>>,
-    pems: &HashMap<String, String>,
-    limits: GlobalLimits,
+    scope: Scope<'_>,
     context: ServerProtocolContext,
 ) -> std::io::Result<ResolvedServerProxyConfig> {
     validate_server_proxy_scalars(&mut source, context)?;
@@ -377,10 +352,7 @@ pub(super) fn resolve_server_proxy_config(
         ServerProxyConfig::SudokuMask(config) => {
             let protocol = Box::new(resolve_server_proxy_config(
                 *config.protocol,
-                groups,
-                rules,
-                pems,
-                limits,
+                scope,
                 ServerProtocolContext::Stream,
             )?);
             ResolvedServerProxyConfig::SudokuMask(crate::sudoku_mask::SudokuMaskConfig {
@@ -396,10 +368,7 @@ pub(super) fn resolve_server_proxy_config(
         ServerProxyConfig::Xhttp(config) => {
             let protocol = Box::new(resolve_server_proxy_config(
                 *config.protocol,
-                groups,
-                rules,
-                pems,
-                limits,
+                scope,
                 ServerProtocolContext::Stream,
             )?);
             ResolvedServerProxyConfig::Xhttp(ResolvedXhttpServerConfig {
@@ -429,14 +398,10 @@ pub(super) fn resolve_server_proxy_config(
                 )?;
                 let protocol = resolve_server_proxy_config(
                     config.protocol,
-                    groups,
-                    rules,
-                    pems,
-                    limits,
+                    scope,
                     ServerProtocolContext::Stream,
                 )?;
-                let override_rules =
-                    resolve_rules(config.override_rules, groups, rules, pems, limits)?;
+                let override_rules = resolve_rules(config.override_rules, scope)?;
                 Ok::<_, std::io::Error>(ResolvedWebsocketServerConfig {
                     matching_path: config.matching_path,
                     matching_headers: config.matching_headers,
@@ -470,17 +435,10 @@ pub(super) fn resolve_server_proxy_config(
             }
             let tls_targets: HashMap<_, _> = tls_targets
                 .into_iter()
-                .map(|(name, config)| {
-                    Ok((
-                        name,
-                        resolve_tls_server(config, groups, rules, pems, limits)?,
-                    ))
-                })
+                .map(|(name, config)| Ok((name, resolve_tls_server(config, scope)?)))
                 .collect::<std::io::Result<_>>()?;
             let default_tls_target = default_tls_target
-                .map(|config| {
-                    resolve_tls_server(*config, groups, rules, pems, limits).map(Box::new)
-                })
+                .map(|config| resolve_tls_server(*config, scope).map(Box::new))
                 .transpose()?;
             let mut shadow_targets = HashMap::with_capacity(shadowtls_targets.len());
             for (name, config) in shadowtls_targets {
@@ -495,10 +453,10 @@ pub(super) fn resolve_server_proxy_config(
                 }
                 let handshake = match config.handshake {
                     ShadowTlsServerHandshakeConfig::Local(mut local) => {
-                        embed_pem_from_map(&mut local.cert, pems);
-                        embed_pem_from_map(&mut local.key, pems);
+                        embed_pem_from_map(&mut local.cert, scope.pems);
+                        embed_pem_from_map(&mut local.key, scope.pems);
                         for cert in local.client_ca_certs.iter_mut() {
-                            embed_pem_from_map(cert, pems);
+                            embed_pem_from_map(cert, scope.pems);
                         }
                         validate_server_certificates(
                             &local.cert,
@@ -510,8 +468,12 @@ pub(super) fn resolve_server_proxy_config(
                         ResolvedShadowTlsServerHandshakeConfig::Local(local)
                     }
                     ShadowTlsServerHandshakeConfig::Remote(remote) => {
-                        let chain =
-                            compiler::compile_chain(remote.client_chain, groups, pems, limits)?;
+                        let chain = compiler::compile_chain(
+                            remote.client_chain,
+                            scope.clients,
+                            scope.pems,
+                            scope.limits,
+                        )?;
                         ResolvedShadowTlsServerHandshakeConfig::Remote(
                             ResolvedShadowTlsRemoteHandshake {
                                 address: remote.address,
@@ -522,14 +484,10 @@ pub(super) fn resolve_server_proxy_config(
                 };
                 let protocol = resolve_server_proxy_config(
                     config.protocol,
-                    groups,
-                    rules,
-                    pems,
-                    limits,
+                    scope,
                     ServerProtocolContext::Stream,
                 )?;
-                let override_rules =
-                    resolve_rules(config.override_rules, groups, rules, pems, limits)?;
+                let override_rules = resolve_rules(config.override_rules, scope)?;
                 shadow_targets.insert(
                     name,
                     ResolvedShadowTlsServerConfig {
@@ -574,22 +532,18 @@ pub(super) fn resolve_server_proxy_config(
                 } else {
                     let chain = compiler::compile_chain(
                         OneOrSome::Some(config.dest_client_chain.into_vec()),
-                        groups,
-                        pems,
-                        limits,
+                        scope.clients,
+                        scope.pems,
+                        scope.limits,
                     )?;
                     NoneOrSome::Some(chain.hops.into_vec())
                 };
                 let protocol = resolve_server_proxy_config(
                     config.protocol,
-                    groups,
-                    rules,
-                    pems,
-                    limits,
+                    scope,
                     ServerProtocolContext::Tls,
                 )?;
-                let override_rules =
-                    resolve_rules(config.override_rules, groups, rules, pems, limits)?;
+                let override_rules = resolve_rules(config.override_rules, scope)?;
                 reality.insert(
                     name,
                     ResolvedRealityServerConfig {
@@ -761,17 +715,14 @@ pub(super) fn resolve_server_proxy_config(
 
 pub(super) fn resolve_tls_server(
     mut config: TlsServerConfig,
-    groups: &compiler::Groups,
-    rules: &HashMap<String, Vec<RuleConfig>>,
-    pems: &HashMap<String, String>,
-    limits: GlobalLimits,
+    scope: Scope<'_>,
 ) -> std::io::Result<ResolvedTlsServerConfig> {
     config.key_exchange_groups.validate_vision(config.vision)?;
     validate_server_vision(config.vision, &config.protocol)?;
-    embed_pem_from_map(&mut config.cert, pems);
-    embed_pem_from_map(&mut config.key, pems);
+    embed_pem_from_map(&mut config.cert, scope.pems);
+    embed_pem_from_map(&mut config.key, scope.pems);
     for cert in config.client_ca_certs.iter_mut() {
-        embed_pem_from_map(cert, pems);
+        embed_pem_from_map(cert, scope.pems);
     }
     validate_server_certificates(
         &config.cert,
@@ -780,15 +731,8 @@ pub(super) fn resolve_tls_server(
         config.certificate_binding.as_ref(),
     )?;
     normalize_fingerprints(&mut config.client_fingerprints, "Client")?;
-    let protocol = resolve_server_proxy_config(
-        config.protocol,
-        groups,
-        rules,
-        pems,
-        limits,
-        ServerProtocolContext::Tls,
-    )?;
-    let override_rules = resolve_rules(config.override_rules, groups, rules, pems, limits)?;
+    let protocol = resolve_server_proxy_config(config.protocol, scope, ServerProtocolContext::Tls)?;
+    let override_rules = resolve_rules(config.override_rules, scope)?;
     Ok(ResolvedTlsServerConfig {
         certificate_source: config.certificate_source,
         certificate_binding: config.certificate_binding,
@@ -805,13 +749,7 @@ pub(super) fn resolve_tls_server(
 }
 
 /// Validates a TUN configuration.
-fn resolve_tun_config(
-    config: TunConfig,
-    client_groups: &compiler::Groups,
-    rule_groups: &HashMap<String, Vec<RuleConfig>>,
-    named_pems: &HashMap<String, String>,
-    global_limits: GlobalLimits,
-) -> std::io::Result<ResolvedTunConfig> {
+fn resolve_tun_config(config: TunConfig, scope: Scope<'_>) -> std::io::Result<ResolvedTunConfig> {
     config.resource_limits.validate()?;
     if config.segmentation_offload == Some(true)
         && (!cfg!(target_os = "linux")
@@ -863,13 +801,7 @@ fn resolve_tun_config(
         }
     }
 
-    let rules = resolve_rules(
-        config.rules,
-        client_groups,
-        rule_groups,
-        named_pems,
-        global_limits,
-    )?;
+    let rules = resolve_rules(config.rules, scope)?;
     Ok(ResolvedTunConfig {
         auto_route: config.auto_route,
         auto_redirect: config.auto_redirect,
@@ -915,28 +847,22 @@ pub(super) fn compile_inbounds(
         global_limits,
         ..
     } = inputs;
+    let scope = Scope {
+        clients: client_groups,
+        rules: rule_groups,
+        pems: named_pems,
+        limits: *global_limits,
+    };
     let mut result = Vec::new();
     for config in server_configs.drain(..) {
         let dns = config.dns.clone();
-        let config = resolve_server_config(
-            config,
-            client_groups,
-            rule_groups,
-            named_pems,
-            *global_limits,
-        )?;
+        let config = resolve_server_config(config, scope)?;
         validate_dns_group_ref(&dns, group_names, "server config")?;
         result.push(ResolvedConfig::Server(config));
     }
     for config in tun_configs.drain(..) {
         let dns = config.dns.clone();
-        let config = resolve_tun_config(
-            config,
-            client_groups,
-            rule_groups,
-            named_pems,
-            *global_limits,
-        )?;
+        let config = resolve_tun_config(config, scope)?;
         validate_dns_group_ref(&dns, group_names, "TUN config")?;
         result.push(ResolvedConfig::TunServer(config));
     }

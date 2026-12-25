@@ -337,11 +337,17 @@ pub(super) fn topological_sort(
     Ok(result)
 }
 
-pub(in crate::config) fn resolve_rule_config(
+#[derive(Clone, Copy)]
+pub(super) struct Scope<'a> {
+    pub clients: &'a compiler::Groups,
+    pub rules: &'a HashMap<String, Vec<RuleConfig>>,
+    pub pems: &'a HashMap<String, String>,
+    pub limits: GlobalLimits,
+}
+
+fn resolve_rule_config(
     mut rule: RuleConfig,
-    client_groups: &compiler::Groups,
-    named_pems: &HashMap<String, String>,
-    global_limits: GlobalLimits,
+    scope: Scope<'_>,
 ) -> std::io::Result<ResolvedRuleConfig> {
     rule.compile(&mut crate::rules::Compiler::default())?;
     let action = match rule.action {
@@ -360,7 +366,7 @@ pub(in crate::config) fn resolve_rule_config(
                 ));
             }
             let client_chains = plan_ops::map_some(client_chains, &mut |chain| {
-                compiler::compile_chain(chain.hops, client_groups, named_pems, global_limits)
+                compiler::compile_chain(chain.hops, scope.clients, scope.pems, scope.limits)
             })?;
             ResolvedRuleActionConfig::Allow {
                 override_address,
@@ -374,21 +380,13 @@ pub(in crate::config) fn resolve_rule_config(
     })
 }
 
-pub(in crate::config) fn resolve_rules(
+pub(super) fn resolve_rules(
     mut rules: NoneOrSome<ConfigSelection<RuleConfig>>,
-    client_groups: &compiler::Groups,
-    rule_groups: &HashMap<String, Vec<RuleConfig>>,
-    named_pems: &HashMap<String, String>,
-    global_limits: GlobalLimits,
+    scope: Scope<'_>,
 ) -> std::io::Result<NoneOrSome<ResolvedRuleConfig>> {
-    ConfigSelection::replace_none_or_some_groups(&mut rules, rule_groups)?;
+    ConfigSelection::replace_none_or_some_groups(&mut rules, scope.rules)?;
     plan_ops::map_some(rules, &mut |rule| {
-        resolve_rule_config(
-            rule.unwrap_config(),
-            client_groups,
-            named_pems,
-            global_limits,
-        )
+        resolve_rule_config(rule.unwrap_config(), scope)
     })
 }
 
