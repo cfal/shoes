@@ -101,56 +101,56 @@ pub(crate) fn validate_client_vision_protocol(
     protocol: &ClientProxyConfig,
     config_type: &str,
 ) -> std::io::Result<()> {
-    if !vision_enabled {
-        return Ok(());
-    }
-
-    match protocol {
-        ClientProxyConfig::Vless { encryption, .. } if !encryption.is_disabled() => {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Native VLESS encryption requires outer TLS/REALITY vision: false; set vision: true on VLESS instead",
-            ))
-        }
-        ClientProxyConfig::Vless { .. } => Ok(()),
-        other_protocol => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "{} client config has vision=true but inner protocol is {} (not VLESS). \
-                 Vision (XTLS-RPRX-Vision) requires VLESS as the inner protocol. \
-                 Either set vision=false or change the inner protocol to VLESS.",
-                config_type,
-                other_protocol.protocol_name()
-            ),
-        )),
-    }
+    let native = match protocol {
+        ClientProxyConfig::Vless { encryption, .. } => Some(!encryption.is_disabled()),
+        _ => None,
+    };
+    check_client_vision(
+        vision_enabled,
+        native,
+        config_type,
+        protocol.protocol_name(),
+    )
 }
-
 pub(crate) fn validate_resolved_client_vision_protocol(
     vision_enabled: bool,
     protocol: &ResolvedClientProxyConfig,
     config_type: &str,
 ) -> std::io::Result<()> {
+    let native = match protocol {
+        ResolvedClientProxyConfig::Vless { encryption, .. } => Some(!encryption.is_disabled()),
+        _ => None,
+    };
+    check_client_vision(
+        vision_enabled,
+        native,
+        config_type,
+        protocol.protocol_name(),
+    )
+}
+fn check_client_vision(
+    vision_enabled: bool,
+    native: Option<bool>,
+    config_type: &str,
+    name: &str,
+) -> std::io::Result<()> {
     if !vision_enabled {
         return Ok(());
     }
 
-    match protocol {
-        ResolvedClientProxyConfig::Vless { encryption, .. } if !encryption.is_disabled() => {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Native VLESS encryption requires outer TLS/REALITY vision: false; set vision: true on VLESS instead",
-            ))
-        }
-        ResolvedClientProxyConfig::Vless { .. } => Ok(()),
-        other_protocol => Err(std::io::Error::new(
+    match native {
+        Some(true) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Native VLESS encryption requires outer TLS/REALITY vision: false; set vision: true on VLESS instead",
+        )),
+        Some(false) => Ok(()),
+        None => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
                 "{} client config has vision=true but inner protocol is {} (not VLESS). \
                  Vision (XTLS-RPRX-Vision) requires VLESS as the inner protocol. \
                  Either set vision=false or change the inner protocol to VLESS.",
-                config_type,
-                other_protocol.protocol_name()
+                config_type, name
             ),
         )),
     }
@@ -160,36 +160,30 @@ pub(crate) fn validate_server_vision(
     vision: bool,
     protocol: &ServerProxyConfig,
 ) -> std::io::Result<()> {
-    if vision
-        && matches!(protocol, ServerProxyConfig::Vless { decryption, .. } if !decryption.is_disabled())
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Native VLESS decryption requires outer TLS/REALITY vision: false; set vision: true on VLESS instead",
-        ));
-    }
-    if vision && !matches!(protocol, ServerProxyConfig::Vless { .. }) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Server Vision requires VLESS as the inner protocol",
-        ));
-    }
-    Ok(())
+    let native = match protocol {
+        ServerProxyConfig::Vless { decryption, .. } => Some(!decryption.is_disabled()),
+        _ => None,
+    };
+    check_server_vision(vision, native)
 }
-
 pub(crate) fn validate_resolved_server_vision(
     vision: bool,
     protocol: &ResolvedServerProxyConfig,
 ) -> std::io::Result<()> {
-    if vision
-        && matches!(protocol, ResolvedServerProxyConfig::Vless { decryption, .. } if !decryption.is_disabled())
-    {
+    let native = match protocol {
+        ResolvedServerProxyConfig::Vless { decryption, .. } => Some(!decryption.is_disabled()),
+        _ => None,
+    };
+    check_server_vision(vision, native)
+}
+fn check_server_vision(vision: bool, native: Option<bool>) -> std::io::Result<()> {
+    if vision && native == Some(true) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "Native VLESS decryption requires outer TLS/REALITY vision: false; set vision: true on VLESS instead",
         ));
     }
-    if vision && !matches!(protocol, ResolvedServerProxyConfig::Vless { .. }) {
+    if vision && native.is_none() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "Server Vision requires VLESS as the inner protocol",

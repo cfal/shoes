@@ -108,15 +108,11 @@ pub(super) fn resolve_server_config(
                 .key_exchange_groups
                 .validate_zero_rtt(*zero_rtt_handshake)?;
         }
-        embed_pem_from_map(&mut quic_settings.cert, scope.pems);
-        embed_pem_from_map(&mut quic_settings.key, scope.pems);
-        for cert in quic_settings.client_ca_certs.iter_mut() {
-            embed_pem_from_map(cert, scope.pems);
-        }
         validate_server_certificates(
-            &quic_settings.cert,
-            &quic_settings.key,
-            &quic_settings.client_ca_certs,
+            &mut quic_settings.cert,
+            &mut quic_settings.key,
+            &mut quic_settings.client_ca_certs,
+            scope.pems,
             quic_settings.certificate_binding.as_ref(),
         )?;
     }
@@ -195,12 +191,18 @@ pub(super) fn resolve_server_config(
     })
 }
 
-pub(super) fn validate_server_certificates(
-    cert: &str,
-    key: &str,
-    ca: &NoneOrSome<String>,
+fn validate_server_certificates(
+    cert: &mut String,
+    key: &mut String,
+    ca: &mut NoneOrSome<String>,
+    pems: &HashMap<String, String>,
     source: Option<&std::sync::Arc<crate::certificates::Source>>,
 ) -> std::io::Result<()> {
+    embed_pem_from_map(cert, pems);
+    embed_pem_from_map(key, pems);
+    for cert in ca.iter_mut() {
+        embed_pem_from_map(cert, pems);
+    }
     crate::rustls_config_util::try_create_server_config_with_source(
         cert.as_bytes(),
         key.as_bytes(),
@@ -453,15 +455,11 @@ pub(super) fn resolve_server_proxy_config(
                 }
                 let handshake = match config.handshake {
                     ShadowTlsServerHandshakeConfig::Local(mut local) => {
-                        embed_pem_from_map(&mut local.cert, scope.pems);
-                        embed_pem_from_map(&mut local.key, scope.pems);
-                        for cert in local.client_ca_certs.iter_mut() {
-                            embed_pem_from_map(cert, scope.pems);
-                        }
                         validate_server_certificates(
-                            &local.cert,
-                            &local.key,
-                            &local.client_ca_certs,
+                            &mut local.cert,
+                            &mut local.key,
+                            &mut local.client_ca_certs,
+                            scope.pems,
                             None,
                         )?;
                         normalize_fingerprints(&mut local.client_fingerprints, "Client")?;
@@ -719,15 +717,11 @@ pub(super) fn resolve_tls_server(
 ) -> std::io::Result<ResolvedTlsServerConfig> {
     config.key_exchange_groups.validate_vision(config.vision)?;
     validate_server_vision(config.vision, &config.protocol)?;
-    embed_pem_from_map(&mut config.cert, scope.pems);
-    embed_pem_from_map(&mut config.key, scope.pems);
-    for cert in config.client_ca_certs.iter_mut() {
-        embed_pem_from_map(cert, scope.pems);
-    }
     validate_server_certificates(
-        &config.cert,
-        &config.key,
-        &config.client_ca_certs,
+        &mut config.cert,
+        &mut config.key,
+        &mut config.client_ca_certs,
+        scope.pems,
         config.certificate_binding.as_ref(),
     )?;
     normalize_fingerprints(&mut config.client_fingerprints, "Client")?;

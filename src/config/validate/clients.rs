@@ -101,23 +101,12 @@ pub(in crate::config) fn resolve_client_config(
             ));
         }
 
-        embed_optional_pem_from_map(&mut quic_config.cert, named_pems);
-        embed_optional_pem_from_map(&mut quic_config.key, named_pems);
-
-        let crate::config::types::ClientQuicConfig {
-            cert,
-            key,
-            server_fingerprints,
-            ..
-        } = quic_config;
-        if cert.is_none() != key.is_none() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Both client cert and key have to be specified, or both have to be omitted",
-            ));
-        }
-        normalize_fingerprints(server_fingerprints, "Server")?;
-        validate_client_certificates(cert.as_deref(), key.as_deref())?;
+        validate_client_certificates(
+            &mut quic_config.cert,
+            &mut quic_config.key,
+            &mut quic_config.server_fingerprints,
+            named_pems,
+        )?;
     }
 
     #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
@@ -179,17 +168,12 @@ pub(in crate::config) fn validate_client_layer(
             if let Some(sni) = sni {
                 validate_sni(sni)?;
             }
-            embed_optional_pem_from_map(&mut tls_config.cert, named_pems);
-            embed_optional_pem_from_map(&mut tls_config.key, named_pems);
-
-            if tls_config.cert.is_none() != tls_config.key.is_none() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Both client cert and key have to be specified, or both have to be omitted",
-                ));
-            }
-            normalize_fingerprints(&mut tls_config.server_fingerprints, "Server")?;
-            validate_client_certificates(tls_config.cert.as_deref(), tls_config.key.as_deref())?;
+            validate_client_certificates(
+                &mut tls_config.cert,
+                &mut tls_config.key,
+                &mut tls_config.server_fingerprints,
+                named_pems,
+            )?;
         }
 
         ClientProxyConfig::ShadowTls { sni_hostname, .. } => {
@@ -208,10 +192,6 @@ pub(in crate::config) fn validate_client_layer(
             )?;
         }
 
-        ClientProxyConfig::Xhttp(config) => {
-            config.validate()?;
-        }
-
         ClientProxyConfig::Anytls {
             padding_scheme: Some(lines),
             ..
@@ -220,7 +200,8 @@ pub(in crate::config) fn validate_client_layer(
                 .map_err(std::io::Error::other)?;
         }
 
-        ClientProxyConfig::Reality { .. }
+        ClientProxyConfig::Xhttp(_)
+        | ClientProxyConfig::Reality { .. }
         | ClientProxyConfig::Vless { .. }
         | ClientProxyConfig::Vmess { .. }
         | ClientProxyConfig::Direct {}
@@ -238,10 +219,22 @@ pub(in crate::config) fn validate_client_layer(
     Ok(())
 }
 
-pub(super) fn validate_client_certificates(
-    cert: Option<&str>,
-    key: Option<&str>,
+fn validate_client_certificates(
+    cert: &mut Option<String>,
+    key: &mut Option<String>,
+    server_fingerprints: &mut NoneOrSome<String>,
+    named_pems: &HashMap<String, String>,
 ) -> std::io::Result<()> {
+    embed_optional_pem_from_map(cert, named_pems);
+    embed_optional_pem_from_map(key, named_pems);
+    if cert.is_none() != key.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Both client cert and key have to be specified, or both have to be omitted",
+        ));
+    }
+    normalize_fingerprints(server_fingerprints, "Server")?;
+
     if let (Some(cert), Some(key)) = (cert, key) {
         crate::rustls_config_util::try_create_client_config(
             false,
