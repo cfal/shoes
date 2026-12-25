@@ -130,23 +130,9 @@ mod tests {
     #[tokio::test]
     async fn split_window_credit() {
         for window in [4, 6, 8] {
-            crate::http2::stream::credit::tests::transfer(H2MultiStream::new, window, None, |s| {
+            crate::http2::stream::credit::tests::transfer(H2MultiStream::new, window, |s| {
                 s.recv.flow_control().used_capacity()
             })
-            .await;
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "manual throughput measurement"]
-    async fn credit_throughput() {
-        for size in [16384, 256] {
-            crate::http2::stream::credit::tests::transfer(
-                H2MultiStream::new,
-                65535,
-                Some(size),
-                |s| s.recv.flow_control().used_capacity(),
-            )
             .await;
         }
     }

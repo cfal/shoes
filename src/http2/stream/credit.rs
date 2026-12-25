@@ -192,7 +192,6 @@ pub(crate) mod tests {
     pub(crate) async fn transfer<S: AsyncWrite + AsyncRead + Unpin + Send + 'static>(
         make: Make<S>,
         window: u32,
-        read_size: Option<usize>,
         used: fn(&mut S) -> usize,
     ) {
         tokio::time::timeout(std::time::Duration::from_secs(60), async {
@@ -219,59 +218,29 @@ pub(crate) mod tests {
             for (response, send, reader) in pairs {
                 streams.push((send, response.await.unwrap().into_body(), reader));
             }
-            let start = std::time::Instant::now();
             let mut tasks = tokio::task::JoinSet::new();
             for (mut send, recv, mut reader) in streams {
                 tasks.spawn(async move {
-                    if read_size.is_none() {
-                        send.send_data(Bytes::from_static(b"abc"), false).unwrap();
-                        send.send_data(Bytes::new(), false).unwrap();
-                        assert_eq!(reader.read_u8().await.unwrap(), b'a');
-                        assert_eq!(used(&mut reader), 2);
-                    }
+                    send.send_data(Bytes::from_static(b"abc"), false).unwrap();
+                    send.send_data(Bytes::new(), false).unwrap();
+                    assert_eq!(reader.read_u8().await.unwrap(), b'a');
+                    assert_eq!(used(&mut reader), 2);
                     let mut writer = make(send, recv);
                     let write = async {
-                        if read_size.is_some() {
-                            let chunk = vec![42; 16384];
-                            for _ in 0..512 {
-                                writer.write_all(&chunk).await.unwrap();
-                            }
-                        } else {
-                            writer.write_all(b"defghijkl").await.unwrap();
-                        }
+                        writer.write_all(b"defghijkl").await.unwrap();
                         writer.shutdown().await.unwrap();
                     };
                     let read = async {
-                        if let Some(size) = read_size {
-                            let mut buf = vec![0; size];
-                            let mut total = 0;
-                            loop {
-                                let n = reader.read(&mut buf).await.unwrap();
-                                if n == 0 {
-                                    break;
-                                }
-                                total += n;
-                            }
-                            assert_eq!(total, 8 * 1024 * 1024);
-                        } else {
-                            let mut bytes = Vec::new();
-                            reader.read_to_end(&mut bytes).await.unwrap();
-                            assert_eq!(bytes, b"bcdefghijkl");
-                            assert_eq!(used(&mut reader), 0);
-                        }
+                        let mut bytes = Vec::new();
+                        reader.read_to_end(&mut bytes).await.unwrap();
+                        assert_eq!(bytes, b"bcdefghijkl");
+                        assert_eq!(used(&mut reader), 0);
                     };
                     tokio::join!(write, read);
                 });
             }
             while let Some(result) = tasks.join_next().await {
                 result.unwrap();
-            }
-            if let Some(size) = read_size {
-                eprintln!(
-                    "{} four streams {size} byte reads {:.2} MiB/s",
-                    std::any::type_name::<S>(),
-                    32.0 / start.elapsed().as_secs_f64()
-                );
             }
             server_task.abort();
             client_task.abort();
