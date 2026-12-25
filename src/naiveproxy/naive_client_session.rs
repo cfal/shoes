@@ -23,7 +23,7 @@ use tokio::sync::oneshot;
 
 use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
-use crate::http2::{client::format_authority, transport::TransportErrors};
+use crate::http2::transport::TransportErrors;
 
 use super::h2_multi_stream::H2MultiStream;
 use super::naive_padding_stream::{
@@ -114,7 +114,7 @@ impl NaiveClientSession {
         auth_header: &str,
         padding_enabled: bool,
     ) -> io::Result<Box<dyn AsyncStream>> {
-        let authority = format_authority(target);
+        let authority = target.authority();
 
         let mut request = Request::builder()
             .method(Method::CONNECT)
@@ -314,19 +314,19 @@ mod tests {
     fn test_format_authority_ipv4() {
         use std::net::Ipv4Addr;
         let loc = NetLocation::new(Address::Ipv4(Ipv4Addr::new(192, 168, 1, 1)), 8080);
-        assert_eq!(format_authority(&loc), "192.168.1.1:8080");
+        assert_eq!(loc.authority(), "192.168.1.1:8080");
     }
 
     #[test]
     fn test_format_authority_ipv6() {
         use std::net::Ipv6Addr;
         let loc = NetLocation::new(Address::Ipv6(Ipv6Addr::LOCALHOST), 443);
-        assert_eq!(format_authority(&loc), "[::1]:443");
+        assert_eq!(loc.authority(), "[::1]:443");
     }
 
     #[test]
     fn test_format_authority_hostname() {
         let loc = NetLocation::new(Address::Hostname("example.com".to_string()), 443);
-        assert_eq!(format_authority(&loc), "example.com:443");
+        assert_eq!(loc.authority(), "example.com:443");
     }
 }

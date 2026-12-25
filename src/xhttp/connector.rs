@@ -232,13 +232,7 @@ pub(crate) fn build_with_limits(
         .clone()
         .filter(|host| !host.is_empty())
         .or(effective_sni)
-        .unwrap_or_else(|| {
-            if config.address.address().is_ipv6() {
-                format!("[{}]:{}", config.address.address(), config.address.port())
-            } else {
-                config.address.to_string()
-            }
-        });
+        .unwrap_or_else(|| config.address.authority());
     let _: http::uri::Authority = authority.parse().map_err(io::Error::other)?;
     let mode = match xhttp.mode {
         XhttpMode::Auto if reality => XhttpMode::StreamOne,

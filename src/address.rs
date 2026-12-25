@@ -107,6 +107,13 @@ pub struct NetLocation {
 }
 
 impl NetLocation {
+    pub(crate) fn authority(&self) -> String {
+        match self.address() {
+            Address::Ipv6(ip) => format!("[{ip}]:{}", self.port()),
+            _ => self.to_string(),
+        }
+    }
+
     pub const UNSPECIFIED: Self = NetLocation::new(Address::UNSPECIFIED, 0);
 
     pub const fn new(address: Address, port: u16) -> Self {

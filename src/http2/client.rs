@@ -9,6 +9,7 @@ use http::Request;
 use log::debug;
 use tokio::sync::{Notify, oneshot};
 
+#[cfg(test)]
 use crate::address::{Address, NetLocation};
 use crate::async_stream::AsyncStream;
 
@@ -239,15 +240,6 @@ impl StreamReservation {
         let mut stream = H2MultiStream::new(send, recv);
         stream.set_reservation(self);
         Ok((parts, stream))
-    }
-}
-
-/// Format authority for CONNECT request
-pub(crate) fn format_authority(location: &NetLocation) -> String {
-    match location.address() {
-        Address::Ipv6(addr) => format!("[{}]:{}", addr, location.port()),
-        Address::Ipv4(addr) => format!("{}:{}", addr, location.port()),
-        Address::Hostname(host) => format!("{}:{}", host, location.port()),
     }
 }
 
@@ -484,19 +476,19 @@ mod tests {
     fn test_format_authority_ipv4() {
         use std::net::Ipv4Addr;
         let loc = NetLocation::new(Address::Ipv4(Ipv4Addr::new(192, 168, 1, 1)), 8080);
-        assert_eq!(format_authority(&loc), "192.168.1.1:8080");
+        assert_eq!(loc.authority(), "192.168.1.1:8080");
     }
 
     #[test]
     fn test_format_authority_ipv6() {
         use std::net::Ipv6Addr;
         let loc = NetLocation::new(Address::Ipv6(Ipv6Addr::LOCALHOST), 443);
-        assert_eq!(format_authority(&loc), "[::1]:443");
+        assert_eq!(loc.authority(), "[::1]:443");
     }
 
     #[test]
     fn test_format_authority_hostname() {
         let loc = NetLocation::new(Address::Hostname("example.com".to_string()), 443);
-        assert_eq!(format_authority(&loc), "example.com:443");
+        assert_eq!(loc.authority(), "example.com:443");
     }
 }

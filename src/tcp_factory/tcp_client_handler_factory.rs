@@ -513,7 +513,7 @@ fn create_websocket_handler(
         websocket_client_config.early_data_header_name.as_deref(),
         false,
     )?;
-    let authority = crate::http2::client::format_authority(context.hop_location);
+    let authority = context.hop_location.authority();
     let ResolvedWebsocketClientConfig {
         matching_path,
         matching_headers,

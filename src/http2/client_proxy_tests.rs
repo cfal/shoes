@@ -137,7 +137,7 @@ async fn hostname_resolution_is_shared_by_cold_and_warm_opens() {
     let location = NetLocation::from_str("example.com:8443", None).unwrap();
     assert_eq!(
         handler
-            .connect_location(location.into())
+            .connect_location(&location.into())
             .await
             .unwrap()
             .to_string(),
@@ -323,7 +323,7 @@ async fn a_carrier_failure_before_submission_is_a_warm_miss() {
     .unwrap();
     assert!(
         handler
-            .open_h2(generation, reservation, target, true)
+            .open_h2(generation, reservation, &target, true)
             .await
             .unwrap()
             .is_none()
@@ -469,7 +469,7 @@ async fn stale_failure_preserves_replacement() {
         .unwrap();
     assert!(
         handler
-            .open_h2(old, reservation, target.clone(), true)
+            .open_h2(old, reservation, &target, true)
             .await
             .unwrap()
             .is_none()

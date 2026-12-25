@@ -1,5 +1,6 @@
 use crate::tcp::carrier_dialer::CarrierDialer;
 use crate::tcp::tcp_handler::TcpTransport;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -12,7 +13,7 @@ use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::config::HttpVersion;
-use crate::http2::client::{H2ClientSession, StreamReservation, format_authority};
+use crate::http2::client::{H2ClientSession, StreamReservation};
 use crate::resolver::{Resolver, resolve_single_address};
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{
@@ -382,10 +383,10 @@ impl HttpTcpClientHandler {
         }
     }
 
-    async fn connect_location(
+    async fn connect_location<'a>(
         &self,
-        remote_location: ResolvedLocation,
-    ) -> std::io::Result<NetLocation> {
+        remote_location: &'a ResolvedLocation,
+    ) -> std::io::Result<Cow<'a, NetLocation>> {
         // Resolve hostname to IP if resolver is configured.
         // Bypasses DNS issues when the upstream proxy has DNS problems.
         // Uses pre-resolved address if available, otherwise resolves here.
@@ -397,11 +398,10 @@ impl HttpTcpClientHandler {
                     remote_location.location(),
                     resolved_addr
                 );
-                let address = match resolved_addr.ip() {
-                    std::net::IpAddr::V4(ip) => Address::Ipv4(ip),
-                    std::net::IpAddr::V6(ip) => Address::Ipv6(ip),
-                };
-                NetLocation::new(address, resolved_addr.port())
+                Cow::Owned(NetLocation::from_ip_addr(
+                    resolved_addr.ip(),
+                    resolved_addr.port(),
+                ))
             } else if remote_location.address().hostname().is_some() {
                 let socket_addr =
                     resolve_single_address(resolver, remote_location.location()).await?;
@@ -410,16 +410,15 @@ impl HttpTcpClientHandler {
                     remote_location.location(),
                     socket_addr
                 );
-                let address = match socket_addr.ip() {
-                    std::net::IpAddr::V4(ip) => Address::Ipv4(ip),
-                    std::net::IpAddr::V6(ip) => Address::Ipv6(ip),
-                };
-                NetLocation::new(address, socket_addr.port())
+                Cow::Owned(NetLocation::from_ip_addr(
+                    socket_addr.ip(),
+                    socket_addr.port(),
+                ))
             } else {
-                remote_location.into_location()
+                Cow::Borrowed(remote_location.location())
             }
         } else {
-            remote_location.into_location()
+            Cow::Borrowed(remote_location.location())
         })
     }
 
@@ -427,14 +426,14 @@ impl HttpTcpClientHandler {
         &self,
         session: H2ClientSession,
         reservation: StreamReservation,
-        target: ResolvedLocation,
+        target: &ResolvedLocation,
         warm: bool,
     ) -> std::io::Result<Option<TcpClientSetupResult>> {
         let location = self.connect_location(target).await?;
         let mut request = http::Request::builder()
             .method(http::Method::CONNECT)
             .version(http::Version::HTTP_2)
-            .uri(format_authority(&location));
+            .uri(location.authority());
         if let Some(auth) = &self.auth_header {
             let mut value = http::HeaderValue::from_str(auth).map_err(std::io::Error::other)?;
             value.set_sensitive(true);
@@ -534,9 +533,7 @@ impl TcpClientHandler for HttpTcpClientHandler {
         };
         if let Some(session) = cached
             && let Some(reservation) = session.try_reserve()
-            && let Some(result) = self
-                .open_h2(session, reservation, target.clone(), true)
-                .await?
+            && let Some(result) = self.open_h2(session, reservation, &target, true).await?
         {
             return Ok(result);
         }
@@ -559,7 +556,7 @@ impl TcpClientHandler for HttpTcpClientHandler {
             });
         }
         drop(retired);
-        self.open_h2(session, reservation, target, false)
+        self.open_h2(session, reservation, &target, false)
             .await
             .map(|result| result.expect("cold CONNECT cannot be a reuse miss"))
     }
@@ -574,11 +571,11 @@ impl TcpClientHandler for HttpTcpClientHandler {
             let session = H2ClientSession::new(client_stream).await?;
             let reservation = session.reserve();
             return self
-                .open_h2(session, reservation, remote_location, false)
+                .open_h2(session, reservation, &remote_location, false)
                 .await
                 .map(|result| result.expect("cold CONNECT cannot be a reuse miss"));
         }
-        let connect_location = self.connect_location(remote_location).await?;
+        let connect_location = self.connect_location(&remote_location).await?;
 
         let mut connect_str = match connect_location.address() {
             Address::Ipv6(addr) => {
