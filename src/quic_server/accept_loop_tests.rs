@@ -428,7 +428,7 @@ fn failed_handshake_returns_its_permit_for_every_user() {
             server.stop().await;
             ended(&connection).await;
             drop((connection, endpoint));
-            // XHTTP does not log refused handshakes.
+            // XHTTP does not log failed handshakes.
             let taken = records().take();
             let failures = logged(
                 &taken,

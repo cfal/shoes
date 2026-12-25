@@ -20,6 +20,11 @@ const MAX_ADDRESS_BYTES_LEN: usize = 1 + 1 + 255 + 2;
 pub(crate) const MAX_PACKET: usize = MAX_HEADER_LEN + 65535;
 const MAX_HEADER_LEN: usize = 2 + 2 + 2 + 1 + 1 + 2 + MAX_ADDRESS_BYTES_LEN;
 
+/// The endpoint that runs the codec. The two differ on purpose. Only the server accepts empty
+/// hostnames, trailing bytes and a first fragment without an address, and only it checks the
+/// fragment index here; the client leaves that to `UdpFragments`. The client splits a payload
+/// into equal chunks and limits it to 65535 bytes, while the server gives later fragments the
+/// room of the omitted address.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Side {
     Client,

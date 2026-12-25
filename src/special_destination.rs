@@ -53,6 +53,7 @@ pub(crate) fn special_destination_action(
     };
     match protocol {
         AnyTls | Naive | Shadowsocks | Socks => uot,
+        // Snell, VLESS and VMess carry UDP in their own command, and Trojan has no UDP-over-TCP.
         Snell | Trojan | Vless | VlessNativeVision | Vmess => Forward,
     }
 }

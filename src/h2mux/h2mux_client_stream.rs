@@ -575,12 +575,15 @@ mod tests {
             let encoded = encode_error_response(&message);
             // More small frames would make h2 close the connection for excessive load.
             let frames = encoded
-                .chunks(1 + len / 64)
+                .chunks(1 + len / 256)
                 .map(Bytes::copy_from_slice)
                 .collect();
             let error = read_response(frames).await.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::Other);
-            assert!(error.to_string().ends_with(&message), "{len}: {error}");
+            assert_eq!(
+                error.to_string(),
+                format!("Stream to example.com:443 rejected: {message}")
+            );
         }
         for payload in [
             vec![STATUS_ERROR],

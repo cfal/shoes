@@ -91,7 +91,7 @@ mod slide_buffer;
 mod snell;
 mod sniff;
 mod socket_policy;
-#[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
+#[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
 #[cfg_attr(
     all(feature = "ffi", not(any(target_os = "android", target_os = "ios"))),
     allow(

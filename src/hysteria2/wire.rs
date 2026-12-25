@@ -13,6 +13,9 @@ pub(crate) const MAX_ADDRESS_LEN: u64 = 2048;
 const MAX_MESSAGE_LEN: u64 = 2048;
 const MAX_PADDING_LEN: u64 = 4096;
 
+/// The endpoint that runs the codec. The two differ on purpose: the server rejects an empty host
+/// and an invalid fragment index, while the client accepts an empty host and leaves the index to
+/// `UdpFragments`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Side {
     Client,
