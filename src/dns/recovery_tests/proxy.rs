@@ -95,7 +95,7 @@ impl Proxy {
                 .map(|byte| format!("{byte:02x}"))
                 .collect();
             (
-                json!({"type":"tls", "default_target":{"cert":certificate.cert.pem(), "key":certificate.signing_key.serialize_pem(), "protocol":protocol}}),
+                json!({"type":"tls", "default_tls_target":{"cert":certificate.cert.pem(), "key":certificate.signing_key.serialize_pem(), "protocol":protocol}}),
                 json!({"type":"tls", "verify":false, "server_fingerprints":[fingerprint], "sni_hostname":"localhost", "protocol":protocol}),
             )
         };

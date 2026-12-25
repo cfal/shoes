@@ -129,7 +129,7 @@ async fn sudoku_mask_walkers_reach_certificates_rules_clients_and_fake_dns_targe
     std::fs::write(&key, certificate.signing_key.serialize_pem()).unwrap();
     let mut configs: Vec<Config> = serde_json::from_value(json!([{
         "address":"0.0.0.0:1080", "rules":"block-all",
-        "protocol":{"type":"sudoku_mask","protocol":{"type":"tls","default_target":{
+        "protocol":{"type":"sudoku_mask","protocol":{"type":"tls","default_tls_target":{
             "cert":cert, "key":key,
             "protocol":{"type":"socks"},
             "override_rules":[{"masks":"0.0.0.0/0","action":"allow",
@@ -253,7 +253,7 @@ fn sudoku_mask_rejects_non_tcp_transports_even_inside_xhttp() {
     let servers = [
         mask.clone(),
         json!({"type":"xhttp","protocol":mask}),
-        json!({"type":"tls","default_target":{"cert":"unused","key":"unused","protocol":mask}}),
+        json!({"type":"tls","default_tls_target":{"cert":"unused","key":"unused","protocol":mask}}),
         json!({"type":"websocket","targets":[{"protocol":mask}]}),
     ];
     for protocol in servers {
@@ -325,7 +325,7 @@ fn sudoku_mask_preserves_sni_and_existing_immediate_child_constraints() {
         "address": "0.0.0.0:1234",
         "protocol": mask(json!({
             "type": "tls",
-            "default_target": {
+            "default_tls_target": {
                 "cert": cert.cert.pem(),
                 "key": cert.signing_key.serialize_pem(),
                 "protocol": naive
@@ -375,7 +375,7 @@ fn sudoku_mask_rejects_inner_server_placements_in_every_target_branch() {
     for protocol in [
         json!({"type":"xhttp","protocol":inner}),
         json!({"type":"websocket","targets":[{"protocol":inner}]}),
-        json!({"type":"tls","default_target":tls_target}),
+        json!({"type":"tls","default_tls_target":tls_target}),
         json!({"type":"tls","tls_targets":{"localhost":tls_target}}),
         json!({"type":"tls","shadowtls_targets":{"localhost":{
             "password":"secret","handshake":{"address":"localhost:443"},"protocol":inner
@@ -383,7 +383,7 @@ fn sudoku_mask_rejects_inner_server_placements_in_every_target_branch() {
         json!({"type":"tls","reality_targets":{"localhost":{
             "private_key":"unused","dest":"localhost:443","protocol":inner
         }}}),
-        json!({"type":"tls","default_target":{
+        json!({"type":"tls","default_tls_target":{
             "protocol":{"type":"xhttp","protocol":inner}
         }}),
     ] {
@@ -436,7 +436,7 @@ fn sudoku_mask_outer_prefix_preserves_tls_alpn_validation() {
     let xhttp = json!({"type":"xhttp","http_version":"h2","protocol":{"type":"socks"}});
     let mask = |protocol| json!({"type":"sudoku_mask","protocol":protocol});
     for (alpn, valid) in [(json!(["http/1.1"]), false), (json!(["h2"]), true)] {
-        let tls = json!({"type":"tls","default_target":{
+        let tls = json!({"type":"tls","default_tls_target":{
             "cert":"unused","key":"unused","alpn_protocols":alpn,"protocol":xhttp
         }});
         for protocol in [mask(tls.clone()), mask(mask(tls))] {
@@ -1407,7 +1407,7 @@ async fn test_recursive_certificate_embedding() {
     key: '{}/quic.key'
   protocol:
     type: tls
-    sni_targets:
+    tls_targets:
       "example.com":
         cert: '{}/server.crt'
         key: '{}/server.key'

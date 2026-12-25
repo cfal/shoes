@@ -262,7 +262,7 @@ fn recursive_carriers_are_resolved_at_every_consumer_and_in_unused_catalog_leave
     let target = json!({"cert":certificate.cert.pem(),"key":certificate.signing_key.serialize_pem(),
         "protocol":{"type":"socks"},"override_rules":[rule]});
     for protocol in [
-        json!({"type":"tls","default_target":target}),
+        json!({"type":"tls","default_tls_target":target}),
         json!({"type":"tls","tls_targets":{"localhost":target}}),
         json!({"type":"tls","shadowtls_targets":{"localhost":{
             "password":"secret","protocol":{"type":"socks"},

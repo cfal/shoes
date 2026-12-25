@@ -75,7 +75,7 @@ fn legacy_vision(kind: Kind, config: &mut Value, server: bool, transport: Transp
         let target = if !server {
             outer
         } else if matches!(transport, Transport::Tls) {
-            &mut outer["default_target"]
+            &mut outer["default_tls_target"]
         } else {
             &mut outer["reality_targets"]["localhost"]
         };

@@ -34,7 +34,7 @@ fn enable_legacy_vision(config: &mut Value, server: bool, transport: Transport) 
     let target = if !server {
         outer
     } else if matches!(transport, Transport::Tls) {
-        &mut outer["default_target"]
+        &mut outer["default_tls_target"]
     } else {
         &mut outer["reality_targets"]["localhost"]
     };
@@ -323,7 +323,7 @@ async fn exchange_legacy(
     if shoes_server {
         match transport {
             Transport::Tls => {
-                server_config[0]["protocol"]["default_target"]["vision"] = json!(true)
+                server_config[0]["protocol"]["default_tls_target"]["vision"] = json!(true)
             }
             Transport::Reality => {
                 server_config[0]["protocol"]["reality_targets"]["localhost"]["vision"] = json!(true)

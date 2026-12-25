@@ -106,7 +106,7 @@ fn config(kind: Kind, server: bool, port: u16, remote: u16, ws: Ws<'_>) -> Value
                 protocol = if server {
                     json!({
                         "type": "tls",
-                        "default_target": {"cert": cert, "key": key, "protocol": protocol}
+                        "default_tls_target": {"cert": cert, "key": key, "protocol": protocol}
                     })
                 } else {
                     json!({
@@ -538,7 +538,7 @@ async fn vless_mixed_configuration_accepts_plain_and_automatic_but_rejects_other
                     if client_enabled {
                         let protocol = &mut server_config[0]["protocol"];
                         let ws = if tls {
-                            &mut protocol["default_target"]["protocol"]
+                            &mut protocol["default_tls_target"]["protocol"]
                         } else {
                             protocol
                         };

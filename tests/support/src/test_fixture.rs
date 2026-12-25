@@ -884,7 +884,7 @@ impl ProxyTestFixture {
         )
     }
 
-    /// Add a shoes VLESS+TLS server (TLS with sni_targets, no Vision)
+    /// Add a shoes VLESS+TLS server (TLS with tls_targets, no Vision)
     pub fn with_shoes_vless_tls_server(self) -> Self {
         self.add_proxy(ProxyType::ShoesVlessTlsServer, PortKind::Tcp)
     }
@@ -2664,7 +2664,7 @@ impl ProxyTestFixture {
                         r#"- address: "{}:{}"
   protocol:
     type: tls
-    sni_targets:
+    tls_targets:
       test.local:
         cert: {}
         key: {}
@@ -2746,7 +2746,7 @@ impl ProxyTestFixture {
                         r#"- address: "{}:{}"
   protocol:
     type: tls
-    sni_targets:
+    tls_targets:
       test.local:
         cert: {}
         key: {}

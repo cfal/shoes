@@ -886,7 +886,7 @@ fn wrap(
             let field = shoes_protocol_mut(&mut config, server);
             let inner = field.take();
             *field = if server {
-                json!({"type": "tls", "default_target": {"cert": cert, "key": key, "protocol": inner}})
+                json!({"type": "tls", "default_tls_target": {"cert": cert, "key": key, "protocol": inner}})
             } else {
                 json!({"type": "tls", "verify": false, "sni_hostname": "localhost", "protocol": inner})
             };

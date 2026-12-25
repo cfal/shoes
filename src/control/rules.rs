@@ -359,7 +359,7 @@ mod tests {
                 "type": "sudoku_mask",
                 "protocol": {
                     "type": "tls",
-                    "default_target": {
+                    "default_tls_target": {
                         "cert": cert.cert.pem(),
                         "key": cert.signing_key.serialize_pem(),
                         "override_rules": "block-all",
@@ -557,7 +557,7 @@ mod tests {
                 "TLS",
                 plain(json!({
                     "type": "tls",
-                    "default_target": {
+                    "default_tls_target": {
                         "cert": cert_pem,
                         "key": key_pem,
                         "protocol": {"type": "socks"}
@@ -637,7 +637,7 @@ mod tests {
                 "rules": "allow-all-direct",
                 "protocol": {
                     "type": "tls",
-                    "default_target": {
+                    "default_tls_target": {
                         "cert": cert_pem,
                         "key": key_pem,
                         "override_rules": "allow-all-direct",

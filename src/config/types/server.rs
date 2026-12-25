@@ -884,15 +884,9 @@ pub enum ServerProxyConfig {
         shadowsocks: Option<ShadowsocksConfig>,
     },
     Tls {
-        // sni_targets is the previous field name
-        #[serde(default, alias = "sni_targets", alias = "targets")]
+        #[serde(default)]
         tls_targets: HashMap<String, TlsServerConfig>,
-        // default_target is the previous field name
-        #[serde(
-            default,
-            alias = "default_target",
-            skip_serializing_if = "Option::is_none"
-        )]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         default_tls_target: Option<Box<TlsServerConfig>>,
         #[serde(default)]
         shadowtls_targets: HashMap<String, ShadowTlsServerConfig>,

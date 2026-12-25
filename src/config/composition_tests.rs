@@ -363,6 +363,9 @@ fn physical_hop_limit_uses_the_longest_alternative_plus_the_suffix() {
 
 #[test]
 fn release_removed_keys() {
+    let tls_target = json!({"cert":"cert", "key":"key", "protocol":{"type":"socks"}});
+    let tls = json!({"address":"127.0.0.1:0", "protocol":{"type":"tls", "tls_targets":{"a.test":tls_target}}});
+    super::parse_config_yaml(&json!([tls]).to_string()).unwrap();
     let mut failures = Vec::new();
     for (mut entry, path, key, value) in [
         (json!({}), "", "global_limits", json!({})),
@@ -396,6 +399,9 @@ fn release_removed_keys() {
             "aead",
             json!(true),
         ),
+        (tls.clone(), "/protocol", "sni_targets", json!({})),
+        (tls.clone(), "/protocol", "targets", json!({})),
+        (tls, "/protocol", "default_target", tls_target),
     ] {
         let target = entry.pointer_mut(path).unwrap();
         target.as_object_mut().unwrap().remove("client_chain");
@@ -404,7 +410,7 @@ fn release_removed_keys() {
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
-        if !error.contains(key) {
+        if !error.contains(&format!("`{key}`")) && !error.contains(&format!("{key:?}")) {
             failures.push((key, error));
         }
     }

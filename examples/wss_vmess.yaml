@@ -5,7 +5,7 @@
   protocol:
     type: tls
     # Set a default target, for any (or no) SNI
-    default_target:
+    default_tls_target:
       cert: cert.pem
       key: key.pem
       # ..which goes to a websocket server

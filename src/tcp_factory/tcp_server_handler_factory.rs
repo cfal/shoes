@@ -977,7 +977,7 @@ mod tests {
                 "NaiveProxy must be used inside a TLS or Reality protocol",
             ),
             (
-                json!({"type": "tls", "default_target": {"cert": "unused", "key": "unused", "vision": true, "protocol": {"type": "trojan", "password": "do-not-log"}}}),
+                json!({"type": "tls", "default_tls_target": {"cert": "unused", "key": "unused", "vision": true, "protocol": {"type": "trojan", "password": "do-not-log"}}}),
                 ErrorKind::InvalidInput,
                 "Vision requires VLESS",
             ),
