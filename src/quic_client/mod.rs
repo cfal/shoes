@@ -1,5 +1,3 @@
-#[cfg(feature = "fuzzing")]
-pub(crate) mod fuzzing;
 pub(crate) mod hop;
 #[cfg(all(test, feature = "optional-peer-tests"))]
 mod interop;

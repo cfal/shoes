@@ -24,6 +24,7 @@ use crate::{hysteria2::client as hysteria2, tuic::client as tuic};
 
 const QUEUE_SIZE: usize = 64;
 
+#[cfg_attr(feature = "fuzzing", derive(Debug, PartialEq))]
 pub(crate) struct Fragment<'a> {
     pub session: u32,
     pub packet: u16,

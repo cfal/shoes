@@ -15,21 +15,12 @@ use crate::async_stream::{AsyncPing, AsyncStream};
 use crate::tls::wire::{ParsedClientHello, read_client_hello};
 use crate::udp_fragments::{MAX_UDP_PAYLOAD, UdpFragments};
 use crate::xudp::frame::{FrameMetadata, SessionStatus, decode_frame};
-use crate::{hysteria2, quic_client, rule_set, tuic, uot};
+use crate::{hysteria2, rule_set, tuic, uot};
 
 /// Heap available to one rule set, enough for the fixed 64 MiB regex reserve.
 pub const RULE_SET_MEMORY: usize = 128 * 1024 * 1024;
 
-/// A TUIC or Hysteria2 UDP message as either the client or the server decoded it.
-#[derive(Debug, PartialEq)]
-pub(crate) struct Datagram<'a> {
-    pub session: u32,
-    pub packet: u16,
-    pub index: u8,
-    pub count: u8,
-    pub location: Option<NetLocation>,
-    pub payload: &'a [u8],
-}
+pub(crate) use crate::quic_client::udp::Fragment as Datagram;
 
 /// Resolves a read of in-memory input, which never has a reason to wait.
 pub(crate) fn now<T>(future: impl Future<Output = T>) -> T {
@@ -274,7 +265,7 @@ fn datagram_round_trip(
 
 pub fn tuic(data: &[u8]) {
     let server = tuic::server::fuzzing::decode(data);
-    if let Ok(client) = quic_client::fuzzing::decode_tuic(data) {
+    if let Ok(client) = tuic::client::decode(data) {
         assert_eq!(
             tuic::server::fuzzing::command_len(data).unwrap(),
             Some(data.len())
@@ -291,11 +282,8 @@ pub fn tuic(data: &[u8]) {
             datagram_round_trip(
                 message,
                 data.len(),
-                quic_client::fuzzing::encode_tuic,
-                &[
-                    quic_client::fuzzing::decode_tuic,
-                    tuic::server::fuzzing::decode,
-                ],
+                tuic::client::encode,
+                &[tuic::client::decode, tuic::server::fuzzing::decode],
             );
         }
     }
@@ -317,10 +305,17 @@ pub fn tuic(data: &[u8]) {
     }
 }
 
+/// Returns the length of an accepted TCP response.
+fn read_hysteria2_response(data: &[u8]) -> io::Result<usize> {
+    let mut rest = data;
+    now(hysteria2::client::response(&mut rest))?;
+    Ok(data.len() - rest.len())
+}
+
 pub fn hysteria2(data: &[u8]) {
     let server = hysteria2::server::fuzzing::decode(data);
-    let client = quic_client::fuzzing::decode_hysteria2(data);
-    let mut decoders: Vec<Decode> = vec![quic_client::fuzzing::decode_hysteria2];
+    let client = hysteria2::client::decode(data);
+    let mut decoders: Vec<Decode> = vec![hysteria2::client::decode];
     if let Ok(server) = &server {
         assert_eq!(client.as_ref().ok(), Some(server));
         decoders.push(hysteria2::server::fuzzing::decode);
@@ -328,12 +323,7 @@ pub fn hysteria2(data: &[u8]) {
     if let Ok(message) = &client {
         assert!(data.ends_with(message.payload));
         if message.payload.len() <= MAX_UDP_PAYLOAD {
-            datagram_round_trip(
-                message,
-                data.len(),
-                quic_client::fuzzing::encode_hysteria2,
-                &decoders,
-            );
+            datagram_round_trip(message, data.len(), hysteria2::client::encode, &decoders);
         }
     }
 
@@ -349,10 +339,10 @@ pub fn hysteria2(data: &[u8]) {
         );
     }
 
-    if let Ok(used) = quic_client::fuzzing::read_hysteria2_response(data) {
+    if let Ok(used) = read_hysteria2_response(data) {
         // Status, then a message and padding with their longest length prefixes.
         assert!(used <= 1 + 8 + 2048 + 8 + 4096);
-        assert!(quic_client::fuzzing::read_hysteria2_response(&data[..used - 1]).is_err());
+        assert!(read_hysteria2_response(&data[..used - 1]).is_err());
     }
 }
 
