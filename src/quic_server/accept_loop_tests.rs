@@ -291,6 +291,18 @@ pub(super) fn is_refusal(error: &quinn::ConnectionError) -> bool {
     )
 }
 
+/// A server that stops before it has processed the client's last handshake message can only
+/// report the closure as a transport error.
+fn closed_by_server(error: &quinn::ConnectionError) -> bool {
+    match error {
+        quinn::ConnectionError::ApplicationClosed(_) => true,
+        quinn::ConnectionError::ConnectionClosed(frame) => {
+            frame.error_code == quinn::TransportErrorCode::APPLICATION_ERROR
+        }
+        _ => false,
+    }
+}
+
 async fn ended(connection: &quinn::Connection) -> quinn::ConnectionError {
     timeout(LIMIT, connection.closed())
         .await
@@ -352,13 +364,8 @@ fn connection_limits_refuse_excess_peers_for_every_user() {
                 let (next_endpoint, next) = admitted(&server.trusted, server.address).await;
                 assert_eq!(snapshot().connections.active, 1, "{user:?} {cap:?}");
                 server.stop().await;
-                assert!(
-                    matches!(
-                        ended(&next).await,
-                        quinn::ConnectionError::ApplicationClosed(_)
-                    ),
-                    "{user:?} {cap:?}"
-                );
+                let error = ended(&next).await;
+                assert!(closed_by_server(&error), "{user:?} {cap:?}: {error}");
                 drop((next, next_endpoint));
                 settles(|| snapshot().connections.active == 0).await;
                 server.retire().await;
@@ -460,13 +467,8 @@ fn shutdown_cancels_live_connections_for_every_user() {
             assert_eq!(snapshot().connections.active, 2, "{user:?}");
             server.stop().await;
             for connection in [&first, &second] {
-                assert!(
-                    matches!(
-                        ended(connection).await,
-                        quinn::ConnectionError::ApplicationClosed(_)
-                    ),
-                    "{user:?}"
-                );
+                let error = ended(connection).await;
+                assert!(closed_by_server(&error), "{user:?}: {error}");
             }
             settles(|| snapshot().connections.active == 0).await;
             // The handlers were cancelled, not left to end on their own.
