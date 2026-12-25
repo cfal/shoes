@@ -4,7 +4,10 @@ use crate::resolver::NativeResolver;
 use std::sync::Arc;
 
 const PASSWORD: &str = "canary-password";
-const UUID: &str = "abababab-abab-abab-abab-abababababab";
+const UUID: &str = "abababab-abab-4bab-abab-abababababab";
+const UUID_BYTES: [u8; 16] = [
+    0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0x4b, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab,
+];
 
 fn check(value: &impl std::fmt::Debug, secrets: &[&[u8]]) {
     for output in [format!("{value:?}"), format!("{value:#?}")] {
@@ -254,7 +257,13 @@ fn vision_and_reality() {
         },
     };
     let selector = Arc::new(ClientProxySelector::new(vec![]));
-    let secrets = &[UUID.as_bytes(), &[0xab; 16], &[0xcd; 8], &[0xef; 32]];
+    let secrets = &[
+        UUID.as_bytes(),
+        &UUID_BYTES,
+        &[0xab; 16],
+        &[0xcd; 8],
+        &[0xef; 32],
+    ];
     check(
         &VlessTcpClientHandler::new(UUID, false, None, false).unwrap(),
         secrets,
@@ -330,10 +339,10 @@ fn vmess() {
     use crate::vmess::{VmessTcpClientHandler, VmessTcpServerHandler};
     use md5::{Digest, Md5};
     let key = Md5::new()
-        .chain_update([0xab; 16])
+        .chain_update(UUID_BYTES)
         .chain_update(b"c48619fe-8f02-49e0-b9e9-edf763e17e21")
         .finalize();
-    let secrets = &[UUID.as_bytes(), &[0xab; 16], &key[..]];
+    let secrets = &[UUID.as_bytes(), &UUID_BYTES, &key[..]];
     check(
         &VmessTcpClientHandler::new("aes-128-gcm", UUID, false).unwrap(),
         secrets,
