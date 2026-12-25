@@ -93,25 +93,29 @@ struct ParsedArgs {
 }
 
 fn parse_option_prefix(
-    args: &mut Vec<String>,
+    args: &mut std::vec::IntoIter<String>,
     options: &mut CliOptions,
 ) -> Result<Option<Command>, String> {
-    while !args.is_empty() && args[0].starts_with('-') {
-        match args.remove(0).as_str() {
+    while args
+        .as_slice()
+        .first()
+        .is_some_and(|arg| arg.starts_with('-'))
+    {
+        match args.next().unwrap().as_str() {
             "--threads" | "-t" => {
-                if args.is_empty() {
-                    return Err("Missing threads argument.".into());
-                }
-                options.num_threads = match args.remove(0).parse::<usize>() {
+                options.num_threads = match args
+                    .next()
+                    .ok_or("Missing threads argument.")?
+                    .parse::<usize>()
+                {
                     Ok(n) => n,
                     Err(e) => return Err(format!("Invalid thread count: {e}")),
                 };
             }
             "--log-file" | "-l" => {
-                if args.is_empty() {
-                    return Err("Missing log-file argument.".into());
-                }
-                options.log_files.push(args.remove(0));
+                options
+                    .log_files
+                    .push(args.next().ok_or("Missing log-file argument.")?);
             }
             "--dry-run" | "-d" => options.dry_run = true,
             "--no-reload" => options.no_reload = true,
@@ -124,39 +128,42 @@ fn parse_option_prefix(
     Ok(None)
 }
 
-fn parse_args(mut args: Vec<String>) -> Result<ParsedArgs, String> {
+fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
+    let mut args = args.into_iter();
     let mut options = CliOptions::default();
     if let Some(command) = parse_option_prefix(&mut args, &mut options)? {
         return Ok(ParsedArgs { options, command });
     }
 
     // After check, options still apply but every other argument is a config path.
-    if args.first().is_some_and(|arg| arg == "check") {
-        args.remove(0);
+    if args.as_slice().first().is_some_and(|arg| arg == "check") {
+        args.next();
         options.dry_run = true;
         if let Some(command) = parse_option_prefix(&mut args, &mut options)? {
             return Ok(ParsedArgs { options, command });
         }
         return Ok(ParsedArgs {
             options,
-            command: Command::Run(args),
+            command: Command::Run(args.collect()),
         });
     }
 
-    let command = match args.first().map(String::as_str) {
+    let command = match args.as_slice().first().map(String::as_str) {
         Some("version") => Command::Version,
-        Some("generate-tendns-txt") => Command::GenerateTendnsTxt(args[1..].to_vec()),
-        Some("generate-vless-encryption") => Command::GenerateVlessEncryption(args[1..].to_vec()),
+        Some("generate-tendns-txt") => Command::GenerateTendnsTxt(args.skip(1).collect()),
+        Some("generate-vless-encryption") => {
+            Command::GenerateVlessEncryption(args.skip(1).collect())
+        }
         Some("generate-reality-mldsa65-keypair") => Command::GenerateRealityMldsa65Keypair,
         Some("generate-reality-keypair") => Command::GenerateRealityKeypair,
         Some("generate-shadowsocks-2022-password") => {
-            Command::GenerateShadowsocks2022Password(args.get(1).cloned())
+            Command::GenerateShadowsocks2022Password(args.nth(1))
         }
         Some("generate-vless-user-id") => Command::GenerateVlessUserId,
         Some("cleanup-tun") if cfg!(target_os = "linux") && !options.dry_run && args.len() == 1 => {
             Command::CleanupTun
         }
-        _ => Command::Run(args),
+        _ => Command::Run(args.collect()),
     };
     Ok(ParsedArgs { options, command })
 }
@@ -179,9 +186,9 @@ impl Drop for FileLogShutdownGuard {
 }
 
 fn run() -> i32 {
-    let mut raw_args: Vec<String> = std::env::args().collect();
-    let arg0 = raw_args.remove(0);
-    let ParsedArgs { options, command } = match parse_args(raw_args) {
+    let mut raw_args = std::env::args();
+    let arg0 = raw_args.next().unwrap();
+    let ParsedArgs { options, command } = match parse_args(raw_args.collect()) {
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("{error}");
