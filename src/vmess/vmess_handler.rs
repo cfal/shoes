@@ -155,16 +155,12 @@ impl TcpServerHandler for VmessTcpServerHandler {
     ) -> std::io::Result<TcpServerSetupResult> {
         let mut stream_reader = StreamReader::new_with_buffer_size(8192);
 
-        let mut header = self
+        let (server_stream, header) = self
             .authenticate_header(server_stream, &mut stream_reader)
             .await?;
-        let (fixed_header, remote_location) = Self::parse_header(&mut header)?;
-        self.build_stream(
-            header.into_stream(),
-            stream_reader,
-            fixed_header,
-            remote_location,
-        )
+        let (fixed_header, remote_location) = Self::parse_header(&header)?;
+        drop(header);
+        self.build_stream(server_stream, stream_reader, fixed_header, remote_location)
     }
 }
 
@@ -173,7 +169,7 @@ impl VmessTcpServerHandler {
         &self,
         mut server_stream: Box<dyn AsyncStream>,
         stream_reader: &mut StreamReader,
-    ) -> std::io::Result<AeadHeaderReader> {
+    ) -> std::io::Result<(Box<dyn AsyncStream>, Vec<u8>)> {
         let mut cert_hash = [0u8; 16];
         stream_reader
             .read_slice_into(&mut server_stream, &mut cert_hash)
@@ -274,23 +270,14 @@ impl VmessTcpServerHandler {
         }
 
         encrypted_header.truncate(payload_length as usize);
-        Ok(AeadHeaderReader {
-            server_stream,
-            decrypted_header: encrypted_header,
-            cursor: 0,
-        })
+        Ok((server_stream, encrypted_header))
     }
 
-    fn parse_header(
-        header_reader: &mut AeadHeaderReader,
-    ) -> std::io::Result<([u8; 38], NetLocation)> {
-        let mut fnv_hasher = Fnv1aHasher::new();
-
-        // Read fixed 38-byte header first
-        let mut fixed_header = [0u8; 38];
-        header_reader.read_slice_into(&mut fixed_header)?;
-        fnv_hasher.write(&fixed_header);
-
+    fn parse_header(header: &[u8]) -> std::io::Result<([u8; 38], NetLocation)> {
+        let truncated =
+            || std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated VMess header");
+        let (fixed_header, remaining) = header.split_first_chunk::<38>().ok_or_else(truncated)?;
+        let mut offset = fixed_header.len();
         if fixed_header[0] != 1 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -311,29 +298,23 @@ impl VmessTcpServerHandler {
             );
             NetLocation::new(Address::Ipv4(Ipv4Addr::new(0, 0, 0, 0)), 0)
         } else {
-            let remaining = &header_reader.decrypted_header[header_reader.cursor..];
             let (location, len) = VMESS
                 .parse(remaining, vmess_type_error, parse_name)?
-                .ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated VMess header")
-                })?;
-            fnv_hasher.write(&remaining[..len]);
-            header_reader.cursor += len;
+                .ok_or_else(truncated)?;
+            offset += len;
             location
         };
 
         let margin_len: u8 = fixed_header[35] >> 4;
         log::debug!("VMess margin_len: {}, command: {}", margin_len, command);
-        if margin_len > 0 {
-            let mut margin_bytes = allocate_vec(margin_len as usize).into_boxed_slice();
-            header_reader.read_slice_into(&mut margin_bytes)?;
-            fnv_hasher.write(&margin_bytes);
-        }
-
-        let mut check_bytes = [0u8; 4];
-        header_reader.read_slice_into(&mut check_bytes)?;
-
-        let expected_check_value = u32::from_be_bytes(check_bytes[0..4].try_into().unwrap());
+        offset += margin_len as usize;
+        let check = header
+            .get(offset..)
+            .and_then(|rest| rest.first_chunk())
+            .ok_or_else(truncated)?;
+        let expected_check_value = u32::from_be_bytes(*check);
+        let mut fnv_hasher = Fnv1aHasher::new();
+        fnv_hasher.write(&header[..offset]);
         let actual_check_value = fnv_hasher.finish();
         if expected_check_value != actual_check_value {
             return Err(std::io::Error::new(
@@ -342,7 +323,7 @@ impl VmessTcpServerHandler {
             ));
         }
 
-        Ok((fixed_header, remote_location))
+        Ok((*fixed_header, remote_location))
     }
 
     fn build_stream(
@@ -608,32 +589,6 @@ impl VmessTcpServerHandler {
                 format!("Unknown requested protocol: {unknown_protocol_type}"),
             )),
         }
-    }
-}
-
-struct AeadHeaderReader {
-    server_stream: Box<dyn AsyncStream>,
-    decrypted_header: Vec<u8>,
-    cursor: usize,
-}
-
-impl AeadHeaderReader {
-    fn read_slice_into(&mut self, data: &mut [u8]) -> std::io::Result<()> {
-        let len = data.len();
-        let chunk = self
-            .decrypted_header
-            .get(self.cursor..)
-            .and_then(|remaining| remaining.get(..len))
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated VMess header")
-            })?;
-        data.copy_from_slice(chunk);
-        self.cursor += len;
-        Ok(())
-    }
-
-    fn into_stream(self) -> Box<dyn AsyncStream> {
-        self.server_stream
     }
 }
 
@@ -1149,26 +1104,31 @@ mod header_tests {
         }
     }
 
-    #[tokio::test]
-    async fn decrypted_header_reads_are_bounded_and_non_consuming_on_error() {
-        for len in [0, 1, 16, 37, 38] {
-            let (stream, _) = tokio::io::duplex(1);
-            let mut reader = AeadHeaderReader {
-                server_stream: Box::new(stream),
-                decrypted_header: vec![7; len],
-                cursor: 0,
-            };
-            assert_eq!(reader.read_slice_into(&mut [0; 38]).is_ok(), len == 38);
-            if len < 38 {
-                assert_eq!(reader.cursor, 0);
-                reader.read_slice_into(&mut vec![0; len]).unwrap();
-            }
-            reader.read_slice_into(&mut []).unwrap();
-            assert_eq!(
-                reader.read_slice_into(&mut [0]).unwrap_err().kind(),
-                std::io::ErrorKind::UnexpectedEof
-            );
+    #[test]
+    fn decrypted_header_checks_every_truncation_and_ignores_trailing_bytes() {
+        let mut header = vec![0; 38];
+        header[0] = 1;
+        header[35] = 0xf0;
+        header[37] = COMMAND_MUX;
+        header.extend_from_slice(&[7; 15]);
+        let mut hash = Fnv1aHasher::new();
+        hash.write(&header);
+        header.extend_from_slice(&hash.finish().to_be_bytes());
+        for len in 0..header.len() {
+            let error = VmessTcpServerHandler::parse_header(&header[..len]).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+            assert_eq!(error.to_string(), "truncated VMess header");
         }
+        VmessTcpServerHandler::parse_header(&header).unwrap();
+        header.push(0);
+        VmessTcpServerHandler::parse_header(&header).unwrap();
+        header[38] ^= 1;
+        assert_eq!(
+            VmessTcpServerHandler::parse_header(&header)
+                .unwrap_err()
+                .to_string(),
+            "Bad VMess header checksum"
+        );
     }
 
     #[test]
