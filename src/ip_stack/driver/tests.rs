@@ -1633,6 +1633,69 @@ async fn udp_inbound_channel_drops_distinguish_full_and_closed() {
 }
 
 #[test]
+fn pending_write_shutdown_counts_as_local_work() {
+    use super::super::tcp_conn::TcpSocketState;
+
+    let (mut device, mut packets) = queue_device();
+    let start = Instant::from_secs(1);
+    let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, start);
+    let source: SocketAddr = "10.77.0.2:40000".parse().unwrap();
+    let target: SocketAddr = "10.77.0.1:443".parse().unwrap();
+    iface.update_ip_addrs(|ips| ips.push(IpCidr::new(target.ip().into(), 24)).unwrap());
+    let mut socket = tcp_socket(4096);
+    socket.listen(target).unwrap();
+    let mut sockets = SocketSet::new(vec![]);
+    let handle = sockets.add(socket);
+    let control = Arc::new(TcpConnectionControl::new(4096, 4096));
+    let mut entries = TcpFlows::default();
+    entries.insert(
+        handle,
+        TcpEntry {
+            control: control.clone(),
+            remote: source,
+            local: target,
+            outbound: false,
+            established: false,
+            pending_connect: None,
+            pending_accept: None,
+        },
+    );
+    let counts = FlowCounts::default();
+    device.packet = Some(tcp_segment(source, target, 1000, TcpControl::Syn, None));
+    iface.poll(start, &mut device, &mut sockets);
+    let synack = packets.try_recv().unwrap();
+    let ip = Ipv4Packet::new_checked(&*synack).unwrap();
+    let ack = (TcpPacket::new_checked(ip.payload()).unwrap().seq_number() + 1).0 as u32;
+    device.packet = Some(tcp_segment(
+        source,
+        target,
+        1001,
+        TcpControl::None,
+        Some(ack),
+    ));
+    iface.poll(start, &mut device, &mut sockets);
+    assert_eq!(sockets.get::<TcpSocket>(handle).state(), State::Established);
+    control.set_send_state(TcpSocketState::Close);
+
+    // A shutdown observed after the pump must keep the loop awake until the pump closes the socket.
+    assert!(reconcile_tcp(
+        &mut entries,
+        &mut sockets,
+        &counts,
+        &iface,
+        start
+    ));
+    assert_eq!(sockets.get::<TcpSocket>(handle).state(), State::Established);
+    pump_entry(&mut entries, &mut sockets, handle, start);
+    assert_eq!(control.send_state(), TcpSocketState::Closing);
+    assert_eq!(sockets.get::<TcpSocket>(handle).state(), State::FinWait1);
+    iface.poll_egress(start, &mut device, &mut sockets);
+    let fin = packets.try_recv().unwrap();
+    let ip = Ipv4Packet::new_checked(&*fin).unwrap();
+    assert!(TcpPacket::new_checked(ip.payload()).unwrap().fin());
+}
+
+#[test]
 fn expired_orphan_at_output_capacity_emits_rst_and_reclaims() {
     use crate::ip_stack::{TCP_ORPHAN_TIMEOUT, tcp_conn::TcpSocketState, tcp_poll_delay};
 

@@ -1,5 +1,6 @@
 use super::super::test_gate::{GateControl, TestGate};
 use super::*;
+use crate::ip_stack::tcp_conn::TcpSocketState;
 use smoltcp::socket::tcp::SocketBuffer as TcpSocketBuffer;
 use std::os::unix::io::IntoRawFd;
 use std::os::unix::net::{UnixDatagram, UnixStream};

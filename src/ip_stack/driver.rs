@@ -533,9 +533,7 @@ fn reconcile_tcp(
             sockets.remove(handle);
             return false;
         }
-        local_work |= socket.can_recv() && !entry.control.recv_buffer_full()
-            || socket.can_send() && !entry.control.send_buffer_empty()
-            || socket.state() != State::Closed && entry.control.should_abort();
+        local_work |= super::tcp_local_work(socket, &entry.control);
         true
     });
     counts.tcp.store(tcp.len(), Ordering::Relaxed);
