@@ -107,6 +107,11 @@ mod tests {
             &shadowsocks("chacha20-poly1305"),
             &shadowsocks("chacha20-ietf-poly1305"),
         );
+        assert_field(
+            &shadowsocks("aes-128-gcm"),
+            "protocol.cipher",
+            json!("aes-256-gcm"),
+        );
 
         use base64::Engine as _;
         let zero = base64::engine::general_purpose::STANDARD.encode([0; 16]);

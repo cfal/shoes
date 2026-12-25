@@ -658,22 +658,31 @@ async fn reference_request_headers_and_every_truncation_match_server_decoder() {
             "accepted {reason}"
         );
     }
-    // Each prefix needs a fresh AuthID so replay rejection cannot mask a truncation.
-    for length in 0.. {
-        let header = client_request(case).await;
-        let (_, frame) = open_request(&header);
-        if length >= header.len() - frame.len() {
-            assert!(length >= 110);
-            decode_header(case, &header[..header.len() - frame.len()])
-                .await
-                .unwrap();
-            break;
-        }
+    // Each attempt needs a fresh AuthID so replay rejection cannot mask a truncation.
+    let request_header = async || {
+        let mut request = client_request(case).await;
+        let frame_len = open_request(&request).1.len();
+        request.truncate(request.len() - frame_len);
+        request
+    };
+    // The random margin makes headers of 119 to 134 bytes, so the last bytes are cut separately.
+    for length in 0..119 {
+        let header = request_header().await;
         assert!(
             decode_header(case, &header[..length]).await.is_err(),
             "accepted request truncation at {length}"
         );
     }
+    for missing in 1..=16 {
+        let header = request_header().await;
+        assert!(
+            decode_header(case, &header[..header.len() - missing])
+                .await
+                .is_err(),
+            "accepted a request without its last {missing} bytes"
+        );
+    }
+    decode_header(case, &request_header().await).await.unwrap();
 }
 
 const RESPONSES: [&str; 4] = [

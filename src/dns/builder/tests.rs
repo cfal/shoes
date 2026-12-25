@@ -1401,24 +1401,12 @@ async fn websocket_headers_pool_by_value_regardless_of_order() {
         let specs = (1..=8)
             .map(|i| {
                 let token = if i == 8 { last } else { "Bearer first" };
-                let mut headers = [
-                    ("Authorization", token),
-                    ("b", "2"),
-                    ("c", "3"),
-                    ("d", "4"),
-                    ("e", "5"),
-                    ("f", "6"),
-                ];
-                if i % 2 == 0 {
-                    headers.reverse();
-                }
-                let headers = headers
-                    .into_iter()
-                    .collect::<std::collections::HashMap<_, _>>();
+                // Each decoded map has its own hash seed, so equal headers iterate in different orders.
                 json!({
                     "url":format!("tcp://192.0.2.{i}"),
                     "client_chain":{"address":"192.0.2.20:80","protocol":{"type":"websocket",
-                        "matching_headers":headers,"protocol":{"type":"socks"}}}
+                        "matching_headers":{"Authorization":token,"b":"2","c":"3","d":"4","e":"5","f":"6"},
+                        "protocol":{"type":"socks"}}}
                 })
             })
             .collect::<Vec<_>>();

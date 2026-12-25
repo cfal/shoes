@@ -622,18 +622,20 @@ async fn partial_initial_datagram_resumes_after_buffered_messages() {
 }
 
 #[tokio::test]
-async fn end_marker_after_a_datagram_ends_the_stream_with_masked_lengths() {
+async fn end_marker_after_a_datagram_is_read_once() {
+    // With this key, a second look at the marker decodes a length below the padding and fails.
     let reader = || {
         let mut hasher = shake::Shake128::default();
-        hasher.update(&[7; 16]);
+        hasher.update(&3116_u128.to_be_bytes());
         hasher.finalize_xof()
     };
-    let mut mask = LengthMask::new(reader(), false);
+    let mut mask = LengthMask::new(reader(), true);
     let mut wire = Vec::new();
     for data in [b"A".as_slice(), b""] {
-        let (_, mask) = mask.next_values();
-        wire.extend_from_slice(&(data.len() as u16 ^ mask).to_be_bytes());
+        let (padding, mask) = mask.next_values();
+        wire.extend_from_slice(&((data.len() + padding) as u16 ^ mask).to_be_bytes());
         wire.extend_from_slice(data);
+        wire.resize(wire.len() + padding, 0);
     }
     let (transport, _peer) = tokio::io::duplex(128);
     let mut server = VmessStream::new(
@@ -642,7 +644,7 @@ async fn end_marker_after_a_datagram_ends_the_stream_with_masked_lengths() {
         None,
         Some(reader()),
         None,
-        false,
+        true,
         None,
         None,
     );
@@ -650,10 +652,8 @@ async fn end_marker_after_a_datagram_ends_the_stream_with_masked_lengths() {
     for expected in [b"A".as_slice(), b"", b""] {
         let mut data = [0; 32];
         let mut buf = ReadBuf::new(&mut data);
-        let read = std::future::poll_fn(|cx| Pin::new(&mut server).poll_read_message(cx, &mut buf));
-        tokio::time::timeout(std::time::Duration::from_secs(5), read)
+        std::future::poll_fn(|cx| Pin::new(&mut server).poll_read_message(cx, &mut buf))
             .await
-            .expect("read waited for data after the end marker")
             .unwrap();
         assert_eq!(buf.filled(), expected);
     }

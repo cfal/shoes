@@ -11,7 +11,7 @@
 - Breaking: removed the H2MUX client options `max_connections`, `min_streams` and `max_streams`, which never had an effect. `h2mux: {}` turns H2MUX on; an empty `h2mux:` leaves it off.
 - Fixed H2MUX client uploads that could repeat data or stall when the peer's flow-control window was small, and connections to servers that speak first, such as mail servers, which used to hang.
 - TUN, WireGuard and Linux desktop capture now send WebSocket keepalives, close the upstream after an error, and no longer let one slow UDP destination block the others on the same socket. See [TUN limits](https://shoes-rs.github.io/config/tun/).
-- Fixed Snell UDP sessions that stopped for good in one direction when the peer read slowly, VMess UDP datagrams that were joined when several arrived in one read, and VMess UDP sessions that stayed open when the end marker arrived together with a datagram.
+- Fixed Snell UDP sessions that stopped for good in one direction when the peer read slowly, and VMess UDP datagrams that were joined when several arrived in one read.
 - Proxy chains now pass bytes that arrive together with an intermediate proxy's reply on to the next hop. They used to be dropped or to fail the connection.
 - HTTP/2 CONNECT sessions are now also reused behind ShadowTLS and WebSocket, and after XHTTP, NaiveProxy, AnyTLS, Hysteria2 and TUIC hops. Different routes never share a session.
 - VLESS and AnyTLS fallback now tries every address of the destination.
