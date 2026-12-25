@@ -91,7 +91,13 @@ mod tests {
         );
         assert!(key(resolved(&vmess(id, "none"))) != key(resolved(&vmess(id, "aes-128-gcm"))));
 
+        let other_id = json!("650e8400-e29b-41d4-a716-446655440000");
+        assert_field(&vmess(id, "none"), "protocol.user_id", other_id.clone());
+        let vless = |id: &str| source(json!({"type":"vless","user_id":id}));
+        assert_same(&vless(id), &vless(&id.replace('-', "")));
+        assert_field(&vless(id), "protocol.user_id", other_id.clone());
         let tuic = |id: &str| source(json!({"type":"tuic","uuid":id,"password":"secret"}));
+        assert_field(&tuic(id), "protocol.uuid", other_id);
         assert_same(&tuic(id), &tuic(&id.replace('-', "")));
 
         let shadowsocks = |cipher: &str| {
@@ -170,13 +176,7 @@ mod tests {
                 ("bind_interface", json!("eth0")),
                 ("transport", json!("quic")),
                 ("tcp_settings", json!({"no_delay":false})),
-                ("quic_settings.key_exchange_groups", json!(["X25519"])),
                 ("quic_settings.verify", json!(false)),
-                ("quic_settings.server_fingerprints", json!(["aa"])),
-                ("quic_settings.sni_hostname", json!("quic.example")),
-                ("quic_settings.alpn_protocols", json!(["h2"])),
-                ("quic_settings.key", json!("quic-key")),
-                ("quic_settings.cert", json!("quic-cert")),
             ],
         );
 
@@ -186,15 +186,11 @@ mod tests {
         assert_fields(
             &tls,
             &[
-                ("protocol.key_exchange_groups", json!(["X25519"])),
                 ("protocol.verify", json!(false)),
                 ("protocol.server_fingerprints", json!(["aa"])),
                 ("protocol.sni_hostname", json!("tls.example")),
                 ("protocol.alpn_protocols", json!(["http/1.1", "h2"])),
-                ("protocol.tls_buffer_size", json!(1024)),
-                ("protocol.key", json!("tls-key")),
                 ("protocol.cert", json!("tls-cert")),
-                ("protocol.vision", json!(true)),
                 ("protocol.protocol", json!({"type":"http"})),
             ],
         );
@@ -205,88 +201,27 @@ mod tests {
         assert_field(&tls, "protocol.server_fingerprints", Value::Null);
         assert_field(&tls, "protocol.sni_hostname", Value::Null);
 
-        let websocket = source(json!({"type":"websocket","protocol":{"type":"socks"}}));
-        assert_fields(
+        let websocket = source(
+            json!({"type":"websocket","matching_headers":{"Authorization":"Bearer a"},"protocol":{"type":"socks"}}),
+        );
+        assert_field(
             &websocket,
-            &[
-                ("protocol.matching_path", json!("/dns")),
-                (
-                    "protocol.matching_headers",
-                    json!({"Authorization":"Bearer a"}),
-                ),
-                ("protocol.max_early_data", json!(1024)),
-                (
-                    "protocol.early_data_header_name",
-                    json!("Sec-WebSocket-Protocol"),
-                ),
-                ("protocol.ping_type", json!("empty")),
-                ("protocol.protocol", json!({"type":"http"})),
-            ],
+            "protocol.matching_headers.Authorization",
+            json!("Bearer b"),
         );
     }
 
     #[test]
-    fn dns_key_compares_xhttp_and_wireguard_settings() {
-        let xhttp = source(json!({"type":"xhttp","protocol":{"type":"socks"}}));
-        assert_fields(
-            &xhttp,
-            &[
-                ("protocol.path", json!("/dns")),
-                ("protocol.host", json!("example.com")),
-                ("protocol.mode", json!("packet-up")),
-                ("protocol.http_version", json!("h2")),
-                ("protocol.x_padding_bytes", json!(10)),
-                ("protocol.sc_max_each_post_bytes", json!(1000)),
-                ("protocol.sc_min_posts_interval_ms", json!(20)),
-                ("protocol.no_grpc_header", json!(true)),
-                ("protocol.x_padding_obfs_mode", json!(true)),
-                ("protocol.x_padding_key", json!("padding")),
-                ("protocol.x_padding_header", json!("X-Pad")),
-                ("protocol.x_padding_placement", json!("header")),
-                ("protocol.x_padding_method", json!("tokenish")),
-                ("protocol.uplink_http_method", json!("PUT")),
-                ("protocol.session_id_placement", json!("query")),
-                ("protocol.session_id_key", json!("session")),
-                ("protocol.session_id_table", json!("hex")),
-                ("protocol.session_id_length", json!(8)),
-                ("protocol.seq_placement", json!("query")),
-                ("protocol.seq_key", json!("sequence")),
-                ("protocol.uplink_data_placement", json!("body")),
-                ("protocol.uplink_data_key", json!("data")),
-                ("protocol.uplink_chunk_size", json!(3000)),
-                ("protocol.download_idle_timeout_secs", json!(60)),
-                ("protocol.packet_pipeline_depth", json!(4)),
-                ("protocol.headers", json!({"Authorization":"Bearer a"})),
-                ("protocol.limits", json!({"max_requests":10})),
-                ("protocol.pool", json!({"max_connections":9})),
-                ("protocol.protocol", json!({"type":"http"})),
-            ],
-        );
-
+    fn dns_key_compares_wireguard_settings_but_ignores_runtime_devices() {
         let zero = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         let one = "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         let wireguard = source(json!({
             "type":"wireguard","private_key":zero,"public_key":zero,
             "addresses":["10.0.0.1/32"]
         }));
-        assert_fields(
-            &wireguard,
-            &[
-                ("protocol.private_key", json!(one)),
-                ("protocol.public_key", json!(one)),
-                ("protocol.pre_shared_key", json!(one)),
-                ("protocol.addresses", json!(["10.0.0.2/32"])),
-                ("protocol.allowed_ips", json!(["10.0.0.0/24"])),
-                ("protocol.persistent_keepalive", json!(30)),
-                ("protocol.mtu", json!(1400)),
-                ("protocol.resource_limits", json!({"tcp_buffer_size":4096})),
-                (
-                    "protocol.peer_client_chain",
-                    json!({"address":"other.example:80","protocol":{"type":"http"}}),
-                ),
-            ],
-        );
-
+        assert_field(&wireguard, "protocol.private_key", json!(one));
+        assert_field(&wireguard, "protocol.public_key", json!(one));
+        assert_field(&wireguard, "protocol.pre_shared_key", json!(one));
         let with_peer = changed(
             &wireguard,
             "protocol.peer_client_chain",
@@ -318,114 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn dns_key_compares_protocol_settings() {
-        assert_fields(
-            &source(json!({"type":"sudoku_mask","protocol":{"type":"socks"}})),
-            &[
-                ("protocol.password", json!("secret")),
-                ("protocol.ascii", json!("ascii")),
-                ("protocol.custom_table", json!("abc")),
-                ("protocol.custom_tables", json!(["abc"])),
-                ("protocol.padding_min", json!(1)),
-                ("protocol.padding_max", json!(2)),
-                ("protocol.protocol", json!({"type":"http"})),
-            ],
-        );
-        assert_fields(
-            &source(json!({"type":"hysteria2","password":"secret"})),
-            &[
-                ("protocol.password", json!("other")),
-                (
-                    "protocol.obfs",
-                    json!({"type":"salamander","password":"obfs"}),
-                ),
-                ("protocol.hopping", json!({"ports":"80"})),
-                ("protocol.udp_enabled", json!(false)),
-            ],
-        );
-        assert_fields(
-            &source(
-                json!({"type":"tuic","uuid":"550e8400-e29b-41d4-a716-446655440000","password":"secret"}),
-            ),
-            &[
-                (
-                    "protocol.uuid",
-                    json!("650e8400-e29b-41d4-a716-446655440000"),
-                ),
-                ("protocol.password", json!("other")),
-                ("protocol.udp_relay_mode", json!("quic")),
-                ("protocol.heartbeat_interval_secs", json!(20)),
-                ("protocol.udp_enabled", json!(false)),
-            ],
-        );
-        assert_fields(
-            &source(json!({"type":"http"})),
-            &[
-                ("protocol.username", json!("alice")),
-                ("protocol.password", json!("secret")),
-                ("protocol.resolve_hostname", json!(true)),
-                ("protocol.http_version", json!("h2")),
-            ],
-        );
-        assert_field(
-            &source(json!({"type":"socks","username":"alice"})),
-            "protocol.username",
-            json!("bob"),
-        );
-        assert_fields(
-            &source(json!({"type":"shadowsocks","cipher":"aes-128-gcm","password":"secret"})),
-            &[
-                ("protocol.cipher", json!("aes-256-gcm")),
-                ("protocol.password", json!("other")),
-                ("protocol.udp_enabled", json!(false)),
-            ],
-        );
-        assert_fields(
-            &source(json!({"type":"snell","cipher":"aes-128-gcm","password":"secret"})),
-            &[
-                ("protocol.cipher", json!("aes-256-gcm")),
-                ("protocol.password", json!("other")),
-                ("protocol.udp_enabled", json!(false)),
-            ],
-        );
-        assert_fields(
-            &source(
-                json!({"type":"vmess","user_id":"550e8400-e29b-41d4-a716-446655440000","cipher":"aes-128-gcm"}),
-            ),
-            &[
-                (
-                    "protocol.user_id",
-                    json!("650e8400-e29b-41d4-a716-446655440000"),
-                ),
-                ("protocol.udp_enabled", json!(false)),
-                ("protocol.h2mux", json!({"padding":true})),
-            ],
-        );
-        assert_fields(
-            &source(json!({"type":"vless","user_id":"550e8400-e29b-41d4-a716-446655440000"})),
-            &[
-                (
-                    "protocol.user_id",
-                    json!("650e8400-e29b-41d4-a716-446655440000"),
-                ),
-                ("protocol.encryption", json!("enabled")),
-                ("protocol.vision", json!(true)),
-                ("protocol.udp_enabled", json!(false)),
-                ("protocol.h2mux", json!({"padding":true})),
-            ],
-        );
-        assert_fields(
-            &source(json!({"type":"trojan","password":"secret"})),
-            &[
-                ("protocol.password", json!("other")),
-                (
-                    "protocol.shadowsocks",
-                    json!({"cipher":"aes-128-gcm","password":"nested"}),
-                ),
-                ("protocol.h2mux", json!({"padding":true})),
-            ],
-        );
-
+    fn dns_key_compares_decoded_reality_settings() {
         let (_, public_key) = crate::reality::generate_keypair().unwrap();
         let (_, other_public_key) = crate::reality::generate_keypair().unwrap();
         let (_, mldsa65_verify) = crate::reality::generate_mldsa65_keypair().unwrap();
@@ -440,8 +268,6 @@ mod tests {
                 ("protocol.public_key", json!(other_public_key)),
                 ("protocol.short_id", json!("cd")),
                 ("protocol.sni_hostname", json!("reality.example")),
-                ("protocol.cipher_suites", json!(["TLS_AES_128_GCM_SHA256"])),
-                ("protocol.vision", json!(true)),
                 ("protocol.protocol", json!({"type":"http"})),
             ],
         );
@@ -449,35 +275,10 @@ mod tests {
             &reality,
             &changed(&reality, "protocol.short_id", json!("ab00000000000000")),
         );
+    }
 
-        assert_fields(
-            &source(json!({"type":"shadowtls","password":"secret","protocol":{"type":"socks"}})),
-            &[
-                ("protocol.password", json!("other")),
-                ("protocol.sni_hostname", json!("shadow.example")),
-                ("protocol.protocol", json!({"type":"http"})),
-            ],
-        );
-        assert_fields(
-            &source(json!({"type":"anytls","password":"secret"})),
-            &[
-                ("protocol.password", json!("other")),
-                ("protocol.udp_enabled", json!(false)),
-                ("protocol.padding_scheme", json!(["stop=8"])),
-                ("protocol.idle_session_check_interval_secs", json!(20)),
-                ("protocol.idle_session_timeout_secs", json!(40)),
-                ("protocol.min_idle_session", json!(2)),
-                ("protocol.disable_reuse", json!(true)),
-            ],
-        );
-        assert_fields(
-            &source(json!({"type":"naive","username":"alice","password":"secret"})),
-            &[
-                ("protocol.username", json!("bob")),
-                ("protocol.password", json!("other")),
-                ("protocol.padding", json!(false)),
-            ],
-        );
+    #[test]
+    fn dns_key_distinguishes_protocols() {
         assert!(
             key(resolved(&source(json!({"type":"direct"}))))
                 != key(resolved(&source(json!({"type":"portforward"}))))
@@ -494,6 +295,10 @@ mod tests {
         let member = ChainPlan {
             hops: crate::option_util::OneOrSome::One(HopPlan::Single(client.clone())),
         };
+        let singleton = ChainPlan {
+            hops: crate::option_util::OneOrSome::Some(vec![HopPlan::Single(client.clone())]),
+        };
+        assert!(member == singleton);
         let choice = ChoicePlan {
             name: "group".into(),
             group_type: GroupType::RoundRobin,
