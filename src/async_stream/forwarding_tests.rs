@@ -107,18 +107,6 @@ fn identifier(text: &str) -> String {
         .collect()
 }
 
-fn declared_methods(trait_name: &str) -> Vec<String> {
-    let (_, mut methods) = declared_traits()
-        .into_iter()
-        .find(|(name, _)| name == trait_name)
-        .unwrap_or_else(|| panic!("trait {trait_name} is not declared"));
-    methods.sort();
-    // plain_tcp is declared on Linux only.
-    #[cfg(not(target_os = "linux"))]
-    methods.retain(|method| method != "plain_tcp");
-    methods
-}
-
 fn names(calls: &Calls) -> Vec<String> {
     let mut names: Vec<String> = calls
         .lock()
@@ -381,12 +369,20 @@ impl AsyncSessionMessageStream for Recorder {
 // Calls every method of one trait through a boxed and through a borrowed stream. Each call
 // must reach the recorder for every method the trait declares.
 fn check_forwarding(
+    remaining: &mut Vec<(String, Vec<String>)>,
     trait_name: &str,
     tcp: &Arc<TcpStream>,
     boxed: fn(Recorder),
     borrowed: fn(Recorder),
 ) {
-    let declared = declared_methods(trait_name);
+    let index = remaining
+        .iter()
+        .position(|(name, _)| name == trait_name)
+        .unwrap_or_else(|| panic!("unexpected or duplicate trait {trait_name}"));
+    let (_, mut declared) = remaining.swap_remove(index);
+    #[cfg(not(target_os = "linux"))]
+    declared.retain(|method| method != "plain_tcp");
+    declared.sort();
     for (path, drive) in [("Box", boxed), ("&mut", borrowed)] {
         let calls = Calls::default();
         drive(Recorder::new(calls.clone(), Arc::clone(tcp)));
@@ -395,7 +391,7 @@ fn check_forwarding(
 }
 
 macro_rules! forwarded {
-    ($checked:expr, $tcp:expr, $trait_:ident, |$stream:ident| $calls:expr) => {{
+    ($remaining:expr, $tcp:expr, $trait_:ident, |$stream:ident| $calls:expr) => {{
         // Generic over the wrapper: with a `&mut dyn Trait` parameter, a box would be dereferenced
         // and the calls would reach the recorder without the forwarding impls.
         fn drive<S: $trait_ + Unpin>(mut stream: S) {
@@ -403,12 +399,12 @@ macro_rules! forwarded {
             $calls
         }
         check_forwarding(
+            $remaining,
             stringify!($trait_),
             $tcp,
             |recorder| drive::<Box<dyn $trait_ + Unpin>>(Box::new(recorder)),
             |mut recorder| drive::<&mut (dyn $trait_ + Unpin)>(&mut recorder),
         );
-        ($checked).push(stringify!($trait_));
     }};
 }
 
@@ -419,13 +415,15 @@ async fn forwards_every_method_through_box_and_reference() {
         .await
         .unwrap();
     let tcp = Arc::new(tcp);
-    let mut checked: Vec<&str> = Vec::new();
+    let mut remaining = declared_traits();
+    // The extension trait has a blanket implementation.
+    remaining.retain(|(name, methods)| !methods.is_empty() && name != "AsyncShutdownMessageExt");
 
-    forwarded!(&mut checked, &tcp, AsyncPing, |stream| {
+    forwarded!(&mut remaining, &tcp, AsyncPing, |stream| {
         assert!(stream.supports_ping());
         assert!(ready(pinned(stream).poll_write_ping(&mut cx())));
     });
-    forwarded!(&mut checked, &tcp, AsyncStream, |stream| {
+    forwarded!(&mut remaining, &tcp, AsyncStream, |stream| {
         assert_eq!(stream.local_addr(), address(1));
         assert_eq!(stream.peer_addr(), address(2));
         assert!(stream.flow().is_some());
@@ -434,24 +432,24 @@ async fn forwards_every_method_through_box_and_reference() {
         assert_eq!(stream.preferred_write_size(), NonZeroUsize::new(4096));
     });
 
-    forwarded!(&mut checked, &tcp, AsyncReadMessage, |stream| {
+    forwarded!(&mut remaining, &tcp, AsyncReadMessage, |stream| {
         assert!(!stream.read_message_eof_on_empty());
         ready(pinned(stream).poll_read_message(&mut cx(), &mut ReadBuf::new(&mut [0])));
     });
-    forwarded!(&mut checked, &tcp, AsyncWriteMessage, |stream| {
+    forwarded!(&mut remaining, &tcp, AsyncWriteMessage, |stream| {
         ready(pinned(stream).poll_write_message(&mut cx(), b"x"));
     });
-    forwarded!(&mut checked, &tcp, AsyncFlushMessage, |stream| {
+    forwarded!(&mut remaining, &tcp, AsyncFlushMessage, |stream| {
         ready(pinned(stream).poll_flush_message(&mut cx()));
     });
-    forwarded!(&mut checked, &tcp, AsyncShutdownMessage, |stream| {
+    forwarded!(&mut remaining, &tcp, AsyncShutdownMessage, |stream| {
         ready(pinned(stream).poll_shutdown_message(&mut cx()));
     });
-    forwarded!(&mut checked, &tcp, AsyncMessageStream, |stream| {
+    forwarded!(&mut remaining, &tcp, AsyncMessageStream, |stream| {
         assert!(stream.flow().is_some());
     });
 
-    forwarded!(&mut checked, &tcp, AsyncReadTargetedMessage, |stream| {
+    forwarded!(&mut remaining, &tcp, AsyncReadTargetedMessage, |stream| {
         assert!(!stream.targeted_eof_on_empty());
         assert_eq!(
             ready(
@@ -460,7 +458,7 @@ async fn forwards_every_method_through_box_and_reference() {
             location("read.example")
         );
     });
-    forwarded!(&mut checked, &tcp, AsyncWriteSourcedMessage, |stream| {
+    forwarded!(&mut remaining, &tcp, AsyncWriteSourcedMessage, |stream| {
         assert!(!stream.supports_hostname_source());
         ready(pinned(stream).poll_write_sourced_message(
             &mut cx(),
@@ -468,17 +466,17 @@ async fn forwards_every_method_through_box_and_reference() {
             &location("source.example"),
         ));
     });
-    forwarded!(&mut checked, &tcp, AsyncTargetedMessageStream, |stream| {
+    forwarded!(&mut remaining, &tcp, AsyncTargetedMessageStream, |stream| {
         assert_eq!(stream.peer_addr(), address(2));
     });
 
-    forwarded!(&mut checked, &tcp, AsyncReadSourcedMessage, |stream| {
+    forwarded!(&mut remaining, &tcp, AsyncReadSourcedMessage, |stream| {
         assert_eq!(
             ready(pinned(stream).poll_read_sourced_message(&mut cx(), &mut ReadBuf::new(&mut [0]))),
             address(3).unwrap()
         );
     });
-    forwarded!(&mut checked, &tcp, AsyncWriteTargetedMessage, |stream| {
+    forwarded!(&mut remaining, &tcp, AsyncWriteTargetedMessage, |stream| {
         ready(pinned(stream).poll_write_targeted_message(
             &mut cx(),
             b"x",
@@ -486,14 +484,14 @@ async fn forwards_every_method_through_box_and_reference() {
         ));
     });
 
-    forwarded!(&mut checked, &tcp, AsyncReadSessionMessage, |stream| {
+    forwarded!(&mut remaining, &tcp, AsyncReadSessionMessage, |stream| {
         assert_eq!(
             ready(pinned(stream).poll_read_session_message(&mut cx(), &mut ReadBuf::new(&mut [0]))),
             (SESSION, location("session.example"))
         );
         assert_eq!(stream.take_closed_session(), Some(SESSION));
     });
-    forwarded!(&mut checked, &tcp, AsyncWriteSessionMessage, |stream| {
+    forwarded!(&mut remaining, &tcp, AsyncWriteSessionMessage, |stream| {
         ready(pinned(stream).poll_write_session_message(
             &mut cx(),
             SESSION,
@@ -501,19 +499,9 @@ async fn forwards_every_method_through_box_and_reference() {
             &location("session.example"),
         ));
     });
-    forwarded!(&mut checked, &tcp, AsyncSessionMessageStream, |stream| {
+    forwarded!(&mut remaining, &tcp, AsyncSessionMessageStream, |stream| {
         assert_eq!(stream.peer_addr(), address(2));
     });
 
-    // A blanket impl already covers these traits for boxed and borrowed streams.
-    let blanket = ["AsyncShutdownMessageExt"];
-    let mut declared: Vec<String> = declared_traits()
-        .into_iter()
-        .filter(|(_, methods)| !methods.is_empty())
-        .map(|(name, _)| name)
-        .filter(|name| !blanket.contains(&name.as_str()))
-        .collect();
-    checked.sort();
-    declared.sort();
-    assert_eq!(checked, declared);
+    assert!(remaining.is_empty(), "untested traits: {remaining:?}");
 }
