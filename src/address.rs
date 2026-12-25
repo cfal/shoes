@@ -198,14 +198,6 @@ impl NetLocation {
         Self { address, port }
     }
 
-    pub fn components(&self) -> (&Address, u16) {
-        (&self.address, self.port)
-    }
-
-    pub fn unwrap_components(self) -> (Address, u16) {
-        (self.address, self.port)
-    }
-
     pub fn address(&self) -> &Address {
         &self.address
     }

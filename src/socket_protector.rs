@@ -17,7 +17,6 @@
 //! `protect(fd: Int): Boolean` and adapts it to [`SocketProtector`].
 
 use std::io;
-#[cfg(unix)]
 use std::os::unix::io::RawFd;
 use std::sync::Arc;
 
@@ -36,12 +35,7 @@ pub trait SocketProtector: Send + Sync {
     /// # Returns
     /// * `Ok(())` if protection succeeded.
     /// * `Err(...)` if protection failed (connection should be aborted).
-    #[cfg(unix)]
     fn protect(&self, fd: RawFd) -> io::Result<()>;
-
-    /// Protect a socket from VPN routing (non-Unix stub).
-    #[cfg(not(unix))]
-    fn protect(&self, fd: i32) -> io::Result<()>;
 }
 
 /// A no-op socket protector for platforms that don't need protection.
@@ -51,13 +45,7 @@ pub trait SocketProtector: Send + Sync {
 pub struct NoOpSocketProtector;
 
 impl SocketProtector for NoOpSocketProtector {
-    #[cfg(unix)]
     fn protect(&self, _fd: RawFd) -> io::Result<()> {
-        Ok(())
-    }
-
-    #[cfg(not(unix))]
-    fn protect(&self, _fd: i32) -> io::Result<()> {
         Ok(())
     }
 }
@@ -83,13 +71,7 @@ impl<F> SocketProtector for FnSocketProtector<F>
 where
     F: Fn(i32) -> io::Result<()> + Send + Sync,
 {
-    #[cfg(unix)]
     fn protect(&self, fd: RawFd) -> io::Result<()> {
-        (self.protect_fn)(fd)
-    }
-
-    #[cfg(not(unix))]
-    fn protect(&self, fd: i32) -> io::Result<()> {
         (self.protect_fn)(fd)
     }
 }
@@ -152,7 +134,6 @@ pub fn get_global_socket_protector() -> Arc<dyn SocketProtector> {
 /// # Returns
 /// * `Ok(())` if protection succeeded or no protector is set.
 /// * `Err(...)` if protection failed.
-#[cfg(unix)]
 pub fn protect_socket(fd: RawFd) -> io::Result<()> {
     let protector = GLOBAL_SOCKET_PROTECTOR.read().unwrap().clone();
     match protector {
@@ -165,12 +146,6 @@ pub fn protect_socket(fd: RawFd) -> io::Result<()> {
         }
         None => Ok(()),
     }
-}
-
-/// Protect a socket using the global protector (non-Unix stub).
-#[cfg(not(unix))]
-pub fn protect_socket(fd: i32) -> io::Result<()> {
-    get_global_socket_protector().protect(fd)
 }
 
 #[cfg(test)]
