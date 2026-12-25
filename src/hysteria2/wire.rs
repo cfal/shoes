@@ -211,3 +211,104 @@ pub(crate) fn encode_datagram<'a>(
         data.freeze()
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire_vectors::DATAGRAMS;
+
+    #[test]
+    fn datagrams() {
+        for side in [Side::Client, Side::Server] {
+            for (name, _, wire) in DATAGRAMS {
+                let target = NetLocation::from_str(name, None).unwrap();
+                let msg = decode_datagram(wire, side).unwrap();
+                assert_eq!(
+                    (
+                        msg.session_id,
+                        msg.packet_id,
+                        msg.fragment_count,
+                        msg.fragment_id
+                    ),
+                    (258, 772, 1, 0)
+                );
+                assert_eq!(msg.location, target);
+                assert_eq!(msg.payload, b"abc");
+                let header = wire.len() - 3;
+                for end in 0..header {
+                    assert!(decode_datagram(&wire[..end], side).is_err());
+                }
+                for end in header..wire.len() {
+                    assert_eq!(
+                        decode_datagram(&wire[..end], side).unwrap().payload,
+                        &wire[header..end]
+                    );
+                }
+                let mut extra = wire.to_vec();
+                extra.push(42);
+                assert_eq!(decode_datagram(&extra, side).unwrap().payload, b"abc*");
+                for (offset, value) in [(8, 0), (8, 63), (9, 255)] {
+                    let mut invalid = wire.to_vec();
+                    invalid[offset] = value;
+                    assert!(decode_datagram(&invalid, side).is_err());
+                }
+                // sing-quic bypasses defragmentation when count is one, regardless of the index.
+                let mut single = wire.to_vec();
+                single[6] = 1;
+                match side {
+                    Side::Client => {
+                        assert_eq!(decode_datagram(&single, side).unwrap().fragment_id, 0)
+                    }
+                    Side::Server => assert!(decode_datagram(&single, side).is_err()),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn authority_boundaries() {
+        let empty = b"\0\0\x01\x02\x03\x04\0\x01\x03:53abc";
+        assert_eq!(
+            decode_datagram(empty, Side::Client)
+                .unwrap()
+                .location
+                .to_string(),
+            ":53"
+        );
+        assert!(decode_datagram(empty, Side::Server).is_err());
+        let name = "n".repeat(255);
+        let target = NetLocation::from_str(&format!("{name}:53"), None).unwrap();
+        let mut long = b"\0\0\x01\x02\x03\x04\0\x01\x41\x02".to_vec();
+        long.extend(name.as_bytes());
+        long.extend(b":53abc");
+        let encoded = crate::hysteria2::client::encode(258, 772, &target, b"abc", 1200).unwrap();
+        assert_eq!(&encoded[0][..], long);
+        for side in [Side::Client, Side::Server] {
+            assert_eq!(decode_datagram(&long, side).unwrap().location, target);
+        }
+    }
+
+    #[test]
+    fn split_boundary() {
+        let target = NetLocation::from_str("192.0.2.53:853", None).unwrap();
+        let (payload, packets) = crate::wire_vectors::fragments(false, false);
+        let mut received = Vec::new();
+        for (i, wire) in packets.iter().enumerate() {
+            let part = decode_datagram(wire, Side::Server).unwrap();
+            assert_eq!(part.fragment_id as usize, i);
+            assert_eq!(part.fragment_count as usize, packets.len());
+            assert_eq!(part.location, target);
+            received.extend_from_slice(part.payload);
+        }
+        assert_eq!(received, payload);
+        // sing-quic skips reassembly for counts below two and drops invalid indices during reassembly.
+        for (count, index) in [(0, 0), (2, 2)] {
+            let mut wire = packets[0].clone();
+            wire[7] = count;
+            wire[6] = index;
+            let part = decode_datagram(&wire, Side::Client).unwrap();
+            assert_eq!((part.fragment_count, part.fragment_id), (count, index));
+            assert!(decode_datagram(&wire, Side::Server).is_err());
+        }
+    }
+}
