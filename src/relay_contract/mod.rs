@@ -70,52 +70,6 @@ use Reply::{Ack, Fin, Hy, Reject, Reset, Silent, Status};
 
 const OK: Reply = Status(200);
 const EOF: [Reply; 3] = [Silent; 3];
-// Endings cover post-sniff failure, prefix failure and copy cancellation.
-// The differing time budgets appear incidental, including the stack's dial allowance.
-macro_rules! row {
-    ($name:ident,$path:ident,$seconds:literal,$limit:ident,$replies:expr,$after_sniff:expr,$endings:expr,$reset:literal,$upload:literal) => {
-        Contract {
-            path: $path,
-            seconds: $seconds,
-            limit: $limit,
-            replies: $replies,
-            after_sniff: $after_sniff,
-            endings: $endings,
-            watches_reset: $reset,
-            late_upload: $upload,
-        }
-    };
-}
-macro_rules! declare_contracts {
-    ($($(#[$meta:meta])? row!($name:ident,$path:ident,$($args:tt)*),)*) => {
-        #[rustfmt::skip]
-        const CONTRACTS:&[Contract]=&[
-            $($(#[$meta])? row!($name,$path,$($args)*)),*
-        ];
-        macro_rules! register_contract_paths {
-            () => {$($(#[$meta])? path_tests!($name,$path);)*};
-        }
-    };
-}
-declare_contracts! {
-    // Replies cover success, block, refusal and timeout. HTTP/1's silent failures appear incidental.
-    row!(socks5,Socks,60,Shared,[Reply::Socks(0),Reply::Socks(2),Reply::Socks(5),Reply::Socks(1)],Reply::Socks(0),EOF,false,true),
-    row!(connect,Http,60,Shared,[OK,Silent,Silent,Silent],OK,EOF,false,true),
-    // TUIC has no CONNECT acknowledgement.
-    row!(tuic,Tuic,60,Shared,[Silent;4],Silent,EOF,false,true),
-    row!(hysteria2,Hy2,60,Separate,[Hy(""),Hy("connection blocked"),Hy("connection failed"),Hy("connection timed out")],Hy(""),EOF,false,true),
-    // HTTP/2 observes RST_STREAM during dial and signals failure by reset after committing 200.
-    row!(http2_connect,H2,60,Shared,[OK,Status(403),Status(502),Status(504)],OK,[Reset;3],true,true),
-    // Lazy status preserves a policy rejection after sniffing. Dial errors instead reset the stream.
-    row!(h2mux,Mux,60,Separate,[Silent,Reject,Reset,Reset],Silent,[Reject,Reset,Silent],false,true),
-    // AnyTLS v2 sends a complete SYNACK. FIN retires both directions, as in mihomo.
-    row!(anytls,Any,30,Separate,[Ack(""),Ack("blocked by rules: 203.0.113.1:443"),Ack("connect failed: refused"),Ack("connect failed: AnyTLS stream setup timed out")],Ack(""),[Fin;3],false,false),
-    // Hyper upgrades before route selection.
-    row!(naive,Naive,60,Separate,[OK;4],OK,EOF,false,true),
-    // Duplex EOF represents drop. The stack test separately requires a reset on TUN and WireGuard.
-    #[cfg(unix)]
-    row!(stack,Stack,30,IncludesDial,[Silent;4],Silent,EOF,false,true),
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Case {
@@ -269,9 +223,9 @@ fn selector(socket: Socket, registry: Arc<FlowRegistry>, sniff: bool) -> Arc<Cli
     )
 }
 
-async fn dns(path: Path) {
+async fn dns(c: Contract) {
     let mut tasks = JoinSet::new();
-    let c = CONTRACTS.iter().find(|c| c.path == path).unwrap();
+    let path = c.path;
     for coalesced in [false, true] {
         if coalesced && !matches!(path, Socks | Http | Tuic | Hy2) {
             continue;
@@ -347,7 +301,7 @@ async fn oversized_quic_dns_prefix_expires_at_dns_frame_deadline() {
 async fn exercise(c: Contract, case: Case, sniff: bool) {
     let path = c.path;
     if case == Case::Dns {
-        return dns(path).await;
+        return dns(c).await;
     }
     let registry = Arc::new(FlowRegistry::default());
     let dialing = Arc::new(tokio::sync::Notify::new());
@@ -526,7 +480,6 @@ impl Drop for Clear {
 }
 
 async fn check(c: Contract, case: Case, sniff: bool) {
-    eprintln!("{:?} {case:?} sniff={sniff}", c.path);
     let budget = Arc::new(Budget::new(None));
     let _clear = Clear;
     LOCAL.set(Some(budget.clone()));
@@ -541,26 +494,35 @@ async fn check(c: Contract, case: Case, sniff: bool) {
 }
 
 macro_rules! path_tests {
-    ($name:ident,$path:ident) => {
+    ($($(#[$meta:meta])* ($name:ident, $path:ident, $seconds:literal, $limit:ident,
+        $replies:expr, $after_sniff:expr, $endings:expr, $reset:literal, $upload:literal),)*) => {$(
+        $(#[$meta])*
         mod $name {
             use super::*;
 
-            fn contract() -> Contract {
-                *CONTRACTS.iter().find(|c| c.path == $path).unwrap()
-            }
+            const CONTRACT: Contract = Contract {
+                path: $path,
+                seconds: $seconds,
+                limit: $limit,
+                replies: $replies,
+                after_sniff: $after_sniff,
+                endings: $endings,
+                watches_reset: $reset,
+                late_upload: $upload,
+            };
 
             #[tokio::test(start_paused = true)]
             async fn replies() {
                 for sniff in [false, true] {
                     for case in [Case::Success, Case::Block, Case::Refused, Case::Timeout] {
-                        check(contract(), case, sniff).await;
+                        check(CONTRACT, case, sniff).await;
                     }
                 }
             }
 
             #[tokio::test(start_paused = true)]
             async fn deadlines() {
-                let c = contract();
+                let c = CONTRACT;
                 check(c, Case::Slow, true).await;
                 check(c, Case::StallPrefix, true).await;
                 check(c, Case::StallEarly, true).await;
@@ -571,30 +533,50 @@ macro_rules! path_tests {
 
             #[tokio::test(start_paused = true)]
             async fn pipelined_dns() {
-                check(contract(), Case::Dns, false).await;
+                check(CONTRACT, Case::Dns, false).await;
             }
 
             #[tokio::test(start_paused = true)]
             async fn upstream_half_close() {
-                check(contract(), Case::Reverse, true).await;
+                check(CONTRACT, Case::Reverse, true).await;
             }
 
             #[tokio::test(start_paused = true)]
             async fn controller_close() {
                 for case in [Case::Cancel, Case::CancelPrefix, Case::CancelEarly] {
-                    check(contract(), case, true).await;
+                    check(CONTRACT, case, true).await;
                 }
             }
 
             #[tokio::test(start_paused = true)]
             async fn reset_during_dial() {
-                check(contract(), Case::ResetDial, true).await;
+                check(CONTRACT, Case::ResetDial, true).await;
             }
         }
-    };
+    )*};
 }
 
-register_contract_paths!();
+// Endings cover post-sniff failure, prefix failure and copy cancellation.
+// The differing time budgets appear incidental, including the stack's dial allowance.
+path_tests! {
+    // Replies cover success, block, refusal and timeout. HTTP/1's silent failures appear incidental.
+    (socks5,Socks,60,Shared,[Reply::Socks(0),Reply::Socks(2),Reply::Socks(5),Reply::Socks(1)],Reply::Socks(0),EOF,false,true),
+    (connect,Http,60,Shared,[OK,Silent,Silent,Silent],OK,EOF,false,true),
+    // TUIC has no CONNECT acknowledgement.
+    (tuic,Tuic,60,Shared,[Silent;4],Silent,EOF,false,true),
+    (hysteria2,Hy2,60,Separate,[Hy(""),Hy("connection blocked"),Hy("connection failed"),Hy("connection timed out")],Hy(""),EOF,false,true),
+    // HTTP/2 observes RST_STREAM during dial and signals failure by reset after committing 200.
+    (http2_connect,H2,60,Shared,[OK,Status(403),Status(502),Status(504)],OK,[Reset;3],true,true),
+    // Lazy status preserves a policy rejection after sniffing. Dial errors instead reset the stream.
+    (h2mux,Mux,60,Separate,[Silent,Reject,Reset,Reset],Silent,[Reject,Reset,Silent],false,true),
+    // AnyTLS v2 sends a complete SYNACK. FIN retires both directions, as in mihomo.
+    (anytls,Any,30,Separate,[Ack(""),Ack("blocked by rules: 203.0.113.1:443"),Ack("connect failed: refused"),Ack("connect failed: AnyTLS stream setup timed out")],Ack(""),[Fin;3],false,false),
+    // Hyper upgrades before route selection.
+    (naive,Naive,60,Separate,[OK;4],OK,EOF,false,true),
+    // Duplex EOF represents drop. The stack test separately requires a reset on TUN and WireGuard.
+    #[cfg(unix)]
+    (stack,Stack,30,IncludesDial,[Silent;4],Silent,EOF,false,true),
+}
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -736,13 +718,7 @@ async fn quic_rejections_finish_and_release_admission() {
     timeout(Duration::from_secs(10), async {
         for path in [Tuic, Hy2] {
             let (server, client) = crate::quic_endpoint::test_endpoints();
-            let (peer, accepted) = tokio::join!(
-                client
-                    .connect(server.local_addr().unwrap(), "localhost")
-                    .unwrap(),
-                async { server.accept().await.unwrap().await.unwrap() }
-            );
-            let peer = peer.unwrap();
+            let (peer, accepted) = crate::quic_client::test_connection_pair(&server, &client).await;
             let selector = crate::tcp::ingress::tests::failure_selector(false, true);
             let resolver = Arc::new(NativeResolver::new());
             let budget = Arc::new(Budget::new(Some(1)));
