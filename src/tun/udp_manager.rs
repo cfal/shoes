@@ -418,7 +418,7 @@ async fn session_task<
     debug!("[TunUdpSession {}] Starting", peer_addr);
 
     let mut prune_at = 32;
-    let mut destinations: HashMap<NetLocation, DestinationEntry> = HashMap::new();
+    let mut destinations: HashMap<SocketAddr, DestinationEntry> = HashMap::new();
     let mut cleanup_interval = interval(Duration::from_secs(30));
 
     loop {
@@ -429,89 +429,82 @@ async fn session_task<
                     break;
                 };
 
-                let dest = NetLocation::from_ip_addr(dest_addr.ip(), dest_addr.port());
-
-                // Remove dead destination entry so we recreate below
-                if let Some(entry) = destinations.get(&dest)
-                    && entry.write_tx.is_closed()
-                {
+                if let Some(entry) = destinations.get(&dest_addr) {
+                    if !entry.write_tx.is_closed() {
+                        if entry.setup.strong_count() != 0 {
+                            let Some(reserved) = session.reserve_packet(&total, packet) else {
+                                debug!("[TunUdpSession {}] Setup queue limit reached, dropping packet for {}", peer_addr, dest_addr);
+                                continue;
+                            };
+                            packet = reserved;
+                        }
+                        match entry.write_tx.try_send(packet) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                debug!(
+                                    "[TunUdpSession {}] Destination queue full for {}, dropping packet",
+                                    peer_addr, dest_addr
+                                );
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                debug!(
+                                    "[TunUdpSession {}] Destination task for {} died on send",
+                                    peer_addr, dest_addr
+                                );
+                                destinations.remove(&dest_addr);
+                            }
+                        }
+                        continue;
+                    }
                     debug!(
                         "[TunUdpSession {}] Destination task for {} died, recreating",
-                        peer_addr, dest
+                        peer_addr, dest_addr
                     );
-                    destinations.remove(&dest);
+                    destinations.remove(&dest_addr);
                 }
 
-                if !destinations.contains_key(&dest) {
-                    // Amortizes scans over live flows while bounding failed destination churn.
-                    if destinations.len() >= prune_at || destinations_per_session.is_some_and(|limit| destinations.len() >= limit) {
-                        destinations.retain(|_, entry| !entry.write_tx.is_closed());
-                        prune_at = (destinations.len() * 2).max(32);
-                    }
-                    if destinations_per_session.is_some_and(|limit| destinations.len() >= limit) {
-                        continue;
-                    }
-                    let Some(permit) = destination_slots.acquire(1) else {
-                        continue;
-                    };
-                    let Some(permits) = session.start(&total) else {
-                        debug!("[TunUdpSession {}] Setup limit reached, dropping packet for {}", peer_addr, dest);
-                        continue;
-                    };
-                    // Each dial already bounds its first packet, including the classification payload.
-                    let first = QueuedPacket { payload: packet.payload.into_payload(true), ..packet };
-                    let setup = Arc::downgrade(&permits);
-                    let (write_tx, write_rx) = mpsc::channel(CHANNEL_SIZE);
-                    let responses = response_tx.clone();
-                    let connect = connect.clone();
-                    let target = dest.clone();
-                    let handle = crate::network_tasks::spawn(async move {
-                        let result = tokio::time::timeout(WRITE_TIMEOUT, connect(target, first))
-                            .await
-                            .unwrap_or_else(|_| {
-                                Err(io::Error::new(io::ErrorKind::TimedOut, "TUN UDP setup timed out"))
-                            });
-                        let (stream, first) = match result {
-                            Ok(connected) => connected,
-                            Err(e) => {
-                                debug!("[TunUdpSession {}] Failed to connect to {}: {}", peer_addr, dest_addr, e);
-                                return;
-                            }
-                        };
-                        drop(permits);
-                        destination_task(peer_addr, dest_addr, stream, write_rx, responses, permit, Some(first)).await;
-                    });
-                    debug!("[TunUdpSession {}] Created destination task for {}", peer_addr, dest);
-                    destinations.insert(dest, DestinationEntry { setup, write_tx, handle });
-                    #[cfg(test)]
-                    ENTRY_COUNT.set(destinations.len());
+                // Amortizes scans over live flows while bounding failed destination churn.
+                if destinations.len() >= prune_at || destinations_per_session.is_some_and(|limit| destinations.len() >= limit) {
+                    destinations.retain(|_, entry| !entry.write_tx.is_closed());
+                    prune_at = (destinations.len() * 2).max(32);
+                }
+                if destinations_per_session.is_some_and(|limit| destinations.len() >= limit) {
                     continue;
                 }
-
-                let entry = destinations.get(&dest).unwrap();
-                if entry.setup.strong_count() != 0 {
-                    let Some(reserved) = session.reserve_packet(&total, packet) else {
-                        debug!("[TunUdpSession {}] Setup queue limit reached, dropping packet for {}", peer_addr, dest);
-                        continue;
+                let Some(permit) = destination_slots.acquire(1) else {
+                    continue;
+                };
+                let Some(permits) = session.start(&total) else {
+                    debug!("[TunUdpSession {}] Setup limit reached, dropping packet for {}", peer_addr, dest_addr);
+                    continue;
+                };
+                // Each dial already bounds its first packet, including the classification payload.
+                let first = QueuedPacket { payload: packet.payload.into_payload(true), ..packet };
+                let setup = Arc::downgrade(&permits);
+                let (write_tx, write_rx) = mpsc::channel(CHANNEL_SIZE);
+                let responses = response_tx.clone();
+                let connect = connect.clone();
+                let target = NetLocation::from_ip_addr(dest_addr.ip(), dest_addr.port());
+                let handle = crate::network_tasks::spawn(async move {
+                    let result = tokio::time::timeout(WRITE_TIMEOUT, connect(target, first))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(io::Error::new(io::ErrorKind::TimedOut, "TUN UDP setup timed out"))
+                        });
+                    let (stream, first) = match result {
+                        Ok(connected) => connected,
+                        Err(e) => {
+                            debug!("[TunUdpSession {}] Failed to connect to {}: {}", peer_addr, dest_addr, e);
+                            return;
+                        }
                     };
-                    packet = reserved;
-                }
-                match entry.write_tx.try_send(packet) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        debug!(
-                            "[TunUdpSession {}] Destination queue full for {}, dropping packet",
-                            peer_addr, dest
-                        );
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        debug!(
-                            "[TunUdpSession {}] Destination task for {} died on send",
-                            peer_addr, dest
-                        );
-                        destinations.remove(&dest);
-                    }
-                }
+                    drop(permits);
+                    destination_task(peer_addr, dest_addr, stream, write_rx, responses, permit, Some(first)).await;
+                });
+                debug!("[TunUdpSession {}] Created destination task for {}", peer_addr, dest_addr);
+                destinations.insert(dest_addr, DestinationEntry { setup, write_tx, handle });
+                #[cfg(test)]
+                ENTRY_COUNT.set(destinations.len());
             }
 
             // Remove entries whose tasks have exited (timeout, error, etc.)
