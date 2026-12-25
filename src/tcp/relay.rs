@@ -2,6 +2,7 @@ use std::io;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::async_stream::AsyncStream;
+use crate::copy_bidirectional::copy_buffered;
 use crate::util::timeout_stream_setup;
 
 #[derive(Clone, Copy)]
@@ -73,10 +74,9 @@ pub(crate) async fn exchange_separately(
     early: Option<Vec<u8>>,
     prefix: &[u8],
 ) -> io::Result<()> {
-    let flow = upstream.flow().cloned();
     if early.is_some() {
         crate::control::tracked_stream::during_flow(
-            flow.as_deref(),
+            upstream.flow().map(AsRef::as_ref),
             timeout_stream_setup(send_initial(Interrupted::Retry, client, None, early, false)),
         )
         .await?;
@@ -87,34 +87,15 @@ pub(crate) async fn exchange_separately(
     Ok(())
 }
 
-pub(crate) async fn exchange_tcp(
-    mut client: Box<dyn AsyncStream>,
+/// Copies in both directions until both have ended, then shuts both streams down.
+/// The 32 KiB batches reduce the writes on QUIC and upgraded HTTP streams.
+pub(crate) async fn relay_buffered(
+    client: &mut impl AsyncStream,
     upstream: &mut Box<dyn AsyncStream>,
-    response: Option<Box<[u8]>>,
-    early: Option<Vec<u8>>,
-    flush: bool,
-    prefix: Vec<u8>,
-    local_dns: bool,
-) -> io::Result<Box<dyn AsyncStream>> {
-    send_initial(
-        Interrupted::Propagate,
-        &mut client,
-        response.as_deref(),
-        early,
-        flush,
-    )
-    .await?;
-    drop(response);
-    if local_dns {
-        // Local DNS can produce replies before it consumes a pipelined prefix.
-        Ok(Box::new(crate::prepend_stream::PrependStream::new(
-            client,
-            Some(prefix.into_boxed_slice()),
-        )))
-    } else {
-        send_prefix(Interrupted::Propagate, upstream, &prefix).await?;
-        Ok(client)
-    }
+) -> io::Result<()> {
+    let result = copy_buffered(client, upstream, 32 * 1024).await;
+    crate::util::shutdown_stream_pair(client, upstream).await;
+    result
 }
 
 #[cfg(test)]

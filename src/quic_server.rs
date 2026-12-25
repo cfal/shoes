@@ -63,16 +63,24 @@ pub(crate) fn serve_quic<H: QuicConnectionHandler>(
     })
 }
 
-/// Binds the reuse-port endpoints of one address and starts the accept loop of each.
+/// Binds the reuse-port endpoints of all addresses, then starts the accept loop of each.
+/// A failed bind closes the endpoints before any of them has accepted a connection.
 pub(crate) fn serve_quic_listeners<H: QuicConnectionHandler>(
-    bind_address: SocketAddr,
+    bind_addresses: &[SocketAddr],
     server_config: quinn::ServerConfig,
     num_endpoints: usize,
     memory_bytes: usize,
     handler: Arc<H>,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
-    let listeners =
-        QuicListener::bind_all(bind_address, server_config, num_endpoints, memory_bytes)?;
+    let mut listeners = Vec::new();
+    for &address in bind_addresses {
+        listeners.extend(QuicListener::bind_all(
+            address,
+            server_config.clone(),
+            num_endpoints,
+            memory_bytes,
+        )?);
+    }
     Ok(listeners
         .into_iter()
         .map(|endpoint| serve_quic(endpoint, handler.clone()))
@@ -127,40 +135,18 @@ pub(crate) fn configure_datagram_transport(transport: &mut quinn::TransportConfi
         .initial_rtt(Duration::from_millis(100));
 }
 
-struct XhttpH3Handler(Arc<crate::xhttp::XhttpServer>);
-
-impl QuicConnectionHandler for XhttpH3Handler {
+impl QuicConnectionHandler for crate::xhttp::XhttpServer {
     fn prepare(&self, incoming: Incoming) -> Option<impl Future<Output = ()> + Send + 'static> {
-        let service = self.0.clone();
+        let connecting = incoming.accept().ok()?;
+        let service = self.clone();
         Some(async move {
-            if let Ok(connecting) = incoming.accept()
-                && let Ok(connection) = connecting.await
+            if let Ok(connection) = connecting.await
                 && let Err(error) = service.serve_h3(connection).await
             {
                 log::debug!("XHTTP H3 carrier ended: {error}");
             }
         })
     }
-}
-
-async fn start_quic_server(
-    bind_address: SocketAddr,
-    quic_server_config: Arc<dyn quinn::crypto::ServerConfig>,
-    resolver: Arc<dyn Resolver>,
-    server_handler: Arc<dyn TcpServerHandler>,
-    num_endpoints: usize,
-) -> std::io::Result<Vec<JoinHandle<()>>> {
-    let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
-    let memory_bytes = crate::resources::configure_quic(&mut server_config, 100, 0);
-    serve_quic_listeners(
-        bind_address,
-        server_config,
-        num_endpoints,
-        memory_bytes,
-        Arc::new(StreamHandler::new(module_path!(), move |conn| {
-            process_connection(resolver.clone(), server_handler.clone(), conn)
-        })),
-    )
 }
 
 async fn process_connection(
@@ -312,8 +298,6 @@ pub async fn start_quic_servers(
         create_tcp_client_proxy_selector(rules.clone(), resolver.clone())?.with_sniff(sniff),
     );
 
-    let mut handles = vec![];
-
     match protocol {
         ResolvedServerProxyConfig::Xhttp(config) => {
             if !matches!(
@@ -332,82 +316,56 @@ pub async fn start_quic_servers(
                 &resolver,
                 None,
             )?);
-            let mut endpoints = Vec::new();
-            for address in bind_addresses {
-                let mut config = quinn::ServerConfig::with_crypto(quic_server_config.clone());
-                let memory_bytes = crate::resources::configure_quic(&mut config, max_requests, 16);
-                let transport = Arc::get_mut(&mut config.transport).unwrap();
-                transport
-                    .max_concurrent_bidi_streams(max_requests.into())
-                    .max_concurrent_uni_streams(16u32.into())
-                    .datagram_receive_buffer_size(None)
-                    .datagram_send_buffer_size(0);
-                endpoints.extend(crate::listener_tasks::QuicListener::bind_all(
-                    address,
-                    config,
-                    num_endpoints,
-                    memory_bytes,
-                )?);
-            }
-            let handler = Arc::new(XhttpH3Handler(service));
-            for endpoint in endpoints {
-                handles.push(serve_quic(endpoint, handler.clone()));
-            }
+            let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
+            let memory_bytes =
+                crate::resources::configure_quic(&mut server_config, max_requests, 16);
+            Arc::get_mut(&mut server_config.transport)
+                .unwrap()
+                .max_concurrent_bidi_streams(max_requests.into())
+                .max_concurrent_uni_streams(16u32.into())
+                .datagram_receive_buffer_size(None)
+                .datagram_send_buffer_size(0);
+            serve_quic_listeners(
+                &bind_addresses,
+                server_config,
+                num_endpoints,
+                memory_bytes,
+                service,
+            )
         }
         ResolvedServerProxyConfig::Hysteria2 {
             password,
             udp_enabled,
         } => {
             // TODO: hash password instead of passing directly
-            let hysteria2_password: Arc<str> = password.into();
-
-            for bind_address in bind_addresses.into_iter() {
-                let quic_server_config = quic_server_config.clone();
-                let client_proxy_selector = client_proxy_selector.clone();
-                let resolver = resolver.clone();
-                let result = crate::hysteria2::server::start_hysteria2_server(
-                    bind_address,
-                    quic_server_config,
-                    hysteria2_password.clone(),
-                    client_proxy_selector,
-                    resolver,
-                    num_endpoints,
-                    udp_enabled,
-                )
-                .await;
-                collect_started_listeners(&mut handles, result).await?;
-            }
+            crate::hysteria2::server::start_hysteria2_server(
+                &bind_addresses,
+                quic_server_config,
+                password.into(),
+                client_proxy_selector,
+                resolver,
+                num_endpoints,
+                udp_enabled,
+            )
         }
         ResolvedServerProxyConfig::TuicV5 {
             uuid,
             password,
             zero_rtt_handshake,
-        } => {
-            let uuid: Arc<[u8]> = uuid.value.into();
-            let password: Arc<str> = password.into();
-            for bind_address in bind_addresses.into_iter() {
-                let quic_server_config = quic_server_config.clone();
-                let client_proxy_selector = client_proxy_selector.clone();
-                let resolver = resolver.clone();
-                let result = crate::tuic::server::start_tuic_server(
-                    bind_address,
-                    quic_server_config,
-                    uuid.clone(),
-                    password.clone(),
-                    client_proxy_selector,
-                    resolver,
-                    num_endpoints,
-                    zero_rtt_handshake,
-                )
-                .await;
-                collect_started_listeners(&mut handles, result).await?;
-            }
-        }
+        } => crate::tuic::server::start_tuic_server(
+            &bind_addresses,
+            quic_server_config,
+            uuid.value.into(),
+            password.into(),
+            client_proxy_selector,
+            resolver,
+            num_endpoints,
+            zero_rtt_handshake,
+        ),
         tcp_protocol => {
             // Shares protocol state across ports without reusing an interface-specific UDP bind IP.
             let mut handlers: HashMap<IpAddr, Arc<dyn TcpServerHandler>> = HashMap::new();
             let mut services = HandlerServices::default();
-            // Construct every handler before spawning listeners so errors cannot detach tasks.
             for bind_address in &bind_addresses {
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     handlers.entry(bind_address.ip())
@@ -424,44 +382,28 @@ pub async fn start_quic_servers(
                     );
                 }
             }
-            for bind_address in bind_addresses.into_iter() {
-                let tcp_handler = handlers[&bind_address.ip()].clone();
-                let quic_server_config = quic_server_config.clone();
+            let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
+            let memory_bytes = crate::resources::configure_quic(&mut server_config, 100, 0);
+            let mut listeners = Vec::new();
+            for address in bind_addresses {
                 let resolver = resolver.clone();
-                let result = start_quic_server(
-                    bind_address,
-                    quic_server_config,
-                    resolver,
-                    tcp_handler,
+                let tcp_handler = handlers[&address.ip()].clone();
+                let handler = Arc::new(StreamHandler::new(module_path!(), move |conn| {
+                    process_connection(resolver.clone(), tcp_handler.clone(), conn)
+                }));
+                for endpoint in QuicListener::bind_all(
+                    address,
+                    server_config.clone(),
                     num_endpoints,
-                )
-                .await;
-
-                collect_started_listeners(&mut handles, result).await?;
+                    memory_bytes,
+                )? {
+                    listeners.push((endpoint, handler.clone()));
+                }
             }
-        }
-    }
-
-    Ok(handles)
-}
-
-async fn collect_started_listeners(
-    handles: &mut Vec<JoinHandle<()>>,
-    result: std::io::Result<Vec<JoinHandle<()>>>,
-) -> std::io::Result<()> {
-    match result {
-        Ok(started) => {
-            handles.extend(started);
-            Ok(())
-        }
-        Err(error) => {
-            for handle in handles.iter() {
-                handle.abort();
-            }
-            for handle in handles.drain(..) {
-                let _ = handle.await;
-            }
-            Err(error)
+            Ok(listeners
+                .into_iter()
+                .map(|(endpoint, handler)| serve_quic(endpoint, handler))
+                .collect())
         }
     }
 }

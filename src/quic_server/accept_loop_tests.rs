@@ -396,7 +396,7 @@ fn exhausted_quic_memory_refuses_handshakes_for_every_user() {
             server.stop().await;
             ended(&connection).await;
             drop((connection, endpoint));
-            // XHTTP accepts in its task and logs nothing; release builds drop the debug call.
+            // XHTTP does not log refused handshakes; release builds drop the debug call.
             let taken = records().take();
             let logs = logged(&taken, user, log::Level::Debug, "QUIC accept failed");
             let expected = user != User::Xhttp && log::STATIC_MAX_LEVEL >= log::LevelFilter::Debug;
@@ -428,7 +428,7 @@ fn failed_handshake_returns_its_permit_for_every_user() {
             server.stop().await;
             ended(&connection).await;
             drop((connection, endpoint));
-            // XHTTP accepts in its task and logs nothing.
+            // XHTTP does not log refused handshakes.
             let taken = records().take();
             let failures = logged(
                 &taken,

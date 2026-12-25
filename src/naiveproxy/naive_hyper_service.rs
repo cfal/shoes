@@ -26,7 +26,6 @@ use tokio_util::io::ReaderStream;
 use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::copy_bidirectional::copy_buffered;
 use crate::crypto::CryptoTlsStream;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
@@ -34,7 +33,7 @@ use crate::socks_handler::read_location_direct;
 use crate::special_destination::{
     SpecialDestinationAction as Action, SpecialDestinationProtocol, special_destination_action,
 };
-use crate::tcp::relay::exchange_separately;
+use crate::tcp::relay::{exchange_separately, relay_buffered};
 use crate::tcp::tcp_handler::TcpServerSetupResult;
 use crate::tcp::tcp_server::run_udp_copy;
 use crate::tls_server_handler::NaiveConfig;
@@ -993,12 +992,7 @@ async fn handle_naive_stream<S: AsyncStream + 'static>(
     )
     .await?;
     drop(routed.prefix);
-    // Larger batches reduce writes through the upgraded HTTP stream.
-    let result = copy_buffered(&mut stream, &mut client_stream, 32 * 1024).await;
-
-    crate::util::shutdown_stream_pair(&mut stream, &mut client_stream).await;
-
-    match result {
+    match relay_buffered(&mut stream, &mut client_stream).await {
         Ok(()) => {
             debug!("NaiveProxy stream (user: {}): done", user_name);
             Ok(())

@@ -12,7 +12,7 @@ use crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_proxy_sele
 #[cfg(unix)]
 use crate::tcp_factory::tcp_server_handler_factory::create_tcp_server_handler;
 
-use super::relay::exchange_tcp;
+use super::relay::{Interrupted, send_initial, send_prefix};
 use crate::async_stream::{AsyncFlushMessage, AsyncMessageStream, AsyncStream};
 use crate::config::{BindLocation, ResolvedConfig, ResolvedServerConfig, TcpConfig, Transport};
 use crate::copy_bidirectional::copy_spliceable;
@@ -282,15 +282,26 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
             let flow = client_stream.flow().cloned();
             server_stream = crate::control::tracked_stream::during_flow(
                 flow.as_deref(),
-                crate::util::timeout_stream_setup(exchange_tcp(
-                    server_stream,
-                    &mut client_stream,
-                    connection_success_response,
-                    early_data,
-                    server_need_initial_flush,
-                    routed.prefix,
-                    routed.is_local_dns,
-                )),
+                crate::util::timeout_stream_setup(async {
+                    send_initial(
+                        Interrupted::Propagate,
+                        &mut server_stream,
+                        connection_success_response.as_deref(),
+                        early_data,
+                        server_need_initial_flush,
+                    )
+                    .await?;
+                    drop(connection_success_response);
+                    if routed.is_local_dns {
+                        // Local DNS can produce replies before it consumes a pipelined prefix.
+                        return Ok(Box::new(crate::prepend_stream::PrependStream::new(
+                            server_stream,
+                            Some(routed.prefix.into_boxed_slice()),
+                        )) as Box<dyn AsyncStream>);
+                    }
+                    send_prefix(Interrupted::Propagate, &mut client_stream, &routed.prefix).await?;
+                    Ok(server_stream)
+                }),
             )
             .await?;
             let copy_result = copy_spliceable(

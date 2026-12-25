@@ -32,14 +32,13 @@ use crate::address::Address;
 use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::copy_bidirectional::copy_buffered;
 use crate::quic_server::{StreamHandler, configure_datagram_transport, serve_quic_listeners};
 use crate::quic_stream::QuicStream;
 use crate::resolver::Resolver;
 use crate::routing::udp_relay::UdpRelay;
 use crate::stream_reader::StreamReader;
 use crate::tcp::ingress::PreparedTcp;
-use crate::tcp::relay::{Interrupted, send_initial, send_prefix};
+use crate::tcp::relay::{Interrupted, relay_buffered, send_initial, send_prefix};
 use crate::tcp::tcp_handler::{ConnectFailure, TcpClientSetupResult};
 use crate::udp_fragments::UdpFragments;
 use crate::util::{timeout_stream_setup, write_all};
@@ -645,13 +644,7 @@ pub(crate) async fn relay_tcp_stream(
     }
     drop(prefix);
 
-    // Keeps 32 KiB QUIC batches to reduce stream writes on bulk transfers.
-    let copy_result = copy_buffered(&mut server_stream, &mut client_stream, 32 * 1024).await;
-
-    crate::util::shutdown_stream_pair(&mut server_stream, &mut client_stream).await;
-
-    copy_result?;
-    Ok(())
+    relay_buffered(&mut server_stream, &mut client_stream).await
 }
 
 #[cfg(any(test, feature = "fuzzing"))]
@@ -661,8 +654,8 @@ fn encode_varint(value: u64) -> std::io::Result<Box<[u8]>> {
     Ok(bytes.to_vec().into_boxed_slice())
 }
 
-pub async fn start_hysteria2_server(
-    bind_address: SocketAddr,
+pub fn start_hysteria2_server(
+    bind_addresses: &[SocketAddr],
     quic_server_config: Arc<dyn quinn::crypto::ServerConfig>,
     hysteria2_password: Arc<str>,
     client_proxy_selector: Arc<ClientProxySelector>,
@@ -682,7 +675,7 @@ pub async fn start_hysteria2_server(
     configure_datagram_transport(transport);
 
     serve_quic_listeners(
-        bind_address,
+        bind_addresses,
         server_config,
         num_endpoints,
         memory_bytes,

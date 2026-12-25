@@ -23,13 +23,12 @@ use crate::address::Address;
 use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::copy_bidirectional::copy_buffered;
 use crate::quic_server::{StreamHandler, configure_datagram_transport, serve_quic_listeners};
 use crate::resolver::Resolver;
 use crate::routing::udp_relay::UdpRelay;
 use crate::stream_reader::StreamReader;
 use crate::tcp::ingress::PreparedTcp;
-use crate::tcp::relay::{Interrupted, exchange_initial};
+use crate::tcp::relay::{Interrupted, exchange_initial, relay_buffered};
 use crate::udp_fragments::UdpFragments;
 use crate::util::write_all;
 
@@ -405,13 +404,7 @@ pub(crate) async fn relay_tcp_stream(
     .await?;
     drop(routed.prefix);
 
-    // Keeps 32 KiB QUIC batches to reduce stream writes on bulk transfers.
-    let copy_result = copy_buffered(&mut server_stream, &mut client_stream, 32 * 1024).await;
-
-    crate::util::shutdown_stream_pair(&mut server_stream, &mut client_stream).await;
-
-    copy_result?;
-    Ok(())
+    relay_buffered(&mut server_stream, &mut client_stream).await
 }
 
 struct UdpSession {
@@ -885,8 +878,8 @@ fn configure_transport(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn start_tuic_server(
-    bind_address: SocketAddr,
+pub fn start_tuic_server(
+    bind_addresses: &[SocketAddr],
     quic_server_config: Arc<dyn quinn::crypto::ServerConfig>,
     uuid: Arc<[u8]>,
     password: Arc<str>,
@@ -901,7 +894,7 @@ pub async fn start_tuic_server(
         configure_transport(&mut server_config, crate::resources::limits());
 
     serve_quic_listeners(
-        bind_address,
+        bind_addresses,
         server_config,
         num_endpoints,
         memory_bytes,
