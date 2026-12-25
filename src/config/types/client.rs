@@ -16,9 +16,6 @@ use super::shadowsocks::ShadowsocksConfig;
 use super::transport::{ClientQuicConfig, TcpConfig, Transport};
 
 /// Configuration for h2mux (HTTP/2 multiplexing) on protocols that support it.
-///
-/// H2MUX multiplexes multiple proxy streams over a single HTTP/2 connection,
-/// reducing connection overhead and improving performance for many concurrent streams.
 #[derive(PartialEq, Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct H2MuxConfig {

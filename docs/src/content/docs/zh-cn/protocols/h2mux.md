@@ -8,7 +8,7 @@ description: "shoes h2mux 配置。"
 <a id="client"></a>
 ## 客户端
 
-H2MUX 通过单个 HTTP/2 连接复用多个代理流，从而减少连接开销。与 sing-box 兼容。适用于 VMess、VLESS 和 Trojan 客户端协议。
+Shoes 的每个 H2MUX 客户端会话只打开一个流。H2MUX 与 sing-box 兼容，适用于 VMess、VLESS 和 Trojan 客户端协议。
 
 使用 `h2mux: {}` 按默认设置启用 H2MUX。省略该字段或将 `h2mux:` 留空时，H2MUX 保持关闭。
 
