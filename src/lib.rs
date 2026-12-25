@@ -38,6 +38,7 @@
 // This module tree backs both the shoes binary, through `cli`, and FFI/mobile
 // integration.
 mod address;
+mod address_codec;
 mod anytls;
 mod async_stream;
 mod atomic;

@@ -1,3 +1,4 @@
+use crate::address_codec::TUIC;
 use std::{io, sync::Arc, time::Duration};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -149,31 +150,18 @@ pub(super) async fn connect(
 }
 
 fn encode_address(out: &mut BytesMut, location: &NetLocation) -> io::Result<()> {
-    match location.address() {
-        Address::Hostname(name) => {
-            let length: u8 = name.len().try_into().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "TUIC hostname exceeds 255 bytes",
-                )
-            })?;
-            if length == 0 {
-                return Err(invalid("empty TUIC hostname"));
-            }
-            out.put_u8(0);
-            out.put_u8(length);
-            out.extend_from_slice(name.as_bytes());
+    if let Address::Hostname(name) = location.address() {
+        if name.is_empty() {
+            return Err(invalid("empty TUIC hostname"));
         }
-        Address::Ipv4(ip) => {
-            out.put_u8(1);
-            out.extend_from_slice(&ip.octets());
-        }
-        Address::Ipv6(ip) => {
-            out.put_u8(2);
-            out.extend_from_slice(&ip.octets());
+        if name.len() > 255 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TUIC hostname exceeds 255 bytes",
+            ));
         }
     }
-    out.put_u16(location.port());
+    TUIC.put(out, location);
     Ok(())
 }
 
@@ -192,24 +180,22 @@ fn take<'a>(input: &mut &'a [u8], count: usize) -> io::Result<&'a [u8]> {
 
 fn decode_address(input: &mut &[u8]) -> io::Result<Option<NetLocation>> {
     let kind = take(input, 1)?[0];
-    let address = match kind {
-        0xff => return Ok(None),
-        0 => {
-            let length = take(input, 1)?[0] as usize;
-            if length == 0 {
+    if kind == 0xff {
+        return Ok(None);
+    }
+    let field = TUIC
+        .field(kind)
+        .ok_or_else(|| invalid("invalid TUIC address type"))?;
+    let address = field.take(
+        input,
+        || invalid("truncated TUIC packet"),
+        |bytes| {
+            if bytes.is_empty() {
                 return Err(invalid("empty TUIC hostname"));
             }
-            let name = std::str::from_utf8(take(input, length)?).map_err(io::Error::other)?;
-            Address::from(name)?
-        }
-        1 => Address::Ipv4(std::net::Ipv4Addr::from(
-            <[u8; 4]>::try_from(take(input, 4)?).unwrap(),
-        )),
-        2 => Address::Ipv6(std::net::Ipv6Addr::from(
-            <[u8; 16]>::try_from(take(input, 16)?).unwrap(),
-        )),
-        _ => return Err(invalid("invalid TUIC address type")),
-    };
+            Address::from(std::str::from_utf8(bytes).map_err(io::Error::other)?)
+        },
+    )?;
     let port = u16::from_be_bytes(take(input, 2)?.try_into().unwrap());
     Ok(Some(NetLocation::new(address, port)))
 }

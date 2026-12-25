@@ -1,5 +1,6 @@
+use crate::address_codec::{TUIC, location_len};
 use futures::FutureExt;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::str;
 use std::sync::Arc;
 use std::time::Duration;
@@ -297,77 +298,38 @@ async fn read_address<R: tokio::io::AsyncRead + Unpin>(
     stream_reader: &mut StreamReader,
 ) -> std::io::Result<Option<NetLocation>> {
     let address_type = stream_reader.read_u8(recv).await?;
-    let address = match address_type {
-        0xff => {
-            return Ok(None);
-        }
-        0x00 => {
-            let address_len = stream_reader.read_u8(recv).await? as usize;
-            let address_bytes = stream_reader.read_slice(recv, address_len).await?;
-            let address_str = str::from_utf8(address_bytes).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("invalid address: {e}"),
-                )
-            })?;
-            // Although this is supposed to be a hostname, some clients will pass
-            // ipv4 and ipv6 addresses as well, so parse it rather than directly
-            // using Address:Hostname enum.
-            Address::from(address_str)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
-        }
-        0x01 => {
-            let ipv4_bytes = stream_reader.read_slice(recv, 4).await?;
-            let ipv4_addr =
-                Ipv4Addr::new(ipv4_bytes[0], ipv4_bytes[1], ipv4_bytes[2], ipv4_bytes[3]);
-            Address::Ipv4(ipv4_addr)
-        }
-        0x02 => {
-            let ipv6_bytes = stream_reader.read_slice(recv, 16).await?;
-            let ipv6_bytes: [u8; 16] = ipv6_bytes.try_into().unwrap();
-            let ipv6_addr = Ipv6Addr::from(ipv6_bytes);
-            Address::Ipv6(ipv6_addr)
-        }
-        _ => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("invalid address type: {address_type}"),
-            ));
-        }
+    if address_type == 0xff {
+        return Ok(None);
+    }
+    let field = TUIC.field(address_type).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid address type: {address_type}"),
+        )
+    })?;
+    let len = match field.fixed_len() {
+        Some(n) => n,
+        None => stream_reader.read_u8(recv).await? as usize,
     };
-
+    let address = field.decode(stream_reader.read_slice(recv, len).await?, |bytes| {
+        let name = str::from_utf8(bytes).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid address: {e}"),
+            )
+        })?;
+        Address::from(name)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+    })?;
     let port = stream_reader.read_u16_be(recv).await?;
 
     Ok(Some(NetLocation::new(address, port)))
 }
 
 fn serialize_address(location: &NetLocation) -> Vec<u8> {
-    let mut address_bytes = match location.address() {
-        Address::Hostname(hostname) => {
-            let mut res = Vec::with_capacity(1 + 1 + hostname.len() + 2);
-            res.push(0x00); // address type
-            let hostname_bytes = hostname.as_bytes();
-            res.push(hostname_bytes.len() as u8);
-            res.extend_from_slice(hostname_bytes);
-            res
-        }
-        Address::Ipv4(ipv4) => {
-            let mut res = Vec::with_capacity(1 + 4 + 2);
-            res.push(0x01); // address type
-            res.extend_from_slice(&ipv4.octets());
-            res
-        }
-        Address::Ipv6(ipv6) => {
-            let mut res = Vec::with_capacity(1 + 16 + 2);
-            res.push(0x02); // address type
-            res.extend_from_slice(&ipv6.octets());
-            res
-        }
-    };
-
-    address_bytes.extend_from_slice(&location.port().to_be_bytes());
-
-    address_bytes
+    let mut out = Vec::with_capacity(location_len(location));
+    TUIC.put(&mut out, location);
+    out
 }
 
 async fn process_tcp_stream(
@@ -971,55 +933,30 @@ fn parse_udp_packet(data: &[u8]) -> std::io::Result<UdpPacket<'_>> {
 
     let address_type = data[10];
 
-    let (remote_location, offset) = match address_type {
-        0xff => (None, 11),
-        0x00 => {
-            if data_len < 14 {
-                return Err(std::io::Error::other(
-                    "decode UDP message: hostname too short",
-                ));
-            }
-            let address_len = data[11] as usize;
-            if data_len < 12 + address_len + 2 + payload_size {
-                return Err(std::io::Error::other(
-                    "decode UDP message: truncated hostname",
-                ));
-            }
-            let address_bytes = &data[12..12 + address_len];
-            let address_str = str::from_utf8(address_bytes).map_err(|e| {
-                std::io::Error::other(format!("decode UDP message: invalid UTF-8: {e}"))
-            })?;
-            // Although this is supposed to be a hostname, some clients will pass
-            // ipv4 and ipv6 addresses as well, so parse it rather than directly
-            // using Address:Hostname enum.
-            let address = Address::from(address_str).map_err(|e| {
-                std::io::Error::other(format!("decode UDP message: invalid address: {e}"))
-            })?;
-            let port = u16::from_be_bytes([data[12 + address_len], data[12 + address_len + 1]]);
-            (Some(NetLocation::new(address, port)), 12 + address_len + 2)
-        }
-        0x01 => {
-            if data_len < 17 + payload_size {
-                return Err(std::io::Error::other("decode UDP message: IPv4 too short"));
-            }
-            let ipv4_addr = Ipv4Addr::new(data[11], data[12], data[13], data[14]);
-            let port = u16::from_be_bytes([data[15], data[16]]);
-            (Some(NetLocation::new(Address::Ipv4(ipv4_addr), port)), 17)
-        }
-        0x02 => {
-            if data_len < 29 + payload_size {
-                return Err(std::io::Error::other("decode UDP message: IPv6 too short"));
-            }
-            let ipv6_bytes: [u8; 16] = data[11..27].try_into().unwrap();
-            let ipv6_addr = Ipv6Addr::from(ipv6_bytes);
-            let port = u16::from_be_bytes([data[27], data[28]]);
-            (Some(NetLocation::new(Address::Ipv6(ipv6_addr), port)), 29)
-        }
-        _ => {
-            return Err(std::io::Error::other(format!(
-                "decode UDP message: invalid address type: {address_type}"
-            )));
-        }
+    let (remote_location, offset) = if address_type == 0xff {
+        (None, 11)
+    } else {
+        // Reserves the declared payload before validating the name, allowing trailing bytes.
+        let end = data_len.saturating_sub(payload_size).max(11);
+        let (location, len) = TUIC
+            .parse(
+                &data[10..end],
+                |tag| {
+                    std::io::Error::other(format!(
+                        "decode UDP message: invalid address type: {tag}"
+                    ))
+                },
+                |bytes| {
+                    let name = str::from_utf8(bytes).map_err(|e| {
+                        std::io::Error::other(format!("decode UDP message: invalid UTF-8: {e}"))
+                    })?;
+                    Address::from(name).map_err(|e| {
+                        std::io::Error::other(format!("decode UDP message: invalid address: {e}"))
+                    })
+                },
+            )?
+            .ok_or_else(|| std::io::Error::other("decode UDP message: truncated address"))?;
+        (Some(location), 10 + len)
     };
 
     if frag_total == 0 || frag_id >= frag_total {

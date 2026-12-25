@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use tokio::io::AsyncWriteExt;
 
-use crate::address::{Address, NetLocation, ResolvedLocation};
+use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncMessageStream;
 use crate::async_stream::AsyncStream;
 use crate::tcp::tcp_handler::{TcpClientHandler, TcpClientSetupResult};
@@ -244,29 +244,7 @@ fn encode_request_header(
     header.extend_from_slice(addon_data);
     header.push(command);
     if let Some(remote_location) = remote_location {
-        header.extend_from_slice(&remote_location.port().to_be_bytes());
-        match remote_location.address() {
-            Address::Ipv4(v4addr) => {
-                header.push(1);
-                header.extend_from_slice(&v4addr.octets());
-            }
-            Address::Ipv6(v6addr) => {
-                header.push(3);
-                header.extend_from_slice(&v6addr.octets());
-            }
-            Address::Hostname(hostname) => {
-                if hostname.len() > 255 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("Hostname is too long: {hostname}"),
-                    ));
-                }
-
-                header.push(2);
-                header.push(hostname.len() as u8);
-                header.extend_from_slice(hostname.as_bytes());
-            }
-        }
+        crate::address_codec::put_vmess(&mut header, remote_location)?;
     }
 
     Ok(header)

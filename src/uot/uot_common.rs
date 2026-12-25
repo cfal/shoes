@@ -9,14 +9,8 @@
 //! - 0x01: IPv6 (16 bytes)
 //! - 0x02: Domain (1 byte length + domain string)
 
-use std::net::{Ipv4Addr, Ipv6Addr};
-
-use crate::address::{Address, NetLocation};
-
-/// UoT AddrParser ATYP values.
-pub const ATYP_IPV4: u8 = 0x00;
-pub const ATYP_IPV6: u8 = 0x01;
-pub const ATYP_DOMAIN: u8 = 0x02;
+use crate::address::NetLocation;
+use crate::address_codec::{UOT, packet_name};
 
 /// Parse a UoT AddrParser address (ATYP + address + port).
 /// Returns Ok(Some((NetLocation, bytes consumed))) on success.
@@ -24,95 +18,27 @@ pub const ATYP_DOMAIN: u8 = 0x02;
 /// Returns Err for invalid data (unknown ATYP, invalid UTF-8).
 #[inline]
 pub fn parse_uot_address(data: &[u8]) -> std::io::Result<Option<(NetLocation, usize)>> {
-    if data.is_empty() {
-        return Ok(None);
-    }
-
-    let atyp = data[0];
-    match atyp {
-        ATYP_IPV4 => {
-            // ATYP(1) + IPv4(4) + Port(2) = 7 bytes
-            if data.len() < 7 {
-                return Ok(None);
-            }
-            let ip = Ipv4Addr::new(data[1], data[2], data[3], data[4]);
-            let port = u16::from_be_bytes([data[5], data[6]]);
-            Ok(Some((NetLocation::new(Address::Ipv4(ip), port), 7)))
-        }
-        ATYP_IPV6 => {
-            // ATYP(1) + IPv6(16) + Port(2) = 19 bytes
-            if data.len() < 19 {
-                return Ok(None);
-            }
-            let ip_bytes: [u8; 16] = data[1..17].try_into().unwrap();
-            let ip = Ipv6Addr::from(ip_bytes);
-            let port = u16::from_be_bytes([data[17], data[18]]);
-            Ok(Some((NetLocation::new(Address::Ipv6(ip), port), 19)))
-        }
-        ATYP_DOMAIN => {
-            // ATYP(1) + DomainLen(1) + Domain(variable) + Port(2)
-            if data.len() < 2 {
-                return Ok(None);
-            }
-            let domain_len = data[1] as usize;
-            let total_len = 1 + 1 + domain_len + 2; // ATYP + len + domain + port
-            if data.len() < total_len {
-                return Ok(None);
-            }
-            let domain = std::str::from_utf8(&data[2..2 + domain_len])
-                .map_err(|e| std::io::Error::other(format!("invalid domain: {e}")))?;
-            let port = u16::from_be_bytes([data[2 + domain_len], data[3 + domain_len]]);
-            Ok(Some((
-                NetLocation::new(Address::Hostname(domain.to_string()), port),
-                total_len,
-            )))
-        }
-        _ => Err(std::io::Error::other(format!("unknown UoT ATYP: {atyp}"))),
-    }
+    UOT.parse(
+        data,
+        |tag| std::io::Error::other(format!("unknown UoT ATYP: {tag}")),
+        packet_name,
+    )
 }
 
 /// Write a packet address, including hostname reply identities.
 #[inline]
 pub fn write_uot_address(buf: &mut [u8], addr: &NetLocation) -> std::io::Result<usize> {
-    let len = match addr.address() {
-        Address::Ipv4(_) => 7,
-        Address::Ipv6(_) => 19,
-        Address::Hostname(name) if !name.is_empty() && name.len() <= 255 => 4 + name.len(),
-        Address::Hostname(_) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "invalid packet hostname length",
-            ));
-        }
-    };
-    if buf.len() < len {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "packet address buffer too short",
-        ));
-    }
-    match addr.address() {
-        Address::Ipv4(ip) => {
-            buf[0] = ATYP_IPV4;
-            buf[1..5].copy_from_slice(&ip.octets());
-        }
-        Address::Ipv6(ip) => {
-            buf[0] = ATYP_IPV6;
-            buf[1..17].copy_from_slice(&ip.octets());
-        }
-        Address::Hostname(name) => {
-            buf[0] = ATYP_DOMAIN;
-            buf[1] = name.len() as u8;
-            buf[2..len - 2].copy_from_slice(name.as_bytes());
-        }
-    }
-    buf[len - 2..len].copy_from_slice(&addr.port().to_be_bytes());
-    Ok(len)
+    UOT.write_packet(buf, addr)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::address::Address;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    const ATYP_IPV4: u8 = UOT.ipv4;
+    const ATYP_IPV6: u8 = UOT.ipv6;
+    const ATYP_DOMAIN: u8 = UOT.domain;
 
     #[test]
     fn hostname_replies_round_trip_and_validate_lengths() {

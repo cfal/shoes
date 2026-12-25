@@ -1,4 +1,5 @@
-use std::net::{Ipv4Addr, Ipv6Addr};
+use crate::address_codec::{VMESS, location_len, parse_name, put_vmess, vmess_type_error};
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -307,79 +308,15 @@ impl VmessTcpServerHandler {
             );
             NetLocation::new(Address::Ipv4(Ipv4Addr::new(0, 0, 0, 0)), 0)
         } else {
-            // For TCP/UDP commands, read port (2 bytes) and address
-            let mut port_and_addr_type = [0u8; 3];
-            header_reader.read_slice_into(&mut port_and_addr_type)?;
-            fnv_hasher.write(&port_and_addr_type);
-
-            let port = u16::from_be_bytes(port_and_addr_type[0..2].try_into().unwrap());
-
-            match port_and_addr_type[2] {
-                1 => {
-                    // 4 byte ipv4 address
-                    let mut address_bytes = [0u8; 4];
-                    header_reader.read_slice_into(&mut address_bytes)?;
-                    fnv_hasher.write(&address_bytes);
-
-                    let v4addr = Ipv4Addr::new(
-                        address_bytes[0],
-                        address_bytes[1],
-                        address_bytes[2],
-                        address_bytes[3],
-                    );
-                    NetLocation::new(Address::Ipv4(v4addr), port)
-                }
-                2 => {
-                    // domain name
-                    let mut domain_name_len = [0u8; 1];
-                    header_reader.read_slice_into(&mut domain_name_len)?;
-                    fnv_hasher.write(&domain_name_len);
-
-                    let mut domain_name_bytes = allocate_vec(domain_name_len[0] as usize);
-                    header_reader.read_slice_into(&mut domain_name_bytes)?;
-                    fnv_hasher.write(&domain_name_bytes);
-
-                    let address_str = match std::str::from_utf8(&domain_name_bytes) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                format!("Failed to decode address: {e}"),
-                            ));
-                        }
-                    };
-
-                    // Although this is supposed to be a hostname, some clients will pass
-                    // ipv4 and ipv6 addresses as well, so parse it rather than directly
-                    // using Address:Hostname enum.
-                    NetLocation::new(Address::from(address_str)?, port)
-                }
-                3 => {
-                    // 16 byte ipv6 address
-                    let mut address_bytes = [0u8; 16];
-                    header_reader.read_slice_into(&mut address_bytes)?;
-                    fnv_hasher.write(&address_bytes);
-
-                    let v6addr = Ipv6Addr::new(
-                        u16::from_be_bytes(address_bytes[0..2].try_into().unwrap()),
-                        u16::from_be_bytes(address_bytes[2..4].try_into().unwrap()),
-                        u16::from_be_bytes(address_bytes[4..6].try_into().unwrap()),
-                        u16::from_be_bytes(address_bytes[6..8].try_into().unwrap()),
-                        u16::from_be_bytes(address_bytes[8..10].try_into().unwrap()),
-                        u16::from_be_bytes(address_bytes[10..12].try_into().unwrap()),
-                        u16::from_be_bytes(address_bytes[12..14].try_into().unwrap()),
-                        u16::from_be_bytes(address_bytes[14..16].try_into().unwrap()),
-                    );
-
-                    NetLocation::new(Address::Ipv6(v6addr), port)
-                }
-                invalid_type => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("Invalid address type: {invalid_type}"),
-                    ));
-                }
-            }
+            let remaining = &header_reader.decrypted_header[header_reader.cursor..];
+            let (location, len) = VMESS
+                .parse(remaining, vmess_type_error, parse_name)?
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated VMess header")
+                })?;
+            fnv_hasher.write(&remaining[..len]);
+            header_reader.cursor += len;
+            location
         };
 
         let margin_len: u8 = fixed_header[35] >> 4;
@@ -975,35 +912,8 @@ impl VmessTcpClientHandler {
 
         header_bytes[37] = command;
 
-        let (remote_address, remote_port) = remote_location.unwrap_components();
-
-        header_bytes[38] = (remote_port >> 8) as u8;
-        header_bytes[39] = (remote_port & 0xff) as u8;
-
-        let mut cursor = match remote_address {
-            Address::Ipv4(v4addr) => {
-                header_bytes[40] = 1;
-                header_bytes[41..45].copy_from_slice(&v4addr.octets());
-                45
-            }
-            Address::Ipv6(v6addr) => {
-                header_bytes[40] = 3;
-                header_bytes[41..57].copy_from_slice(&v6addr.octets());
-                57
-            }
-            Address::Hostname(hostname) => {
-                if hostname.len() > 255 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("Hostname is too long: {hostname}"),
-                    ));
-                }
-                header_bytes[40] = 2;
-                header_bytes[41] = hostname.len() as u8;
-                header_bytes[42..42 + hostname.len()].copy_from_slice(hostname.as_bytes());
-                42 + hostname.len()
-            }
-        };
+        put_vmess(&mut &mut header_bytes[38..], &remote_location)?;
+        let mut cursor = 38 + location_len(&remote_location);
 
         if margin_len > 0 {
             rand::rng().fill_bytes(&mut header_bytes[cursor..cursor + margin_len as usize]);

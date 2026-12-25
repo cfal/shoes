@@ -9,6 +9,7 @@ use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::address::{Address, NetLocation};
+use crate::address_codec::SOCKS;
 use crate::util::write_all;
 
 use super::MuxProtocol;
@@ -268,36 +269,23 @@ impl StreamResponse {
 /// Encode a NetLocation to SOCKS5 address format.
 /// Returns error if hostname exceeds 255 bytes.
 pub fn encode_socks_address(buf: &mut BytesMut, location: &NetLocation) -> io::Result<()> {
-    match location.address() {
-        Address::Ipv4(ip) => {
-            buf.put_u8(0x01);
-            buf.put_slice(&ip.octets());
-        }
-        Address::Ipv6(ip) => {
-            buf.put_u8(0x04);
-            buf.put_slice(&ip.octets());
-        }
-        Address::Hostname(host) => {
-            let host_bytes = host.as_bytes();
-            if host_bytes.len() > 255 {
-                // Truncate hostname in error message to avoid huge logs
-                let preview = std::str::from_utf8(&host_bytes[..64.min(host_bytes.len())])
-                    .unwrap_or("<invalid utf8>");
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "hostname too long: {} bytes (max 255): {}...",
-                        host_bytes.len(),
-                        preview
-                    ),
-                ));
-            }
-            buf.put_u8(0x03);
-            buf.put_u8(host_bytes.len() as u8);
-            buf.put_slice(host_bytes);
+    if let Address::Hostname(host) = location.address() {
+        let host_bytes = host.as_bytes();
+        if host_bytes.len() > 255 {
+            // Truncate hostname in error message to avoid huge logs
+            let preview = std::str::from_utf8(&host_bytes[..64.min(host_bytes.len())])
+                .unwrap_or("<invalid utf8>");
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "hostname too long: {} bytes (max 255): {}...",
+                    host_bytes.len(),
+                    preview
+                ),
+            ));
         }
     }
-    buf.put_u16(location.port());
+    SOCKS.put(buf, location);
     Ok(())
 }
 
@@ -305,37 +293,23 @@ pub fn encode_socks_address(buf: &mut BytesMut, location: &NetLocation) -> io::R
 pub async fn decode_socks_address_async<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> io::Result<NetLocation> {
-    let addr_type = reader.read_u8().await?;
-    let address = match addr_type {
-        0x01 => {
-            // IPv4
-            let mut octets = [0u8; 4];
-            reader.read_exact(&mut octets).await?;
-            Address::Ipv4(std::net::Ipv4Addr::from(octets))
-        }
-        0x03 => {
-            // Domain
-            let len = reader.read_u8().await? as usize;
-            let mut domain_buf = vec![0u8; len];
-            reader.read_exact(&mut domain_buf).await?;
-            Address::Hostname(String::from_utf8_lossy(&domain_buf).to_string())
-        }
-        0x04 => {
-            // IPv6
-            let mut octets = [0u8; 16];
-            reader.read_exact(&mut octets).await?;
-            Address::Ipv6(std::net::Ipv6Addr::from(octets))
-        }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unknown address type: {}", addr_type),
-            ));
-        }
-    };
-
-    let port = reader.read_u16().await?;
-    Ok(NetLocation::new(address, port))
+    SOCKS
+        .read(
+            reader,
+            None,
+            |tag| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unknown address type: {tag}"),
+                )
+            },
+            |bytes| {
+                Ok(Address::Hostname(
+                    String::from_utf8_lossy(bytes).into_owned(),
+                ))
+            },
+        )
+        .await
 }
 
 #[cfg(test)]
