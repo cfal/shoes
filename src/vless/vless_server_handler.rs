@@ -102,22 +102,6 @@ const SERVER_RESPONSE_HEADER: &[u8] = &[
     0u8, // addons length
 ];
 
-async fn vless_fallback_to_dest<S: AsyncStream + 'static>(
-    client_stream: S,
-    reader: StreamReader,
-    fallback: &NetLocation,
-    resolver: &Arc<dyn Resolver>,
-) -> std::io::Result<TcpServerSetupResult> {
-    crate::fallback::relay(
-        client_stream,
-        fallback,
-        resolver,
-        crate::fallback::Route::Direct("VLESS"),
-        &[reader.unparsed_data()],
-    )
-    .await
-}
-
 /// The outcome of reading the version and the user ID of a request.
 enum Authentication<S> {
     /// The request carries the configured user ID. The reader holds what follows it.
@@ -173,7 +157,14 @@ where
     };
     before_relay(&mut stream);
     Ok(Authentication::Relayed(
-        vless_fallback_to_dest(stream, reader, fallback, resolver).await?,
+        crate::fallback::relay(
+            stream,
+            fallback,
+            resolver,
+            crate::fallback::Route::Direct("VLESS"),
+            &[reader.unparsed_data()],
+        )
+        .await?,
     ))
 }
 

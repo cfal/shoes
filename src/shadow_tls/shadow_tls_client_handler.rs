@@ -45,11 +45,17 @@ impl ShadowTlsClientHandler {
             handler,
         }
     }
+}
 
-    async fn setup_client_stream_common(
+impl Layered for ShadowTlsClientHandler {
+    fn inner(&self) -> &dyn TcpClientHandler {
+        self.handler.as_ref()
+    }
+
+    async fn wrap_stream(
         &self,
         mut client_stream: Box<dyn AsyncStream>,
-    ) -> std::io::Result<ShadowTlsStream> {
+    ) -> std::io::Result<Box<dyn AsyncStream>> {
         let mut client_conn =
             rustls::ClientConnection::new(self.client_config.clone(), self.server_name.clone())
                 .map_err(|e| {
@@ -177,19 +183,7 @@ impl ShadowTlsClientHandler {
             shadow_tls_stream.feed_initial_read_data(unparsed_handshake_data)?;
         }
 
-        Ok(shadow_tls_stream)
-    }
-}
-
-impl Layered for ShadowTlsClientHandler {
-    fn inner(&self) -> &dyn TcpClientHandler {
-        self.handler.as_ref()
-    }
-    async fn wrap_stream(
-        &self,
-        stream: Box<dyn AsyncStream>,
-    ) -> std::io::Result<Box<dyn AsyncStream>> {
-        Ok(Box::new(self.setup_client_stream_common(stream).await?))
+        Ok(Box::new(shadow_tls_stream))
     }
 }
 

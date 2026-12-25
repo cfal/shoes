@@ -1183,7 +1183,7 @@ async fn eager_client_rejects_bad_status_and_duplicate_response_headers() {
             peer.write_all(response.as_bytes()).await.unwrap();
             peer
         });
-        let result = handler.setup_client_stream_common(Box::new(client)).await;
+        let result = handler.wrap_stream(Box::new(client)).await;
         if case == "valid" {
             assert!(result.is_ok());
         } else {
@@ -1258,7 +1258,7 @@ async fn eager_and_early_clients_validate_upgrade_tokens_and_preserve_read_ahead
                 };
                 let client_exchange = async {
                     let mut stream = handler
-                        .setup_client_stream_common(Box::new(FlushGatedStream::new(client)))
+                        .wrap_stream(Box::new(FlushGatedStream::new(client)))
                         .await?;
                     if max_early_data > 0 {
                         stream.write_all(b"early").await?;

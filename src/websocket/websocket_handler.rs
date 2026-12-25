@@ -494,20 +494,6 @@ impl WebsocketTcpClientHandler {
         Arc::make_mut(&mut self.handshake).early_data = EarlyData::new(max, header);
         self
     }
-
-    async fn setup_client_stream_common(
-        &self,
-        client_stream: Box<dyn AsyncStream>,
-    ) -> std::io::Result<Box<dyn AsyncStream>> {
-        if self.handshake.early_data.max > 0 {
-            Ok(Box::new(EarlyWebsocketStream::new(
-                client_stream,
-                self.handshake.clone(),
-            )))
-        } else {
-            Ok(Box::new(self.handshake.upgrade(client_stream, &[]).await?))
-        }
-    }
 }
 
 impl ClientHandshake {
@@ -623,11 +609,19 @@ impl Layered for WebsocketTcpClientHandler {
     fn inner(&self) -> &dyn TcpClientHandler {
         self.handler.as_ref()
     }
+
     async fn wrap_stream(
         &self,
-        stream: Box<dyn AsyncStream>,
+        client_stream: Box<dyn AsyncStream>,
     ) -> std::io::Result<Box<dyn AsyncStream>> {
-        self.setup_client_stream_common(stream).await
+        if self.handshake.early_data.max > 0 {
+            Ok(Box::new(EarlyWebsocketStream::new(
+                client_stream,
+                self.handshake.clone(),
+            )))
+        } else {
+            Ok(Box::new(self.handshake.upgrade(client_stream, &[]).await?))
+        }
     }
 }
 
