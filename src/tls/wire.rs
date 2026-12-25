@@ -32,9 +32,7 @@ pub(crate) struct ParsedClientHello {
     pub acme_alpn: bool,
     /// The ClientHello records exactly as received.
     pub client_hello_frame: Vec<u8>,
-    /// The ClientHello as one record. Equals `client_hello_frame` unless the client split
-    /// the message across records.
-    pub client_hello_record: Vec<u8>,
+    joined_record: Option<Vec<u8>>,
     pub client_hello_record_legacy_version_major: u8,
     pub client_hello_record_legacy_version_minor: u8,
     pub client_hello_content_version_major: u8,
@@ -46,8 +44,16 @@ pub(crate) struct ParsedClientHello {
     pub supports_tls13: bool,
 }
 
+impl ParsedClientHello {
+    pub(crate) fn client_hello_record(&self) -> &[u8] {
+        self.joined_record
+            .as_deref()
+            .unwrap_or(&self.client_hello_frame)
+    }
+}
+
 pub(crate) struct ParsedClientHelloDigest {
-    pub client_hello_digest: Vec<u8>,
+    pub client_hello_digest: [u8; 4],
     pub client_hello_digest_start_index: usize,
     pub client_hello_digest_end_index: usize,
 }
@@ -65,8 +71,7 @@ pub(crate) async fn read_client_hello(
 ) -> std::io::Result<ParsedClientHello> {
     let mut client_reader = StreamReader::new_with_buffer_size(TLS_FRAME_MAX_LEN);
     let mut client_hello_frame = Vec::new();
-    let mut message = Vec::new();
-    let mut record_count = 0;
+    let mut joined_record = None;
     let mut client_legacy_version = [0; 2];
 
     // Clients may split the ClientHello across handshake records, e.g. to evade DPI.
@@ -83,14 +88,17 @@ pub(crate) async fn read_client_hello(
             return Err(invalid_client_hello("empty handshake record"));
         }
         let payload = client_reader.read_slice(server_stream, payload_len).await?;
-        if record_count == 0 {
+        if client_hello_frame.is_empty() {
             client_legacy_version = [header[1], header[2]];
+            client_hello_frame.reserve(TLS_HEADER_LEN + payload_len);
+        } else {
+            joined_record
+                .get_or_insert_with(|| client_hello_frame.clone())
+                .extend_from_slice(payload);
         }
-        record_count += 1;
         client_hello_frame.extend_from_slice(&header);
         client_hello_frame.extend_from_slice(payload);
-        message.extend_from_slice(payload);
-
+        let message = &joined_record.as_deref().unwrap_or(&client_hello_frame)[TLS_HEADER_LEN..];
         if message[0] != HANDSHAKE_TYPE_CLIENT_HELLO {
             return Err(invalid_client_hello("expected ClientHello"));
         }
@@ -111,7 +119,12 @@ pub(crate) async fn read_client_hello(
         }
     }
 
-    let mut client_hello = BufReader::new(&message);
+    if let Some(record) = &mut joined_record {
+        let len = (record.len() - TLS_HEADER_LEN) as u16;
+        record[3..5].copy_from_slice(&len.to_be_bytes());
+    }
+    let record = joined_record.as_deref().unwrap_or(&client_hello_frame);
+    let mut client_hello = BufReader::new(&record[TLS_HEADER_LEN..]);
     client_hello.skip(4)?; // handshake type and length
 
     let client_version_major = client_hello.read_u8()?;
@@ -129,11 +142,11 @@ pub(crate) async fn read_client_hello(
     let client_session_id_len = client_hello.read_u8()? as usize;
     let client_session_id = client_hello.read_slice(client_session_id_len)?;
 
-    let parsed_digest = if client_session_id_len == 32 && record_count == 1 {
+    let parsed_digest = if client_session_id_len == 32 && joined_record.is_none() {
         // Saves HMAC digest and session ID position for later validation.
         let post_session_id_index = client_hello.position();
         Some(ParsedClientHelloDigest {
-            client_hello_digest: client_session_id[28..].to_vec(),
+            client_hello_digest: client_session_id[28..].try_into().unwrap(),
             client_hello_digest_start_index: TLS_HEADER_LEN + post_session_id_index - 4,
             client_hello_digest_end_index: TLS_HEADER_LEN + post_session_id_index,
         })
@@ -200,16 +213,10 @@ pub(crate) async fn read_client_hello(
         }
     }
 
-    let mut client_hello_record = Vec::with_capacity(TLS_HEADER_LEN + message.len());
-    client_hello_record.push(CONTENT_TYPE_HANDSHAKE);
-    client_hello_record.extend_from_slice(&client_legacy_version);
-    client_hello_record.extend_from_slice(&(message.len() as u16).to_be_bytes());
-    client_hello_record.extend_from_slice(&message);
-
     Ok(ParsedClientHello {
         acme_alpn,
         client_hello_frame,
-        client_hello_record,
+        joined_record,
         client_hello_record_legacy_version_major: client_legacy_version[0],
         client_hello_record_legacy_version_minor: client_legacy_version[1],
         client_hello_content_version_major: client_version_major,
@@ -222,7 +229,7 @@ pub(crate) async fn read_client_hello(
 }
 
 pub(crate) struct ParsedServerHello {
-    pub server_random: Vec<u8>,
+    pub server_random: [u8; 32],
     pub cipher_suite: u16,
     pub session_id_len: u8,
     pub is_tls13: bool,
@@ -290,7 +297,7 @@ pub(crate) fn parse_server_hello(server_hello_frame: &[u8]) -> std::io::Result<P
         ));
     }
 
-    let server_random = reader.read_slice(32)?.to_vec();
+    let server_random: [u8; 32] = reader.read_slice(32)?.try_into().unwrap();
     if server_random == RETRY_REQUEST_RANDOM_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

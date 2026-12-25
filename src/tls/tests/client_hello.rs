@@ -84,6 +84,10 @@ async fn rustls_hello_exposes_sni_tls13_and_the_session_id_digest() {
 
     let parsed = parse(&hello).await.unwrap();
     assert_eq!(parsed.client_hello_frame, hello);
+    assert!(std::ptr::eq(
+        parsed.client_hello_record(),
+        parsed.client_hello_frame.as_slice()
+    ));
     assert_eq!(
         parsed.requested_server_name.as_deref(),
         Some("camouflage.example")
@@ -260,7 +264,7 @@ async fn hellos_split_across_records_are_reassembled() {
         let split = crate::sniff::tests::records(&hello, chunk);
         let parsed = parse(&split).await.unwrap();
         assert_eq!(parsed.client_hello_frame, split, "chunk={chunk}");
-        assert_eq!(parsed.client_hello_record, hello, "chunk={chunk}");
+        assert_eq!(parsed.client_hello_record(), hello, "chunk={chunk}");
         assert_eq!(
             parsed.requested_server_name.as_deref(),
             Some("sniff.example")
@@ -291,7 +295,7 @@ async fn alpn_selection_survives_fragmented_client_hellos() {
             );
             assert!(parsed.supports_tls13);
             assert_eq!(parsed.client_hello_frame, split);
-            assert_eq!(parsed.client_hello_record, hello);
+            assert_eq!(parsed.client_hello_record(), hello);
         }
     }
 }

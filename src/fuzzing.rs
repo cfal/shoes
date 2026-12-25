@@ -96,7 +96,7 @@ fn parse_client_hello(bytes: &[u8], chunk: usize) -> Option<(ParsedClientHello, 
 /// Fields that do not depend on how the message was split into records.
 fn hello_fields(hello: &ParsedClientHello) -> (&[u8], [u8; 4], Option<&str>, bool, bool) {
     (
-        &hello.client_hello_record,
+        hello.client_hello_record(),
         [
             hello.client_hello_record_legacy_version_major,
             hello.client_hello_record_legacy_version_minor,
@@ -117,7 +117,7 @@ pub fn client_hello(data: &[u8]) {
         return;
     };
     let frame = &hello.client_hello_frame;
-    let record = &hello.client_hello_record;
+    let record = hello.client_hello_record();
     assert_eq!([frame.as_slice(), &rest].concat(), data);
     assert_eq!(hello_fields(&hello), hello_fields(&bytewise));
     assert_eq!(frame, &bytewise.client_hello_frame);
