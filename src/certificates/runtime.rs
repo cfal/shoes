@@ -12,6 +12,7 @@ use crate::config::{BindLocation, ResolvedConfig, Transport, ValidatedConfigs};
 
 #[derive(Default)]
 pub(crate) struct Registry {
+    resolver: acme::ResolverSlot,
     workers: Vec<Arc<Worker>>,
     replacements: Mutex<Vec<Arc<Worker>>>,
 }
@@ -62,7 +63,10 @@ impl Registry {
         previous: Option<&Self>,
         retiring: &[ResolvedConfig],
     ) -> io::Result<Self> {
-        let mut registry = Self::default();
+        let mut registry = Self {
+            resolver: previous.map(|old| old.resolver.clone()).unwrap_or_default(),
+            ..Self::default()
+        };
         let mut claimed_storage = std::collections::HashSet::new();
         for source in &mut validated.certificates {
             let reused = previous.and_then(|previous| {
@@ -229,7 +233,15 @@ impl Registry {
         addresses
     }
 
-    pub(crate) async fn start(&self) {
+    pub(crate) async fn start(&self, dns: &crate::dns::DnsRegistry) {
+        let resolver: Arc<dyn crate::resolver::Resolver> = match dns.private.as_deref() {
+            Some(private) => {
+                crate::dns::direct_system_resolver(dns.forbidden_ranges().into(), Some(private))
+            }
+            // Preserves tunneled ACME connections when system DNS returns fake IPs.
+            None => Arc::new(crate::resolver::NativeResolver::new()),
+        };
+        *self.resolver.0.lock() = resolver;
         let replacements = std::mem::take(&mut *self.replacements.lock());
         for worker in replacements {
             worker.stop_task().await;
@@ -252,13 +264,14 @@ impl Registry {
             }
             // Keep the storage lease until the aborted task has actually finished.
             let lock = worker.lock.clone();
+            let resolver = self.resolver.clone();
             *task = Some(tokio::spawn(async move {
                 let _lock = lock;
                 match &source.spec {
                     Spec::Files { .. } => watch_files(&source).await,
                     Spec::Acme(config) => {
                         tokio::select! {
-                            _ = acme::run(source.clone(), config) => {}
+                            _ = acme::run(source.clone(), config, resolver) => {}
                             result = challenge::serve(listeners, source.clone()) => {
                                 if result.is_err() {
                                     log::error!("Certificate source {} HTTP-01 listener failed", source.name);
@@ -508,7 +521,7 @@ mod tests {
                 )
                 .unwrap();
                 let mut registry = Registry::prepare(&mut validated, None).await.unwrap();
-                registry.start().await;
+                registry.start(&crate::dns::DnsRegistry::new()).await;
                 let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
                 stream.write_all(b"GET / HTTP/1.1\r\nHost: proxy.test\r\n\r\n").await.unwrap();
                 let mut response = String::new();
@@ -543,13 +556,13 @@ mod tests {
         let mut validated = config(dir.path());
         let mut old = Registry::prepare(&mut validated, None).await.unwrap();
         assert_eq!(old.workers.len(), 1);
-        old.start().await;
+        old.start(&crate::dns::DnsRegistry::new()).await;
         tokio::task::yield_now().await;
         let mut replacement = config(dir.path());
         let mut next = Registry::prepare(&mut replacement, Some(&old))
             .await
             .unwrap();
-        next.start().await;
+        next.start(&crate::dns::DnsRegistry::new()).await;
         assert_eq!(next.workers.len(), 1);
         assert!(Arc::ptr_eq(&old.workers[0], &next.workers[0]));
         let second = rcgen::generate_simple_self_signed(vec!["proxy.test".into()]).unwrap();
@@ -606,7 +619,7 @@ mod tests {
             symlink(&a, &current).unwrap();
             let mut validated = config(&current);
             let mut registry = Registry::prepare(&mut validated, None).await.unwrap();
-            registry.start().await;
+            registry.start(&crate::dns::DnsRegistry::new()).await;
             tokio::task::yield_now().await;
             symlink(&b, dir.path().join("next")).unwrap();
             std::fs::rename(dir.path().join("next"), &current).unwrap();
@@ -730,6 +743,43 @@ mod tests {
                 std::future::pending::<()>().await;
             }));
             tokio::task::yield_now().await;
+            let plain = crate::dns::DnsRegistry::new();
+            old.start(&plain).await;
+            let slot = old.resolver.clone();
+            let original = slot.0.lock().clone();
+            let task_id = old.workers[0].task.lock().as_ref().unwrap().id();
+            let mut unchanged = make("", "state");
+            let reused = Registry::prepare(&mut unchanged, Some(&old)).await.unwrap();
+            assert!(Arc::ptr_eq(&original, &slot.0.lock()));
+            let guarded = crate::config::create_server_configs(serde_yaml::from_str(
+                "- global_settings: {tendns: {hex_zones: [hex.test]}}\n- dns_group: fake\n  dns_servers: system\n  fake_ip: true"
+            ).unwrap()).unwrap();
+            let dns = crate::dns::build_dns_registry_for_runtime(
+                guarded.dns_groups,
+                unchanged.global_limits,
+                None,
+                &["192.0.2.6".parse().unwrap()],
+                true,
+            )
+            .await
+            .unwrap();
+            reused.start(&dns).await;
+            let active = slot.0.lock().clone();
+            let peer =
+                crate::address::NetLocation::from_str("c0000205.hex.test:443", None).unwrap();
+            assert_eq!(
+                active.resolve_location(&peer).await.unwrap(),
+                ["192.0.2.5:443".parse::<std::net::SocketAddr>().unwrap()]
+            );
+            for name in ["c0000206.hex.test:443", "c6120005.hex.test:443"] {
+                let blocked = crate::address::NetLocation::from_str(name, None).unwrap();
+                assert_eq!(active.resolve_location(&blocked).await.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+            assert_eq!(
+                reused.workers[0].task.lock().as_ref().unwrap().id(),
+                task_id
+            );
+            drop(reused);
             let mut other = make("", "state");
             assert!(Registry::prepare(&mut other, None).await.is_err());
             let mut replacement = make("mailto:changed@example.invalid", "state");
@@ -737,6 +787,10 @@ mod tests {
                 .await
                 .unwrap();
             drop(abandoned);
+            assert!(Arc::ptr_eq(&active, &slot.0.lock()));
+            old.start(&plain).await;
+            assert!(!Arc::ptr_eq(&active, &slot.0.lock()));
+            assert_eq!(old.workers[0].task.lock().as_ref().unwrap().id(), task_id);
             assert_eq!(source.challenges.read().len(), 1);
             assert!(!old.workers[0].task.lock().as_ref().unwrap().is_finished());
             let mut replacement = make("mailto:changed@example.invalid", "state");
@@ -751,7 +805,7 @@ mod tests {
                 &old.workers[0].listeners.lock()[0],
                 &next.workers[0].listeners.lock()[0]
             ));
-            next.start().await;
+            next.start(&crate::dns::DnsRegistry::new()).await;
             assert!(source.challenges.read().is_empty());
             assert!(old.workers[0].task.lock().is_none());
             old.shutdown().await;
@@ -773,7 +827,7 @@ mod tests {
                 &next.workers[0].listeners.lock()[0],
                 &migrated.workers[0].listeners.lock()[0]
             ));
-            migrated.start().await;
+            migrated.start(&crate::dns::DnsRegistry::new()).await;
             assert!(next.workers[0].task.lock().is_none());
             next.shutdown().await;
             migrated.shutdown().await;

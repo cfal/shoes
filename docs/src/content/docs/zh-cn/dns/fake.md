@@ -18,6 +18,10 @@ A/AAAA 综合创建范围映射。稍后与这些地址的连接会在路由或�
 静态 [`hosts`](/zh-cn/dns/configuration/#static-hosts) 条目优先于 Fake DNS 合成，直接返回真实地址。
 客户端连接到这些地址时不会恢复主机名；基于主机名的路由需要由嗅探提供主机名。
 
+配置了 `global_settings.tendns` 时，Fake DNS 行为不变，`hosts` 条目仍优先于发布内容。只有 `fake_ip` 的组对自身未应答的名称仍应用 tendns，发布内容也不能提供 fake-IP 范围内的地址。设置了 `state_file` 时，私有名称会写入该文件。
+
+参见[私有名称（tendns）](/zh-cn/dns/tendns/)。
+
 `false` 禁用该功能。选项对象使用以下默认值启用它：
 
 ```yaml

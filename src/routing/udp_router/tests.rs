@@ -11,7 +11,7 @@ use crate::address::Address;
 use crate::async_stream::AsyncStream;
 use crate::resolver::NativeResolver;
 use crate::xudp::XudpMessageStream;
-use crate::xudp::frame::{FrameMetadata, FrameOption, SessionStatus, TargetNetwork};
+use crate::xudp::frame::{SessionStatus, append_frame};
 use crate::xudp::message_stream::MAX_XUDP_ROUTES;
 
 #[tokio::test]
@@ -1090,7 +1090,7 @@ async fn pending_packets_keep_order_and_a_single_flow_burst_uses_bounded_backpre
     let mut input = BytesMut::new();
     let expected: Vec<Vec<u8>> = (0..20).map(|i| vec![i]).collect();
     for (index, payload) in expected.iter().enumerate() {
-        append_xudp_frame(
+        append_frame(
             &mut input,
             10,
             if index == 0 {
@@ -1146,38 +1146,12 @@ async fn pending_packets_keep_order_and_a_single_flow_burst_uses_bounded_backpre
     assert!(router.remote_write_queue.is_empty());
 }
 
-fn append_xudp_frame(
-    output: &mut BytesMut,
-    session_id: u16,
-    status: SessionStatus,
-    destination: Option<NetLocation>,
-    payload: Option<&[u8]>,
-) {
-    FrameMetadata {
-        session_id,
-        status,
-        option: if payload.is_some() {
-            FrameOption::new().with_data()
-        } else {
-            FrameOption::new()
-        },
-        network: destination.as_ref().map(|_| TargetNetwork::Udp),
-        target: destination,
-    }
-    .encode(output)
-    .unwrap();
-    if let Some(payload) = payload {
-        output.put_u16(payload.len() as u16);
-        output.extend_from_slice(payload);
-    }
-}
-
 #[tokio::test]
 async fn route_overflow_preserves_existing_route_and_end_cancels_remote() {
     let address = Address::Ipv4("127.0.0.1".parse().unwrap());
     let default_destination = NetLocation::new(address.clone(), 1);
     let mut input = BytesMut::new();
-    append_xudp_frame(
+    append_frame(
         &mut input,
         10,
         SessionStatus::New,
@@ -1185,7 +1159,7 @@ async fn route_overflow_preserves_existing_route_and_end_cancels_remote() {
         Some(b"before limit"),
     );
     for port in 2..=MAX_XUDP_ROUTES as u16 {
-        append_xudp_frame(
+        append_frame(
             &mut input,
             10,
             SessionStatus::Keep,
@@ -1198,7 +1172,7 @@ async fn route_overflow_preserves_existing_route_and_end_cancels_remote() {
         MAX_XUDP_ROUTES as u16 + 1,
     );
     for _ in 0..2 {
-        append_xudp_frame(
+        append_frame(
             &mut input,
             10,
             SessionStatus::Keep,
@@ -1206,14 +1180,14 @@ async fn route_overflow_preserves_existing_route_and_end_cancels_remote() {
             Some(b"overflow"),
         );
     }
-    append_xudp_frame(
+    append_frame(
         &mut input,
         10,
         SessionStatus::Keep,
         None,
         Some(b"after limit"),
     );
-    append_xudp_frame(&mut input, 10, SessionStatus::End, None, None);
+    append_frame(&mut input, 10, SessionStatus::End, None, None);
 
     let inner = PendingByteStream {
         input: input.to_vec(),
@@ -1277,4 +1251,135 @@ async fn route_overflow_preserves_existing_route_and_end_cancels_remote() {
     assert_eq!(state.shutdown_polls.load(Ordering::SeqCst), 0);
     assert_eq!(state.drops.load(Ordering::SeqCst), 1);
     assert_eq!(resolver_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn xudp_isolates_direct_lookups_and_leaves_proxy_names_unresolved() {
+    use crate::address::NetLocationMask;
+    use crate::client_proxy_chain::ClientChainGroup;
+    use crate::client_proxy_selector::{ConnectAction, ConnectRule};
+    use crate::config::{ResolvedClientHop, test_support};
+    use crate::option_util::OneOrSome;
+    use crate::tcp::chain_builder::{build_client_proxy_chain, build_direct_chain_group};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Debug, Default)]
+    struct Lookups(Mutex<Vec<String>>);
+    impl Resolver for Lookups {
+        fn resolve_location(&self, location: &NetLocation) -> crate::resolver::ResolveFuture {
+            let name = location.address().hostname().unwrap();
+            self.0.lock().unwrap().push(name.to_owned());
+            let port = location.port();
+            match name {
+                "pending.invalid" => Box::pin(std::future::pending()),
+                "direct.invalid" => {
+                    Box::pin(async move { Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]) })
+                }
+                _ => Box::pin(async { Err(io::ErrorKind::NotFound.into()) }),
+            }
+        }
+    }
+
+    let lookups = Arc::new(Lookups::default());
+    let resolver: Arc<dyn Resolver> = lookups.clone();
+    let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = test_support::client(serde_json::from_value(serde_json::json!({
+        "address":proxy.local_addr().unwrap().to_string(),
+        "protocol":{"type":"vless","user_id":"b85798ef-e9dc-46a4-9a87-8da4499d36d0","udp_enabled":true}
+    })).unwrap());
+    let chain = build_client_proxy_chain(
+        OneOrSome::One(ResolvedClientHop::Single(client)),
+        resolver.clone(),
+    );
+    let selector = Arc::new(ClientProxySelector::new(vec![
+        ConnectRule::new(
+            vec![NetLocationMask::from("private.invalid").unwrap()],
+            ConnectAction::new_allow(None, ClientChainGroup::new(vec![chain])),
+        ),
+        ConnectRule::new(
+            ["failed.invalid", "pending.invalid", "direct.invalid"]
+                .map(|name| NetLocationMask::from(name).unwrap())
+                .to_vec(),
+            ConnectAction::new_allow(None, build_direct_chain_group(resolver.clone())),
+        ),
+    ]));
+    let (server, mut peer) = tokio::io::duplex(16384);
+    let router = run_udp_routing(
+        ServerStream::Session(Box::new(XudpMessageStream::new(Box::new(server)))),
+        selector,
+        resolver,
+        false,
+    );
+    let exchange = async {
+        let mut input = BytesMut::new();
+        let port = echo.local_addr().unwrap().port();
+        for (index, name) in [
+            "failed.invalid",
+            "pending.invalid",
+            "direct.invalid",
+            "private.invalid",
+            "direct.invalid",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let target = NetLocation::from_str(&format!("{name}:{port}"), None).unwrap();
+            append_frame(
+                &mut input,
+                7,
+                if index == 0 {
+                    SessionStatus::New
+                } else {
+                    SessionStatus::Keep
+                },
+                Some(target.clone()),
+                Some(b"ping"),
+            );
+            if index < 2 {
+                continue;
+            }
+            peer.write_all(&input).await.unwrap();
+            input.clear();
+            if name == "direct.invalid" {
+                let mut data = [0; 16];
+                let (len, addr) = echo.recv_from(&mut data).await.unwrap();
+                assert_eq!(&data[..len], b"ping");
+                echo.send_to(b"pong", addr).await.unwrap();
+            } else {
+                let (mut socket, _) = proxy.accept().await.unwrap();
+                let mut header = [0; 23];
+                socket.read_exact(&mut header).await.unwrap();
+                assert_eq!(header[21], 2);
+                let mut host = vec![0; header[22] as usize];
+                socket.read_exact(&mut host).await.unwrap();
+                assert_eq!(host, name.as_bytes());
+                let mut packet = [0; 6];
+                socket.read_exact(&mut packet).await.unwrap();
+                assert_eq!(&packet, b"\0\x04ping");
+                socket.write_all(b"\0\0\0\x04pong").await.unwrap();
+            }
+            let len = peer.read_u16().await.unwrap();
+            let mut wire = BytesMut::new();
+            wire.put_u16(len);
+            wire.resize(len as usize + 8, 0);
+            peer.read_exact(&mut wire[2..]).await.unwrap();
+            let (frame, data) = crate::xudp::frame::decode_frame(&mut wire)
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.session_id, 7);
+            assert_eq!(frame.target, Some(target));
+            assert_eq!(&data[..], b"pong");
+        }
+    };
+    tokio::select! {
+        result = router => panic!("router stopped early: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5),exchange) => result.unwrap(),
+    }
+    let mut names = lookups.0.lock().unwrap().clone();
+    names.sort();
+    assert_eq!(
+        names,
+        ["direct.invalid", "failed.invalid", "pending.invalid"]
+    );
 }

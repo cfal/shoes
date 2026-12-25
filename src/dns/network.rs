@@ -39,6 +39,10 @@ impl NetworkResolver {
 }
 
 impl Resolver for NetworkResolver {
+    fn is_private_name(&self, host: &str) -> io::Result<bool> {
+        self.inner.is_private_name(host)
+    }
+
     fn resolve_location(&self, location: &crate::address::NetLocation) -> ResolveFuture {
         let location = location.clone();
         self.run(move |inner| inner.resolve_location(&location))

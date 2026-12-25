@@ -164,3 +164,15 @@ or make an invalid upstream configuration valid.
 Reloading installs the new map for new work. Existing connections and application
 DNS caches may retain old addresses. Remove `hosts` and reload to restore normal
 resolution; no system hosts file or Hickory dependency changes are required.
+
+## Private Names
+
+`global_settings.tendns` applies to every group and resolver, with no per-group
+`dns` switch. A DNS server hostname in `url` can be a private name, resolved
+through `bootstrap_url` or the default bootstrap. `bootstrap_url` itself still
+needs an IP-literal URL, `system` or a named group without cycles. Do not point
+`dns_servers` or `bootstrap_url` at another tendns server or Shoes instance for
+the same private domain, because it hides `td1.` TXT values and makes private
+names here look missing.
+
+See [private names (tendns)](/dns/tendns/).

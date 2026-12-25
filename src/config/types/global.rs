@@ -9,33 +9,38 @@ pub struct GlobalSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_dns: Option<super::dns::DnsConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub tendns: Option<super::TendnsSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ntp: Option<super::ntp::NtpConfig>,
+}
+
+/// Removes a setting, reading a missing or null one as `None`.
+fn take<T: serde::de::DeserializeOwned>(
+    fields: &mut serde_yaml::Mapping,
+    name: &str,
+) -> Result<Option<T>, serde_yaml::Error> {
+    fields.remove(name).map_or(Ok(None), serde_yaml::from_value)
 }
 
 impl<'de> Deserialize<'de> for GlobalSettings {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
-        use serde_yaml::{Mapping, Value};
+        use serde_yaml::Value;
 
         // Splitting the map preserves strict limit validation without flatten + deny_unknown_fields.
-        let mut fields = Mapping::deserialize(deserializer)?;
-        let rule_cache_dir = match fields.remove("rule_cache_dir") {
-            Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
-            None => None,
+        let Value::Mapping(mut fields) = Value::deserialize(deserializer)? else {
+            return Err(Error::custom("global_settings must be a mapping"));
         };
-        let default_dns = match fields.remove("default_dns") {
-            Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
-            None => None,
-        };
-        let ntp = match fields.remove("ntp") {
-            Some(value) => serde_yaml::from_value(value).map_err(Error::custom)?,
-            None => None,
-        };
+        let rule_cache_dir = take(&mut fields, "rule_cache_dir").map_err(Error::custom)?;
+        let default_dns = take(&mut fields, "default_dns").map_err(Error::custom)?;
+        let tendns = take(&mut fields, "tendns").map_err(Error::custom)?;
+        let ntp = take(&mut fields, "ntp").map_err(Error::custom)?;
         let limits = serde_yaml::from_value(Value::Mapping(fields)).map_err(Error::custom)?;
         Ok(Self {
             limits,
             rule_cache_dir,
             default_dns,
+            tendns,
             ntp,
         })
     }

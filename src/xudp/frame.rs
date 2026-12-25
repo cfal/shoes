@@ -290,6 +290,34 @@ pub(crate) fn decode_frame(
     Ok(Some((metadata, buf.split_to(data_len))))
 }
 
+/// Appends one frame as a client would send it.
+#[cfg(test)]
+pub(crate) fn append_frame(
+    output: &mut BytesMut,
+    session_id: u16,
+    status: SessionStatus,
+    destination: Option<NetLocation>,
+    payload: Option<&[u8]>,
+) {
+    FrameMetadata {
+        session_id,
+        status,
+        option: if payload.is_some() {
+            FrameOption::new().with_data()
+        } else {
+            FrameOption::new()
+        },
+        network: destination.as_ref().map(|_| TargetNetwork::Udp),
+        target: destination,
+    }
+    .encode(output)
+    .unwrap();
+    if let Some(payload) = payload {
+        output.put_u16(payload.len() as u16);
+        output.extend_from_slice(payload);
+    }
+}
+
 /// Encode address to buffer (VLESS address format)
 fn encode_address(buf: &mut BytesMut, address: &Address) -> std::io::Result<()> {
     match address {

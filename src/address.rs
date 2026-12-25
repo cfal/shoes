@@ -341,6 +341,10 @@ impl From<NetLocation> for NetLocationPortRange {
 }
 
 impl NetLocationPortRange {
+    pub(crate) fn address(&self) -> &Address {
+        &self.address
+    }
+
     pub(crate) fn may_overlap_socket(&self, socket: SocketAddr) -> bool {
         self.ports.contains(&socket.port())
             && match &self.address {

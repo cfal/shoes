@@ -359,7 +359,7 @@ pub async fn start_from_config(
         }
     }
 
-    certificates.start().await;
+    certificates.start(&dns_registry).await;
     // Run TUN server (blocks until shutdown). close_fd_on_drop = false because mobile owns the FD
     #[cfg(unix)]
     let result = {

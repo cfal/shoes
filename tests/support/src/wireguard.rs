@@ -1,5 +1,5 @@
 use crate::{
-    socks5::Socks5UdpAssociation,
+    socks5::{Socks5UdpAssociation, SocksDestination},
     test_servers::{TestServer, start_tcp_stream_echo_server, start_udp_echo_server_with_suffix},
 };
 use std::{
@@ -69,39 +69,5 @@ impl EchoTargets {
 }
 
 pub async fn connect(entry: u16, target: SocketAddr) -> io::Result<tokio::net::TcpStream> {
-    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", entry)).await?;
-    stream.write_all(&[5, 1, 0]).await?;
-    let mut response = [0; 2];
-    stream.read_exact(&mut response).await?;
-    if response != [5, 0] {
-        return Err(io::Error::other("SOCKS authentication rejected"));
-    }
-    let mut request = vec![5, 1, 0];
-    match target.ip() {
-        IpAddr::V4(ip) => {
-            request.push(1);
-            request.extend(ip.octets());
-        }
-        IpAddr::V6(ip) => {
-            request.push(4);
-            request.extend(ip.octets());
-        }
-    }
-    request.extend(target.port().to_be_bytes());
-    stream.write_all(&request).await?;
-    let mut header = [0; 4];
-    stream.read_exact(&mut header).await?;
-    if header[..3] != [5, 0, 0] {
-        return Err(io::Error::other(format!(
-            "SOCKS CONNECT failed: {header:?}"
-        )));
-    }
-    let length = match header[3] {
-        1 => 4,
-        4 => 16,
-        3 => stream.read_u8().await? as usize,
-        _ => return Err(io::Error::other("invalid SOCKS address")),
-    };
-    stream.read_exact(&mut vec![0; length + 2]).await?;
-    Ok(stream)
+    crate::socks5::connect(entry, SocksDestination::Ip(target)).await
 }

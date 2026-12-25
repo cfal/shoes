@@ -15,7 +15,7 @@ pub(super) fn generate(args: &[String]) -> Result<String> {
     generate_at(args, &key, SystemClock.now()?)
 }
 
-fn generate_at(args: &[String], encoded_key: &str, issued_at: u64) -> Result<String> {
+pub(crate) fn generate_at(args: &[String], encoded_key: &str, issued_at: u64) -> Result<String> {
     let key = Secret::decode(encoded_key).context("invalid TENDNS_KEY")?;
     let mut owner = None;
     let mut valid_for = None;

@@ -37,6 +37,13 @@ description: "默认 DNS、可选 NTP、准入限制、远程规则缓存、QUIC
 
 独立的 DNS 引导、NTP、规则下载、ACME、WireGuard 对等端准备和控制器探测不会继承此设置。上游选项和引导要求参见[DNS 配置](/zh-cn/dns/configuration/)。
 
+<a id="private-names"></a>
+## 私有名称
+
+`global_settings.tendns` 用 `discovery` 域名/密钥对和 `hex_zones` 设置私有名称。它与 `default_dns` 并列，适用于每个解析器，即使监听器使用显式 `dns`。省略或设为 `null` 即关闭。
+
+参见[私有名称（tendns）](/zh-cn/dns/tendns/)和 [tendns.yaml](/zh-cn/examples/tendns/)。
+
 ## NTP
 
 可选的应用内时间校正，适用于 shoes 无权修改系统时钟的环境。省略 `ntp` 或设为 `null` 即禁用，不会发送 NTP 请求。提供配置对象即启用，没有 `enabled` 字段。

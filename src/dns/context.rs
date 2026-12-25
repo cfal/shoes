@@ -208,6 +208,10 @@ impl FakeDnsResolver {
 }
 
 impl Resolver for FakeDnsResolver {
+    fn is_private_name(&self, host: &str) -> io::Result<bool> {
+        self.real.is_private_name(host)
+    }
+
     fn resolve_location(
         &self,
         location: &crate::address::NetLocation,
