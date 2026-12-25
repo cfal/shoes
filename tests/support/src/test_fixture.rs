@@ -764,12 +764,6 @@ pub struct BuiltFixture {
     tun_virtual_server_ip: Option<String>,
 }
 
-enum PortKind {
-    Tcp,
-    /// Allocates a UDP listener for QUIC-based servers.
-    Quic,
-}
-
 impl ProxyTestFixture {
     /// Create a new test fixture builder
     pub fn new() -> Self {
@@ -782,10 +776,15 @@ impl ProxyTestFixture {
     }
 
     /// Appends a proxy, assigning the entry role to the first hop.
-    fn add_proxy(mut self, proxy_type: ProxyType, port_kind: PortKind) -> Self {
-        let (ip, port) = match port_kind {
-            PortKind::Tcp => self.ports.get_listener_port(),
-            PortKind::Quic => self.ports.get_quic_listener_port(),
+    fn add_proxy(mut self, proxy_type: ProxyType) -> Self {
+        // QUIC servers listen on UDP, which the TCP readiness check cannot reach.
+        let (ip, port) = if matches!(
+            &proxy_type,
+            ProxyType::ShoesHysteria2Server { .. } | ProxyType::ShoesTuicServer { .. }
+        ) {
+            self.ports.get_quic_listener_port()
+        } else {
+            self.ports.get_listener_port()
         };
         let role = if self.proxies.is_empty() {
             ProxyRole::Entry
@@ -803,154 +802,124 @@ impl ProxyTestFixture {
 
     /// Add a shoes VLESS+Vision server (TLS with vision flag on tls_targets)
     pub fn with_shoes_vision_server(self) -> Self {
-        self.add_proxy(ProxyType::ShoesTlsVisionServer, PortKind::Tcp)
+        self.add_proxy(ProxyType::ShoesTlsVisionServer)
     }
 
     /// Add a shoes VLESS+Vision client (connects to next proxy in chain automatically)
     pub fn with_shoes_vision_client(self) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesTlsVisionClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesTlsVisionClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+        })
     }
 
     /// Add a shoes VLESS server (no TLS, no Vision)
     pub fn with_shoes_vless_server(self) -> Self {
-        self.add_proxy(ProxyType::ShoesVlessServer, PortKind::Tcp)
+        self.add_proxy(ProxyType::ShoesVlessServer)
     }
 
     /// Add a shoes VLESS client (no TLS, no Vision)
     pub fn with_shoes_vless_client(self) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesVlessClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesVlessClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+        })
     }
 
     /// Add a sing-box VLESS server (no TLS, no Vision)
     pub fn with_singbox_vless_server(self) -> Self {
-        self.add_proxy(ProxyType::SingboxVlessServer, PortKind::Tcp)
+        self.add_proxy(ProxyType::SingboxVlessServer)
     }
 
     /// Add a sing-box VLESS client (no TLS, no Vision)
     pub fn with_singbox_vless_client(self) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxVlessClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxVlessClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+        })
     }
 
     /// Add a shoes VLESS+TLS server (TLS with tls_targets, no Vision)
     pub fn with_shoes_vless_tls_server(self) -> Self {
-        self.add_proxy(ProxyType::ShoesVlessTlsServer, PortKind::Tcp)
+        self.add_proxy(ProxyType::ShoesVlessTlsServer)
     }
 
     /// Add a shoes VLESS+TLS client (TLS with sni_hostname, no Vision)
     pub fn with_shoes_vless_tls_client(self) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesVlessTlsClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesVlessTlsClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+        })
     }
 
     /// Add a sing-box VLESS+TLS server (TLS without Vision)
     pub fn with_singbox_vless_tls_server(self) -> Self {
-        self.add_proxy(ProxyType::SingboxVlessTlsServer, PortKind::Tcp)
+        self.add_proxy(ProxyType::SingboxVlessTlsServer)
     }
 
     /// Add a sing-box VLESS+TLS client (TLS without Vision)
     pub fn with_singbox_vless_tls_client(self) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxVlessTlsClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxVlessTlsClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+        })
     }
 
     /// Add a sing-box VLESS+TLS client with h2mux multiplexing enabled
     pub fn with_singbox_h2mux_vless_client(self) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxH2muxVlessClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxH2muxVlessClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+        })
     }
 
     /// Add a shoes VLESS+TLS client with h2mux multiplexing enabled
     pub fn with_shoes_h2mux_vless_client(self) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesH2muxVlessClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesH2muxVlessClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+        })
     }
 
     /// Add a shoes VMess server (no TLS)
     pub fn with_shoes_vmess_server(self, cipher: VmessCipher) -> Self {
-        self.add_proxy(ProxyType::ShoesVmessServer { cipher }, PortKind::Tcp)
+        self.add_proxy(ProxyType::ShoesVmessServer { cipher })
     }
 
     /// Add a shoes VMess+TLS server
     pub fn with_shoes_vmess_tls_server(self, cipher: VmessCipher) -> Self {
-        self.add_proxy(ProxyType::ShoesVmessTlsServer { cipher }, PortKind::Tcp)
+        self.add_proxy(ProxyType::ShoesVmessTlsServer { cipher })
     }
 
     /// Add a shoes VMess client (no TLS)
     pub fn with_shoes_vmess_client(self, cipher: VmessCipher) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesVmessClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                cipher,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesVmessClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            cipher,
+        })
     }
 
     /// Add a shoes VMess+TLS client
     pub fn with_shoes_vmess_tls_client(self, cipher: VmessCipher) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesVmessTlsClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                cipher,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesVmessTlsClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            cipher,
+        })
     }
 
     /// Add a shoes SOCKS server
     pub fn with_shoes_socks_server(self) -> Self {
-        self.add_proxy(ProxyType::ShoesSocksServer, PortKind::Tcp)
+        self.add_proxy(ProxyType::ShoesSocksServer)
     }
 
     /// Add a shoes SOCKS client
     pub fn with_shoes_socks_client(self) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesSocksClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesSocksClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+        })
     }
 
     /// Add a TUN entry point (uses TUN device + netstack-smoltcp).
@@ -1000,26 +969,20 @@ impl ProxyTestFixture {
 
     /// Add a shoes Shadowsocks server
     pub fn with_shoes_shadowsocks_server(self, cipher: ShadowsocksCipher, password: &str) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesShadowsocksServer {
-                cipher,
-                password: password.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesShadowsocksServer {
+            cipher,
+            password: password.to_string(),
+        })
     }
 
     /// Add a shoes Shadowsocks client
     pub fn with_shoes_shadowsocks_client(self, cipher: ShadowsocksCipher, password: &str) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesShadowsocksClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                cipher,
-                password: password.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesShadowsocksClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            cipher,
+            password: password.to_string(),
+        })
     }
 
     /// Add a sing-box Shadowsocks server
@@ -1028,13 +991,10 @@ impl ProxyTestFixture {
         cipher: ShadowsocksCipher,
         password: &str,
     ) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxShadowsocksServer {
-                cipher,
-                password: password.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxShadowsocksServer {
+            cipher,
+            password: password.to_string(),
+        })
     }
 
     /// Add a sing-box Shadowsocks client
@@ -1043,39 +1003,30 @@ impl ProxyTestFixture {
         cipher: ShadowsocksCipher,
         password: &str,
     ) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxShadowsocksClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                cipher,
-                password: password.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxShadowsocksClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            cipher,
+            password: password.to_string(),
+        })
     }
 
     /// Add a shoes Snell server
     pub fn with_shoes_snell_server(self, cipher: ShadowsocksCipher, password: &str) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesSnellServer {
-                cipher,
-                password: password.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesSnellServer {
+            cipher,
+            password: password.to_string(),
+        })
     }
 
     /// Add a shoes Snell client
     pub fn with_shoes_snell_client(self, cipher: ShadowsocksCipher, password: &str) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesSnellClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                cipher,
-                password: password.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesSnellClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            cipher,
+            password: password.to_string(),
+        })
     }
 
     /// Add a shoes AnyTLS server
@@ -1085,13 +1036,10 @@ impl ProxyTestFixture {
 
     /// Add a shoes AnyTLS server with custom password and SNI
     pub fn with_shoes_anytls_server_with_params(self, password: &str, sni: &str) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesAnyTlsServer {
-                password: password.to_string(),
-                sni: sni.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesAnyTlsServer {
+            password: password.to_string(),
+            sni: sni.to_string(),
+        })
     }
 
     /// Add a sing-box AnyTLS client (connects to next proxy in chain automatically)
@@ -1101,15 +1049,12 @@ impl ProxyTestFixture {
 
     /// Add a sing-box AnyTLS client with custom password and SNI
     pub fn with_singbox_anytls_client_with_params(self, password: &str, sni: &str) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxAnyTlsClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                password: password.to_string(),
-                sni: sni.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxAnyTlsClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            password: password.to_string(),
+            sni: sni.to_string(),
+        })
     }
 
     /// Add a shoes AnyTLS client (connects to next proxy in chain automatically)
@@ -1119,15 +1064,12 @@ impl ProxyTestFixture {
 
     /// Add a shoes AnyTLS client with custom password and SNI
     pub fn with_shoes_anytls_client_with_params(self, password: &str, sni: &str) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesAnyTlsClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                password: password.to_string(),
-                sni: sni.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesAnyTlsClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            password: password.to_string(),
+            sni: sni.to_string(),
+        })
     }
 
     /// Add a sing-box AnyTLS server with default password/sni (matches with_shoes_anytls_client)
@@ -1137,13 +1079,10 @@ impl ProxyTestFixture {
 
     /// Add a sing-box AnyTLS server with custom password/sni
     pub fn with_singbox_anytls_server_with_params(self, password: &str, sni: &str) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxAnyTlsServer {
-                password: password.to_string(),
-                sni: sni.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxAnyTlsServer {
+            password: password.to_string(),
+            sni: sni.to_string(),
+        })
     }
 
     // ========================================================================
@@ -1166,16 +1105,13 @@ impl ProxyTestFixture {
         password: &str,
         sni: &str,
     ) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesNaiveProxyServer {
-                username: username.to_string(),
-                password: password.to_string(),
-                sni: sni.to_string(),
-                use_system_ca: false,
-                fallback: None,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesNaiveProxyServer {
+            username: username.to_string(),
+            password: password.to_string(),
+            sni: sni.to_string(),
+            use_system_ca: false,
+            fallback: None,
+        })
     }
 
     /// Add a shoes NaiveProxy server with fallback for probe resistance
@@ -1189,16 +1125,13 @@ impl ProxyTestFixture {
         sni: &str,
         fallback: &str,
     ) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesNaiveProxyServer {
-                username: username.to_string(),
-                password: password.to_string(),
-                sni: sni.to_string(),
-                use_system_ca: false,
-                fallback: Some(fallback.to_string()),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesNaiveProxyServer {
+            username: username.to_string(),
+            password: password.to_string(),
+            sni: sni.to_string(),
+            use_system_ca: false,
+            fallback: Some(fallback.to_string()),
+        })
     }
 
     /// Add a shoes NaiveProxy server with system CA (for native naive client tests)
@@ -1221,16 +1154,13 @@ impl ProxyTestFixture {
         password: &str,
         sni: &str,
     ) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesNaiveProxyServer {
-                username: username.to_string(),
-                password: password.to_string(),
-                sni: sni.to_string(),
-                use_system_ca: true,
-                fallback: None,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesNaiveProxyServer {
+            username: username.to_string(),
+            password: password.to_string(),
+            sni: sni.to_string(),
+            use_system_ca: true,
+            fallback: None,
+        })
     }
 
     /// Add a shoes NaiveProxy client with default credentials
@@ -1249,16 +1179,13 @@ impl ProxyTestFixture {
         password: &str,
         sni: &str,
     ) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesNaiveProxyClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                username: username.to_string(),
-                password: password.to_string(),
-                sni: sni.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesNaiveProxyClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            username: username.to_string(),
+            password: password.to_string(),
+            sni: sni.to_string(),
+        })
     }
 
     /// Add a sing-box Naive server with default credentials
@@ -1273,14 +1200,11 @@ impl ProxyTestFixture {
         password: &str,
         sni: &str,
     ) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxNaiveServer {
-                username: username.to_string(),
-                password: password.to_string(),
-                sni: sni.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxNaiveServer {
+            username: username.to_string(),
+            password: password.to_string(),
+            sni: sni.to_string(),
+        })
     }
 
     /// Add a sing-box Naive client with default credentials
@@ -1295,16 +1219,13 @@ impl ProxyTestFixture {
         password: &str,
         sni: &str,
     ) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxNaiveClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                username: username.to_string(),
-                password: password.to_string(),
-                sni: sni.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxNaiveClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            username: username.to_string(),
+            password: password.to_string(),
+            sni: sni.to_string(),
+        })
     }
 
     /// Add a native NaiveProxy caddy server (forwardproxy) with default credentials
@@ -1319,14 +1240,11 @@ impl ProxyTestFixture {
         password: &str,
         sni: &str,
     ) -> Self {
-        self.add_proxy(
-            ProxyType::NaiveProxyCaddyServer {
-                username: username.to_string(),
-                password: password.to_string(),
-                sni: sni.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::NaiveProxyCaddyServer {
+            username: username.to_string(),
+            password: password.to_string(),
+            sni: sni.to_string(),
+        })
     }
 
     /// Add a native NaiveProxy client with default credentials
@@ -1336,82 +1254,67 @@ impl ProxyTestFixture {
 
     /// Add a native NaiveProxy client with custom credentials
     pub fn with_naive_client_with_params(self, username: &str, password: &str, sni: &str) -> Self {
-        self.add_proxy(
-            ProxyType::NaiveProxyClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                username: username.to_string(),
-                password: password.to_string(),
-                sni: sni.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::NaiveProxyClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            username: username.to_string(),
+            password: password.to_string(),
+            sni: sni.to_string(),
+        })
     }
 
     /// Add a sing-box VLESS+Vision client (connects to next proxy in chain automatically)
     pub fn with_singbox_vision_client(self) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxVisionClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxVisionClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+        })
     }
 
     /// Add a sing-box VLESS+Vision server
     pub fn with_singbox_vision_server(self) -> Self {
-        self.add_proxy(ProxyType::SingboxVisionServer, PortKind::Tcp)
+        self.add_proxy(ProxyType::SingboxVisionServer)
     }
 
     /// Add a sing-box VMess server (no TLS)
     pub fn with_singbox_vmess_server(self, cipher: VmessCipher) -> Self {
-        self.add_proxy(ProxyType::SingboxVmessServer { cipher }, PortKind::Tcp)
+        self.add_proxy(ProxyType::SingboxVmessServer { cipher })
     }
 
     /// Add a sing-box VMess+TLS server
     pub fn with_singbox_vmess_tls_server(self, cipher: VmessCipher) -> Self {
-        self.add_proxy(ProxyType::SingboxVmessTlsServer { cipher }, PortKind::Tcp)
+        self.add_proxy(ProxyType::SingboxVmessTlsServer { cipher })
     }
 
     /// Add a sing-box VMess client (no TLS)
     pub fn with_singbox_vmess_client(self, cipher: VmessCipher) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxVmessClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                cipher,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxVmessClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            cipher,
+        })
     }
 
     /// Add a sing-box VMess+TLS client
     pub fn with_singbox_vmess_tls_client(self, cipher: VmessCipher) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxVmessTlsClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                cipher,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxVmessTlsClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            cipher,
+        })
     }
 
     /// Add a sing-box SOCKS server
     pub fn with_singbox_socks_server(self) -> Self {
-        self.add_proxy(ProxyType::SingboxSocksServer, PortKind::Tcp)
+        self.add_proxy(ProxyType::SingboxSocksServer)
     }
 
     /// Add a sing-box SOCKS client
     pub fn with_singbox_socks_client(self) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxSocksClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxSocksClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+        })
     }
 
     /// Add a shoes REALITY+VLESS server
@@ -1433,7 +1336,7 @@ impl ProxyTestFixture {
             dest: dest.to_string(),
             inner_protocol: RealityInnerProtocol::Vless,
         };
-        self.add_proxy(ProxyType::ShoesRealityServer { config }, PortKind::Tcp)
+        self.add_proxy(ProxyType::ShoesRealityServer { config })
     }
 
     /// Add a shoes REALITY+Trojan server
@@ -1450,7 +1353,7 @@ impl ProxyTestFixture {
                 password: password.to_string(),
             },
         };
-        self.add_proxy(ProxyType::ShoesRealityServer { config }, PortKind::Tcp)
+        self.add_proxy(ProxyType::ShoesRealityServer { config })
     }
 
     /// Add a sing-box REALITY+VLESS client (connects to next proxy in chain automatically)
@@ -1464,14 +1367,11 @@ impl ProxyTestFixture {
             dest: String::new(),
             inner_protocol: RealityInnerProtocol::Vless,
         };
-        self.add_proxy(
-            ProxyType::SingboxRealityVlessClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                config,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxRealityVlessClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            config,
+        })
     }
 
     /// Add a sing-box REALITY+Trojan client (connects to next proxy in chain automatically)
@@ -1487,14 +1387,11 @@ impl ProxyTestFixture {
                 password: password.to_string(),
             },
         };
-        self.add_proxy(
-            ProxyType::SingboxRealityTrojanClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                config,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxRealityTrojanClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            config,
+        })
     }
 
     /// Add a sing-box REALITY+VLESS server
@@ -1509,10 +1406,7 @@ impl ProxyTestFixture {
             dest: "www.cloudflare.com:443".to_string(),
             inner_protocol: RealityInnerProtocol::Vless,
         };
-        self.add_proxy(
-            ProxyType::SingboxRealityVlessServer { config },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxRealityVlessServer { config })
     }
 
     /// Add a shoes REALITY client (connects to next proxy in chain automatically)
@@ -1526,14 +1420,11 @@ impl ProxyTestFixture {
             dest: String::new(),
             inner_protocol: RealityInnerProtocol::Vless,
         };
-        self.add_proxy(
-            ProxyType::ShoesRealityClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                config,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesRealityClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            config,
+        })
     }
 
     /// Add a shoes REALITY+Vision server
@@ -1548,10 +1439,7 @@ impl ProxyTestFixture {
             dest: "www.cloudflare.com:443".to_string(),
             inner_protocol: RealityInnerProtocol::VlessVision,
         };
-        self.add_proxy(
-            ProxyType::ShoesRealityVisionServer { config },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesRealityVisionServer { config })
     }
 
     /// Add a shoes REALITY+Vision client (connects to next proxy in chain automatically)
@@ -1565,14 +1453,11 @@ impl ProxyTestFixture {
             dest: String::new(),
             inner_protocol: RealityInnerProtocol::VlessVision,
         };
-        self.add_proxy(
-            ProxyType::ShoesRealityVisionClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                config,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesRealityVisionClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            config,
+        })
     }
 
     /// Add a sing-box REALITY+Vision server
@@ -1587,10 +1472,7 @@ impl ProxyTestFixture {
             dest: "www.cloudflare.com:443".to_string(),
             inner_protocol: RealityInnerProtocol::VlessVision,
         };
-        self.add_proxy(
-            ProxyType::SingboxRealityVisionServer { config },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxRealityVisionServer { config })
     }
 
     /// Add a sing-box REALITY+Vision client (connects to next proxy in chain automatically)
@@ -1604,24 +1486,18 @@ impl ProxyTestFixture {
             dest: String::new(),
             inner_protocol: RealityInnerProtocol::VlessVision,
         };
-        self.add_proxy(
-            ProxyType::SingboxRealityVisionClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                config,
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxRealityVisionClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            config,
+        })
     }
 
     /// Add a shoes ShadowTLS server with local TLS handshake
     pub fn with_shoes_shadowtls_local_server(self, password: &str) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesShadowTlsLocalServer {
-                password: password.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesShadowTlsLocalServer {
+            password: password.to_string(),
+        })
     }
 
     /// Add a shoes ShadowTLS server with remote TLS handshake
@@ -1645,27 +1521,21 @@ impl ProxyTestFixture {
         server_name: &str,
         handshake_address: &str,
     ) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesShadowTlsRemoteServer {
-                password: password.to_string(),
-                server_name: server_name.to_string(),
-                handshake_address: handshake_address.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesShadowTlsRemoteServer {
+            password: password.to_string(),
+            server_name: server_name.to_string(),
+            handshake_address: handshake_address.to_string(),
+        })
     }
 
     /// Add a shoes ShadowTLS client
     pub fn with_shoes_shadowtls_client(self, password: &str, sni: &str) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesShadowTlsClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                password: password.to_string(),
-                sni: sni.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::ShoesShadowTlsClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            password: password.to_string(),
+            sni: sni.to_string(),
+        })
     }
 
     /// Add a sing-box ShadowTLS server (with VLESS inner protocol) that relays its handshake
@@ -1707,16 +1577,13 @@ impl ProxyTestFixture {
         server_name: &str,
         certificate_path: &Path,
     ) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxShadowTlsClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                password: password.to_string(),
-                server_name: server_name.to_string(),
-                certificate_path: certificate_path.display().to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxShadowTlsClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            password: password.to_string(),
+            server_name: server_name.to_string(),
+            certificate_path: certificate_path.display().to_string(),
+        })
     }
 
     // ==================== Hysteria2 (QUIC-based) ====================
@@ -1728,12 +1595,9 @@ impl ProxyTestFixture {
 
     /// Add a shoes Hysteria2 server with custom password
     pub fn with_shoes_hysteria2_server_with_password(self, password: &str) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesHysteria2Server {
-                password: password.to_string(),
-            },
-            PortKind::Quic,
-        )
+        self.add_proxy(ProxyType::ShoesHysteria2Server {
+            password: password.to_string(),
+        })
     }
 
     /// Add a sing-box Hysteria2 client with default password
@@ -1743,14 +1607,11 @@ impl ProxyTestFixture {
 
     /// Add a sing-box Hysteria2 client with custom password
     pub fn with_singbox_hysteria2_client_with_password(self, password: &str) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxHysteria2Client {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                password: password.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxHysteria2Client {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            password: password.to_string(),
+        })
     }
 
     // ==================== TUIC v5 (QUIC-based) ====================
@@ -1762,12 +1623,9 @@ impl ProxyTestFixture {
 
     /// Add a shoes TUIC v5 server with custom password
     pub fn with_shoes_tuic_server_with_password(self, password: &str) -> Self {
-        self.add_proxy(
-            ProxyType::ShoesTuicServer {
-                password: password.to_string(),
-            },
-            PortKind::Quic,
-        )
+        self.add_proxy(ProxyType::ShoesTuicServer {
+            password: password.to_string(),
+        })
     }
 
     /// Add a sing-box TUIC v5 client with default password
@@ -1777,14 +1635,11 @@ impl ProxyTestFixture {
 
     /// Add a sing-box TUIC v5 client with custom password
     pub fn with_singbox_tuic_client_with_password(self, password: &str) -> Self {
-        self.add_proxy(
-            ProxyType::SingboxTuicClient {
-                upstream_ip: String::new(),
-                upstream_port: 0,
-                password: password.to_string(),
-            },
-            PortKind::Tcp,
-        )
+        self.add_proxy(ProxyType::SingboxTuicClient {
+            upstream_ip: String::new(),
+            upstream_port: 0,
+            password: password.to_string(),
+        })
     }
 
     // ==================== Local Test Servers ====================
