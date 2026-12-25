@@ -9,11 +9,11 @@ use crate::anytls::anytls_stream::{AnyTlsStream, STREAM_CHANNEL_BUFFER};
 use crate::anytls::anytls_types::{Command, FRAME_HEADER_SIZE, Frame, FrameCodec, StringMap};
 use crate::async_stream::AsyncTargetedMessageStream;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::copy_bidirectional::copy_bidirectional;
 use crate::copy_bidirectional_message::copy_bidirectional_message;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
 use crate::socks_handler::read_location_direct;
+use crate::tcp::relay::{Interrupted, copy_spliceable, send_initial, send_prefix};
 use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS, UotV1ServerStream};
 use crate::vless::VlessMessageStream;
 use bytes::{Bytes, BytesMut};
@@ -654,10 +654,13 @@ impl AnyTlsSession {
                 if let Some(data) = client_result.early_data
                     && let Err(error) = crate::control::tracked_stream::during_flow(
                         flow.as_deref(),
-                        setup_timeout(async {
-                            stream.write_all(&data).await?;
-                            stream.flush().await
-                        }),
+                        setup_timeout(send_initial(
+                            Interrupted::Retry,
+                            &mut stream,
+                            None,
+                            Some(data),
+                            false,
+                        )),
                     )
                     .await
                 {
@@ -671,10 +674,11 @@ impl AnyTlsSession {
                 if !routed.prefix.is_empty()
                     && let Err(error) = crate::control::tracked_stream::during_flow(
                         flow.as_deref(),
-                        setup_timeout(async {
-                            client_stream.write_all(&routed.prefix).await?;
-                            client_stream.flush().await
-                        }),
+                        setup_timeout(send_prefix(
+                            Interrupted::Retry,
+                            &mut client_stream,
+                            &routed.prefix,
+                        )),
                     )
                     .await
                 {
@@ -689,9 +693,12 @@ impl AnyTlsSession {
                 drop(routed.prefix);
                 log::debug!("AnyTLS stream {} connected to destination", stream_id);
 
-                // Bidirectional copy
-                let result =
-                    copy_bidirectional(&mut stream, &mut *client_stream, false, false).await;
+                let result = copy_spliceable(
+                    &mut stream,
+                    &mut *client_stream,
+                    Some(crate::util::SHUTDOWN_TIMEOUT),
+                )
+                .await;
 
                 let cancelled = tokio::select! {
                     biased;

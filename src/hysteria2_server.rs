@@ -26,12 +26,12 @@ const CLOSE_ERR_CODE_OK: u32 = 0x100; // HTTP3 ErrCodeNoError
 use crate::address::{Address, NetLocation};
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::copy_bidirectional::copy_bidirectional_with_sizes;
 use crate::quic_stream::QuicStream;
 use crate::resolver::Resolver;
 use crate::routing::udp_relay::UdpRelay;
 use crate::stream_reader::StreamReader;
 use crate::tcp::ingress::PreparedTcp;
+use crate::tcp::relay::{Interrupted, copy_buffered, send_initial, send_prefix};
 use crate::tcp::tcp_handler::{ConnectFailure, TcpClientSetupResult};
 use crate::udp_fragments::UdpFragments;
 use crate::util::{timeout_stream_setup, write_all};
@@ -639,13 +639,16 @@ async fn finish_tcp_setup(
             crate::control::tracked_stream::during_flow(
                 flow.as_deref(),
                 timeout_stream_setup(async {
-                    if !success_sent {
-                        write_all(server, &tcp_response(true, "")).await?;
-                    }
-                    if let Some(data) = early_data {
-                        write_all(server, &data).await?;
-                    }
-                    server.flush().await
+                    // An optimistic success still needs a flush after the dial.
+                    let response = (!success_sent).then(|| tcp_response(true, ""));
+                    send_initial(
+                        Interrupted::Propagate,
+                        server,
+                        response.as_deref(),
+                        early_data,
+                        true,
+                    )
+                    .await
                 }),
             )
             .await?;
@@ -748,25 +751,17 @@ pub(crate) async fn relay_tcp_stream(
     };
 
     if !prefix.is_empty() {
-        timeout_stream_setup(async {
-            write_all(&mut client_stream, &prefix).await?;
-            client_stream.flush().await
-        })
+        timeout_stream_setup(send_prefix(
+            Interrupted::Propagate,
+            &mut client_stream,
+            &prefix,
+        ))
         .await?;
     }
     drop(prefix);
 
-    // Use 32KB buffers to match hysteria2/sing-box reference implementations
-    let copy_result = copy_bidirectional_with_sizes(
-        &mut server_stream,
-        &mut client_stream,
-        // no need to flush even through we wrote this response since it's quic
-        false,
-        false,
-        32768,
-        32768,
-    )
-    .await;
+    // Keeps 32 KiB QUIC batches to reduce stream writes on bulk transfers.
+    let copy_result = copy_buffered(&mut server_stream, &mut client_stream, 32 * 1024).await;
 
     crate::util::shutdown_stream_pair(&mut server_stream, &mut client_stream).await;
 

@@ -328,7 +328,7 @@ async fn relay_connected<T: crate::async_stream::AsyncStream>(
     connected: std::io::Result<(crate::tcp::ingress::RoutedTcp, tokio::time::Instant)>,
 ) -> std::io::Result<()> {
     use crate::control::tracked_stream::{during_flow, finish_shutdown};
-    use tokio::io::AsyncWriteExt;
+    use crate::tcp::relay::{Interrupted, copy_spliceable, exchange_initial};
 
     let (routed, deadline) =
         connected.inspect_err(|error| warn!("Failed to connect to {}: {}", target, error))?;
@@ -341,17 +341,16 @@ async fn relay_connected<T: crate::async_stream::AsyncStream>(
     let prefix = routed.prefix;
     let writes = tokio::time::timeout_at(
         deadline,
-        during_flow(flow.as_deref(), async {
-            if let Some(data) = setup.early_data {
-                connection.write_all(&data).await?;
-                connection.flush().await?;
-            }
-            if !prefix.is_empty() {
-                remote.write_all(&prefix).await?;
-                remote.flush().await?;
-            }
-            Ok(())
-        }),
+        during_flow(
+            flow.as_deref(),
+            exchange_initial(
+                Interrupted::Retry,
+                &mut connection,
+                &mut remote,
+                setup.early_data,
+                &prefix,
+            ),
+        ),
     )
     .await
     .map_err(setup_timeout)
@@ -361,15 +360,7 @@ async fn relay_connected<T: crate::async_stream::AsyncStream>(
     let wire_destination = routed.wire_destination;
     if writes.is_ok() {
         // Either stack socket may need to drain unacknowledged bytes before FIN.
-        match crate::copy_bidirectional::copy_bidirectional_with_shutdown_timeout(
-            &mut connection,
-            &mut *remote,
-            false,
-            false,
-            None,
-        )
-        .await
-        {
+        match copy_spliceable(&mut connection, &mut *remote, None).await {
             Ok(()) => {
                 debug!("TCP connection to {} completed", wire_destination);
                 return Ok(());

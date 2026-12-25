@@ -3,6 +3,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(test)]
 use tokio::io::AsyncWriteExt;
 
 use bytes::BytesMut;
@@ -15,11 +16,11 @@ use tokio_util::sync::CancellationToken;
 use crate::address::{Address, NetLocation};
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::copy_bidirectional::copy_bidirectional_with_sizes;
 use crate::resolver::Resolver;
 use crate::routing::udp_relay::UdpRelay;
 use crate::stream_reader::StreamReader;
 use crate::tcp::ingress::PreparedTcp;
+use crate::tcp::relay::{Interrupted, copy_buffered, exchange_initial};
 use crate::udp_fragments::UdpFragments;
 use crate::util::write_all;
 
@@ -459,31 +460,19 @@ pub(crate) async fn relay_tcp_stream(
     let flow = client_stream.flow().cloned();
     crate::control::tracked_stream::during_flow(
         flow.as_deref(),
-        crate::util::timeout_stream_setup(async {
-            if let Some(data) = early_data {
-                write_all(&mut server_stream, &data).await?;
-                server_stream.flush().await?;
-            }
-            if !routed.prefix.is_empty() {
-                write_all(&mut client_stream, &routed.prefix).await?;
-                client_stream.flush().await?;
-            }
-            Ok(())
-        }),
+        crate::util::timeout_stream_setup(exchange_initial(
+            Interrupted::Propagate,
+            &mut server_stream,
+            &mut client_stream,
+            early_data,
+            &routed.prefix,
+        )),
     )
     .await?;
     drop(routed.prefix);
 
-    // Use 32KB buffers to match reference implementations
-    let copy_result = copy_bidirectional_with_sizes(
-        &mut server_stream,
-        &mut client_stream,
-        false, // no need to flush since it's QUIC
-        false,
-        32768,
-        32768,
-    )
-    .await;
+    // Keeps 32 KiB QUIC batches to reduce stream writes on bulk transfers.
+    let copy_result = copy_buffered(&mut server_stream, &mut client_stream, 32 * 1024).await;
 
     crate::util::shutdown_stream_pair(&mut server_stream, &mut client_stream).await;
 

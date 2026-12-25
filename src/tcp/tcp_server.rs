@@ -12,9 +12,9 @@ use super::tcp_client_handler_factory::create_tcp_client_proxy_selector;
 #[cfg(unix)]
 use super::tcp_server_handler_factory::create_tcp_server_handler;
 
+use super::relay::{copy_spliceable, exchange_tcp};
 use crate::async_stream::{AsyncFlushMessage, AsyncMessageStream, AsyncStream};
 use crate::config::{BindLocation, ResolvedConfig, ResolvedServerConfig, TcpConfig, Transport};
-use crate::copy_bidirectional::copy_bidirectional;
 use crate::copy_bidirectional_message::copy_bidirectional_message;
 use crate::quic_server::start_quic_servers;
 use crate::resolver::Resolver;
@@ -279,39 +279,25 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
             log::debug!("TCP setup completed for {}", routed.wire_destination);
 
             let flow = client_stream.flow().cloned();
-            crate::control::tracked_stream::during_flow(
+            server_stream = crate::control::tracked_stream::during_flow(
                 flow.as_deref(),
-                crate::util::timeout_stream_setup(async {
-                    let flush_server = server_need_initial_flush || early_data.is_some();
-                    if let Some(data) = connection_success_response {
-                        write_all(&mut server_stream, &data).await?;
-                    }
-                    if let Some(data) = early_data {
-                        write_all(&mut server_stream, &data).await?;
-                    }
-                    if flush_server {
-                        server_stream.flush().await?;
-                    }
-                    if !routed.is_local_dns && !routed.prefix.is_empty() {
-                        write_all(&mut client_stream, &routed.prefix).await?;
-                        client_stream.flush().await?;
-                    }
-                    Ok(())
-                }),
+                crate::util::timeout_stream_setup(exchange_tcp(
+                    server_stream,
+                    &mut client_stream,
+                    connection_success_response,
+                    early_data,
+                    server_need_initial_flush,
+                    routed.prefix,
+                    routed.is_local_dns,
+                )),
             )
             .await?;
-            // Local DNS can produce replies before it consumes a pipelined prefix.
-            if routed.is_local_dns {
-                server_stream = Box::new(crate::prepend_stream::PrependStream::new(
-                    server_stream,
-                    Some(routed.prefix.into_boxed_slice()),
-                ));
-            } else {
-                drop(routed.prefix);
-            }
-
-            let copy_result =
-                copy_bidirectional(&mut server_stream, &mut client_stream, false, false).await;
+            let copy_result = copy_spliceable(
+                &mut server_stream,
+                &mut client_stream,
+                Some(crate::util::SHUTDOWN_TIMEOUT),
+            )
+            .await;
 
             crate::util::shutdown_stream_pair(&mut server_stream, &mut client_stream).await;
 

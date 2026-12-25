@@ -16,9 +16,9 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Duration, interval, timeout};
 
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::copy_bidirectional::copy_bidirectional;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
+use crate::tcp::relay::{copy_spliceable, exchange_separately};
 use crate::tcp::tcp_server::run_udp_copy;
 use crate::uot::SocksPacketAddrStream;
 use crate::util::{SHUTDOWN_TIMEOUT, shutdown_stream, timeout_stream_setup};
@@ -463,28 +463,21 @@ async fn handle_h2mux_tcp(
                 routed.wire_destination
             );
             let mut client_stream = client_result.client_stream;
-            let flow = client_stream.flow().cloned();
-
-            if let Some(data) = client_result.early_data {
-                crate::control::tracked_stream::during_flow(
-                    flow.as_deref(),
-                    timeout_stream_setup(async {
-                        stream.write_all(&data).await?;
-                        stream.flush().await
-                    }),
-                )
-                .await?;
-            }
-            if !routed.prefix.is_empty() {
-                timeout_stream_setup(async {
-                    client_stream.write_all(&routed.prefix).await?;
-                    client_stream.flush().await
-                })
-                .await?;
-            }
-
+            // H2MUX sends status with the first output so sniffing can still reject the stream.
+            exchange_separately(
+                &mut stream,
+                &mut client_stream,
+                client_result.early_data,
+                &routed.prefix,
+            )
+            .await?;
             drop(routed.prefix);
-            let result = copy_bidirectional(&mut stream, &mut *client_stream, false, false).await;
+            let result = copy_spliceable(
+                &mut stream,
+                &mut *client_stream,
+                Some(crate::util::SHUTDOWN_TIMEOUT),
+            )
+            .await;
 
             crate::util::shutdown_stream_pair(&mut stream, &mut client_stream).await;
 

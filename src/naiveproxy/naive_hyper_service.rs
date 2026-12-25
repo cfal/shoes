@@ -26,11 +26,11 @@ use tokio_util::io::ReaderStream;
 use crate::address::{Address, NetLocation};
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::copy_bidirectional::copy_bidirectional_with_sizes;
 use crate::crypto::CryptoTlsStream;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
 use crate::socks_handler::read_location_direct;
+use crate::tcp::relay::{copy_buffered, exchange_separately};
 use crate::tcp::tcp_handler::TcpServerSetupResult;
 use crate::tcp::tcp_server::run_udp_copy;
 use crate::tls_server_handler::NaiveConfig;
@@ -986,46 +986,21 @@ async fn handle_naive_stream<S: AsyncStream + 'static>(
     let routed = crate::util::timeout_stream_setup(route.connect(&resolver)).await?;
     drop(proxy_selector);
     drop(resolver);
-    let mut client_stream: Box<dyn AsyncStream> = match routed.setup {
-        Some(result) => {
-            let flow = result.client_stream.flow().cloned();
-            if let Some(data) = result.early_data {
-                crate::control::tracked_stream::during_flow(
-                    flow.as_deref(),
-                    crate::util::timeout_stream_setup(async {
-                        tokio::io::AsyncWriteExt::write_all(&mut stream, &data).await?;
-                        tokio::io::AsyncWriteExt::flush(&mut stream).await
-                    }),
-                )
-                .await?;
-            }
-            result.client_stream
-        }
-        None => {
-            debug!("NaiveProxy: connection blocked by rules");
-            return Ok(());
-        }
+    let Some(result) = routed.setup else {
+        debug!("NaiveProxy: connection blocked by rules");
+        return Ok(());
     };
-    if !routed.prefix.is_empty() {
-        crate::util::timeout_stream_setup(async {
-            tokio::io::AsyncWriteExt::write_all(&mut client_stream, &routed.prefix).await?;
-            tokio::io::AsyncWriteExt::flush(&mut client_stream).await
-        })
-        .await?;
-    }
-
-    drop(routed.prefix);
-    // Use larger buffers for better throughput (default 8KB is too small)
-    const COPY_BUF_SIZE: usize = 32 * 1024;
-    let result = copy_bidirectional_with_sizes(
+    let mut client_stream = result.client_stream;
+    exchange_separately(
         &mut stream,
         &mut client_stream,
-        false,
-        false,
-        COPY_BUF_SIZE,
-        COPY_BUF_SIZE,
+        result.early_data,
+        &routed.prefix,
     )
-    .await;
+    .await?;
+    drop(routed.prefix);
+    // Larger batches reduce writes through the upgraded HTTP stream.
+    let result = copy_buffered(&mut stream, &mut client_stream, 32 * 1024).await;
 
     crate::util::shutdown_stream_pair(&mut stream, &mut client_stream).await;
 
