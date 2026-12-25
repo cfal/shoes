@@ -132,6 +132,67 @@ impl<'a> ClientTransport<'a> {
     }
 }
 
+/// Defers carrier ownership and wrapper futures until a TCP pool misses.
+pub enum TcpTransport<'a> {
+    Ready(ClientTransport<'a>),
+    Deferred {
+        matches: &'a (dyn Fn(&[usize]) -> bool + Sync),
+        build: &'a (dyn Fn() -> ClientTransport<'a> + Sync),
+    },
+}
+
+impl<'a> From<ClientTransport<'a>> for TcpTransport<'a> {
+    fn from(transport: ClientTransport<'a>) -> Self {
+        Self::Ready(transport)
+    }
+}
+
+impl<'a> TcpTransport<'a> {
+    pub fn matches(&self, key: &[usize]) -> bool {
+        match self {
+            Self::Ready(transport) => transport.route.route_key().0 == key,
+            Self::Deferred { matches, .. } => matches(key),
+        }
+    }
+
+    pub fn build(self) -> ClientTransport<'a> {
+        match self {
+            Self::Ready(transport) => transport,
+            Self::Deferred { build, .. } => build(),
+        }
+    }
+
+    pub async fn through<'b>(
+        self,
+        handler: &'b dyn TcpClientHandler,
+        target: ResolvedLocation,
+        wrap: impl Fn(ClientTransport<'b>) -> ClientTransport<'b> + Send + Sync,
+    ) -> std::io::Result<TcpClientSetupResult>
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Ready(transport) => {
+                handler
+                    .connect_client_tcp(wrap(transport).into(), target)
+                    .await
+            }
+            Self::Deferred { matches, build } => {
+                let wrapped = || wrap(build());
+                handler
+                    .connect_client_tcp(
+                        TcpTransport::Deferred {
+                            matches,
+                            build: &wrapped,
+                        },
+                        target,
+                    )
+                    .await
+            }
+        }
+    }
+}
+
 #[async_trait]
 #[allow(
     clippy::double_must_use,
@@ -144,10 +205,10 @@ pub trait TcpClientHandler: Send + Sync + Debug {
 
     async fn connect_client_tcp(
         &self,
-        transport: ClientTransport<'_>,
+        transport: TcpTransport<'_>,
         target: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
-        self.setup_client_tcp_stream(transport.open.await?, target)
+        self.setup_client_tcp_stream(transport.build().open.await?, target)
             .await
     }
 
@@ -244,11 +305,13 @@ impl<L: Layered> TcpClientHandler for L {
 
     async fn connect_client_tcp(
         &self,
-        transport: ClientTransport<'_>,
+        transport: TcpTransport<'_>,
         target: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
-        self.inner()
-            .connect_client_tcp(self.wrap_transport(transport), target)
+        transport
+            .through(self.inner(), target, |transport| {
+                self.wrap_transport(transport)
+            })
             .await
     }
 

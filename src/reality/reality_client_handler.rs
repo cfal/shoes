@@ -6,7 +6,9 @@ use super::{CipherSuite, Mldsa65VerifyKey, RealityClientConfig};
 use crate::address::ResolvedLocation;
 use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::crypto::{CryptoTlsStream, TlsReadMode};
-use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupResult};
+use crate::tcp::tcp_handler::{
+    ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpTransport,
+};
 
 pub struct RealityClientHandler {
     mldsa65_verify: Option<Mldsa65VerifyKey>,
@@ -141,14 +143,17 @@ impl TcpClientHandler for RealityClientHandler {
 
     async fn connect_client_tcp(
         &self,
-        transport: ClientTransport<'_>,
+        transport: TcpTransport<'_>,
         target: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
         if let RealityInnerClientHandler::Default(handler) = &self.handler {
-            let transport = transport.wrap(|stream| self.setup_client_stream_common(stream));
-            handler.connect_client_tcp(transport, target).await
+            transport
+                .through(handler.as_ref(), target, |transport| {
+                    transport.wrap(|stream| self.setup_client_stream_common(stream))
+                })
+                .await
         } else {
-            self.setup_client_tcp_stream(transport.open.await?, target)
+            self.setup_client_tcp_stream(transport.build().open.await?, target)
                 .await
         }
     }

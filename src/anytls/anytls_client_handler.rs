@@ -14,7 +14,9 @@ use crate::anytls::anytls_padding::{PaddingFactory, SharedPadding};
 use crate::async_stream::AsyncMessageStream;
 use crate::async_stream::AsyncStream;
 use crate::socks_handler::write_location_to_vec;
-use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupResult};
+use crate::tcp::tcp_handler::{
+    ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpTransport,
+};
 use crate::uot::UOT_V2_MAGIC_ADDRESS;
 use crate::vless::VlessMessageStream;
 
@@ -113,10 +115,11 @@ impl TcpClientHandler for AnyTlsClientHandler {
 
     async fn connect_client_tcp(
         &self,
-        transport: ClientTransport<'_>,
+        transport: TcpTransport<'_>,
         target: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
         validate_destination(target.location())?;
+        let transport = transport.build();
         let route = transport.route.clone();
         let (opening, stream) = self.open_stream(transport, target.into_location()).await?;
         stream.attach_pool(&self.pool, route);

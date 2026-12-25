@@ -102,7 +102,7 @@ async fn connect<D: CarrierDialer + 'static>(
     dialer: &Arc<D>,
 ) -> Box<dyn AsyncStream> {
     handler
-        .connect_client_tcp(transport(dialer), target())
+        .connect_client_tcp(transport(dialer).into(), target())
         .await
         .unwrap()
         .client_stream
@@ -215,7 +215,7 @@ async fn transport_wrappers_run_in_order_only_on_pool_miss() {
     assert!(order.lock().is_empty());
     assert_eq!(dialer.calls.load(Ordering::Relaxed), 0);
     let stream = handler
-        .connect_client_tcp(transport, target())
+        .connect_client_tcp(transport.into(), target())
         .await
         .unwrap();
     let mut peer = Peer::new(peers.recv().await.unwrap()).await;
@@ -224,7 +224,7 @@ async fn transport_wrappers_run_in_order_only_on_pool_miss() {
     drop(stream);
     assert_eq!(peer.frame().await.cmd, Command::Fin);
     let _next = handler
-        .connect_client_tcp(wrapped_transport(), target())
+        .connect_client_tcp(wrapped_transport().into(), target())
         .await
         .unwrap();
     peer.opened(2).await;
@@ -244,7 +244,7 @@ async fn invalid_destination_does_not_consume_an_idle_session() {
     let invalid: ResolvedLocation =
         NetLocation::new(crate::address::Address::Hostname("x".repeat(256)), 443).into();
     let tcp_error = handler
-        .connect_client_tcp(transport(&dialer), invalid.clone())
+        .connect_client_tcp(transport(&dialer).into(), invalid.clone())
         .await
         .err()
         .unwrap();

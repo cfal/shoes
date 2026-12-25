@@ -51,6 +51,15 @@ pub trait ProxyConnector: Send + Sync + Debug {
         false
     }
 
+    async fn connect_tcp_with_prefix(
+        &self,
+        _matches: &(dyn for<'k> Fn(&'k [usize]) -> bool + Sync),
+        dial: &(dyn Fn() -> Arc<dyn CarrierDialer> + Sync),
+        target: &ResolvedLocation,
+    ) -> std::io::Result<TcpClientSetupResult> {
+        self.connect_tcp_with_dialer(dial(), target).await
+    }
+
     async fn connect_tcp_with_dialer(
         &self,
         dialer: Arc<dyn CarrierDialer>,

@@ -1,5 +1,5 @@
 use crate::tcp::carrier_dialer::CarrierDialer;
-use crate::tcp::tcp_handler::ClientTransport;
+use crate::tcp::tcp_handler::TcpTransport;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -510,23 +510,25 @@ impl TcpClientHandler for HttpTcpClientHandler {
     // HTTP/2 can use a lazy carrier without requiring recursive multihop dialing.
     async fn connect_client_tcp(
         &self,
-        transport: ClientTransport<'_>,
+        transport: TcpTransport<'_>,
         target: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
         if self.version != HttpVersion::H2 {
             return self
-                .setup_client_tcp_stream(transport.open.await?, target)
+                .setup_client_tcp_stream(transport.build().open.await?, target)
                 .await;
         }
         let cached = {
             let mut sessions = self.sessions.lock();
             sessions
                 .iter()
-                .position(|entry| entry.route.route_key() == transport.route.route_key())
+                .rposition(|entry| transport.matches(&entry.route.route_key().0))
                 .map(|index| {
-                    let entry = sessions.remove(index);
-                    let session = entry.session.clone();
-                    sessions.push(entry);
+                    let session = sessions[index].session.clone();
+                    if index + 1 != sessions.len() {
+                        let entry = sessions.remove(index);
+                        sessions.push(entry);
+                    }
                     session
                 })
         };
@@ -538,6 +540,7 @@ impl TcpClientHandler for HttpTcpClientHandler {
         {
             return Ok(result);
         }
+        let transport = transport.build();
         let session = H2ClientSession::new(transport.open.await?).await?;
         let reservation = session.reserve();
         let mut retired = Vec::new();

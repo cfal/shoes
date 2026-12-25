@@ -15,7 +15,9 @@ use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::config::ResolvedClientConfig;
 use crate::resolver::Resolver;
-use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupResult};
+use crate::tcp::tcp_handler::{
+    ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpTransport,
+};
 
 pub(crate) fn create_proxy_connector(
     config: ResolvedClientConfig,
@@ -104,13 +106,31 @@ impl ProxyConnector for ProxyConnectorImpl {
         self.xhttp.is_some() || self.client_handler.has_session_pool()
     }
 
+    async fn connect_tcp_with_prefix(
+        &self,
+        matches: &(dyn for<'k> Fn(&'k [usize]) -> bool + Sync),
+        dial: &(dyn Fn() -> Arc<dyn CarrierDialer> + Sync),
+        target: &ResolvedLocation,
+    ) -> std::io::Result<TcpClientSetupResult> {
+        let build = || self.client_transport(dial());
+        self.client_handler
+            .connect_client_tcp(
+                TcpTransport::Deferred {
+                    matches,
+                    build: &build,
+                },
+                target.clone(),
+            )
+            .await
+    }
+
     async fn connect_tcp_with_dialer(
         &self,
         dialer: Arc<dyn CarrierDialer>,
         target: &ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
         self.client_handler
-            .connect_client_tcp(self.client_transport(dialer), target.clone())
+            .connect_client_tcp(self.client_transport(dialer).into(), target.clone())
             .await
     }
 
@@ -227,10 +247,10 @@ mod tests {
 
         async fn connect_client_tcp(
             &self,
-            transport: ClientTransport<'_>,
+            transport: TcpTransport<'_>,
             _: ResolvedLocation,
         ) -> std::io::Result<TcpClientSetupResult> {
-            self.probe(transport).await?;
+            self.probe(transport.build()).await?;
             Err(std::io::Error::other("TCP pool reached"))
         }
 
@@ -368,7 +388,7 @@ mod tests {
                         if udp {
                             let _ = handler.connect_client_udp(transport, target).await;
                         } else {
-                            let _ = handler.connect_client_tcp(transport, target).await;
+                            let _ = handler.connect_client_tcp(transport.into(), target).await;
                         }
                     };
                     let inspect = async {
@@ -436,6 +456,56 @@ mod tests {
         fn bind_interface(&self) -> Option<&str> {
             None
         }
+    }
+
+    #[tokio::test]
+    async fn warm_connect_skips_dialer_construction() {
+        use crate::http_handler::{HttpTcpClientHandler, h2_tests::marker_carrier};
+        #[derive(Debug)]
+        struct Marker(RouteKey);
+        #[async_trait]
+        impl CarrierDialer for Marker {
+            fn route_key(&self) -> &RouteKey {
+                &self.0
+            }
+            async fn open_stream(&self) -> std::io::Result<Box<dyn AsyncStream>> {
+                Ok(Box::new(marker_carrier(10, self.0.0[0] as u8, false).0))
+            }
+        }
+        let proxy = ProxyConnectorImpl {
+            location: NetLocation::from_str("127.0.0.1:443", None).unwrap(),
+            xhttp: None,
+            client_handler: Box::new(HttpTcpClientHandler::new(
+                None,
+                None,
+                crate::config::HttpVersion::H2,
+            )),
+        };
+        let target = NetLocation::from_str("example.com:443", None)
+            .unwrap()
+            .into();
+        let request = async |id: usize, cold: bool| {
+            let built = std::sync::atomic::AtomicBool::new(false);
+            let build = || -> Arc<dyn CarrierDialer> {
+                built.store(true, std::sync::atomic::Ordering::Relaxed);
+                assert!(cold, "built dialer on hit for route {id}");
+                Arc::new(Marker(RouteKey(vec![id])))
+            };
+            let mut tunnel = proxy
+                .connect_tcp_with_prefix(&|key| key == [id], &build, &target)
+                .await
+                .unwrap();
+            assert_eq!(built.load(std::sync::atomic::Ordering::Relaxed), cold);
+            assert_eq!(tunnel.client_stream.read_u8().await.unwrap(), id as u8);
+        };
+        for id in 1..=16 {
+            request(id, true).await;
+        }
+        request(1, false).await;
+        request(1, false).await;
+        request(17, true).await;
+        request(1, false).await;
+        request(2, true).await;
     }
 
     #[tokio::test]

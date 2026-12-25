@@ -6,7 +6,9 @@ use crate::address::ResolvedLocation;
 use crate::async_stream::AsyncMessageStream;
 use crate::async_stream::AsyncStream;
 use crate::crypto::{CryptoTlsStream, TlsConnection, TlsReadMode};
-use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupResult};
+use crate::tcp::tcp_handler::{
+    ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpTransport,
+};
 
 #[derive(Debug)]
 pub struct TlsClientHandler {
@@ -120,18 +122,21 @@ impl TcpClientHandler for TlsClientHandler {
 
     async fn connect_client_tcp(
         &self,
-        transport: ClientTransport<'_>,
+        transport: TcpTransport<'_>,
         target: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
         if let TlsInnerClientHandler::Default(handler) = &self.handler {
-            let transport = transport.wrap(|stream| async move {
-                let stream = self.wrap_pooled_transport(stream).await?;
-                handler.validate_alpn(stream.alpn_protocol())?;
-                Ok(stream)
-            });
-            handler.connect_client_tcp(transport, target).await
+            transport
+                .through(handler.as_ref(), target, |transport| {
+                    transport.wrap(|stream| async move {
+                        let stream = self.wrap_pooled_transport(stream).await?;
+                        handler.validate_alpn(stream.alpn_protocol())?;
+                        Ok(stream)
+                    })
+                })
+                .await
         } else {
-            self.setup_client_tcp_stream(transport.open.await?, target)
+            self.setup_client_tcp_stream(transport.build().open.await?, target)
                 .await
         }
     }
@@ -485,7 +490,7 @@ mod tests {
 
         async fn connect_client_tcp(
             &self,
-            _: ClientTransport<'_>,
+            _: TcpTransport<'_>,
             _: ResolvedLocation,
         ) -> std::io::Result<TcpClientSetupResult> {
             Err(std::io::Error::other("CONNECT rejected"))
@@ -532,7 +537,7 @@ mod tests {
             assert_eq!(
                 handler
                     .connect_client_tcp(
-                        crate::http_handler::h2_tests::transport(1, None),
+                        crate::http_handler::h2_tests::transport(1, None).into(),
                         target.clone()
                     )
                     .await
@@ -597,7 +602,7 @@ mod tests {
             assert_eq!(
                 handler
                     .connect_client_tcp(
-                        crate::http_handler::h2_tests::transport(1, None),
+                        crate::http_handler::h2_tests::transport(1, None).into(),
                         target.clone()
                     )
                     .await

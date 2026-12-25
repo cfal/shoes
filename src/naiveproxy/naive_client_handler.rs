@@ -14,7 +14,9 @@ use parking_lot::Mutex;
 use crate::address::ResolvedLocation;
 use crate::async_stream::AsyncStream;
 use crate::tcp::carrier_dialer::CarrierDialer;
-use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupResult};
+use crate::tcp::tcp_handler::{
+    ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpTransport,
+};
 
 use super::naive_client_session::NaiveClientSession;
 
@@ -69,10 +71,10 @@ impl TcpClientHandler for NaiveProxyTcpClientHandler {
 
     async fn connect_client_tcp(
         &self,
-        transport: ClientTransport<'_>,
+        transport: TcpTransport<'_>,
         target: ResolvedLocation,
     ) -> io::Result<TcpClientSetupResult> {
-        let session = self.session_for(transport).await?;
+        let session = self.session_for(transport.build()).await?;
         self.open_stream(session, &target).await
     }
 
@@ -341,7 +343,7 @@ mod tests {
         let route = transport(0, Some(client));
         let weak = Arc::downgrade(&route.route);
         let mut stream = handler
-            .connect_client_tcp(route, target())
+            .connect_client_tcp(route.into(), target())
             .await
             .unwrap()
             .client_stream;
@@ -396,7 +398,7 @@ mod tests {
             assert_eq!(
                 handler
                     .connect_client_tcp(
-                        crate::http_handler::h2_tests::transport(99, None),
+                        crate::http_handler::h2_tests::transport(99, None).into(),
                         target()
                     )
                     .await
@@ -438,7 +440,9 @@ mod tests {
             let target = crate::address::NetLocation::from_str("example.com:443", None)
                 .unwrap()
                 .into();
-            opener.connect_client_tcp(transport(1, None), target).await
+            opener
+                .connect_client_tcp(transport(1, None).into(), target)
+                .await
         });
         arrival.await.unwrap();
         assert!(handler.sessions.try_lock().is_some());
@@ -522,14 +526,14 @@ mod tests {
         let handler = NaiveProxyTcpClientHandler::new("user", "pass", false);
         let target = crate::address::NetLocation::from_str("example.com:443", None).unwrap();
         let mut stream = handler
-            .connect_client_tcp(transport(1, Some(client)), target.clone().into())
+            .connect_client_tcp(transport(1, Some(client)).into(), target.clone().into())
             .await
             .unwrap()
             .client_stream;
         stream.write_all(b"warmup").await.unwrap();
         stream.read_to_end(&mut Vec::new()).await.unwrap();
         let result = handler
-            .connect_client_tcp(transport(1, None), target.into())
+            .connect_client_tcp(transport(1, None).into(), target.into())
             .await;
         assert!(result.is_err());
         assert!(handler.sessions.lock().is_empty());
@@ -565,7 +569,10 @@ mod tests {
             .into();
         assert_eq!(
             handler
-                .connect_client_tcp(crate::http_handler::h2_tests::transport(99, None), target)
+                .connect_client_tcp(
+                    crate::http_handler::h2_tests::transport(99, None).into(),
+                    target
+                )
                 .await
                 .err()
                 .unwrap()
@@ -680,7 +687,7 @@ mod tests {
             assert_eq!(
                 handler
                     .connect_client_tcp(
-                        crate::http_handler::h2_tests::transport(99, None),
+                        crate::http_handler::h2_tests::transport(99, None).into(),
                         target()
                     )
                     .await
