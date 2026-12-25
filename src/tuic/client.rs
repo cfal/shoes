@@ -180,11 +180,6 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-#[cfg(test)]
-fn decode_address(input: &mut &[u8]) -> io::Result<Option<NetLocation>> {
-    wire::decode_address(input, wire::Side::Client)
-}
-
 pub(crate) fn decode(input: &[u8]) -> io::Result<Fragment<'_>> {
     let packet = wire::decode_datagram(input, wire::Side::Client)?;
     Ok(Fragment {
