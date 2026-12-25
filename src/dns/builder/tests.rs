@@ -1423,7 +1423,7 @@ async fn assert_hex(resolver: Arc<dyn Resolver>) {
 async fn tendns_system_paths_keep_the_policy() {
     use serde_json::json;
     for dns in [
-        json!({"hosts":{"other.test":"192.0.2.8"}}),
+        json!({"hosts":{"c0000204.hex.test":"192.0.2.8"}}),
         json!({"fake_ip":true}),
         json!({"servers":"system"}),
     ] {
@@ -1438,7 +1438,16 @@ async fn tendns_system_paths_keep_the_policy() {
         let name = configs.dns_groups[0].name.clone();
         let mut registry = build_dns_registry(configs.dns_groups).await.unwrap();
         assert_hex(registry.get_or_create_default()).await;
-        assert_hex(registry.get_by_name(&name).unwrap()).await;
+        let resolver = registry.get_by_name(&name).unwrap();
+        assert_hex(resolver.clone()).await;
+        if dns["hosts"].is_object() {
+            let location =
+                crate::address::NetLocation::from_str("c0000204.hex.test:443", None).unwrap();
+            assert_eq!(
+                resolver.resolve_location(&location).await.unwrap(),
+                vec!["192.0.2.8:443".parse::<std::net::SocketAddr>().unwrap()]
+            );
+        }
         let (entry, _) = build_entry_and_plan(
             &make_spec("udp://127.0.0.1:9"),
             &registry,

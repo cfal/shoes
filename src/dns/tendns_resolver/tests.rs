@@ -668,6 +668,46 @@ async fn protected_raw_answer_preserves_identity_and_synthesizes_the_address() {
 }
 
 #[tokio::test]
+async fn intercepted_queries_hide_publications_and_map_private_results() {
+    use RecordType::{A, AAAA, TXT};
+    use ResponseCode::{NXDomain, NoError, ServFail};
+
+    for (label, host, kind, now, code) in [
+        ("publication TXT", "example.com.", TXT, 100, NoError),
+        ("unpublished", "missing.example.com.", A, 100, NXDomain),
+        ("family miss", "nas.example.com.", AAAA, 100, NoError),
+        ("expired", "nas.example.com.", A, 200, ServFail),
+    ] {
+        let raw = Arc::new(Mock::default());
+        parent(&raw, Value::A("192.0.2.7".parse().unwrap()));
+        let adapter = adapter(raw.clone(), Arc::new(Clock(AtomicU64::new(now))));
+        let context = crate::dns::DnsContext::real(Arc::new(adapter));
+        let bytes = query(host, kind);
+        let request = Message::from_vec(&bytes).unwrap();
+        let answer = context.exchange(bytes, false).await.unwrap().unwrap();
+        assert!(
+            !answer.windows(4).any(|window| window == b"td1."),
+            "{label}"
+        );
+        let answer = Message::from_vec(&answer).unwrap();
+        assert_eq!(answer.metadata.response_code, code, "{label}");
+        assert!(answer.answers.is_empty(), "{label}");
+        assert!(raw.lookups.lock().unwrap().is_empty(), "{label}");
+        let calls = raw.calls.lock().unwrap();
+        assert!(!calls.is_empty(), "{label}");
+        assert!(calls.iter().all(|(call, _)| call != &request), "{label}");
+        assert!(
+            calls.iter().all(|(call, _)| {
+                call.queries
+                    .iter()
+                    .all(|query| query.query_type() == RecordType::TXT)
+            }),
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn protected_raw_cname_rejects_truncated_and_unassociated_public_answers() {
     let alterations: [fn(&mut Message); 2] = [
         |reply| {
