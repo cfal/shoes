@@ -467,16 +467,16 @@ async fn naive_service(
     };
 
     // Naive has no multiplexing to offer, so a mux name is an ordinary destination.
-    let prepared = match special_destination_action(SpecialDestinationProtocol::Naive, &destination)
-    {
-        Action::UotV1 | Action::UotV2 => None,
+    let tunnel = match special_destination_action(SpecialDestinationProtocol::Naive, &destination) {
+        Action::UotV1 => Tunnel::UotV1,
+        Action::UotV2 => Tunnel::UotV2,
         Action::Forward | Action::H2Mux | Action::RejectH2Mux => {
             match crate::tcp::ingress::PreparedTcp::new(
                 &config.proxy_selector,
                 destination.clone(),
                 Vec::new(),
             ) {
-                Ok(prepared) => Some(prepared.with_source(config.peer)),
+                Ok(prepared) => Tunnel::Tcp(prepared.with_source(config.peer)),
                 Err(_) => {
                     return Ok(Response::builder()
                         .status(StatusCode::BAD_GATEWAY)
@@ -509,7 +509,7 @@ async fn naive_service(
                     if let Err(e) = handle_naive_stream(
                         stream,
                         destination,
-                        prepared,
+                        tunnel,
                         resolver,
                         proxy_selector,
                         udp_enabled,
@@ -522,7 +522,7 @@ async fn naive_service(
                 } else if let Err(e) = handle_naive_stream(
                     io,
                     destination,
-                    prepared,
+                    tunnel,
                     resolver,
                     proxy_selector,
                     udp_enabled,
@@ -679,7 +679,7 @@ mod sniff_tests {
         let error = handle_naive_stream(
             stream,
             NetLocation::from_str(UOT_V2_MAGIC_ADDRESS, Some(0)).unwrap(),
-            None,
+            Tunnel::UotV2,
             Arc::new(DeniedResolver),
             ip_rule_selector(),
             true,
@@ -857,7 +857,7 @@ mod sniff_tests {
                 handle_naive_stream(
                     server,
                     target,
-                    Some(prepared),
+                    Tunnel::Tcp(prepared),
                     resolver,
                     selector,
                     false,
@@ -880,41 +880,76 @@ mod sniff_tests {
     }
 }
 
-/// Handle a single NaiveProxy stream after setup
-///
-/// This handles both TCP and UDP-over-TCP (UoT) connections.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keeps the common TCP path free of a separate allocation"
+)]
+enum Tunnel {
+    Tcp(crate::tcp::ingress::PreparedTcp),
+    UotV1,
+    UotV2,
+}
+
 async fn handle_naive_stream<S: AsyncStream + 'static>(
     mut stream: S,
     remote_location: NetLocation,
-    prepared: Option<crate::tcp::ingress::PreparedTcp>,
+    tunnel: Tunnel,
     resolver: Arc<dyn Resolver>,
     proxy_selector: Arc<ClientProxySelector>,
     udp_enabled: bool,
     user_name: &str,
 ) -> io::Result<()> {
-    // Naive has no multiplexing to offer, so a mux name is an ordinary destination.
-    match special_destination_action(SpecialDestinationProtocol::Naive, &remote_location) {
-        Action::Forward | Action::H2Mux | Action::RejectH2Mux => {}
+    match tunnel {
+        Tunnel::Tcp(prepared) => {
+            debug!(
+                "NaiveProxy stream (user: {}): TCP -> {}",
+                user_name, remote_location
+            );
+
+            let route = crate::util::timeout_stream_setup(prepared.route(
+                &mut stream,
+                &proxy_selector,
+                &resolver,
+            ))
+            .await?;
+            let routed = crate::util::timeout_stream_setup(route.connect(&resolver)).await?;
+            drop(proxy_selector);
+            drop(resolver);
+            let Some(result) = routed.setup else {
+                debug!("NaiveProxy: connection blocked by rules");
+                return Ok(());
+            };
+            let mut client_stream = result.client_stream;
+            exchange_separately(
+                &mut stream,
+                &mut client_stream,
+                result.early_data,
+                &routed.prefix,
+            )
+            .await?;
+            drop(routed.prefix);
+            return match relay_buffered(&mut stream, &mut client_stream).await {
+                Ok(()) => {
+                    debug!("NaiveProxy stream (user: {}): done", user_name);
+                    Ok(())
+                }
+                Err(e) => {
+                    debug!("NaiveProxy stream (user: {}): error: {}", user_name, e);
+                    Err(e)
+                }
+            };
+        }
         // The V2 header is not read when UDP is off, so both versions are refused alike.
-        Action::UotV1 | Action::UotV2 if !udp_enabled => {
+        Tunnel::UotV1 | Tunnel::UotV2 if !udp_enabled => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "UDP-over-TCP not enabled",
             ));
         }
-        Action::UotV1 => {
+        Tunnel::UotV1 => {
             debug!("NaiveProxy stream (user: {}): UoT V1 mode", user_name);
-            let uot_stream = UotV1ServerStream::new_uot(stream);
-
-            return run_udp_routing(
-                ServerStream::Targeted(Box::new(uot_stream)),
-                proxy_selector,
-                resolver,
-                false,
-            )
-            .await;
         }
-        Action::UotV2 => {
+        Tunnel::UotV2 => {
             // UoT V2 header: destination uses SOCKS5 address format
             let (is_connect, destination) = crate::util::timeout_stream_setup(async {
                 let is_connect = stream.read_u8().await?;
@@ -952,56 +987,16 @@ async fn handle_naive_stream<S: AsyncStream + 'static>(
                     crate::util::timeout_stream_setup(route.with_source(peer).connect(&resolver))
                         .await?;
                 return run_udp_copy(uot_v2_stream, setup.stream, false, false).await;
-            } else {
-                // V2 non-connect mode (same as V1)
-                let uot_stream = UotV1ServerStream::new_uot(stream);
-
-                return run_udp_routing(
-                    ServerStream::Targeted(Box::new(uot_stream)),
-                    proxy_selector,
-                    resolver,
-                    false,
-                )
-                .await;
             }
         }
     }
-
-    debug!(
-        "NaiveProxy stream (user: {}): TCP -> {}",
-        user_name, remote_location
-    );
-
-    let prepared = prepared.expect("TCP destination must be prepared before upgrade");
-    let route =
-        crate::util::timeout_stream_setup(prepared.route(&mut stream, &proxy_selector, &resolver))
-            .await?;
-    let routed = crate::util::timeout_stream_setup(route.connect(&resolver)).await?;
-    drop(proxy_selector);
-    drop(resolver);
-    let Some(result) = routed.setup else {
-        debug!("NaiveProxy: connection blocked by rules");
-        return Ok(());
-    };
-    let mut client_stream = result.client_stream;
-    exchange_separately(
-        &mut stream,
-        &mut client_stream,
-        result.early_data,
-        &routed.prefix,
+    run_udp_routing(
+        ServerStream::Targeted(Box::new(UotV1ServerStream::new_uot(stream))),
+        proxy_selector,
+        resolver,
+        false,
     )
-    .await?;
-    drop(routed.prefix);
-    match relay_buffered(&mut stream, &mut client_stream).await {
-        Ok(()) => {
-            debug!("NaiveProxy stream (user: {}): done", user_name);
-            Ok(())
-        }
-        Err(e) => {
-            debug!("NaiveProxy stream (user: {}): error: {}", user_name, e);
-            Err(e)
-        }
-    }
+    .await
 }
 
 #[cfg(test)]
