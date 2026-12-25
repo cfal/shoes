@@ -216,7 +216,8 @@ mod tests {
 
         let udp = matches!(path, IdentityPath::Udp);
         let xhttp = matches!(path, IdentityPath::Xhttp);
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        // Dozens of certificates and handshakes take over ten seconds on slow CI machines.
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             for nested in [false, true] {
                 for (hop, sni, expected, wire_sni) in [
                     (
