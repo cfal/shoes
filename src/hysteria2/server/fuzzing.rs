@@ -20,7 +20,7 @@ pub(crate) fn decode(data: &[u8]) -> io::Result<Datagram<'_>> {
 /// Returns the requested address and the bytes after the request.
 pub(crate) fn read_tcp_request(mut data: &[u8]) -> io::Result<(NetLocation, Vec<u8>)> {
     now(async {
-        let (location, reader) = super::handle_tcp_header(&mut data).await?;
+        let (location, reader) = super::read_tcp_request(&mut data).await?;
         let mut rest = reader.into_unparsed_data();
         data.read_to_end(&mut rest).await?;
         Ok((location, rest))
@@ -29,12 +29,7 @@ pub(crate) fn read_tcp_request(mut data: &[u8]) -> io::Result<(NetLocation, Vec<
 
 /// Encodes a request without padding, so that a finding does not depend on random bytes.
 pub(crate) fn tcp_request(location: &NetLocation) -> Vec<u8> {
-    let address = super::wire_address(location);
-    let mut request = super::encode_varint(super::FRAME_TYPE_TCP_REQUEST)
+    super::wire::tcp_request(&location.authority(), "")
         .unwrap()
-        .into_vec();
-    request.extend_from_slice(&super::encode_varint(address.len() as u64).unwrap());
-    request.extend_from_slice(address.as_bytes());
-    request.push(0);
-    request
+        .to_vec()
 }

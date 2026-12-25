@@ -5,44 +5,19 @@ use quinn_proto::coding::Codec;
 use rand::{Rng, RngExt};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::{
-    address::{Address, NetLocation},
-    stream_reader::StreamReader,
-};
+use crate::{address::NetLocation, stream_reader::StreamReader};
 
 pub(crate) const FRAME_TYPE_TCP_REQUEST: u64 = 0x401;
 // Matches the length limits in sing-quic internal/protocol/proxy.go.
-const MAX_ADDRESS_LEN: u64 = 2048;
+pub(crate) const MAX_ADDRESS_LEN: u64 = 2048;
 const MAX_MESSAGE_LEN: u64 = 2048;
 const MAX_PADDING_LEN: u64 = 4096;
 
-#[derive(Clone, Copy)]
-pub(crate) enum EmptyHost {
-    AllowInAuthority,
-    RejectInAuthority,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    Client,
+    Server,
 }
-
-#[derive(Clone, Copy)]
-pub(crate) enum FragmentIndex {
-    AllowAny,
-    RequireWithinNonzeroCount,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct DecodeOptions {
-    pub empty_host: EmptyHost,
-    pub fragment_index: FragmentIndex,
-}
-
-pub(crate) const CLIENT_DECODE: DecodeOptions = DecodeOptions {
-    empty_host: EmptyHost::AllowInAuthority,
-    fragment_index: FragmentIndex::AllowAny,
-};
-
-pub(crate) const SERVER_DECODE: DecodeOptions = DecodeOptions {
-    empty_host: EmptyHost::RejectInAuthority,
-    fragment_index: FragmentIndex::RequireWithinNonzeroCount,
-};
 
 pub(crate) struct UdpPacket<'a> {
     pub session_id: u32,
@@ -57,14 +32,7 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-pub(crate) fn authority(location: &NetLocation) -> String {
-    match location.address() {
-        Address::Ipv6(ip) => format!("[{ip}]:{}", location.port()),
-        _ => location.to_string(),
-    }
-}
-
-pub(crate) fn put_varint(out: &mut BytesMut, value: u64) -> io::Result<()> {
+pub(crate) fn put_varint(out: &mut impl BufMut, value: u64) -> io::Result<()> {
     let value = quinn::VarInt::from_u64(value).map_err(io::Error::other)?;
     value.encode(out);
     Ok(())
@@ -137,16 +105,17 @@ pub(crate) async fn read_tcp_request(
 
 pub(crate) fn tcp_response(success: bool, message: &str) -> Vec<u8> {
     assert!(message.len() <= MAX_MESSAGE_LEN as usize);
-    let mut response = BytesMut::new();
+    let mut rng = rand::rng();
+    let padding_len = rng.random_range(0..=63);
+    let mut response = Vec::with_capacity(4 + message.len() + padding_len as usize);
     response.put_u8(u8::from(!success));
     put_varint(&mut response, message.len() as u64).unwrap();
     response.extend_from_slice(message.as_bytes());
-    let padding_len = rand::rng().random_range(0..=63);
     response.put_u8(padding_len);
     let start = response.len();
     response.resize(start + padding_len as usize, 0);
-    rand::rng().fill_bytes(&mut response[start..]);
-    response.to_vec()
+    rng.fill_bytes(&mut response[start..]);
+    response
 }
 
 pub(crate) async fn response(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
@@ -172,10 +141,7 @@ pub(crate) async fn response(stream: &mut (impl AsyncRead + Unpin)) -> io::Resul
     Ok(())
 }
 
-pub(crate) fn decode_datagram(
-    mut input: &[u8],
-    options: DecodeOptions,
-) -> io::Result<UdpPacket<'_>> {
+pub(crate) fn decode_datagram(mut input: &[u8], side: Side) -> io::Result<UdpPacket<'_>> {
     if input.len() < 9 {
         return Err(invalid("short HY2 packet"));
     }
@@ -183,11 +149,7 @@ pub(crate) fn decode_datagram(
     let packet_id = input.get_u16();
     let fragment_id = input.get_u8();
     let fragment_count = input.get_u8();
-    if matches!(
-        options.fragment_index,
-        FragmentIndex::RequireWithinNonzeroCount
-    ) && (fragment_count == 0 || fragment_id >= fragment_count)
-    {
+    if side == Side::Server && (fragment_count == 0 || fragment_id >= fragment_count) {
         return Err(invalid("invalid Hysteria UDP datagram"));
     }
     let length = take_varint(&mut input)?;
@@ -195,9 +157,9 @@ pub(crate) fn decode_datagram(
         return Err(invalid("invalid HY2 UDP address"));
     }
     let address = std::str::from_utf8(&input[..length as usize]).map_err(io::Error::other)?;
-    let location = match options.empty_host {
-        EmptyHost::AllowInAuthority => NetLocation::from_str(address, None)?,
-        EmptyHost::RejectInAuthority => NetLocation::from_authority(address, None)?,
+    let location = match side {
+        Side::Client => NetLocation::from_str(address, None)?,
+        Side::Server => NetLocation::from_authority(address, None)?,
     };
     Ok(UdpPacket {
         session_id,
@@ -213,15 +175,17 @@ pub(crate) fn decode_datagram(
 pub(crate) fn encode_datagram<'a>(
     session: u32,
     packet: u16,
-    address: &str,
+    address: &'a str,
     payload: &'a [u8],
     mtu: usize,
 ) -> io::Result<impl Iterator<Item = Bytes> + 'a> {
-    let mut suffix = BytesMut::with_capacity(8 + address.len());
-    put_varint(&mut suffix, address.len() as u64)?;
-    suffix.extend_from_slice(address.as_bytes());
+    let mut varint = [0; 8];
+    let mut out = &mut varint[..];
+    put_varint(&mut out, address.len() as u64)?;
+    let len = 8 - out.len();
+    let header_len = 8 + len + address.len();
     let chunk = mtu
-        .checked_sub(8 + suffix.len())
+        .checked_sub(header_len)
         .filter(|n| *n > 0)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "HY2 datagram MTU too small"))?;
     let count = payload.len().div_ceil(chunk).max(1);
@@ -233,12 +197,13 @@ pub(crate) fn encode_datagram<'a>(
     }
     Ok((0..count).map(move |index| {
         let part = &payload[index * chunk..payload.len().min((index + 1) * chunk)];
-        let mut data = BytesMut::with_capacity(8 + suffix.len() + part.len());
+        let mut data = BytesMut::with_capacity(header_len + part.len());
         data.put_u32(session);
         data.put_u16(packet);
         data.put_u8(index as u8);
         data.put_u8(count as u8);
-        data.extend_from_slice(&suffix);
+        data.extend_from_slice(&varint[..len]);
+        data.extend_from_slice(address.as_bytes());
         data.extend_from_slice(part);
         data.freeze()
     }))

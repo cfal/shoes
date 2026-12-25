@@ -81,9 +81,9 @@ fn split_boundary() {
 async fn tcp_headers() {
     let wire = b"\x44\x01\x0fexample.com:853\x03pad*";
     for end in 0..wire.len() - 1 {
-        assert!(handle_tcp_header(&mut &wire[..end]).await.is_err());
+        assert!(read_tcp_request(&mut &wire[..end]).await.is_err());
     }
-    let (target, reader) = handle_tcp_header(&mut &wire[..]).await.unwrap();
+    let (target, reader) = read_tcp_request(&mut &wire[..]).await.unwrap();
     assert_eq!(target.to_string(), "example.com:853");
     assert_eq!(reader.unparsed_data(), b"*");
     for (address, pad) in [(2048u16, 4096u16), (2049, 64), (64, 4097)] {
@@ -94,7 +94,7 @@ async fn tcp_headers() {
         wire.extend((0x4000 | pad).to_be_bytes());
         wire.resize(wire.len() + pad as usize, 98);
         assert_eq!(
-            handle_tcp_header(&mut wire.as_slice()).await.is_ok(),
+            read_tcp_request(&mut wire.as_slice()).await.is_ok(),
             address <= 2048 && pad <= 4096
         );
     }

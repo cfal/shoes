@@ -28,6 +28,9 @@ use crate::{
     },
     tcp::tcp_handler::TcpClientSetupResult,
 };
+#[cfg(test)]
+use wire::put_varint;
+pub(crate) use wire::response;
 
 fn padding(min: usize, max: usize) -> String {
     let mut rng = rand::rng();
@@ -102,8 +105,8 @@ pub(crate) async fn authenticate(
 }
 
 fn authority(location: &NetLocation) -> io::Result<String> {
-    let address = wire::authority(location);
-    if address.len() > 2048 {
+    let address = location.authority();
+    if address.len() > wire::MAX_ADDRESS_LEN as usize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "HY2 address too long",
@@ -112,17 +115,8 @@ fn authority(location: &NetLocation) -> io::Result<String> {
     Ok(address)
 }
 
-#[cfg(test)]
-fn put_varint(out: &mut BytesMut, value: usize) -> io::Result<()> {
-    wire::put_varint(out, value as u64)
-}
-
 fn request(target: &NetLocation) -> io::Result<Bytes> {
     wire::tcp_request(&authority(target)?, &padding(64, 512))
-}
-
-pub(crate) async fn response(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
-    wire::response(stream).await
 }
 
 type Response = Pin<Box<dyn Future<Output = io::Result<quinn::RecvStream>> + Send + Sync>>;
@@ -202,7 +196,7 @@ impl AsyncPing for Stream {}
 impl AsyncStream for Stream {}
 
 pub(crate) fn decode(input: &[u8]) -> io::Result<Fragment<'_>> {
-    let packet = wire::decode_datagram(input, wire::CLIENT_DECODE)?;
+    let packet = wire::decode_datagram(input, wire::Side::Client)?;
     Ok(Fragment {
         session: packet.session_id,
         packet: packet.packet_id,
@@ -250,7 +244,7 @@ mod tests {
         .unwrap();
         let mut frame = BytesMut::new();
         put_varint(&mut frame, 1).unwrap();
-        put_varint(&mut frame, block.len()).unwrap();
+        put_varint(&mut frame, block.len() as u64).unwrap();
         frame.extend_from_slice(&block);
         frame.freeze()
     }

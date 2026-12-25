@@ -3,8 +3,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(any(test, feature = "fuzzing"))]
-use bytes::BytesMut;
 use log::{debug, error};
 use rand::RngExt;
 use rand::distr::Alphanumeric;
@@ -16,8 +14,7 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use super::wire;
-#[cfg(any(test, feature = "fuzzing"))]
-use super::wire::FRAME_TYPE_TCP_REQUEST;
+use wire::{read_tcp_request, tcp_response};
 
 /// Authentication timeout - close connection if client doesn't authenticate within this time.
 /// Default is 3 seconds per sing-box reference implementation.
@@ -36,7 +33,6 @@ use crate::quic_server::{StreamHandler, configure_datagram_transport, serve_quic
 use crate::quic_stream::QuicStream;
 use crate::resolver::Resolver;
 use crate::routing::udp_relay::UdpRelay;
-use crate::stream_reader::StreamReader;
 use crate::tcp::ingress::PreparedTcp;
 use crate::tcp::relay::{Interrupted, relay_buffered, send_initial, send_prefix};
 use crate::tcp::tcp_handler::{ConnectFailure, TcpClientSetupResult};
@@ -333,7 +329,7 @@ async fn run_udp_remote_to_local_loop(
         let packet_id = next_packet_id;
         next_packet_id = next_packet_id.wrapping_add(1);
 
-        let address = wire_address(&src_addr);
+        let address = src_addr.authority();
         for datagram in
             wire::encode_datagram(session_id, packet_id, &address, &payload, max_datagram_size)?
         {
@@ -345,7 +341,7 @@ async fn run_udp_remote_to_local_loop(
 }
 
 fn parse_udp_packet(data: &[u8]) -> std::io::Result<wire::UdpPacket<'_>> {
-    wire::decode_datagram(data, wire::SERVER_DECODE)
+    wire::decode_datagram(data, wire::Side::Server)
 }
 
 async fn run_udp_local_to_remote_loop(
@@ -487,20 +483,6 @@ pub(crate) async fn run_tcp_loop(
     Ok(())
 }
 
-async fn handle_tcp_header(
-    recv: &mut (impl tokio::io::AsyncRead + Unpin),
-) -> std::io::Result<(NetLocation, StreamReader)> {
-    wire::read_tcp_request(recv).await
-}
-
-fn wire_address(location: &NetLocation) -> String {
-    wire::authority(location)
-}
-
-fn tcp_response(success: bool, message: &str) -> Vec<u8> {
-    wire::tcp_response(success, message)
-}
-
 #[cfg(test)]
 async fn complete_tcp_setup(
     server: &mut Box<dyn AsyncStream>,
@@ -569,7 +551,7 @@ async fn process_tcp_stream(
     peer: std::net::SocketAddr,
 ) -> std::io::Result<()> {
     let (remote_location, stream_reader) =
-        match timeout_stream_setup(handle_tcp_header(&mut recv)).await {
+        match timeout_stream_setup(read_tcp_request(&mut recv)).await {
             Ok(res) => res,
             Err(e) => {
                 crate::util::shutdown_stream(&mut send).await;
@@ -645,13 +627,6 @@ pub(crate) async fn relay_tcp_stream(
     drop(prefix);
 
     relay_buffered(&mut server_stream, &mut client_stream).await
-}
-
-#[cfg(any(test, feature = "fuzzing"))]
-fn encode_varint(value: u64) -> std::io::Result<Box<[u8]>> {
-    let mut bytes = BytesMut::new();
-    wire::put_varint(&mut bytes, value)?;
-    Ok(bytes.to_vec().into_boxed_slice())
 }
 
 pub fn start_hysteria2_server(
@@ -923,14 +898,11 @@ mod tcp_tests {
     #[tokio::test]
     async fn ipv6_request_preserves_coalesced_payload() {
         let location = NetLocation::new(Address::Ipv6(std::net::Ipv6Addr::LOCALHOST), 443);
-        let address = wire_address(&location);
+        let address = location.authority();
         assert_eq!(address, "[::1]:443");
-        let mut request = encode_varint(FRAME_TYPE_TCP_REQUEST).unwrap().to_vec();
-        request.extend_from_slice(&encode_varint(address.len() as u64).unwrap());
-        request.extend_from_slice(address.as_bytes());
-        request.extend_from_slice(&[0]);
+        let mut request = wire::tcp_request(&address, "").unwrap().to_vec();
         request.extend_from_slice(b"request payload");
-        let (parsed, reader) = handle_tcp_header(&mut request.as_slice()).await.unwrap();
+        let (parsed, reader) = read_tcp_request(&mut request.as_slice()).await.unwrap();
         assert_eq!(parsed, location);
         assert_eq!(reader.unparsed_data(), b"request payload");
         let mut packet = vec![0, 0, 0, 1, 0, 0, 0, 1, address.len() as u8];
