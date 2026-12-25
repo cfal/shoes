@@ -111,6 +111,20 @@ struct TrojanCredentials {
 }
 
 impl TrojanCredentials {
+    fn wrap_stream(&self, stream: Box<dyn AsyncStream>) -> Box<dyn AsyncStream> {
+        let Some(ShadowsocksData { cipher, key }) = &self.shadowsocks_data else {
+            return stream;
+        };
+        Box::new(ShadowsocksStream::new(
+            stream,
+            ShadowsocksStreamType::Aead,
+            cipher.algorithm(),
+            cipher.salt_len(),
+            key.clone(),
+            None,
+        ))
+    }
+
     fn new(password: &str, shadowsocks_config: &Option<ShadowsocksConfig>) -> Self {
         let password_hash = create_password_hash(password);
         let shadowsocks_data = shadowsocks_config.as_ref().map(|config| match config {
@@ -190,22 +204,9 @@ impl TrojanTcpClientHandler {
 impl TcpServerHandler for TrojanTcpServerHandler {
     async fn setup_server_stream(
         &self,
-        mut server_stream: Box<dyn AsyncStream>,
+        server_stream: Box<dyn AsyncStream>,
     ) -> std::io::Result<TcpServerSetupResult> {
-        if let Some(ShadowsocksData {
-            ref cipher,
-            ref key,
-        }) = self.credentials.shadowsocks_data
-        {
-            server_stream = Box::new(ShadowsocksStream::new(
-                server_stream,
-                ShadowsocksStreamType::Aead,
-                cipher.algorithm(),
-                cipher.salt_len(),
-                key.clone(),
-                None,
-            ));
-        }
+        let mut server_stream = self.credentials.wrap_stream(server_stream);
 
         let mut stream_reader = StreamReader::new_with_buffer_size(400);
 
@@ -289,23 +290,10 @@ const CRLF_BYTES: [u8; 2] = [0x0d, 0x0a];
 impl TcpClientHandler for TrojanTcpClientHandler {
     async fn setup_client_tcp_stream(
         &self,
-        mut client_stream: Box<dyn AsyncStream>,
+        client_stream: Box<dyn AsyncStream>,
         remote_location: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
-        if let Some(ShadowsocksData {
-            ref cipher,
-            ref key,
-        }) = self.credentials.shadowsocks_data
-        {
-            client_stream = Box::new(ShadowsocksStream::new(
-                client_stream,
-                ShadowsocksStreamType::Aead,
-                cipher.algorithm(),
-                cipher.salt_len(),
-                key.clone(),
-                None,
-            ));
-        }
+        let mut client_stream = self.credentials.wrap_stream(client_stream);
 
         let location_bytes = write_location_to_vec(remote_location.location())?;
         // Xray's Trojan inbound requires the credentials in its first read.
