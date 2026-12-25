@@ -971,7 +971,6 @@ impl RealityEndpoint {
 }
 
 async fn run_reality_xudp(
-    log_level: &str,
     suffix: &[u8],
     run: impl AsyncFnOnce(RealityEndpoint) -> RealityResult,
 ) -> RealityResult {
@@ -1028,7 +1027,7 @@ async fn run_reality_xudp(
     let singbox_config = format!(
         r#"{{
   "log": {{
-    "level": "{log_level}"
+    "level": "info"
   }},
   "inbounds": [
     {{
@@ -1099,36 +1098,10 @@ async fn run_reality_xudp(
     .await
 }
 
-/// Test REALITY + Vision + XUDP basic UDP echo
-/// Chain: manual VLESS UDP -> sing-box VLESS inbound -> shoes REALITY+Vision+XUDP server -> UDP echo
-#[tokio::test]
-async fn test_reality_vision_xudp_udp_echo() -> RealityResult {
-    run_reality_xudp("debug", b" [ECHO]", async |endpoint| {
-        // Connect and send UDP via VLESS
-        eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
-        let mut client = endpoint.connect().await?;
-
-        // Send UDP packet
-        let test_message = b"Hello, REALITY XUDP!";
-        eprintln!(
-            "[TEST] Sending UDP packet: {:?}",
-            std::str::from_utf8(test_message)
-        );
-        client.send_packet(test_message).await?;
-
-        // Read response
-        eprintln!("[TEST] Waiting for UDP echo response...");
-        let payload = client.recv_packet(Duration::from_secs(10)).await?;
-        assert_eq!(payload, [test_message.as_slice(), b" [ECHO]"].concat());
-        Ok(())
-    })
-    .await
-}
-
 /// Test REALITY + Vision + XUDP with multiple sequential packets
 #[tokio::test]
 async fn test_reality_vision_xudp_multiple_packets() -> RealityResult {
-    run_reality_xudp("info", b" [ECHO]", async |endpoint| {
+    run_reality_xudp(b" [ECHO]", async |endpoint| {
         eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
         let mut client = endpoint.connect().await?;
 
@@ -1154,7 +1127,7 @@ async fn test_reality_vision_xudp_multiple_packets() -> RealityResult {
 /// Test REALITY + Vision + XUDP with large UDP payloads (1KB, 3KB, 6KB)
 #[tokio::test]
 async fn test_reality_vision_xudp_large_payloads() -> RealityResult {
-    run_reality_xudp("info", b"", async |endpoint| {
+    run_reality_xudp(b"", async |endpoint| {
         eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
         let mut client = endpoint.connect().await?;
 
@@ -1181,7 +1154,7 @@ async fn test_reality_vision_xudp_large_payloads() -> RealityResult {
 /// Test REALITY + Vision + XUDP rapid burst
 #[tokio::test]
 async fn test_reality_vision_xudp_rapid_burst() -> RealityResult {
-    run_reality_xudp("info", b" [ECHO]", async |endpoint| {
+    run_reality_xudp(b" [ECHO]", async |endpoint| {
         eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
         let mut client = endpoint.connect().await?;
 
@@ -1224,7 +1197,7 @@ async fn test_reality_vision_xudp_rapid_burst() -> RealityResult {
 /// can handle multiple connections correctly.
 #[tokio::test]
 async fn test_reality_vision_xudp_multi_connection() -> RealityResult {
-    run_reality_xudp("info", b" [ECHO]", async |endpoint| {
+    run_reality_xudp(b" [ECHO]", async |endpoint| {
         // Test 3 sequential connections - each establishes a separate REALITY handshake
         for conn_id in 0..3 {
             eprintln!("[TEST-{}] Starting REALITY connection", conn_id);
@@ -1252,7 +1225,7 @@ async fn test_reality_vision_xudp_multi_connection() -> RealityResult {
 /// This test verifies the shoes server can handle concurrent REALITY connections correctly.
 #[tokio::test]
 async fn test_reality_vision_xudp_concurrent_connections() -> RealityResult {
-    run_reality_xudp("info", b" [ECHO]", async |endpoint| {
+    run_reality_xudp(b" [ECHO]", async |endpoint| {
         // Spawn 3 concurrent connections with slight stagger to avoid handshake overlap
         let mut handles = Vec::new();
         for conn_id in 0..3 {
