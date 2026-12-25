@@ -121,7 +121,9 @@ client_chain:
 
 ### 单跳备选项
 
-规则使用 `client_chain: {chain: [{pool: [a, b]}]}` 在两个代理之间轮询。ShadowTLS 远程握手使用 `client_chain: [{pool: [a, b]}]`。客户端组使用 `client_chains: [{chain: [a]}, {chain: [b]}]` 保留两个独立成员。
+使用 `client_chain: {pool: [a, b]}` 在两个代理之间轮询。所有接受客户端链的位置都支持该写法，包括 ShadowTLS 远程握手和 REALITY 回落。普通的 `client_chain: [a, b]` 含义不同：流量先经过 `a`，再经过 `b`。客户端组使用 `client_chains: [{chain: [a]}, {chain: [b]}]` 保留两个独立成员。
+
+该写法取代已移除的 `client_proxies: [a, b]`。请勿仅修改字段名。
 
 ### 掩码语法
 ```yaml

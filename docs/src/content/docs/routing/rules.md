@@ -216,9 +216,12 @@ client_chain:
 
 ### Single-hop alternatives
 
-Use `client_chain: {chain: [{pool: [a, b]}]}` in a rule to rotate between two proxies.
-For a ShadowTLS remote handshake, use `client_chain: [{pool: [a, b]}]`.
+Use `client_chain: {pool: [a, b]}` to rotate between two proxies. It works wherever a
+client chain is accepted, including ShadowTLS remote handshakes and REALITY fallbacks.
+A plain `client_chain: [a, b]` is different: traffic goes through `a` and then `b`.
 In a client group, `client_chains: [{chain: [a]}, {chain: [b]}]` keeps the two members independently selectable.
+
+This replaces the removed `client_proxies: [a, b]`. Do not just rename the field.
 
 ### Mask Syntax
 ```yaml

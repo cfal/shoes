@@ -111,7 +111,7 @@ impl<'de> Deserialize<'de> for ClientChain {
 
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str(
-                    "a chain: either an array of hops, an object with 'chain' key, \
+                    "a chain: either an array of hops, an object with 'chain' or 'pool' key, \
                      or a single hop (string/object)",
                 )
             }
@@ -172,12 +172,21 @@ impl<'de> Deserialize<'de> for ClientChain {
                     return Ok(ClientChain { hops });
                 }
 
+                // One pool is a whole chain, so it needs neither a list nor a wrapper.
+                if value.get("pool").is_some() {
+                    let hop = serde_yaml::from_value(value).map_err(Error::custom)?;
+                    return Ok(ClientChain {
+                        hops: OneOrSome::One(hop),
+                    });
+                }
+
                 // Otherwise, treat as a single inline ClientConfig hop
                 let proxy: ClientConfig = serde_yaml::from_value(value).map_err(|e| {
                     Error::custom(format!(
                         "Invalid chain. Expected one of:\n\
                          - An array of hops: [hop1, hop2, ...]\n\
                          - An object with 'chain' key: {{ chain: [...] }}\n\
+                         - A pool of alternatives: {{ pool: [...] }}\n\
                          - A single hop (group reference string or inline proxy config)\n\
                          \nParse error: {}",
                         e

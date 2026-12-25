@@ -368,7 +368,7 @@ fn release_removed_keys() {
     super::parse_config_yaml(&json!([tls]).to_string()).unwrap();
     let mut failures = Vec::new();
     for (mut entry, path, key, value) in [
-        (json!({}), "", "global_limits", json!({})),
+        (json!({}), "", "global_limits", json!({"max_connections":1})),
         (
             json!({"client_group":"out"}),
             "",
@@ -410,11 +410,74 @@ fn release_removed_keys() {
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
-        if !error.contains(&format!("`{key}`")) && !error.contains(&format!("{key:?}")) {
+        let replacement = match key {
+            "client_proxy" | "client_proxies" => "write `client_chain: {pool: [a, b]}`",
+            "aead" | "force_aead" => "delete the line",
+            "shadowtls_password" => "Write `type: shadowtls`",
+            "global_limits" => "under `global_settings`",
+            "default_target" => "`default_tls_target`",
+            _ => "`tls_targets`",
+        };
+        if !error.contains(key) || !error.contains(replacement) {
             failures.push((key, error));
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn a_pool_is_a_chain_of_its_own() {
+    use super::{ClientChain, HopPlan, ResolvedConfig, ResolvedRuleActionConfig};
+    let short = json!({"pool":["a", "b"]});
+    let parsed: ClientChain = serde_json::from_value(short.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&parsed).unwrap(),
+        json!({"chain":{"pool":["a", "b"]}})
+    );
+    for chain in [short.clone(), json!([short]), json!({"chain":[short]})] {
+        let validated = validate(json!([
+            {"client_group":"a","client_chain":proxy("first")},
+            {"client_group":"b","client_chain":proxy("second")},
+            {"client_group":"out","client_chain":chain},
+            server(chain.clone()),
+            {"dns_group":"dns","dns_servers":[
+                {"url":"tcp://192.0.2.53","client_chain":chain},
+                {"url":"tcp://192.0.2.54","client_chain":"out"}
+            ]}
+        ]))
+        .unwrap();
+        let ResolvedConfig::Server(server) = &validated.configs[0] else {
+            panic!()
+        };
+        let ResolvedRuleActionConfig::Allow { client_chains, .. } =
+            &server.rules.iter().next().unwrap().action
+        else {
+            panic!()
+        };
+        // One hop with two alternatives, not two hops.
+        let chains: Vec<_> = client_chains.iter().collect();
+        assert_eq!((chains.len(), chains[0].hops.iter().count()), (1, 1));
+        let HopPlan::Choice(choice) = chains[0].hops.iter().next().unwrap() else {
+            panic!("a pool must stay a choice")
+        };
+        assert_eq!(choice.members.len(), 2);
+    }
+    serde_json::from_value::<super::types::server::ShadowTlsRemoteHandshake>(
+        json!({"address":"localhost:443", "client_chain":short}),
+    )
+    .unwrap();
+    serde_json::from_value::<super::types::server::RealityServerConfig>(json!({
+        "private_key":"key", "dest":"localhost:443", "dest_client_chain":short,
+        "protocol":{"type":"socks"}
+    }))
+    .unwrap();
+    let error =
+        serde_json::from_value::<ClientChain>(json!({"pool":["a"], "extra":1})).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unknown field `extra` beside pool")
+    );
 }
 
 #[test]
