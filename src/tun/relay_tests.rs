@@ -114,8 +114,6 @@ async fn controller_close_during_copy() {
 
 #[tokio::test(start_paused = true)]
 async fn idle_websocket_ping() {
-    use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
-    use base64::{Engine, engine::general_purpose::STANDARD};
     let handler = crate::websocket::WebsocketTcpClientHandler::new(
         "example.org".into(),
         None,
@@ -143,13 +141,7 @@ async fn idle_websocket_ping() {
                 .unwrap()
                 .1
                 .trim();
-            let accept = STANDARD.encode(
-                digest(
-                    &SHA1_FOR_LEGACY_USE_ONLY,
-                    format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
-                )
-                .as_ref(),
-            );
+            let accept = crate::websocket::create_websocket_key_response(key.to_owned());
             server.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await.unwrap();
         }
     );
