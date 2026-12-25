@@ -189,13 +189,7 @@ async fn heartbeat_datagrams() {
     use bytes::Bytes;
     timeout(Duration::from_secs(10), async {
         let (server, client) = crate::quic_endpoint::test_endpoints();
-        let (sender, receiver) = tokio::join!(
-            client
-                .connect(server.local_addr().unwrap(), "localhost")
-                .unwrap(),
-            async { server.accept().await.unwrap().await.unwrap() }
-        );
-        let sender = sender.unwrap();
+        let (sender, receiver) = crate::quic_client::test_connection_pair(&server, &client).await;
         let heartbeat = &[5, 4][..];
         for (bad, reason) in [
             (&heartbeat[..0], "too short"),

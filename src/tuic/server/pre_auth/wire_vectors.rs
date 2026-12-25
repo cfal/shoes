@@ -6,13 +6,7 @@ use super::*;
 async fn uni_commands() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let (server, client) = crate::quic_endpoint::test_endpoints();
-        let (sender, receiver) = tokio::join!(
-            client
-                .connect(server.local_addr().unwrap(), "localhost")
-                .unwrap(),
-            async { server.accept().await.unwrap().await.unwrap() }
-        );
-        let sender = sender.unwrap();
+        let (sender, receiver) = crate::quic_client::test_connection_pair(&server, &client).await;
         let mut auth = vec![5, 0];
         auth.extend(0u8..48);
         for wire in [auth.as_slice(), &[5, 3, 1, 2]] {

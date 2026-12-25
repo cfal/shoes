@@ -435,13 +435,9 @@ mod tests {
         let (server, client) = crate::quic_endpoint::test_endpoints_with_config(|config| {
             super::super::configure_transport(config, limits);
         });
-        let (client_conn, server_conn) = tokio::join!(
-            client
-                .connect(server.local_addr().unwrap(), "localhost")
-                .unwrap(),
-            async { server.accept().await.unwrap().await },
-        );
-        (client_conn.unwrap(), server_conn.unwrap(), (server, client))
+        let (client_conn, server_conn) =
+            crate::quic_client::test_connection_pair(&server, &client).await;
+        (client_conn, server_conn, (server, client))
     }
 
     async fn send_auth(client: &quinn::Connection) {

@@ -95,13 +95,8 @@ pub async fn server_datagrams<F>(
             transport.initial_mtu(1238).mtu_discovery_config(None);
             config.transport_config(Arc::new(transport));
         });
-        let (client_conn, server_conn) = tokio::join!(
-            client
-                .connect(server.local_addr().unwrap(), "localhost")
-                .unwrap(),
-            async { server.accept().await.unwrap().await.unwrap() }
-        );
-        let client_conn = client_conn.unwrap();
+        let (client_conn, server_conn) =
+            crate::quic_client::test_connection_pair(&server, &client).await;
         assert_eq!(server_conn.max_datagram_size(), Some(1200));
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target =
