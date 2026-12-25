@@ -1,6 +1,7 @@
 use std::{io, sync::Arc, time::Duration};
 
-use crate::tcp::relay::{Interrupted, copy_spliceable, exchange_initial};
+use crate::copy_bidirectional::copy_spliceable;
+use crate::tcp::relay::{Interrupted, exchange_initial};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
 use subtle::ConstantTimeEq;
@@ -251,7 +252,7 @@ async fn relay(
                 )),
             ).await?;
             drop(prefix);
-            let result = copy_spliceable(&mut stream, &mut upstream.client_stream, Some(crate::util::SHUTDOWN_TIMEOUT)).await;
+            let result = copy_spliceable(&mut stream, &mut upstream.client_stream, false, Some(crate::util::SHUTDOWN_TIMEOUT)).await;
             // A failed CONNECT stream must reset instead of sending a clean END_STREAM.
             if result.is_ok() {
                 crate::util::shutdown_stream_pair(&mut stream, &mut upstream.client_stream).await;

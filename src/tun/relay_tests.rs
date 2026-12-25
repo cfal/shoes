@@ -333,7 +333,12 @@ async fn ordinary_relay_to_dead_wireguard_keeps_shutdown_deadline() {
     let start = tokio::time::Instant::now();
     let err = tokio::time::timeout(
         Duration::from_secs(6),
-        crate::copy_bidirectional::copy_bidirectional(&mut local, &mut outbound, false, false),
+        crate::copy_bidirectional::copy_spliceable(
+            &mut local,
+            &mut outbound,
+            false,
+            Some(crate::util::SHUTDOWN_TIMEOUT),
+        ),
     )
     .await
     .unwrap()

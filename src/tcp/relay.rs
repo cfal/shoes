@@ -1,28 +1,8 @@
 use std::io;
-use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::async_stream::AsyncStream;
-use crate::copy_bidirectional::{
-    copy_bidirectional_with_shutdown_timeout, copy_bidirectional_with_sizes,
-};
 use crate::util::timeout_stream_setup;
-
-pub(crate) fn copy_spliceable<A: AsyncStream + ?Sized, B: AsyncStream + ?Sized>(
-    a: &mut A,
-    b: &mut B,
-    shutdown_timeout: Option<Duration>,
-) -> impl Future<Output = io::Result<()>> {
-    copy_bidirectional_with_shutdown_timeout(a, b, false, false, shutdown_timeout)
-}
-
-pub(crate) fn copy_buffered<A: AsyncStream + ?Sized, B: AsyncStream + ?Sized>(
-    a: &mut A,
-    b: &mut B,
-    size: usize,
-) -> impl Future<Output = io::Result<()>> {
-    copy_bidirectional_with_sizes(a, b, false, false, size, size)
-}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Interrupted {

@@ -75,9 +75,13 @@ pub(crate) async fn copy_connected(
     flush_client: bool,
     protocol: &'static str,
 ) {
-    let result =
-        crate::copy_bidirectional::copy_bidirectional(&mut client, &mut *dest, flush_client, false)
-            .await;
+    let result = crate::copy_bidirectional::copy_spliceable(
+        &mut client,
+        &mut *dest,
+        flush_client,
+        Some(crate::util::SHUTDOWN_TIMEOUT),
+    )
+    .await;
     futures::join!(shutdown_stream(&mut client), shutdown_stream(&mut dest));
     if let Err(e) = result {
         log::debug!("{protocol} FALLBACK: Connection ended: {e}");

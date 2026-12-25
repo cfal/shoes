@@ -849,11 +849,11 @@ mod write_tests {
                 app.shutdown().await.unwrap();
             }
             tasks.spawn(async move {
-                crate::copy_bidirectional::copy_bidirectional(
+                crate::copy_bidirectional::copy_spliceable(
                     &mut relay,
                     &mut *stream,
                     false,
-                    false,
+                    Some(crate::util::SHUTDOWN_TIMEOUT),
                 )
                 .await
                 .unwrap();

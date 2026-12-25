@@ -12,9 +12,10 @@ use crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_proxy_sele
 #[cfg(unix)]
 use crate::tcp_factory::tcp_server_handler_factory::create_tcp_server_handler;
 
-use super::relay::{copy_spliceable, exchange_tcp};
+use super::relay::exchange_tcp;
 use crate::async_stream::{AsyncFlushMessage, AsyncMessageStream, AsyncStream};
 use crate::config::{BindLocation, ResolvedConfig, ResolvedServerConfig, TcpConfig, Transport};
+use crate::copy_bidirectional::copy_spliceable;
 use crate::copy_bidirectional_message::copy_bidirectional_message;
 use crate::quic_server::start_quic_servers;
 use crate::resolver::Resolver;
@@ -295,6 +296,7 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
             let copy_result = copy_spliceable(
                 &mut server_stream,
                 &mut client_stream,
+                false,
                 Some(crate::util::SHUTDOWN_TIMEOUT),
             )
             .await;

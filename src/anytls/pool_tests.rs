@@ -651,11 +651,11 @@ async fn peer_fin_preserves_buffered_response_during_a_relay_upload() {
         let (mut client, mut inbound) = tokio::io::duplex(64);
         client.write_all(b"upload still arriving").await.unwrap();
         client.shutdown().await.unwrap();
-        let mut relay = Box::pin(crate::copy_bidirectional::copy_bidirectional(
+        let mut relay = Box::pin(crate::copy_bidirectional::copy_spliceable(
             &mut inbound,
             &mut *stream,
             false,
-            false,
+            Some(crate::util::SHUTDOWN_TIMEOUT),
         ));
         assert!(
             relay

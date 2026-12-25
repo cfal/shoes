@@ -26,6 +26,7 @@ use tokio_util::io::ReaderStream;
 use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
+use crate::copy_bidirectional::copy_buffered;
 use crate::crypto::CryptoTlsStream;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
@@ -33,7 +34,7 @@ use crate::socks_handler::read_location_direct;
 use crate::special_destination::{
     SpecialDestinationAction as Action, SpecialDestinationProtocol, special_destination_action,
 };
-use crate::tcp::relay::{copy_buffered, exchange_separately};
+use crate::tcp::relay::exchange_separately;
 use crate::tcp::tcp_handler::TcpServerSetupResult;
 use crate::tcp::tcp_server::run_udp_copy;
 use crate::tls_server_handler::NaiveConfig;

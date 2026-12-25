@@ -9,6 +9,7 @@ use crate::anytls::anytls_stream::{AnyTlsStream, STREAM_CHANNEL_BUFFER};
 use crate::anytls::anytls_types::{Command, FRAME_HEADER_SIZE, Frame, FrameCodec, StringMap};
 use crate::async_stream::AsyncTargetedMessageStream;
 use crate::client_proxy_selector::ClientProxySelector;
+use crate::copy_bidirectional::copy_spliceable;
 use crate::copy_bidirectional_message::copy_bidirectional_message;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
@@ -16,7 +17,7 @@ use crate::socks_handler::read_location_direct;
 use crate::special_destination::{
     SpecialDestinationAction as Action, SpecialDestinationProtocol, special_destination_action,
 };
-use crate::tcp::relay::{Interrupted, copy_spliceable, send_initial, send_prefix};
+use crate::tcp::relay::{Interrupted, send_initial, send_prefix};
 use crate::uot::UotV1ServerStream;
 use crate::vless::VlessMessageStream;
 use bytes::{Bytes, BytesMut};
@@ -697,6 +698,7 @@ impl AnyTlsSession {
                 let result = copy_spliceable(
                     &mut stream,
                     &mut *client_stream,
+                    false,
                     Some(crate::util::SHUTDOWN_TIMEOUT),
                 )
                 .await;

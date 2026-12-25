@@ -16,9 +16,10 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Duration, interval, timeout};
 
 use crate::client_proxy_selector::ClientProxySelector;
+use crate::copy_bidirectional::copy_spliceable;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
-use crate::tcp::relay::{copy_spliceable, exchange_separately};
+use crate::tcp::relay::exchange_separately;
 use crate::tcp::tcp_server::run_udp_copy;
 use crate::uot::SocksPacketAddrStream;
 use crate::util::{SHUTDOWN_TIMEOUT, shutdown_stream, timeout_stream_setup};
@@ -475,6 +476,7 @@ async fn handle_h2mux_tcp(
             let result = copy_spliceable(
                 &mut stream,
                 &mut *client_stream,
+                false,
                 Some(crate::util::SHUTDOWN_TIMEOUT),
             )
             .await;

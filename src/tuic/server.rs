@@ -23,12 +23,13 @@ use crate::address::Address;
 use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
+use crate::copy_bidirectional::copy_buffered;
 use crate::quic_server::{StreamHandler, configure_datagram_transport, serve_quic_listeners};
 use crate::resolver::Resolver;
 use crate::routing::udp_relay::UdpRelay;
 use crate::stream_reader::StreamReader;
 use crate::tcp::ingress::PreparedTcp;
-use crate::tcp::relay::{Interrupted, copy_buffered, exchange_initial};
+use crate::tcp::relay::{Interrupted, exchange_initial};
 use crate::udp_fragments::UdpFragments;
 use crate::util::write_all;
 

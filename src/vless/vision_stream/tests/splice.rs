@@ -1,5 +1,5 @@
 use super::*;
-use crate::copy_bidirectional::{copy_bidirectional, copy_bidirectional_with_sizes};
+use crate::copy_bidirectional::{copy_buffered, copy_spliceable};
 use std::future::Future;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -303,7 +303,13 @@ async fn two_vision_endpoints_drain_bidirectional_backpressure_before_handoff() 
             let handed_off = outbound.handed_off.clone();
             let ready = outbound.ready.clone();
             let relay = tokio::spawn(async move {
-                copy_bidirectional(&mut inbound, &mut outbound, false, false).await
+                copy_spliceable(
+                    &mut inbound,
+                    &mut outbound,
+                    false,
+                    Some(crate::util::SHUTDOWN_TIMEOUT),
+                )
+                .await
             });
             transfer(&mut client, &mut server, &inner_client_hello()).await;
             transfer(&mut server, &mut client, &inner_server_hello()).await;
@@ -389,12 +395,15 @@ async fn direct_relay(backend: Backend, is_server: bool, mode: RelayMode) {
     let ready = witness.ready.clone();
     let relay = tokio::spawn(async move {
         match mode {
-            RelayMode::Buffered => {
-                copy_bidirectional_with_sizes(&mut witness, &mut remote, false, false, 16384, 16384)
-                    .await
-            }
+            RelayMode::Buffered => copy_buffered(&mut witness, &mut remote, 16384).await,
             RelayMode::Adaptive | RelayMode::Wrapped => {
-                copy_bidirectional(&mut witness, &mut remote, false, false).await
+                copy_spliceable(
+                    &mut witness,
+                    &mut remote,
+                    false,
+                    Some(crate::util::SHUTDOWN_TIMEOUT),
+                )
+                .await
             }
         }
     });
@@ -515,7 +524,13 @@ async fn empty_direct_read_hands_off_even_when_read_returns_pending() {
         let mut witness = HandoffWitness::new(server);
         let ready = witness.ready.clone();
         let relay = tokio::spawn(async move {
-            copy_bidirectional(&mut witness, &mut remote, false, false).await
+            copy_spliceable(
+                &mut witness,
+                &mut remote,
+                false,
+                Some(crate::util::SHUTDOWN_TIMEOUT),
+            )
+            .await
         });
 
         let mut empty_direct = vec![7; 16];
@@ -539,7 +554,13 @@ async fn half_close_before_second_direct_transition_stays_buffered() {
         let mut witness = HandoffWitness::new(server);
         let handed_off = witness.handed_off.clone();
         let relay = tokio::spawn(async move {
-            copy_bidirectional(&mut witness, &mut remote, false, false).await
+            copy_spliceable(
+                &mut witness,
+                &mut remote,
+                false,
+                Some(crate::util::SHUTDOWN_TIMEOUT),
+            )
+            .await
         });
         transfer(&mut client, &mut destination, &inner_client_hello()).await;
         transfer(&mut destination, &mut client, &inner_server_hello()).await;

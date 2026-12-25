@@ -580,10 +580,7 @@ async fn benchmark_small_exchanges() {
                 if splice {
                     copy_bidirectional(&a, &b).await
                 } else {
-                    crate::copy_bidirectional::copy_bidirectional_with_sizes(
-                        &mut a, &mut b, false, false, 16384, 16384,
-                    )
-                    .await
+                    crate::copy_bidirectional::copy_buffered(&mut a, &mut b, 16384).await
                 }
             },
             async {
@@ -633,10 +630,8 @@ async fn benchmark_copy_and_splice() {
                             if splice {
                                 copy_bidirectional(&a, &b).await
                             } else {
-                                crate::copy_bidirectional::copy_bidirectional_with_sizes(
-                                    &mut a, &mut b, false, false, 16384, 16384,
-                                )
-                                .await
+                                crate::copy_bidirectional::copy_buffered(&mut a, &mut b, 16384)
+                                    .await
                             }
                         },
                         async {

@@ -309,7 +309,8 @@ async fn relay_connected<T: crate::async_stream::AsyncStream>(
     connected: std::io::Result<(crate::tcp::ingress::RoutedTcp, tokio::time::Instant)>,
 ) -> std::io::Result<()> {
     use crate::control::tracked_stream::{during_flow, finish_shutdown};
-    use crate::tcp::relay::{Interrupted, copy_spliceable, exchange_initial};
+    use crate::copy_bidirectional::copy_spliceable;
+    use crate::tcp::relay::{Interrupted, exchange_initial};
 
     let (routed, deadline) =
         connected.inspect_err(|error| warn!("Failed to connect to {}: {}", target, error))?;
@@ -341,7 +342,7 @@ async fn relay_connected<T: crate::async_stream::AsyncStream>(
     let wire_destination = routed.wire_destination;
     if writes.is_ok() {
         // Either stack socket may need to drain unacknowledged bytes before FIN.
-        match copy_spliceable(&mut connection, &mut *remote, None).await {
+        match copy_spliceable(&mut connection, &mut *remote, false, None).await {
             Ok(()) => {
                 debug!("TCP connection to {} completed", wire_destination);
                 return Ok(());

@@ -5,13 +5,6 @@ use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT};
 use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SpecialDestination {
-    H2Mux,
-    UotV1,
-    UotV2,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SpecialDestinationProtocol {
     AnyTls,
     Naive,
@@ -33,110 +26,34 @@ pub(crate) enum SpecialDestinationAction {
     UotV2,
 }
 
-#[derive(Clone, Copy)]
-enum H2MuxRule {
-    Forward,
-    Session,
-    Reject,
-}
-
-#[derive(Clone, Copy)]
-struct SpecialDestinationRule {
-    protocol: SpecialDestinationProtocol,
-    h2mux: H2MuxRule,
-    uot_v1: bool,
-    uot_v2: bool,
-}
-
-const SPECIAL_DESTINATION_RULES: [SpecialDestinationRule; 9] = [
-    SpecialDestinationRule {
-        protocol: SpecialDestinationProtocol::AnyTls,
-        h2mux: H2MuxRule::Forward,
-        uot_v1: true,
-        uot_v2: true,
-    },
-    SpecialDestinationRule {
-        protocol: SpecialDestinationProtocol::Naive,
-        h2mux: H2MuxRule::Forward,
-        uot_v1: true,
-        uot_v2: true,
-    },
-    SpecialDestinationRule {
-        protocol: SpecialDestinationProtocol::Shadowsocks,
-        h2mux: H2MuxRule::Session,
-        uot_v1: true,
-        uot_v2: true,
-    },
-    SpecialDestinationRule {
-        protocol: SpecialDestinationProtocol::Snell,
-        h2mux: H2MuxRule::Session,
-        uot_v1: false,
-        uot_v2: false,
-    },
-    SpecialDestinationRule {
-        protocol: SpecialDestinationProtocol::Socks,
-        h2mux: H2MuxRule::Forward,
-        uot_v1: true,
-        uot_v2: true,
-    },
-    SpecialDestinationRule {
-        protocol: SpecialDestinationProtocol::Trojan,
-        h2mux: H2MuxRule::Session,
-        uot_v1: false,
-        uot_v2: false,
-    },
-    SpecialDestinationRule {
-        protocol: SpecialDestinationProtocol::Vless,
-        h2mux: H2MuxRule::Session,
-        uot_v1: false,
-        uot_v2: false,
-    },
-    SpecialDestinationRule {
-        protocol: SpecialDestinationProtocol::VlessNativeVision,
-        h2mux: H2MuxRule::Reject,
-        uot_v1: false,
-        uot_v2: false,
-    },
-    SpecialDestinationRule {
-        protocol: SpecialDestinationProtocol::Vmess,
-        h2mux: H2MuxRule::Session,
-        uot_v1: false,
-        uot_v2: false,
-    },
-];
-
-/// Returns the protocol mode that `location` names, or `None` for an outbound target.
+/// Returns how `protocol` handles `location`.
 /// The mux name counts only on port 444, as in sing-mux. The UDP-over-TCP names count on
 /// every port, as in sing-box's UoT router.
-fn special_destination(location: &NetLocation) -> Option<SpecialDestination> {
-    let Address::Hostname(host) = location.address() else {
-        return None;
-    };
-    match host.as_str() {
-        MUX_DESTINATION_HOST if location.port() == MUX_DESTINATION_PORT => {
-            Some(SpecialDestination::H2Mux)
-        }
-        UOT_V1_MAGIC_ADDRESS => Some(SpecialDestination::UotV1),
-        UOT_V2_MAGIC_ADDRESS => Some(SpecialDestination::UotV2),
-        _ => None,
-    }
-}
-
 pub(crate) fn special_destination_action(
     protocol: SpecialDestinationProtocol,
     location: &NetLocation,
 ) -> SpecialDestinationAction {
-    let rule = &SPECIAL_DESTINATION_RULES[protocol as usize];
-    debug_assert_eq!(rule.protocol, protocol);
-    match special_destination(location) {
-        Some(SpecialDestination::H2Mux) => match rule.h2mux {
-            H2MuxRule::Forward => SpecialDestinationAction::Forward,
-            H2MuxRule::Session => SpecialDestinationAction::H2Mux,
-            H2MuxRule::Reject => SpecialDestinationAction::RejectH2Mux,
-        },
-        Some(SpecialDestination::UotV1) if rule.uot_v1 => SpecialDestinationAction::UotV1,
-        Some(SpecialDestination::UotV2) if rule.uot_v2 => SpecialDestinationAction::UotV2,
-        _ => SpecialDestinationAction::Forward,
+    use SpecialDestinationAction::{Forward, H2Mux, RejectH2Mux, UotV1, UotV2};
+    use SpecialDestinationProtocol::*;
+
+    let Address::Hostname(host) = location.address() else {
+        return Forward;
+    };
+    let uot = match host.as_str() {
+        MUX_DESTINATION_HOST if location.port() == MUX_DESTINATION_PORT => {
+            return match protocol {
+                AnyTls | Naive | Socks => Forward,
+                Shadowsocks | Snell | Trojan | Vless | Vmess => H2Mux,
+                VlessNativeVision => RejectH2Mux,
+            };
+        }
+        UOT_V1_MAGIC_ADDRESS => UotV1,
+        UOT_V2_MAGIC_ADDRESS => UotV2,
+        _ => return Forward,
+    };
+    match protocol {
+        AnyTls | Naive | Shadowsocks | Socks => uot,
+        Snell | Trojan | Vless | VlessNativeVision | Vmess => Forward,
     }
 }
 
@@ -150,28 +67,22 @@ mod tests {
 
     #[test]
     fn recognizes_only_the_special_names_and_mux_port() {
+        use SpecialDestinationAction::{Forward, H2Mux, UotV1, UotV2};
         for (location, expected) in [
+            (hostname(MUX_DESTINATION_HOST, MUX_DESTINATION_PORT), H2Mux),
+            (hostname(MUX_DESTINATION_HOST, 443), Forward),
+            (hostname(UOT_V1_MAGIC_ADDRESS, 0), UotV1),
+            (hostname(UOT_V1_MAGIC_ADDRESS, 65535), UotV1),
+            (hostname(UOT_V2_MAGIC_ADDRESS, 443), UotV2),
+            (hostname("example.com", 443), Forward),
             (
-                hostname(MUX_DESTINATION_HOST, MUX_DESTINATION_PORT),
-                Some(SpecialDestination::H2Mux),
+                NetLocation::from_str("192.0.2.1:443", None).unwrap(),
+                Forward,
             ),
-            (hostname(MUX_DESTINATION_HOST, 443), None),
-            (
-                hostname(UOT_V1_MAGIC_ADDRESS, 0),
-                Some(SpecialDestination::UotV1),
-            ),
-            (
-                hostname(UOT_V1_MAGIC_ADDRESS, 65535),
-                Some(SpecialDestination::UotV1),
-            ),
-            (
-                hostname(UOT_V2_MAGIC_ADDRESS, 443),
-                Some(SpecialDestination::UotV2),
-            ),
-            (hostname("example.com", 443), None),
-            (NetLocation::from_str("192.0.2.1:443", None).unwrap(), None),
         ] {
-            assert_eq!(special_destination(&location), expected, "{location:?}");
+            let action =
+                special_destination_action(SpecialDestinationProtocol::Shadowsocks, &location);
+            assert_eq!(action, expected, "{location:?}");
         }
     }
 
