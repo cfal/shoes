@@ -1048,73 +1048,139 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    async fn uploader_case(case: impl Future<Output = ()>) {
+        tokio::time::timeout(Duration::from_secs(10), case)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn uploader_flushes_partial_packet_before_drain_waits_for_ack() {
-        let memory = Memory::new(Arc::new(Budget::new(None)), None);
-        let (mut writer, reader) = pipe(memory);
-        let mut upload = Uploader::new((), reader, 4, 2, 3, false, None);
-        let (ack, received) = tokio::sync::oneshot::channel();
-        upload.inflight.push(async move { received.await.unwrap() });
-        upload.sequence = 1;
-        writer.write_all(b"ab").await.unwrap();
-        writer.drain_before_shutdown = true;
-        assert!(futures::poll!(std::pin::pin!(writer.flush())).is_pending());
-        let packet = upload.next_packet().await.unwrap().unwrap();
-        assert!(matches!(
-            futures::poll!(std::pin::pin!(writer.flush())),
-            std::task::Poll::Ready(Ok(()))
-        ));
-        assert!(futures::poll!(std::pin::pin!(writer.shutdown())).is_pending());
-        assert_eq!(packet.size, 2);
-        assert_eq!(packet.chunks[0].as_ref(), b"ab");
-        let mut next = Box::pin(upload.next_packet());
-        assert!(futures::poll!(&mut next).is_pending());
-        assert!(futures::poll!(std::pin::pin!(writer.shutdown())).is_pending());
-        ack.send(Ok(((), 0))).unwrap();
-        let (end, shutdown) = tokio::join!(next, writer.shutdown());
-        shutdown.unwrap();
-        assert!(end.unwrap().is_none());
-        assert_eq!(upload.window.next, 1);
+        uploader_case(async {
+            let memory = Memory::new(Arc::new(Budget::new(None)), None);
+            let (mut writer, reader) = pipe(memory);
+            let mut upload = Uploader::new((), reader, 4, 2, 3, false, None);
+            let (ack, received) = tokio::sync::oneshot::channel();
+            upload.inflight.push(async move { received.await.unwrap() });
+            upload.sequence = 1;
+            writer.write_all(b"ab").await.unwrap();
+            writer.drain_before_shutdown = true;
+            assert!(futures::poll!(std::pin::pin!(writer.flush())).is_pending());
+            let packet = upload.next_packet().await.unwrap().unwrap();
+            assert!(matches!(
+                futures::poll!(std::pin::pin!(writer.flush())),
+                std::task::Poll::Ready(Ok(()))
+            ));
+            assert!(futures::poll!(std::pin::pin!(writer.shutdown())).is_pending());
+            assert_eq!(packet.size, 2);
+            assert_eq!(packet.chunks[0].as_ref(), b"ab");
+            let mut next = Box::pin(upload.next_packet());
+            assert!(futures::poll!(&mut next).is_pending());
+            assert!(futures::poll!(std::pin::pin!(writer.shutdown())).is_pending());
+            ack.send(Ok(((), 0))).unwrap();
+            let (end, shutdown) = tokio::join!(next, writer.shutdown());
+            shutdown.unwrap();
+            assert!(end.unwrap().is_none());
+            assert_eq!(upload.window.next, 1);
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn uploader_splits_at_packet_limit_and_retains_remainder() {
-        let (mut writer, reader) = pipe(Memory::new(Arc::new(Budget::new(None)), None));
-        let mut upload = Uploader::<(), std::future::Ready<Completion<()>>>::new(
-            (),
-            reader,
-            3,
-            1,
-            2,
-            false,
-            None,
-        );
-        writer.write_all(b"abcde").await.unwrap();
-        writer.shutdown().await.unwrap();
-        for expected in [b"abc".as_slice(), b"de"] {
-            let packet = upload.next_packet().await.unwrap().unwrap();
-            assert_eq!(packet.size, expected.len());
-            assert_eq!(packet.chunks[0].as_ref(), expected);
-        }
-        assert!(upload.next_packet().await.unwrap().is_none());
+        uploader_case(async {
+            let (mut writer, reader) = pipe(Memory::new(Arc::new(Budget::new(None)), None));
+            let mut upload = Uploader::<(), std::future::Ready<Completion<()>>>::new(
+                (),
+                reader,
+                3,
+                1,
+                2,
+                false,
+                None,
+            );
+            writer.write_all(b"abcde").await.unwrap();
+            writer.shutdown().await.unwrap();
+            for expected in [b"abc".as_slice(), b"de"] {
+                let packet = upload.next_packet().await.unwrap().unwrap();
+                assert_eq!(packet.size, expected.len());
+                assert_eq!(packet.chunks[0].as_ref(), expected);
+            }
+            assert!(upload.next_packet().await.unwrap().is_none());
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn uploader_bounds_sequence_gaps_and_propagates_ack_errors() {
-        let (_, reader) = pipe(Memory::new(Arc::new(Budget::new(None)), None));
-        let mut upload = Uploader::new((), reader, 4, 2, 2, false, None);
-        upload.sequence = 2;
-        upload.complete(Ok(((), 1))).unwrap();
-        assert!(upload.full());
-        upload.complete(Ok(((), 0))).unwrap();
-        assert!(!upload.full());
-        upload
-            .inflight
-            .push(async { Err(io::ErrorKind::ConnectionReset.into()) });
-        assert_eq!(
-            upload.drain().await.unwrap_err().kind(),
-            io::ErrorKind::ConnectionReset
-        );
+        uploader_case(async {
+            let (_, reader) = pipe(Memory::new(Arc::new(Budget::new(None)), None));
+            let mut upload = Uploader::new((), reader, 4, 2, 2, false, None);
+            upload.sequence = 2;
+            upload.complete(Ok(((), 1))).unwrap();
+            assert!(upload.full());
+            upload.complete(Ok(((), 0))).unwrap();
+            assert!(!upload.full());
+            upload
+                .inflight
+                .push(async { Err(io::ErrorKind::ConnectionReset.into()) });
+            assert_eq!(
+                upload.drain().await.unwrap_err().kind(),
+                io::ErrorKind::ConnectionReset
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uploader_pacing_groups_queued_events_at_post_deadlines() {
+        uploader_case(async {
+            for (size, count, write_delay, post_delay) in
+                [(16 * 1024, 64, 10, 100), (1200, 256, 10, 1000)]
+            {
+                let memory = Memory::new(Arc::new(Budget::new(None)), Some(1_200_000));
+                let (mut writer, reader) = pipe(memory);
+                let mut upload = Uploader::<(), std::future::Ready<Completion<()>>>::new(
+                    (),
+                    reader,
+                    1_000_000,
+                    64,
+                    30,
+                    false,
+                    None,
+                );
+                upload.next_post_at =
+                    tokio::time::Instant::now() + Duration::from_millis(post_delay);
+                let producer = tokio::spawn(async move {
+                    let data = vec![42; size];
+                    for _ in 0..count {
+                        writer.write_all(&data).await.unwrap();
+                        writer.flush().await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(write_delay)).await;
+                    }
+                    writer.shutdown().await.unwrap();
+                });
+                let mut packets = Vec::new();
+                while let Some(packet) = upload.next_packet().await.unwrap() {
+                    assert!(
+                        packet
+                            .chunks
+                            .iter()
+                            .flat_map(|chunk| chunk.as_ref())
+                            .all(|byte| *byte == 42)
+                    );
+                    packets.push(packet.size);
+                    upload.next_post_at =
+                        tokio::time::Instant::now() + Duration::from_millis(post_delay);
+                }
+                producer.await.unwrap();
+                assert_eq!(packets.iter().sum::<usize>(), size * count);
+                assert!(packets.len() > 1 && packets.len() < 10, "{packets:?}");
+                let threshold = if size == 1200 { 64 * size } else { 64 * 1024 };
+                assert!(packets.iter().any(|size| *size > threshold), "{packets:?}");
+            }
+        })
+        .await;
     }
 
     #[derive(Debug)]

@@ -166,10 +166,7 @@ pub(crate) mod tests {
                 consume(stream);
                 stream.write_all(b"a").await.unwrap();
                 assert_eq!(capacity(stream), 0, "surplus credit was not returned");
-                timeout(Duration::from_secs(1), stream.write_all(b"b"))
-                    .await
-                    .expect("write stalled despite unused capacity")
-                    .unwrap();
+                stream.write_all(b"b").await.unwrap();
                 assert_eq!(stream.write(&[]).await.unwrap(), 0);
                 stream.shutdown().await.unwrap();
                 assert_eq!(

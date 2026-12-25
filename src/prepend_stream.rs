@@ -233,7 +233,7 @@ crate::stream_contract::contract!(stream_contract, async {
         for &byte in b"head" {
             assert_eq!(rx.read_u8().await?, byte);
         }
-        suite::session(a, rx).await
+        suite::controlled_session(a, rx).await
     })
     .await
 });

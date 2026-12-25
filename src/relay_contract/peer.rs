@@ -3,8 +3,9 @@ use crate::async_stream::test_streams::FlushGatedStream;
 
 pub(super) struct Peer {
     path: Path,
-    _mux: Option<crate::h2mux::H2MuxClientSession>,
-    _h2: Option<crate::http2::client::H2ClientSession>,
+    mux: Option<crate::h2mux::H2MuxClientSession>,
+    h2: Option<crate::http2::client::H2ClientSession>,
+    any: Option<Arc<crate::anytls::AnyTlsSession>>,
     status: Option<u16>,
     io: Box<dyn AsyncStream>,
     tasks: JoinSet<()>,
@@ -33,8 +34,9 @@ impl Peer {
         let mut peer = Self {
             path,
             status: None,
-            _mux: None,
-            _h2: None,
+            mux: None,
+            h2: None,
+            any: None,
             io: Box::new(client),
             tasks: JoinSet::new(),
         };
@@ -125,7 +127,7 @@ impl Peer {
                 let (parts, stream) = session.open(request).await.unwrap();
                 peer.io = Box::new(stream);
                 peer.status = Some(parts.status.as_u16());
-                peer._h2 = Some(session);
+                peer.h2 = Some(session);
             }
             Mux => {
                 tasks.spawn(async move {
@@ -138,7 +140,7 @@ impl Peer {
                         .await
                         .unwrap();
                 peer.io = session.open_tcp(&target).await.unwrap();
-                peer._mux = Some(session);
+                peer.mux = Some(session);
                 assert_eq!(peer.io.write(&[]).await.unwrap(), 0);
             }
             Naive => {
@@ -159,6 +161,7 @@ impl Peer {
                     "test".into(),
                     None,
                 );
+                peer.any = Some(session.clone());
                 tasks.spawn(async move {
                     let _ = session.run().await;
                 });
@@ -336,12 +339,61 @@ impl Peer {
         }
     }
     pub async fn finish(mut self) {
-        if !matches!(self.path, H2 | Mux | Any) {
-            self.tasks.join_next().await.unwrap().unwrap();
-        } else {
-            while stream_budget().unwrap().snapshot().active != 0 {
-                sleep(Duration::from_millis(10)).await;
+        fn check(result: Result<(), tokio::task::JoinError>) {
+            match result {
+                Ok(()) => {}
+                Err(error) if error.is_cancelled() => {}
+                Err(error) => panic!("relay task panicked: {error}"),
             }
         }
+
+        if matches!(self.path, H2 | Mux | Any) {
+            // Keeps sessions open until streams release their permits.
+            while stream_budget().unwrap().snapshot().active != 0 {
+                tokio::select! {
+                    result = self.tasks.join_next() => {
+                        check(result.expect("relay tasks ended with active streams"));
+                    }
+                    _ = sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        } else {
+            // Keeps the client open until the relay finishes.
+            let result = self.tasks.join_next().await.expect("relay task missing");
+            check(result);
+        }
+        if let Some(session) = self.any.take() {
+            session.close().await;
+        }
+        drop(self.io);
+        drop(self.h2.take());
+        drop(self.mux.take());
+        while let Some(result) = self.tasks.join_next().await {
+            check(result);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[should_panic(expected = "relay task panicked")]
+    async fn finish_rejects_relay_task_panics() {
+        let _clear = Clear;
+        LOCAL.set(Some(Arc::new(Budget::new(None))));
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async { panic!("relay failure") });
+        let peer = Peer {
+            path: H2,
+            mux: None,
+            h2: None,
+            any: None,
+            status: None,
+            io: Box::new(duplex(1).0),
+            tasks,
+        };
+        peer.finish().await;
     }
 }

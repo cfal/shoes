@@ -158,7 +158,7 @@ pub(crate) async fn delivered(
     close: Close,
 ) -> io::Result<()> {
     assert_eq!(tx.write(&[]).await?, 0);
-    cancel(rx.read(&mut [0]));
+    let reader = cancel(rx.read(&mut [0]));
     let mut expected = Vec::new();
     // Fills even buffered writers until a write can be cancelled.
     let mut blocked = false;
@@ -184,6 +184,7 @@ pub(crate) async fn delivered(
     tx.write_all(b"retry").await?;
     expected.extend_from_slice(b"retry");
     tx.flush().await?;
+    reader.wait().await;
     let mut actual = vec![0; expected.len()];
     rx.read_exact(&mut actual).await?;
     assert_eq!(actual, expected);
@@ -367,12 +368,18 @@ macro_rules! contract {
 }
 pub(crate) use contract;
 
-// Socket and session transports own flow control and cannot inject a zero write.
-pub(crate) async fn session(mut tx: impl AsyncStream, mut rx: impl AsyncStream) -> io::Result<()> {
+async fn session_inner(
+    mut tx: impl AsyncStream,
+    mut rx: impl AsyncStream,
+    require_read_wake: bool,
+) -> io::Result<()> {
     assert_eq!(tx.write(&[]).await?, 0);
-    cancel(rx.read(&mut [0]));
+    let reader = cancel(rx.read(&mut [0]));
     tx.write_all(b"first").await?;
     tx.flush().await?;
+    if require_read_wake {
+        reader.wait().await;
+    }
     let mut first = [0; 5];
     rx.read_exact(&mut first).await?;
     assert_eq!(&first, b"first");
@@ -386,15 +393,28 @@ pub(crate) async fn session(mut tx: impl AsyncStream, mut rx: impl AsyncStream) 
     Ok(())
 }
 
+// Native transports retain their own read readiness and wake ordering.
+pub(crate) async fn session(tx: impl AsyncStream, rx: impl AsyncStream) -> io::Result<()> {
+    session_inner(tx, rx, false).await
+}
+
+pub(crate) async fn controlled_session(
+    tx: impl AsyncStream,
+    rx: impl AsyncStream,
+) -> io::Result<()> {
+    session_inner(tx, rx, true).await
+}
+
 // The reader must return the single byte of stream credit before a retry can wake.
 pub(crate) async fn credit_limited(
     mut tx: impl AsyncStream,
     mut rx: impl AsyncStream,
 ) -> io::Result<()> {
     assert_eq!(tx.write(&[]).await?, 0);
-    cancel(rx.read(&mut [0]));
+    let reader = cancel(rx.read(&mut [0]));
     assert_eq!(tx.write(b"abc").await?, 1);
     let blocked = cancel(tx.write(b"cancelled"));
+    reader.wait().await;
     assert_eq!(rx.read_u8().await?, b'a');
     blocked.wait().await;
     assert_eq!(tx.write(b"x").await?, 1);
@@ -586,4 +606,70 @@ pub(crate) async fn dns(
     }
     assert!(tcp.write(b"x").await.is_err());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MissingReadWake {
+        inner: Script,
+        pending: bool,
+    }
+
+    impl AsyncPing for MissingReadWake {
+        fn supports_ping(&self) -> bool {
+            false
+        }
+    }
+
+    impl AsyncStream for MissingReadWake {}
+
+    impl AsyncRead for MissingReadWake {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if std::mem::take(&mut self.pending) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for MissingReadWake {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_reader_without_wake_is_detected() {
+        for controlled in [false, true] {
+            let (tx, inner) = pair();
+            let rx = MissingReadWake {
+                inner,
+                pending: true,
+            };
+            let result = if controlled {
+                tokio::time::timeout(Duration::from_secs(1), controlled_session(tx, rx)).await
+            } else {
+                tokio::time::timeout(Duration::from_secs(1), delivered(tx, rx, Close::Raw)).await
+            };
+            assert!(result.is_err(), "pending reader was not required to wake");
+        }
+    }
 }

@@ -45,7 +45,8 @@ jobs:
           target
         key: ${{ runner.os }}-msvc-${{ hashFiles('**/Cargo.lock', '.cargo/config.toml') }}
     - run: cargo test --locked --lib --bins --target x86_64-pc-windows-msvc
-    - run: cargo test -p shoes --locked --test process_contract --target x86_64-pc-windows-msvc config_tooling::help_prints_usage_to_stdout_and_errors_print_it_to_stderr -- --exact
+    - shell: bash
+      run: .github/require-tests.sh cargo test -p shoes --locked --test process_contract --target x86_64-pc-windows-msvc config_tooling::help_prints_usage_to_stdout_and_errors_print_it_to_stderr -- --exact
     - run: cargo clippy --locked --lib --bins --target x86_64-pc-windows-msvc -- -D warnings
 
   dependency-notices:
@@ -657,7 +658,7 @@ jobs:
         RUST_LOG: warn
       run: |
         if [ -z "$TEST_FILTERS" ]; then
-          cargo test -p shoes --locked \
+          .github/require-tests.sh cargo test -p shoes --locked \
             --features "${{ matrix.features }}" \
             --test "${{ matrix.target }}" \
             --verbose -- --test-threads=1

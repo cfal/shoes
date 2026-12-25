@@ -73,7 +73,7 @@ const EOF: [Reply; 3] = [Silent; 3];
 // Endings cover post-sniff failure, prefix failure and copy cancellation.
 // The differing time budgets appear incidental, including the stack's dial allowance.
 macro_rules! row {
-    ($path:ident,$seconds:literal,$limit:ident,$replies:expr,$after_sniff:expr,$endings:expr,$reset:literal,$upload:literal) => {
+    ($name:ident,$path:ident,$seconds:literal,$limit:ident,$replies:expr,$after_sniff:expr,$endings:expr,$reset:literal,$upload:literal) => {
         Contract {
             path: $path,
             seconds: $seconds,
@@ -86,26 +86,36 @@ macro_rules! row {
         }
     };
 }
-#[rustfmt::skip]
-const CONTRACTS:&[Contract]=&[
+macro_rules! declare_contracts {
+    ($($(#[$meta:meta])? row!($name:ident,$path:ident,$($args:tt)*),)*) => {
+        #[rustfmt::skip]
+        const CONTRACTS:&[Contract]=&[
+            $($(#[$meta])? row!($name,$path,$($args)*)),*
+        ];
+        macro_rules! register_contract_paths {
+            () => {$($(#[$meta])? path_tests!($name,$path);)*};
+        }
+    };
+}
+declare_contracts! {
     // Replies cover success, block, refusal and timeout. HTTP/1's silent failures appear incidental.
-    row!(Socks,60,Shared,[Reply::Socks(0),Reply::Socks(2),Reply::Socks(5),Reply::Socks(1)],Reply::Socks(0),EOF,false,true),
-    row!(Http,60,Shared,[OK,Silent,Silent,Silent],OK,EOF,false,true),
+    row!(socks5,Socks,60,Shared,[Reply::Socks(0),Reply::Socks(2),Reply::Socks(5),Reply::Socks(1)],Reply::Socks(0),EOF,false,true),
+    row!(connect,Http,60,Shared,[OK,Silent,Silent,Silent],OK,EOF,false,true),
     // TUIC has no CONNECT acknowledgement.
-    row!(Tuic,60,Shared,[Silent;4],Silent,EOF,false,true),
-    row!(Hy2,60,Separate,[Hy(""),Hy("connection blocked"),Hy("connection failed"),Hy("connection timed out")],Hy(""),EOF,false,true),
+    row!(tuic,Tuic,60,Shared,[Silent;4],Silent,EOF,false,true),
+    row!(hysteria2,Hy2,60,Separate,[Hy(""),Hy("connection blocked"),Hy("connection failed"),Hy("connection timed out")],Hy(""),EOF,false,true),
     // HTTP/2 observes RST_STREAM during dial and signals failure by reset after committing 200.
-    row!(H2,60,Shared,[OK,Status(403),Status(502),Status(504)],OK,[Reset;3],true,true),
+    row!(http2_connect,H2,60,Shared,[OK,Status(403),Status(502),Status(504)],OK,[Reset;3],true,true),
     // Lazy status preserves a policy rejection after sniffing. Dial errors instead reset the stream.
-    row!(Mux,60,Separate,[Silent,Reject,Reset,Reset],Silent,[Reject,Reset,Silent],false,true),
+    row!(h2mux,Mux,60,Separate,[Silent,Reject,Reset,Reset],Silent,[Reject,Reset,Silent],false,true),
     // AnyTLS v2 sends a complete SYNACK. FIN retires both directions, as in mihomo.
-    row!(Any,30,Separate,[Ack(""),Ack("blocked by rules: 203.0.113.1:443"),Ack("connect failed: refused"),Ack("connect failed: AnyTLS stream setup timed out")],Ack(""),[Fin;3],false,false),
+    row!(anytls,Any,30,Separate,[Ack(""),Ack("blocked by rules: 203.0.113.1:443"),Ack("connect failed: refused"),Ack("connect failed: AnyTLS stream setup timed out")],Ack(""),[Fin;3],false,false),
     // Hyper upgrades before route selection.
-    row!(Naive,60,Separate,[OK;4],OK,EOF,false,true),
+    row!(naive,Naive,60,Separate,[OK;4],OK,EOF,false,true),
     // Duplex EOF represents drop. The stack test separately requires a reset on TUN and WireGuard.
     #[cfg(unix)]
-    row!(Stack,30,IncludesDial,[Silent;4],Silent,EOF,false,true),
-];
+    row!(stack,Stack,30,IncludesDial,[Silent;4],Silent,EOF,false,true),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Case {
@@ -584,16 +594,7 @@ macro_rules! path_tests {
     };
 }
 
-path_tests!(socks5, Socks);
-path_tests!(connect, Http);
-path_tests!(tuic, Tuic);
-path_tests!(hysteria2, Hy2);
-path_tests!(http2_connect, H2);
-path_tests!(h2mux, Mux);
-path_tests!(anytls, Any);
-path_tests!(naive, Naive);
-#[cfg(unix)]
-path_tests!(stack, Stack);
+register_contract_paths!();
 
 #[cfg(target_os = "linux")]
 #[tokio::test]

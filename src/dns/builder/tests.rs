@@ -932,6 +932,50 @@ async fn test_plan(url: &str) -> HickoryResolverPlan {
     .unwrap()
 }
 
+async fn clients_share_pool(
+    left: &crate::config::ResolvedClientConfig,
+    right: &crate::config::ResolvedClientConfig,
+) -> bool {
+    let chain = |client: &crate::config::ResolvedClientConfig| crate::config::ResolvedClientChain {
+        hops: crate::option_util::OneOrSome::One(crate::config::HopPlan::Single(client.clone())),
+    };
+    let mut left_spec = make_spec("udp://192.0.2.1");
+    left_spec.client_chains = vec![chain(left)];
+    let mut right_spec = make_spec("udp://192.0.2.2");
+    right_spec.client_chains = vec![chain(right)];
+    let registry = DnsRegistry::new();
+    let mut bootstraps = FxHashMap::default();
+    let mut plans = Vec::new();
+    for spec in [&left_spec, &right_spec] {
+        plans.push(
+            build_entry_and_plan(spec, &registry, &mut bootstraps)
+                .await
+                .unwrap()
+                .1
+                .unwrap(),
+        );
+    }
+    try_build_hickory_pool_from_plans(&plans)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+async fn assert_clients_isolate_dns_pools(
+    label: &str,
+    left: &crate::config::ResolvedClientConfig,
+    right: &crate::config::ResolvedClientConfig,
+) {
+    assert!(
+        clients_share_pool(left, left).await,
+        "{label} equal control did not pool"
+    );
+    assert!(
+        !clients_share_pool(left, right).await,
+        "{label} shared a resolver"
+    );
+}
+
 #[tokio::test]
 async fn test_compatible_servers_are_pooled() {
     let plans = [
@@ -1501,4 +1545,108 @@ async fn release_websocket_headers_pool_equal_chains() {
             .unwrap()
             .is_some()
     );
+}
+
+fn inline_dns_client(protocol: serde_json::Value) -> crate::config::ResolvedClientConfig {
+    crate::config::test_support::from_json(serde_json::json!({
+        "address":"localhost:443","protocol":protocol
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn dns_pool_security_settings_isolate_resolvers() {
+    use crate::config::ResolvedClientProxyConfig as Protocol;
+
+    let tls = inline_dns_client(serde_json::json!({
+        "type":"tls","verify":true,"sni_hostname":"first.example","protocol":{"type":"socks"}
+    }));
+    let mut changed = tls.clone();
+    let Protocol::Tls(settings) = &mut changed.protocol else {
+        unreachable!()
+    };
+    settings.verify = false;
+    assert_clients_isolate_dns_pools("TLS verification", &tls, &changed).await;
+
+    let mut changed = tls.clone();
+    let Protocol::Tls(settings) = &mut changed.protocol else {
+        unreachable!()
+    };
+    settings.sni_hostname = crate::option_util::NoneOrOne::One("second.example".into());
+    assert_clients_isolate_dns_pools("TLS SNI", &tls, &changed).await;
+
+    let websocket = inline_dns_client(serde_json::json!({
+        "type":"websocket","matching_headers":{"Authorization":"Bearer first","X-Static":"1"},
+        "protocol":{"type":"socks"}
+    }));
+    let mut changed = websocket.clone();
+    let Protocol::Websocket(settings) = &mut changed.protocol else {
+        unreachable!()
+    };
+    settings
+        .matching_headers
+        .as_mut()
+        .unwrap()
+        .insert("Authorization".into(), "Bearer second".into());
+    assert_clients_isolate_dns_pools("WebSocket Authorization", &websocket, &changed).await;
+
+    let (_, public_key) = crate::reality::generate_keypair().unwrap();
+    let (_, other_public_key) = crate::reality::generate_keypair().unwrap();
+    let reality = inline_dns_client(serde_json::json!({
+        "type":"reality","public_key":public_key,"short_id":"ab","protocol":{"type":"socks"}
+    }));
+    let mut changed = reality.clone();
+    let Protocol::Reality { public_key, .. } = &mut changed.protocol else {
+        unreachable!()
+    };
+    *public_key = crate::config::Compiled::new(
+        other_public_key.clone(),
+        crate::reality::decode_public_key(&other_public_key).unwrap(),
+    );
+    assert_clients_isolate_dns_pools("REALITY public key", &reality, &changed).await;
+
+    let key = rcgen::KeyPair::generate().unwrap();
+    let [certificate, other_certificate] = ["client.example", "other.example"].map(|name| {
+        rcgen::CertificateParams::new(vec![name.into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap()
+            .pem()
+    });
+    let tls = inline_dns_client(serde_json::json!({
+        "type":"tls","cert":certificate,"key":key.serialize_pem(),
+        "protocol":{"type":"socks"}
+    }));
+    let mut changed = tls.clone();
+    let Protocol::Tls(settings) = &mut changed.protocol else {
+        unreachable!()
+    };
+    settings.cert = Some(other_certificate);
+    assert_clients_isolate_dns_pools("TLS client certificate", &tls, &changed).await;
+}
+
+#[tokio::test]
+async fn dns_pool_reordered_websocket_headers_share_resolver() {
+    use crate::config::ResolvedClientProxyConfig as Protocol;
+
+    let mut left = inline_dns_client(serde_json::json!({
+        "type":"websocket","protocol":{"type":"socks"}
+    }));
+    let mut right = left.clone();
+    let entries = [("Authorization", "Bearer token"), ("X-Static", "1")];
+    for (client, headers) in [
+        (&mut left, entries.into_iter().collect::<Vec<_>>()),
+        (&mut right, entries.into_iter().rev().collect::<Vec<_>>()),
+    ] {
+        let Protocol::Websocket(settings) = &mut client.protocol else {
+            unreachable!()
+        };
+        settings.matching_headers = Some(
+            headers
+                .into_iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect(),
+        );
+    }
+    assert!(clients_share_pool(&left, &right).await);
 }

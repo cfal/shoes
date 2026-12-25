@@ -39,7 +39,7 @@ crate::stream_contract::contract!(
         let mut server = H2MuxServerStream::new(raw);
         assert_eq!(server.write(&[]).await?, 0);
         crate::stream_contract::credit_limited(&mut client, &mut server).await?;
-        crate::stream_contract::session(server, client).await?;
+        crate::stream_contract::controlled_session(server, client).await?;
         driver.abort();
         Ok(())
     })

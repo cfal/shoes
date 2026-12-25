@@ -243,7 +243,7 @@ crate::stream_contract::contract!(stream_contract, async {
         );
         a.write_all(&[0, 0]).await?;
         a.flush().await?;
-        suite::session(a, VlessResponseStream::new(b)).await
+        suite::controlled_session(a, VlessResponseStream::new(b)).await
     })
     .await
 });

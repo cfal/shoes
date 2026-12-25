@@ -1510,9 +1510,6 @@ async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
             let mut running = RunningServers::default();
             running.start(&mut previous).await.unwrap();
 
-            let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = reservation.local_addr().unwrap();
-            drop(reservation);
             let unix_path = directory.path().join("listener.sock");
             std::fs::write(
                 &path,
@@ -1520,7 +1517,7 @@ async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
                     {"dns_group":"candidate", "dns_servers":"udp://127.0.0.1:9", "fake_ip":{
                         "state_file":directory.path().join("state.json"), "max_entries":16
                     }},
-                    {"address":address.to_string(), "protocol":{"type":"socks"},
+                    {"address":"127.0.0.1:0", "protocol":{"type":"socks"},
                      "dns":{"servers":"candidate"}},
                     {"path":unix_path, "protocol":{"type":"socks"},
                      "dns":{"servers":"candidate"}}
@@ -1536,6 +1533,9 @@ async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
             running.stop().await;
             previous.tcp.retain_shared(&candidate.tcp);
             running.start(&mut candidate).await.unwrap();
+            let automatic = candidate.tcp.automatic_addresses();
+            assert_eq!(automatic.len(), 1);
+            let address = automatic[0];
             let mut tcp = tokio::net::TcpStream::connect(address).await.unwrap();
             let mut unix = tokio::net::UnixStream::connect(&unix_path).await.unwrap();
             // Pipelined negotiation would open a lease-owning DNS stream without the gate.

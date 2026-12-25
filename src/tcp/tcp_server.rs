@@ -531,6 +531,15 @@ impl TcpListeners {
         });
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn automatic_addresses(&self) -> Vec<SocketAddr> {
+        self.automatic_sockets
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|listener| listener.local_addr().unwrap())
+            .collect()
+    }
+
     /// Gates subsequently started listeners without affecting already draining flows.
     pub(crate) fn defer_admission(&mut self) {
         self.admission = Some(tokio_util::sync::CancellationToken::new());
