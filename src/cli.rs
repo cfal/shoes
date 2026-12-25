@@ -17,6 +17,11 @@ fn usage(arg0: &str) -> String {
     let linux_commands = "    cleanup-tun                                    Recover owned managed-TUN state in this network namespace\n";
     #[cfg(not(target_os = "linux"))]
     let linux_commands = "";
+    #[cfg(unix)]
+    let signals = "    SIGHUP reloads configuration even with --no-reload.
+    SIGINT/SIGTERM stop listeners and exit without waiting for TCP reload drains.";
+    #[cfg(not(unix))]
+    let signals = "    Ctrl-C stops listeners and exits without waiting for TCP reload drains.";
     format!(
         r#"{arg0} [OPTIONS] <config.yaml> [config.yaml...]
 
@@ -38,8 +43,7 @@ RESOURCE LIMITS:
 COMMANDS:
     check <config.yaml>                            Validate configuration and exit
     version                                        Print version information
-{linux_commands}    SIGHUP reloads configuration even with --no-reload.
-    SIGINT/SIGTERM stop listeners and exit without waiting for TCP reload drains.
+{linux_commands}{signals}
     generate-reality-keypair                       Generate a new Reality X25519 keypair
     generate-shadowsocks-2022-password <cipher>    Generate a Shadowsocks password
     generate-reality-mldsa65-keypair                Generate optional REALITY ML-DSA-65 keys
