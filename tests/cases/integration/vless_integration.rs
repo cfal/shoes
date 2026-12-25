@@ -824,7 +824,7 @@ async fn test_shoes_vless_tls_vision_proxy_chain_to_https() -> Result<(), Box<dy
     .await?;
 
     // shoes config with TWO VLESS servers:
-    // 1. Vision VLESS server (intermediate proxy) - this has a client_proxy to #2
+    // 1. Vision VLESS server (intermediate proxy) - this has a client_chain to #2
     // 2. Non-Vision VLESS server (routes to local HTTPS)
     let shoes_config = format!(
         r#"
@@ -834,7 +834,7 @@ async fn test_shoes_vless_tls_vision_proxy_chain_to_https() -> Result<(), Box<dy
     type: vless
     user_id: "{}"
 
-# Vision VLESS server (intermediate proxy) with client_proxy to non-Vision VLESS
+# Vision VLESS server (intermediate proxy) with client_chain to non-Vision VLESS
 - address: "{}:{}"
   protocol:
     type: tls
@@ -850,7 +850,7 @@ async fn test_shoes_vless_tls_vision_proxy_chain_to_https() -> Result<(), Box<dy
   rules:
     - mask: 0.0.0.0/0
       action: allow
-      client_proxies:
+      client_chain:
         - address: "{}:{}"
           protocol:
             type: vless

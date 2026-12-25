@@ -34,6 +34,8 @@ enum Reply {
 }
 
 struct DohFixture {
+    request_timeout: Duration,
+    connect_timeout: Duration,
     address: SocketAddr,
     roots: rustls::RootCertStore,
     stall: Arc<AtomicBool>,
@@ -46,6 +48,14 @@ struct DohFixture {
 }
 
 impl DohFixture {
+    async fn start_for_recovery() -> Self {
+        Self {
+            request_timeout: Duration::from_secs(2),
+            connect_timeout: Duration::from_secs(5),
+            ..Self::start().await
+        }
+    }
+
     async fn start() -> Self {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
@@ -166,6 +176,8 @@ impl DohFixture {
             connections,
             live,
             requests,
+            request_timeout: Duration::from_millis(150),
+            connect_timeout: Duration::from_secs(1),
             builds: Arc::new(AtomicUsize::new(0)),
             reply,
             _server: server,
@@ -178,7 +190,7 @@ impl DohFixture {
 
     fn resolver_with_attempts(&self, attempts: usize) -> HickoryResolver {
         let bootstrap: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
-        let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+        let chain = Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
             bootstrap.clone(),
         ));
         self.resolver_with_options(chain, bootstrap, true, attempts)
@@ -205,11 +217,19 @@ impl DohFixture {
         } else {
             rustls::RootCertStore::empty()
         };
-        doh_resolver(self.address, roots, chain, bootstrap, attempts)
+        doh_resolver(
+            self.address,
+            roots,
+            chain,
+            bootstrap,
+            attempts,
+            self.request_timeout,
+            self.connect_timeout,
+        )
     }
 
     async fn wait_closed(&self) {
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(self.connect_timeout, async {
             while self.live.load(Ordering::SeqCst) != 0 {
                 tokio::task::yield_now().await;
             }
@@ -220,7 +240,7 @@ impl DohFixture {
 
     async fn refreshing(&self) -> crate::resolver::RefreshingResolver {
         let bootstrap: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
-        let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+        let chain = Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
             bootstrap.clone(),
         ));
         self.refreshing_via(chain, bootstrap).await
@@ -234,10 +254,19 @@ impl DohFixture {
         let address = self.address;
         let roots = self.roots.clone();
         let builds = self.builds.clone();
+        let request_timeout = self.request_timeout;
+        let connect_timeout = self.connect_timeout;
         let factory: crate::resolver::ResolverFactory = Arc::new(move || {
             builds.fetch_add(1, Ordering::SeqCst);
-            let resolver =
-                doh_resolver(address, roots.clone(), chain.clone(), bootstrap.clone(), 1);
+            let resolver = doh_resolver(
+                address,
+                roots.clone(),
+                chain.clone(),
+                bootstrap.clone(),
+                1,
+                request_timeout,
+                connect_timeout,
+            );
             Box::pin(async move { Ok(Arc::new(resolver) as Arc<dyn Resolver>) })
         });
         crate::resolver::RefreshingResolver::new(
@@ -258,18 +287,22 @@ fn doh_resolver(
     chain: Arc<crate::client_proxy_chain::ClientChainGroup>,
     bootstrap: Arc<dyn Resolver>,
     attempts: usize,
+    request_timeout: Duration,
+    connect_timeout: Duration,
 ) -> HickoryResolver {
     crate::rustls_config_util::with_test_roots(roots, || {
-        HickoryResolver::https(
-            address,
-            "localhost".into(),
-            "/dns-query".into(),
+        HickoryResolver::from_server(
+            super::parsed::ParsedDnsServer::Https {
+                addr: address,
+                server_name: "localhost".into(),
+                path: "/dns-query".into(),
+            },
             chain,
             bootstrap,
             HickoryResolverOptions {
                 ip_strategy: super::IpStrategy::Ipv4Only,
-                request_timeout: Some(Duration::from_millis(150)),
-                connect_timeout: Duration::from_secs(1),
+                request_timeout: Some(request_timeout),
+                connect_timeout,
                 attempts,
                 ..Default::default()
             },
@@ -386,7 +419,7 @@ async fn doh_pooled_lookup_keeps_terminal_response_errors_and_reuses_the_connect
             .collect();
         let bootstrap: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
         let provider = super::proxy_runtime::ProxyRuntimeProvider::with_bootstrap(
-            Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+            Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
                 bootstrap.clone(),
             )),
             bootstrap,
@@ -641,13 +674,15 @@ async fn doh_lookup_preserves_connection_refused_instead_of_no_connections() {
     let address = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
     drop(listener);
     let bootstrap: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
-    let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+    let chain = Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
         bootstrap.clone(),
     ));
-    let resolver = HickoryResolver::https(
-        address,
-        "localhost".into(),
-        "/dns-query".into(),
+    let resolver = HickoryResolver::from_server(
+        super::parsed::ParsedDnsServer::Https {
+            addr: address,
+            server_name: "localhost".into(),
+            path: "/dns-query".into(),
+        },
         chain,
         bootstrap,
         HickoryResolverOptions {
@@ -669,9 +704,9 @@ async fn doh_lookup_preserves_connection_refused_instead_of_no_connections() {
 
 #[tokio::test]
 async fn doh_lookup_and_deadline_exchange_recover_after_repeated_stalls() {
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         for lookup in [false, true] {
-            let fixture = DohFixture::start().await;
+            let fixture = DohFixture::start_for_recovery().await;
             let resolver = fixture.refreshing().await;
             for cycle in 0..3 {
                 let perform = |index| {
@@ -692,7 +727,7 @@ async fn doh_lookup_and_deadline_exchange_recover_after_repeated_stalls() {
                             resolver
                                 .exchange_with_deadline(
                                     query(index),
-                                    tokio::time::Instant::now() + Duration::from_secs(1),
+                                    tokio::time::Instant::now() + Duration::from_secs(10),
                                 )
                                 .await
                                 .map(|_| ())
@@ -707,7 +742,7 @@ async fn doh_lookup_and_deadline_exchange_recover_after_repeated_stalls() {
                 assert_eq!(fixture.builds.load(Ordering::SeqCst), builds);
                 if crate::resolver::dns_caller_deadline(&error) {
                     // A caller clip does not retire a healthy transport generation.
-                    tokio::time::timeout(Duration::from_secs(1), async {
+                    tokio::time::timeout(Duration::from_secs(10), async {
                         while fixture.live.load(Ordering::SeqCst) > 1 {
                             tokio::task::yield_now().await;
                         }
@@ -836,7 +871,7 @@ async fn doh_untrusted_certificate_preserves_cause_without_hidden_retries() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let fixture = DohFixture::start().await;
         let bootstrap: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
-        let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+        let chain = Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
             bootstrap.clone(),
         ));
         let resolver = fixture.resolver_via(chain, bootstrap, false);

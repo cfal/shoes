@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercises dependency-notice generation and release tarball verification."""
+"""Exercises dependency-notice generation and release archive verification."""
 
 import importlib.util
 from html.parser import HTMLParser
@@ -10,6 +10,7 @@ import re
 import subprocess
 import tarfile
 import tempfile
+import zipfile
 import tomllib
 import unittest
 from unittest import mock
@@ -106,9 +107,9 @@ class ReleaseNoticesTests(unittest.TestCase):
     def test_release_compiler_matches_notices(self):
         version = NOTICES.RELEASE_RUST_VERSION
         self.assertIn(f"FROM rust:{version}-bookworm AS build", (NOTICES.ROOT / "Dockerfile").read_text())
-        for workflow in ("build.yml", "test.yml"):
+        for workflow, count in (("build.yml", 1), ("test.yml", 2)):
             text = (NOTICES.ROOT / ".github/workflows" / workflow).read_text()
-            self.assertEqual(re.findall(r"(?m)^\s+toolchain: (\S+)$", text), [version])
+            self.assertEqual(re.findall(r"(?m)^\s+toolchain: (\S+)$", text), [version] * count)
 
     def test_generation_preserves_bundle_on_warning_or_failure(self):
         for status, stderr in [(0, ""), (0, "WARN checksum mismatch"), (1, ""), (1, "failed")]:
@@ -222,7 +223,7 @@ class ReleaseNoticesTests(unittest.TestCase):
             f"licenses/rust-{NOTICES.RELEASE_RUST_VERSION}-compiler-builtins.txt",
             f"licenses/rust-{NOTICES.RELEASE_RUST_VERSION}-sysroot-supplement.txt",
         }.issubset(expected))
-        for kind, mode in [("tar", "w"), ("tar.gz", "w:gz")]:
+        for kind, mode in [("tar", "w"), ("tar.gz", "w:gz"), ("zip", None)]:
             cases = [(None, None)] + [
                 (name, mutation) for name in expected for mutation in ["missing", "modified"]
             ]
@@ -234,11 +235,16 @@ class ReleaseNoticesTests(unittest.TestCase):
                     elif mutation == "modified":
                         entries[name] = b"incomplete notice"
                     artifact = Path(tmp) / ("release." + kind)
-                    with tarfile.open(artifact, mode) as archive:
-                        for name, contents in entries.items():
-                            info = tarfile.TarInfo(name)
-                            info.size = len(contents)
-                            archive.addfile(info, io.BytesIO(contents))
+                    if kind == "zip":
+                        with zipfile.ZipFile(artifact, "w") as archive:
+                            for name, contents in entries.items():
+                                archive.writestr(name, contents)
+                    else:
+                        with tarfile.open(artifact, mode) as archive:
+                            for name, contents in entries.items():
+                                info = tarfile.TarInfo(name)
+                                info.size = len(contents)
+                                archive.addfile(info, io.BytesIO(contents))
                     if mutation is None:
                         NOTICES.check(artifact)
                     else:

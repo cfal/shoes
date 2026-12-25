@@ -3,7 +3,7 @@
   transport: tcp
   protocol:
     type: tls
-    default_target:
+    default_tls_target:
       cert: cert.pem
       key: key.pem
       protocol:

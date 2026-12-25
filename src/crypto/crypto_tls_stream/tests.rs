@@ -623,7 +623,7 @@ fn key_update_response_precedes_the_next_application_write() {
 #[tokio::test]
 async fn vision_prefix_stays_in_one_record_after_peer_key_update() {
     use crate::address::NetLocation;
-    use crate::tcp::tcp_client_handler_factory::create_tcp_client_handler;
+    use crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_handler;
     use futures::future::poll_fn;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1188,3 +1188,18 @@ fn reality_stream_rejects_write_zero_without_waiting_for_a_wake() {
         Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::WriteZero
     ));
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::byte_cases(
+        |a, b| {
+            let (c, s) = completed_ordinary_connections();
+            (
+                CryptoTlsStream::new(a, c, None),
+                CryptoTlsStream::new(b, s, None),
+            )
+        },
+        crate::stream_contract::Close::TruncatedHeader
+    )
+);

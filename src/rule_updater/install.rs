@@ -1,4 +1,5 @@
 use super::MAX_BYTES;
+use crate::private_file as private;
 use crate::rule_set::{CACHE_LOCK_SUFFIX, CACHE_OWNER_LOCK, CACHE_STAGE_SUFFIX};
 use crate::rules::invalid;
 use std::ffi::{CString, OsStr};
@@ -391,7 +392,7 @@ fn open_at(directory: &File, name: &CString, flags: i32) -> io::Result<File> {
         libc::openat(
             directory.as_raw_fd(),
             name.as_ptr(),
-            flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            libc::O_NOFOLLOW | flags | libc::O_NONBLOCK | libc::O_CLOEXEC,
             0o600,
         )
     };
@@ -426,10 +427,8 @@ fn unlink_at(directory: &File, name: &CString) -> io::Result<()> {
 
 fn check_file(metadata: &Metadata, private: bool) -> io::Result<()> {
     let forbidden_mode = if private { 0o7077 } else { 0o7022 };
-    if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
+    if private::check_regular(metadata, private::effective_uid(), forbidden_mode).is_err()
         || metadata.nlink() != 1
-        || metadata.mode() & forbidden_mode != 0
     {
         return Err(invalid(
             "file must be owned, regular, singly linked, not group- or world-writable, and have no special mode bits; sidecars must be private",

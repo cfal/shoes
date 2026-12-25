@@ -30,7 +30,10 @@
 
 // Common utilities shared between iOS and Android
 #[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
-#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    allow(dead_code, reason = "Desktop FFI builds omit mobile entry points")
+)]
 mod common;
 
 #[cfg(target_os = "android")]
@@ -44,10 +47,3 @@ mod ios;
 
 #[cfg(target_os = "ios")]
 pub use ios::*;
-
-// Re-export for non-mobile platforms (stub implementations)
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-mod stub;
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub use stub::*;

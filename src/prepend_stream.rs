@@ -221,3 +221,19 @@ mod tests {
         assert_eq!(output, b"prefix");
     }
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(stream_contract, async {
+    use crate::stream_contract as suite;
+    suite::bytes(|a, b| (PrependStream::new(a, None), PrependStream::new(b, None))).await;
+    suite::bounded(async {
+        use tokio::io::AsyncReadExt;
+        let (a, b) = suite::pair();
+        let mut rx = PrependStream::new(b, Some(Box::new(*b"head")));
+        for &byte in b"head" {
+            assert_eq!(rx.read_u8().await?, byte);
+        }
+        suite::controlled_session(a, rx).await
+    })
+    .await
+});

@@ -1,3 +1,4 @@
+use crate::private_file as private;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -69,30 +70,22 @@ pub fn lock_path(path: &Path) -> PathBuf {
 
 fn private_file(file: &File) -> io::Result<()> {
     let metadata = file.metadata()?;
+    #[cfg(not(unix))]
     if !metadata.is_file() {
         return Err(invalid("selection cache and lock must be regular files"));
     }
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.mode() & 0o077 != 0 || metadata.uid() != unsafe { libc::geteuid() } {
-            return Err(invalid(
-                "selection cache and lock must be owned by the current user with private permissions",
-            ));
-        }
-    }
+    private::check_regular(&metadata, private::effective_uid(), 0o077).map_err(|reason| match reason {
+        private::Violation::Type => invalid("selection cache and lock must be regular files"),
+        _ => invalid("selection cache and lock must be owned by the current user with private permissions"),
+    })?;
     Ok(())
 }
 
 fn private_options() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
-    }
+    let options = private::options(true);
+    #[cfg(windows)]
+    let mut options = options;
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;

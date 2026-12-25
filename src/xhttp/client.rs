@@ -10,7 +10,9 @@ use tokio::{
 use super::{
     carrier::{Carrier, ReceiveGuard, Reservation, Timeouts},
     connector::Security,
-    stream::{Activity, Body, Event, Memory, Reader, Stream, Tasks, UploadSignal, pipe},
+    stream::{
+        Activity, Allocation, Body, Event, Memory, Reader, Stream, Tasks, UploadSignal, pipe,
+    },
     wire::{self, Path},
 };
 use crate::{
@@ -18,7 +20,7 @@ use crate::{
     config::xhttp::{
         MAX_PADDING_BYTES, ResolvedXhttpClientConfig, XhttpMode, XhttpPaddingMethod, XhttpVersion,
     },
-    resources::Budget,
+    resources::{Budget, BudgetPermit},
     tcp::carrier_dialer::{CarrierDialer, RouteKey},
 };
 
@@ -70,7 +72,7 @@ struct PacketWindow {
 }
 
 impl PacketWindow {
-    fn acknowledge(&mut self, (lane, sequence): (Lease, u64)) -> Lease {
+    fn acknowledge<L>(&mut self, (lane, sequence): (L, u64)) -> L {
         self.completed.insert(sequence);
         while self.completed.remove(&self.next) {
             self.next += 1;
@@ -80,6 +82,35 @@ impl PacketWindow {
 }
 
 impl Lease {
+    async fn prepare_packet(
+        self,
+        client: &Client,
+        dialer: &Arc<dyn CarrierDialer>,
+    ) -> io::Result<Self> {
+        let mut lane = self;
+        if client.version == XhttpVersion::H1 && lane.carrier.closed() {
+            lane.carrier = client.dial(dialer).await?;
+        }
+        if client.version != XhttpVersion::H1
+            && (lane.reservation.is_none() || lane.carrier.closed())
+        {
+            if let Ok(Some(reservation)) = lane.carrier.try_reserve() {
+                lane.reservation = Some(reservation);
+            } else {
+                let gate = client.route_gate(dialer.route_key());
+                let _allocation = gate.lock().await;
+                if lane.carrier.closed() {
+                    drop(lane);
+                    lane = client.lease(dialer, false).await?;
+                } else if let Ok(replacement) = client.lease(dialer, false).await {
+                    // No request has been sent; another session may own this carrier's credit.
+                    lane = replacement;
+                }
+            }
+        }
+        Ok(lane)
+    }
+
     async fn request(
         &mut self,
         client: &Client,
@@ -637,7 +668,7 @@ impl Client {
         &self,
         lane: Lease,
         dialer: Arc<dyn CarrierDialer>,
-        mut reader: Reader,
+        reader: Reader,
         session: &str,
         memory: Memory,
         tasks: &Tasks,
@@ -655,224 +686,25 @@ impl Client {
                 .session_request_limit()
                 .map_or(usize::MAX, |limit| limit - 1)
         };
-        let mut window = PacketWindow::default();
-        let unacknowledged = Arc::new(Budget::new(self.config.limits.session_byte_limit()));
-        let mut inflight = futures::stream::FuturesUnordered::new();
-        let mut idle_lane = Some(lane);
-        let mut pending = std::collections::VecDeque::new();
-        let mut sequence = 0u64;
-        let mut next_post_at = tokio::time::Instant::now();
-        loop {
-            while !h1_lookahead
-                && (inflight.len() >= concurrency
-                    || sequence - window.next >= self.config.packet_pipeline_depth as u64)
-            {
-                idle_lane.get_or_insert(window.acknowledge(inflight.next().await.unwrap()?));
-            }
-            let event = if let Some(event) = pending.pop_front() {
-                Some(event)
-            } else {
-                tokio::select! {
-                    event = reader.receiver.recv() => event,
-                    done = inflight.next(), if !inflight.is_empty() => {
-                        idle_lane.get_or_insert(window.acknowledge(done.unwrap()?));
-                        continue;
-                    }
-                }
-            };
-            let Some(event) = event else {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            };
-            match event {
-                Event::Allocated(data) => {
-                    let mut chunks = Vec::new();
-                    let mut size = 0;
-                    let mut event = Some(Event::Allocated(data));
-                    while let Some(item) = event {
-                        match item {
-                            Event::Allocated(mut data) => {
-                                let len = data.len().min(max_packet_bytes - size);
-                                data.split_to(len).retain(&mut chunks);
-                                size += len;
-                                if data.len() != 0 {
-                                    pending.push_front(Event::Allocated(data));
-                                    break;
-                                }
-                            }
-                            Event::Flush(ack) => {
-                                let _ = ack.send(());
-                            }
-                            barrier => {
-                                pending.push_front(barrier);
-                                break;
-                            }
-                        }
-                        if size == max_packet_bytes {
-                            break;
-                        }
-                        event = match reader.receiver.try_recv() {
-                            Ok(event) => Some(event),
-                            Err(_)
-                                if tokio::time::Instant::now() < next_post_at
-                                    || (h1_lookahead && !inflight.is_empty()) =>
-                            {
-                                loop {
-                                    tokio::select! {
-                                        biased;
-                                        done = inflight.next(), if !inflight.is_empty() => {
-                                            idle_lane.get_or_insert(window.acknowledge(done.unwrap()?));
-                                            if tokio::time::Instant::now() >= next_post_at {
-                                                break None;
-                                            }
-                                        }
-                                        _ = tokio::time::sleep_until(next_post_at),
-                                            if !h1_lookahead || inflight.is_empty() => break None,
-                                        event = reader.receiver.recv() => break event,
-                                    }
-                                }
-                            }
-                            Err(_) => None,
-                        };
-                    }
-                    // H1 stages one bounded successor while its existing lane awaits the ACK.
-                    if self.version == XhttpVersion::H1 {
-                        while let Some(result) = inflight.next().await {
-                            idle_lane.get_or_insert(window.acknowledge(result?));
-                        }
-                    }
-                    loop {
-                        tokio::select! {
-                            _ = tokio::time::sleep_until(next_post_at) => break,
-                            done = inflight.next(), if !inflight.is_empty() => {
-                                idle_lane.get_or_insert(window.acknowledge(done.unwrap()?));
-                            }
-                        }
-                    }
-                    let request_permit = loop {
-                        let released = self.requests.released();
-                        tokio::pin!(released);
-                        released.as_mut().enable();
-                        if let Some(permit) = self.requests.acquire(1) {
-                            break permit;
-                        }
-                        tokio::select! {
-                            _ = released => {},
-                            done = inflight.next(), if !inflight.is_empty() => {
-                                idle_lane.get_or_insert(window.acknowledge(done.unwrap()?));
-                            }
-                        }
-                    };
-                    // Logical credits bound peer-side backlog without retaining sent allocations.
-                    let byte_permit = loop {
-                        if let Some(permit) = unacknowledged.acquire(size) {
-                            break permit;
-                        }
-                        idle_lane
-                            .get_or_insert(window.acknowledge(inflight.next().await.unwrap()?));
-                    };
-                    let mut lane = if let Some(lane) = idle_lane.take() {
-                        lane
-                    } else {
-                        tokio::select! {
-                            result = self.packet_lane(&dialer) => match result {
-                                Ok(lane) => lane,
-                                Err(_) => window.acknowledge(inflight.next().await.unwrap()?),
-                            },
-                            done = inflight.next(), if !inflight.is_empty() => window.acknowledge(done.unwrap()?),
-                        }
-                    };
-                    let mut request = if self.config.inline_uplink_data() {
-                        let mut payload = Vec::with_capacity(size);
-                        for chunk in &chunks {
-                            payload.extend_from_slice(chunk.as_ref());
-                        }
-                        let mut request =
-                            self.request(session, Some(sequence), true, Body::Empty)?;
-                        wire::inline_payload(&self.config, request.headers_mut(), &payload)?;
-                        request
-                    } else {
-                        let chunks = chunks.into_iter().map(|chunk| chunk.into_bytes()).collect();
-                        let mut request =
-                            self.request(session, Some(sequence), true, Body::Chunks(chunks))?;
-                        request
-                            .headers_mut()
-                            .insert(http::header::CONTENT_LENGTH, size.into());
-                        request
-                    };
-                    let (written, mut uploaded) = UploadSignal::channel();
-                    request.extensions_mut().insert(written);
-                    next_post_at = tokio::time::Instant::now()
-                        + Duration::from_millis(wire::sample(
-                            self.config
-                                .sc_min_posts_interval_ms
-                                .bounds((30, 30), false)?,
-                        ) as u64);
-                    let memory = memory.clone();
-                    let dialer = dialer.clone();
-                    inflight.push(async move {
-                        let _request_permit = request_permit;
-                        let _byte_permit = byte_permit;
-                        if self.version == XhttpVersion::H1 && lane.carrier.closed() {
-                            lane.carrier = self.dial(&dialer).await?;
-                        }
-                        if self.version != XhttpVersion::H1
-                            && (lane.reservation.is_none() || lane.carrier.closed())
-                        {
-                            if let Ok(Some(reservation)) = lane.carrier.try_reserve() {
-                                lane.reservation = Some(reservation);
-                            } else {
-                                let gate = self.route_gate(dialer.route_key());
-                                let _allocation = gate.lock().await;
-                                if lane.carrier.closed() {
-                                    drop(lane);
-                                    lane = self.lease(&dialer, false).await?;
-                                } else if let Ok(replacement) = self.lease(&dialer, false).await {
-                                    // No request has been sent; another session may own this carrier's credit.
-                                    lane = replacement;
-                                }
-                            }
-                        }
-                        let response = lane.request(self, request, memory, tasks, true).await?;
-                        let mut body = response.into_body();
-                        if body.read(&mut [0; 1]).await? != 0 {
-                            return Err(io::Error::other("nonempty XHTTP packet acknowledgement"));
-                        }
-                        Ok::<_, io::Error>((lane, sequence))
-                    });
-                    loop {
-                        tokio::select! {
-                            result = &mut uploaded => {
-                                result.map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-                                break;
-                            },
-                            done = inflight.next(), if !inflight.is_empty() => {
-                                idle_lane.get_or_insert(window.acknowledge(done.unwrap()?));
-                            }
-                        }
-                    }
-                    sequence = sequence
-                        .checked_add(1)
-                        .ok_or_else(|| io::Error::other("XHTTP sequence exhausted"))?;
-                }
-                Event::Flush(ack) => {
-                    let _ = ack.send(());
-                }
-                Event::Drain(ack) => {
-                    while let Some(result) = inflight.next().await {
-                        idle_lane.get_or_insert(window.acknowledge(result?));
-                    }
-                    let _ = ack.send(());
-                }
-                Event::Finish => {
-                    while let Some(result) = inflight.next().await {
-                        result?;
-                    }
-                    return Ok(());
-                }
-                Event::Error(error) => return Err(error),
-                Event::Data(_) => unreachable!("the public upload writer emits owned allocations"),
-            }
+        let mut uploader = Uploader::new(
+            lane,
+            reader,
+            max_packet_bytes,
+            concurrency,
+            self.config.packet_pipeline_depth as u64,
+            h1_lookahead,
+            self.config.limits.session_byte_limit(),
+        );
+        while let Some(mut packet) = uploader.next_packet().await? {
+            let (post, uploaded) = uploader
+                .prepare_post(self, &dialer, session, &mut packet)
+                .await?;
+            uploader
+                .inflight
+                .push(post.send(self, &dialer, &memory, tasks));
+            uploader.wait_written(uploaded).await?;
         }
+        Ok(())
     }
 
     async fn packet_lane(&self, dialer: &Arc<dyn CarrierDialer>) -> io::Result<Lease> {
@@ -882,12 +714,483 @@ impl Client {
     }
 }
 
+struct Packet {
+    chunks: Vec<Allocation>,
+    size: usize,
+}
+
+type Completion<L> = io::Result<(L, u64)>;
+
+struct Uploader<L, F> {
+    reader: Reader,
+    max_packet_bytes: usize,
+    concurrency: usize,
+    depth: u64,
+    h1_lookahead: bool,
+    window: PacketWindow,
+    unacknowledged: Arc<Budget>,
+    inflight: futures::stream::FuturesUnordered<F>,
+    idle_lane: Option<L>,
+    pending: Option<Event>,
+    sequence: u64,
+    next_post_at: tokio::time::Instant,
+}
+
+impl<L, F: Future<Output = Completion<L>>> Uploader<L, F> {
+    fn new(
+        lane: L,
+        reader: Reader,
+        max_packet_bytes: usize,
+        concurrency: usize,
+        depth: u64,
+        h1_lookahead: bool,
+        byte_limit: Option<usize>,
+    ) -> Self {
+        Self {
+            reader,
+            max_packet_bytes,
+            concurrency,
+            depth,
+            h1_lookahead,
+            window: PacketWindow::default(),
+            unacknowledged: Arc::new(Budget::new(byte_limit)),
+            inflight: Default::default(),
+            idle_lane: Some(lane),
+            pending: None,
+            sequence: 0,
+            next_post_at: tokio::time::Instant::now(),
+        }
+    }
+
+    fn complete(&mut self, result: Completion<L>) -> io::Result<()> {
+        self.idle_lane
+            .get_or_insert(self.window.acknowledge(result?));
+        Ok(())
+    }
+
+    async fn wait_one(&mut self) -> io::Result<()> {
+        let result = self.inflight.next().await.unwrap();
+        self.complete(result)
+    }
+
+    async fn drain(&mut self) -> io::Result<()> {
+        while let Some(result) = self.inflight.next().await {
+            self.complete(result)?;
+        }
+        Ok(())
+    }
+
+    fn full(&self) -> bool {
+        !self.h1_lookahead
+            && (self.inflight.len() >= self.concurrency
+                || self.sequence - self.window.next >= self.depth)
+    }
+
+    async fn next_packet(&mut self) -> io::Result<Option<Packet>> {
+        loop {
+            while self.full() {
+                self.wait_one().await?;
+            }
+            let event = if let Some(event) = self.pending.take() {
+                Some(event)
+            } else {
+                tokio::select! {
+                    event = self.reader.receiver.recv() => event,
+                    done = self.inflight.next(), if !self.inflight.is_empty() => {
+                        self.complete(done.unwrap())?;
+                        continue;
+                    }
+                }
+            };
+            match event.ok_or(io::ErrorKind::BrokenPipe)? {
+                Event::Allocated(data) => return self.collect_packet(data).await.map(Some),
+                Event::Flush(ack) => {
+                    let _ = ack.send(());
+                }
+                Event::Drain(ack) => {
+                    self.drain().await?;
+                    let _ = ack.send(());
+                }
+                Event::Finish => {
+                    while let Some(result) = self.inflight.next().await {
+                        result?;
+                    }
+                    return Ok(None);
+                }
+                Event::Error(error) => return Err(error),
+                Event::Data(_) => unreachable!("the public upload writer emits owned allocations"),
+            }
+        }
+    }
+
+    async fn collect_packet(&mut self, data: Allocation) -> io::Result<Packet> {
+        let mut chunks = Vec::new();
+        let mut size = 0;
+        let mut event = Some(Event::Allocated(data));
+        while let Some(item) = event {
+            match item {
+                Event::Allocated(mut data) => {
+                    let room = self.max_packet_bytes - size;
+                    let part = if data.len() > room {
+                        let prefix = data.split_to(room);
+                        self.pending = Some(Event::Allocated(data));
+                        prefix
+                    } else {
+                        data
+                    };
+                    size += part.len();
+                    part.retain(&mut chunks);
+                }
+                Event::Flush(ack) => {
+                    let _ = ack.send(());
+                }
+                barrier => {
+                    self.pending = Some(barrier);
+                    break;
+                }
+            }
+            if size == self.max_packet_bytes {
+                break;
+            }
+
+            event = self.more_data().await?;
+        }
+        Ok(Packet { chunks, size })
+    }
+
+    async fn more_data(&mut self) -> io::Result<Option<Event>> {
+        if let Ok(event) = self.reader.receiver.try_recv() {
+            return Ok(Some(event));
+        }
+        if tokio::time::Instant::now() >= self.next_post_at
+            && (!self.h1_lookahead || self.inflight.is_empty())
+        {
+            return Ok(None);
+        }
+        loop {
+            tokio::select! {
+                biased;
+                done = self.inflight.next(), if !self.inflight.is_empty() => {
+                    self.complete(done.unwrap())?;
+                    if tokio::time::Instant::now() >= self.next_post_at {
+                        return Ok(None);
+                    }
+                }
+                _ = tokio::time::sleep_until(self.next_post_at),
+                    if !self.h1_lookahead || self.inflight.is_empty() => return Ok(None),
+                event = self.reader.receiver.recv() => return Ok(event),
+            }
+        }
+    }
+
+    async fn progress<T>(&mut self, future: impl Future<Output = T>) -> io::Result<T> {
+        tokio::pin!(future);
+        loop {
+            tokio::select! {
+                result = &mut future => return Ok(result),
+                done = self.inflight.next(), if !self.inflight.is_empty() => self.complete(done.unwrap())?,
+            }
+        }
+    }
+
+    async fn permits(
+        &mut self,
+        requests: &Arc<Budget>,
+        size: usize,
+    ) -> io::Result<(BudgetPermit, BudgetPermit)> {
+        let request = loop {
+            let released = requests.released();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if let Some(permit) = requests.acquire(1) {
+                break permit;
+            }
+            self.progress(released).await?;
+        };
+        // Logical credits bound peer-side backlog without retaining sent allocations.
+        loop {
+            if let Some(bytes) = self.unacknowledged.acquire(size) {
+                return Ok((request, bytes));
+            }
+            self.wait_one().await?;
+        }
+    }
+}
+
+impl<F: Future<Output = Completion<Lease>>> Uploader<Lease, F> {
+    async fn lane(
+        &mut self,
+        client: &Client,
+        dialer: &Arc<dyn CarrierDialer>,
+    ) -> io::Result<Lease> {
+        if let Some(lane) = self.idle_lane.take() {
+            return Ok(lane);
+        }
+        let result = tokio::select! {
+            result = client.packet_lane(dialer) => match result {
+                Ok(lane) => return Ok(lane),
+                Err(_) => self.inflight.next().await.unwrap(),
+            },
+            done = self.inflight.next(), if !self.inflight.is_empty() => done.unwrap(),
+        };
+        Ok(self.window.acknowledge(result?))
+    }
+
+    async fn prepare_post(
+        &mut self,
+        client: &Client,
+        dialer: &Arc<dyn CarrierDialer>,
+        session: &str,
+        packet: &mut Packet,
+    ) -> io::Result<(Post, tokio::sync::oneshot::Receiver<()>)> {
+        // H1 stages one bounded successor while its existing lane awaits the ACK.
+        if client.version == XhttpVersion::H1 {
+            self.drain().await?;
+        }
+        self.progress(tokio::time::sleep_until(self.next_post_at))
+            .await?;
+        let (request_permit, byte_permit) = self.permits(&client.requests, packet.size).await?;
+        let lane = self.lane(client, dialer).await?;
+        let sequence = self.sequence;
+        let mut request = packet.request(client, session, sequence)?;
+        let (written, uploaded) = UploadSignal::channel();
+        request.extensions_mut().insert(written);
+        self.next_post_at = tokio::time::Instant::now()
+            + Duration::from_millis(wire::sample(
+                client
+                    .config
+                    .sc_min_posts_interval_ms
+                    .bounds((30, 30), false)?,
+            ) as u64);
+        let post = Post {
+            lane,
+            request,
+            sequence,
+            _permits: (request_permit, byte_permit),
+        };
+        Ok((post, uploaded))
+    }
+
+    async fn wait_written(
+        &mut self,
+        uploaded: tokio::sync::oneshot::Receiver<()>,
+    ) -> io::Result<()> {
+        self.progress(uploaded)
+            .await?
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("XHTTP sequence exhausted"))?;
+        Ok(())
+    }
+}
+
+struct Post {
+    lane: Lease,
+    request: Request<Body>,
+    sequence: u64,
+    _permits: (BudgetPermit, BudgetPermit),
+}
+
+impl Post {
+    async fn send(
+        self,
+        client: &Client,
+        dialer: &Arc<dyn CarrierDialer>,
+        memory: &Memory,
+        tasks: &Tasks,
+    ) -> Completion<Lease> {
+        let mut lane = self.lane.prepare_packet(client, dialer).await?;
+        let response = lane
+            .request(client, self.request, memory.clone(), tasks, true)
+            .await?;
+        let mut body = response.into_body();
+        if body.read(&mut [0; 1]).await? != 0 {
+            return Err(io::Error::other("nonempty XHTTP packet acknowledgement"));
+        }
+        Ok((lane, self.sequence))
+    }
+}
+
+impl Packet {
+    fn request(
+        &mut self,
+        client: &Client,
+        session: &str,
+        sequence: u64,
+    ) -> io::Result<Request<Body>> {
+        let size = self.size;
+        Ok(if client.config.inline_uplink_data() {
+            let mut joined;
+            let payload = if let [only] = self.chunks.as_slice() {
+                only.as_ref()
+            } else {
+                joined = Vec::with_capacity(size);
+                for chunk in &self.chunks {
+                    joined.extend_from_slice(chunk.as_ref());
+                }
+                &joined
+            };
+            let mut request = client.request(session, Some(sequence), true, Body::Empty)?;
+            wire::inline_payload(&client.config, request.headers_mut(), payload)?;
+            request
+        } else {
+            let chunks = std::mem::take(&mut self.chunks)
+                .into_iter()
+                .map(|chunk| chunk.into_bytes())
+                .collect();
+            let mut request =
+                client.request(session, Some(sequence), true, Body::Chunks(chunks))?;
+            request
+                .headers_mut()
+                .insert(http::header::CONTENT_LENGTH, size.into());
+            request
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rustls::NamedGroup;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn uploader_case(case: impl Future<Output = ()>) {
+        tokio::time::timeout(Duration::from_secs(10), case)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn uploader_flushes_partial_packet_before_drain_waits_for_ack() {
+        uploader_case(async {
+            let memory = Memory::new(Arc::new(Budget::new(None)), None);
+            let (mut writer, reader) = pipe(memory);
+            let mut upload = Uploader::new((), reader, 4, 2, 3, false, None);
+            let (ack, received) = tokio::sync::oneshot::channel();
+            upload.inflight.push(async move { received.await.unwrap() });
+            upload.sequence = 1;
+            writer.write_all(b"ab").await.unwrap();
+            writer.drain_before_shutdown = true;
+            assert!(futures::poll!(std::pin::pin!(writer.flush())).is_pending());
+            let packet = upload.next_packet().await.unwrap().unwrap();
+            assert!(matches!(
+                futures::poll!(std::pin::pin!(writer.flush())),
+                std::task::Poll::Ready(Ok(()))
+            ));
+            assert!(futures::poll!(std::pin::pin!(writer.shutdown())).is_pending());
+            assert_eq!(packet.size, 2);
+            assert_eq!(packet.chunks[0].as_ref(), b"ab");
+            let mut next = Box::pin(upload.next_packet());
+            assert!(futures::poll!(&mut next).is_pending());
+            assert!(futures::poll!(std::pin::pin!(writer.shutdown())).is_pending());
+            ack.send(Ok(((), 0))).unwrap();
+            let (end, shutdown) = tokio::join!(next, writer.shutdown());
+            shutdown.unwrap();
+            assert!(end.unwrap().is_none());
+            assert_eq!(upload.window.next, 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn uploader_splits_at_packet_limit_and_retains_remainder() {
+        uploader_case(async {
+            let (mut writer, reader) = pipe(Memory::new(Arc::new(Budget::new(None)), None));
+            let mut upload = Uploader::<(), std::future::Ready<Completion<()>>>::new(
+                (),
+                reader,
+                3,
+                1,
+                2,
+                false,
+                None,
+            );
+            writer.write_all(b"abcde").await.unwrap();
+            writer.shutdown().await.unwrap();
+            for expected in [b"abc".as_slice(), b"de"] {
+                let packet = upload.next_packet().await.unwrap().unwrap();
+                assert_eq!(packet.size, expected.len());
+                assert_eq!(packet.chunks[0].as_ref(), expected);
+            }
+            assert!(upload.next_packet().await.unwrap().is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn uploader_bounds_sequence_gaps_and_propagates_ack_errors() {
+        uploader_case(async {
+            let (_, reader) = pipe(Memory::new(Arc::new(Budget::new(None)), None));
+            let mut upload = Uploader::new((), reader, 4, 2, 2, false, None);
+            upload.sequence = 2;
+            upload.complete(Ok(((), 1))).unwrap();
+            assert!(upload.full());
+            upload.complete(Ok(((), 0))).unwrap();
+            assert!(!upload.full());
+            upload
+                .inflight
+                .push(async { Err(io::ErrorKind::ConnectionReset.into()) });
+            assert_eq!(
+                upload.drain().await.unwrap_err().kind(),
+                io::ErrorKind::ConnectionReset
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uploader_pacing_groups_queued_events_at_post_deadlines() {
+        uploader_case(async {
+            for (size, count, write_delay, post_delay) in
+                [(16 * 1024, 64, 10, 100), (1200, 256, 10, 1000)]
+            {
+                let memory = Memory::new(Arc::new(Budget::new(None)), Some(1_200_000));
+                let (mut writer, reader) = pipe(memory);
+                let mut upload = Uploader::<(), std::future::Ready<Completion<()>>>::new(
+                    (),
+                    reader,
+                    1_000_000,
+                    64,
+                    30,
+                    false,
+                    None,
+                );
+                upload.next_post_at =
+                    tokio::time::Instant::now() + Duration::from_millis(post_delay);
+                let producer = tokio::spawn(async move {
+                    let data = vec![42; size];
+                    for _ in 0..count {
+                        writer.write_all(&data).await.unwrap();
+                        writer.flush().await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(write_delay)).await;
+                    }
+                    writer.shutdown().await.unwrap();
+                });
+                let mut packets = Vec::new();
+                while let Some(packet) = upload.next_packet().await.unwrap() {
+                    assert!(
+                        packet
+                            .chunks
+                            .iter()
+                            .flat_map(|chunk| chunk.as_ref())
+                            .all(|byte| *byte == 42)
+                    );
+                    packets.push(packet.size);
+                    upload.next_post_at =
+                        tokio::time::Instant::now() + Duration::from_millis(post_delay);
+                }
+                producer.await.unwrap();
+                assert_eq!(packets.iter().sum::<usize>(), size * count);
+                assert!(packets.len() > 1 && packets.len() < 10, "{packets:?}");
+                let threshold = if size == 1200 { 64 * size } else { 64 * 1024 };
+                assert!(packets.iter().any(|size| *size > threshold), "{packets:?}");
+            }
+        })
+        .await;
+    }
 
     #[derive(Debug)]
     struct Dialer {

@@ -30,7 +30,7 @@ async fn tls_and_anytls_consumers_survive_backpressure_and_cancelled_streams() {
                 };
                 let hop_config = json!([{
                     "address":format!("0.0.0.0:{hop_port}"),
-                    "protocol":{"type":"tls","default_target":{
+                    "protocol":{"type":"tls","default_tls_target":{
                         "cert":cert.cert.pem(),"key":cert.signing_key.serialize_pem(),"protocol":hop_protocol
                     }}
                 }]);

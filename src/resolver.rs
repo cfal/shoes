@@ -124,17 +124,6 @@ pub struct TimeoutResolver<T> {
 }
 
 impl<T: Resolver> TimeoutResolver<T> {
-    #[allow(dead_code)]
-    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
-
-    #[allow(dead_code)]
-    pub fn new(inner: T) -> Self {
-        Self {
-            inner,
-            timeout: Self::DEFAULT_TIMEOUT,
-        }
-    }
-
     pub fn with_timeout(inner: T, timeout: Duration) -> Self {
         Self { inner, timeout }
     }

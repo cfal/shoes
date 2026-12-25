@@ -2983,7 +2983,7 @@ async fn cancellation_removes_reservation_markers_before_releasing_bytes() {
             session: session.clone(),
             reserved: AtomicUsize::new(usize::MAX),
         });
-        let mut released = Box::pin(session.memory.packet_space_released());
+        let mut released = std::pin::pin!(session.memory.packet_space_released());
         {
             // Inspect state synchronously inside the byte-release wakeup.
             let waker = futures::task::waker_ref(&observer);

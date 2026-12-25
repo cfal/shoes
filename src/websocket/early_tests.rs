@@ -8,9 +8,11 @@ use std::time::Duration;
 use futures::task::{ArcWake, waker};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
+use crate::address::ResolvedLocation;
 use crate::async_stream::AsyncPing;
 use crate::async_stream::test_streams::FlushGatedStream;
 use crate::client_proxy_selector::ClientProxySelector;
+use crate::tcp::tcp_handler::TcpClientSetupResult;
 
 const BAD_REQUEST_RESPONSE: &str =
     "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -537,7 +539,7 @@ async fn structural_matching_precedes_decoding_and_only_candidates_are_ambiguous
 
 #[tokio::test]
 async fn server_factory_preserves_mixed_case_selectors_and_explicit_carrier_limits() {
-    use crate::tcp::tcp_server_handler_factory::create_tcp_server_handler;
+    use crate::tcp_factory::tcp_server_handler_factory::create_tcp_server_handler;
     use serde_json::json;
 
     for (max, token) in [(0, "chat"), (0, "YQ"), (4, "YQ"), (4, "YWJjZGU")] {
@@ -1181,7 +1183,7 @@ async fn eager_client_rejects_bad_status_and_duplicate_response_headers() {
             peer.write_all(response.as_bytes()).await.unwrap();
             peer
         });
-        let result = handler.setup_client_stream_common(Box::new(client)).await;
+        let result = handler.wrap_stream(Box::new(client)).await;
         if case == "valid" {
             assert!(result.is_ok());
         } else {
@@ -1256,7 +1258,7 @@ async fn eager_and_early_clients_validate_upgrade_tokens_and_preserve_read_ahead
                 };
                 let client_exchange = async {
                     let mut stream = handler
-                        .setup_client_stream_common(Box::new(FlushGatedStream::new(client)))
+                        .wrap_stream(Box::new(FlushGatedStream::new(client)))
                         .await?;
                     if max_early_data > 0 {
                         stream.write_all(b"early").await?;
@@ -1604,3 +1606,39 @@ async fn transport_metadata_survives_upgrade_and_prefix_wrapping() {
         Some(Box::from(b"prefix".as_slice())),
     ));
 }
+
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::bounded(async {
+        use crate::stream_contract as suite;
+        use tokio::io::AsyncWriteExt;
+        let open = async || {
+            let (a, b) = suite::pair();
+            let cut = a.cut_after_next_byte();
+            let mut client = EarlyWebsocketStream::new(Box::new(a), handshake_options(8, None));
+            client.write_all(b"prefix").await.unwrap();
+            let (result, peer) =
+                tokio::join!(client.flush(), accept(Box::new(b), 8, None, b"prefix"));
+            result.unwrap();
+            (client, peer, cut)
+        };
+        let (client, peer, _) = open().await;
+        suite::delivered(client, peer, suite::Close::DiscardedHeader).await?;
+        let (client, peer, _) = open().await;
+        suite::delivered(peer, client, suite::Close::DiscardedHeader).await?;
+        let (mut client, mut peer, cut) = open().await;
+        cut();
+        peer.write_all(b"truncated").await?;
+        peer.flush().await?;
+        // Known failure: the upgraded reader discards a partial frame at EOF.
+        for _ in 0..2 {
+            assert_eq!(client.read(&mut [0]).await?, 0);
+        }
+        let (a, _b) = suite::pair();
+        let mut client =
+            EarlyWebsocketStream::new(Box::new(a.write_zero()), handshake_options(8, None));
+        client.write_all(b"prefix").await?;
+        assert!(client.flush().await.is_err());
+        Ok(())
+    })
+);

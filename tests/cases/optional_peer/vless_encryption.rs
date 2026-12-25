@@ -886,7 +886,7 @@ fn wrap(
             let field = shoes_protocol_mut(&mut config, server);
             let inner = field.take();
             *field = if server {
-                json!({"type": "tls", "default_target": {"cert": cert, "key": key, "protocol": inner}})
+                json!({"type": "tls", "default_tls_target": {"cert": cert, "key": key, "protocol": inner}})
             } else {
                 json!({"type": "tls", "verify": false, "sni_hostname": "localhost", "protocol": inner})
             };
@@ -1235,8 +1235,7 @@ async fn native_h2mux_preserves_concurrent_connections() {
         let (tap_port, captures, mut tap_task) = tap(server_port).await;
         let client_port = free_port().await;
         let mut config = client_config(Kind::Shoes, client_port, tap_port, &encryption, false);
-        config[0]["rules"][0]["client_chain"]["protocol"]["h2mux"] =
-            json!({"max_connections": 1, "min_streams": 16, "padding": true});
+        config[0]["rules"][0]["client_chain"]["protocol"]["h2mux"] = json!({"padding": true});
         let client = start(Kind::Shoes, client_port, config).await;
         let mut tasks = JoinSet::new();
         for _ in 0..16 {

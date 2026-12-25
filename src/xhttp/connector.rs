@@ -71,15 +71,8 @@ impl Security {
 }
 
 pub fn contains(config: &ResolvedClientProxyConfig) -> bool {
-    match config {
-        ResolvedClientProxyConfig::SudokuMask(config) => contains(&config.protocol),
-        ResolvedClientProxyConfig::Xhttp(_) => true,
-        ResolvedClientProxyConfig::Tls(tls) => contains(&tls.protocol),
-        ResolvedClientProxyConfig::Reality { protocol, .. }
-        | ResolvedClientProxyConfig::ShadowTls { protocol, .. } => contains(protocol),
-        ResolvedClientProxyConfig::Websocket(ws) => contains(&ws.protocol),
-        _ => false,
-    }
+    matches!(config, crate::config::ResolvedClientProxyConfig::Xhttp(_))
+        || config.inner().is_some_and(contains)
 }
 
 type ClientTransport = (Arc<Client>, Box<dyn TcpClientHandler>);
@@ -165,7 +158,7 @@ pub(crate) fn build_with_limits(
                 false,
                 &tls.key_exchange_groups,
             )?;
-            let name = crate::tcp::tcp_client_handler_factory::tls_verification_name(
+            let name = crate::tcp_factory::tcp_client_handler_factory::tls_verification_name(
                 sni.clone(),
                 &config.address,
             )?;
@@ -196,11 +189,12 @@ pub(crate) fn build_with_limits(
                 return Err(invalid("Vision cannot wrap XHTTP"));
             }
             let sni = sni_hostname.clone().or(default_sni.clone());
-            let handler = crate::tcp::tcp_client_handler_factory::create_tcp_client_handler(
-                outer,
-                &config.address,
-                resolver.clone(),
-            )?;
+            let handler =
+                crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_handler(
+                    outer,
+                    &config.address,
+                    resolver.clone(),
+                )?;
             if !matches!(xhttp.http_version, XhttpVersion::Auto | XhttpVersion::H2) {
                 return Err(invalid("REALITY XHTTP requires H2"));
             }
@@ -238,13 +232,7 @@ pub(crate) fn build_with_limits(
         .clone()
         .filter(|host| !host.is_empty())
         .or(effective_sni)
-        .unwrap_or_else(|| {
-            if config.address.address().is_ipv6() {
-                format!("[{}]:{}", config.address.address(), config.address.port())
-            } else {
-                config.address.to_string()
-            }
-        });
+        .unwrap_or_else(|| config.address.authority());
     let _: http::uri::Authority = authority.parse().map_err(io::Error::other)?;
     let mode = match xhttp.mode {
         XhttpMode::Auto if reality => XhttpMode::StreamOne,
@@ -265,7 +253,7 @@ pub(crate) fn build_with_limits(
         ));
     }
     // Inner protocols keep the hop identity for verification, not default wire SNI.
-    let inner = crate::tcp::tcp_client_handler_factory::create_with_hop_context(
+    let inner = crate::tcp_factory::tcp_client_handler_factory::create_with_hop_context(
         *xhttp.protocol.clone(),
         &config.address,
         None,
@@ -295,7 +283,7 @@ mod tests {
         let xhttp = json!({"type":"xhttp","protocol":{"type":"socks"}});
         for protocol in [
             json!({"type":"tls","protocol":mask(xhttp.clone())}),
-            json!({"type":"reality","public_key":"unused","protocol":mask(xhttp)}),
+            json!({"type":"reality","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","protocol":mask(xhttp)}),
             json!({"type":"xhttp","protocol":mask(json!({"type":"socks"}))}),
         ] {
             for protocol in [protocol.clone(), mask(protocol)] {

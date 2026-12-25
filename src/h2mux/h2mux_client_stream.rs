@@ -2,7 +2,7 @@
 //!
 //! Unified client stream that handles:
 //! - Lazy response resolution (matches sing-mux's lateHTTPConn pattern)
-//! - StreamRequest prepended to first write
+//! - StreamRequest sent with the first write or on a TCP read or shutdown
 //! - Status response read on first read
 
 use std::io;
@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::address::NetLocation;
 use crate::async_stream::{AsyncPing, AsyncStream};
+use crate::http2::stream::credit;
 
 use super::h2mux_client_session::H2MuxClientSession;
 use super::h2mux_protocol::{
@@ -25,7 +26,7 @@ use super::h2mux_protocol::{
 ///
 /// Combines lazy response resolution with protocol framing:
 /// - Stream returns immediately after CONNECT request (lazy pattern)
-/// - StreamRequest is prepended to first write
+/// - StreamRequest can also open a TCP stream for a server greeting
 /// - Status response is read on first read
 pub struct H2MuxClientStream {
     send: h2::SendStream<Bytes>,
@@ -39,19 +40,12 @@ pub struct H2MuxClientStream {
     shutdown_sent: bool,
     /// Encoded stream request bytes to prepend on first write (None after written)
     request_bytes: Option<Bytes>,
-    /// Pending write data from partial send (combined_buffer, user_data_len, bytes_sent)
-    pending_write: Option<(Bytes, usize, usize)>,
+    is_tcp: bool,
     /// Destination for logging
     destination: NetLocation,
     /// Whether we've read the status response
     response_read: bool,
     session: H2MuxClientSession,
-}
-
-impl Drop for H2MuxClientStream {
-    fn drop(&mut self) {
-        self.session.release_stream();
-    }
 }
 
 impl H2MuxClientStream {
@@ -79,7 +73,7 @@ impl H2MuxClientStream {
             recv_buf: Bytes::new(),
             shutdown_sent: false,
             request_bytes: Some(request_bytes),
-            pending_write: None,
+            is_tcp,
             destination,
             response_read: false,
             session,
@@ -198,85 +192,24 @@ impl H2MuxClientStream {
         Ok(message)
     }
 
-    /// Poll the h2 stream directly for new data, bypassing recv_buf.
-    /// Returns Ok(None) on EOF.
-    fn poll_h2_stream(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>> {
-        let recv = self.recv.as_mut().expect("recv should be resolved");
-        match Pin::new(recv).poll_data(cx) {
-            Poll::Ready(Some(Ok(data))) => {
-                let len = data.len();
-                let _ = self
-                    .recv
-                    .as_mut()
-                    .unwrap()
-                    .flow_control()
-                    .release_capacity(len);
-                Poll::Ready(Ok(Some(data)))
-            }
-            Poll::Ready(Some(Err(e))) => {
-                Poll::Ready(Err(self.session.errors.map_with("H2 recv error", e)))
-            }
-            Poll::Ready(None) => Poll::Ready(Ok(None)),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    /// Poll for data from the h2 RecvStream, returning buffered data first.
-    fn poll_recv_data(
-        &mut self,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        // Return buffered data first
-        if !self.recv_buf.is_empty() {
-            let to_copy = self.recv_buf.len().min(buf.remaining());
-            buf.put_slice(&self.recv_buf[..to_copy]);
-            self.recv_buf = self.recv_buf.slice(to_copy..);
-            return Poll::Ready(Ok(()));
-        }
-
-        match self.poll_h2_stream(cx) {
-            Poll::Ready(Ok(Some(data))) => {
-                let to_copy = data.len().min(buf.remaining());
-                buf.put_slice(&data[..to_copy]);
-
-                if to_copy < data.len() {
-                    self.recv_buf = data.slice(to_copy..);
-                }
-
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Ok(None)) => Poll::Ready(Ok(())), // EOF
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    /// Internal poll_write for data after request is written.
-    fn poll_send_data(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        let current_capacity = self.send.capacity();
-        if current_capacity < buf.len() {
-            self.send.reserve_capacity(buf.len());
-        }
-
-        match self.send.poll_capacity(cx) {
-            Poll::Ready(Some(Ok(capacity))) => {
-                let to_send = buf.len().min(capacity);
-                self.send
-                    .send_data(Bytes::copy_from_slice(&buf[..to_send]), false)
-                    .map_err(|e| self.session.errors.map_with("H2 send_data failed", e))?;
-                Poll::Ready(Ok(to_send))
-            }
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Err(self
-                .session
-                .errors
-                .map_with("H2 poll_capacity error", e))),
-            Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "H2 stream closed",
-            ))),
-            Poll::Pending => Poll::Pending,
-        }
+    fn poll_status_data(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>> {
+        let recv = self.recv.as_mut().expect("resolved response");
+        let Some(data) = std::task::ready!(credit::poll_data(recv, cx))
+            .map_err(|e| self.session.errors.map_with("H2 recv error", e))?
+        else {
+            return Poll::Ready(Ok(None));
+        };
+        // Successful responses may share a frame with payload. Releases fragmented
+        // rejection bodies immediately so even a one-byte window can progress.
+        let consumed = if self.recv_buf.is_empty() && data[0] == STATUS_SUCCESS {
+            1
+        } else {
+            data.len()
+        };
+        recv.flow_control()
+            .release_capacity(consumed)
+            .map_err(|e| self.session.errors.map_with("H2 recv error", e))?;
+        Poll::Ready(Ok(Some(data)))
     }
 }
 
@@ -286,6 +219,17 @@ impl AsyncRead for H2MuxClientStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        // Queues only the bounded request so reads never replace a writer's credit waker.
+        if self.is_tcp
+            && let Some(header) = self.request_bytes.take()
+        {
+            // The response path preserves rejections and the underlying transport error.
+            let _ = self.send.send_data(header, false);
+        }
+
         // First, resolve the recv stream if not yet done
         if self.recv.is_none() {
             match self.poll_resolve_recv(cx) {
@@ -306,18 +250,9 @@ impl AsyncRead for H2MuxClientStream {
                 }
             }
 
-            // Poll h2 stream directly for NEW data in a loop until we have enough
-            // or get Pending. We use poll_h2_stream (not poll_recv_data) because
-            // poll_recv_data returns recv_buf contents first, which would cause an
-            // infinite loop when recv_buf has partial status data.
             while !self.response_read {
-                match self.poll_h2_stream(cx) {
+                match self.poll_status_data(cx) {
                     Poll::Ready(Ok(Some(data))) => {
-                        // Skip empty data frames to avoid infinite loop
-                        if data.is_empty() {
-                            continue;
-                        }
-
                         let total_len =
                             self.recv_buf.len().checked_add(data.len()).ok_or_else(|| {
                                 io::Error::new(
@@ -359,7 +294,14 @@ impl AsyncRead for H2MuxClientStream {
             }
         }
 
-        self.poll_recv_data(cx, buf)
+        let this = self.get_mut();
+        credit::poll_read(
+            this.recv.as_mut().expect("resolved response"),
+            &mut this.recv_buf,
+            cx,
+            buf,
+        )
+        .map_err(|e| this.session.errors.map_with("H2 recv error", e))
     }
 }
 
@@ -369,95 +311,53 @@ impl AsyncWrite for H2MuxClientStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        // First, flush any pending partial write
-        if let Some((pending_data, user_len, sent)) = self.pending_write.take() {
-            let remaining = &pending_data[sent..];
-            let current_capacity = self.send.capacity();
-            if current_capacity < remaining.len() {
-                self.send.reserve_capacity(remaining.len());
-            }
-
-            match self.send.poll_capacity(cx) {
-                Poll::Ready(Some(Ok(capacity))) => {
-                    let to_send = remaining.len().min(capacity);
-                    self.send
-                        .send_data(pending_data.slice(sent..sent + to_send), false)
-                        .map_err(|e| self.session.errors.map_with("H2 send_data failed", e))?;
-
-                    let new_sent = sent + to_send;
-                    if new_sent < pending_data.len() {
-                        // Still more to send
-                        self.pending_write = Some((pending_data, user_len, new_sent));
-                        return Poll::Pending;
-                    }
-                    // Pending write complete, return original user data length
-                    return Poll::Ready(Ok(user_len));
-                }
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(self
-                        .session
-                        .errors
-                        .map_with("H2 poll_capacity error", e)));
-                }
-                Poll::Ready(None) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "H2 stream closed",
-                    )));
-                }
-                Poll::Pending => {
-                    self.pending_write = Some((pending_data, user_len, sent));
-                    return Poll::Pending;
-                }
-            }
+        if buf.is_empty() && self.request_bytes.is_none() {
+            return Poll::Ready(Ok(0));
         }
-
-        // Prepend StreamRequest on first write
-        if let Some(request_bytes) = self.request_bytes.take() {
-            let request_len = request_bytes.len();
-            let mut combined = BytesMut::with_capacity(request_len + buf.len());
-            combined.put_slice(&request_bytes);
-            combined.put_slice(buf);
-            let combined = combined.freeze();
-
-            let current_capacity = self.send.capacity();
-            if current_capacity < combined.len() {
-                self.send.reserve_capacity(combined.len());
-            }
-
-            match self.send.poll_capacity(cx) {
-                Poll::Ready(Some(Ok(capacity))) => {
-                    let to_send = combined.len().min(capacity);
-                    self.send
-                        .send_data(combined.slice(..to_send), false)
-                        .map_err(|e| self.session.errors.map_with("H2 send_data failed", e))?;
-
-                    if to_send < combined.len() {
-                        // Partial write - track remaining data
-                        let user_written = to_send.saturating_sub(request_len).min(buf.len());
-                        self.pending_write = Some((combined, user_written, to_send));
-                        Poll::Pending
-                    } else {
-                        // Full write complete
-                        Poll::Ready(Ok(buf.len()))
-                    }
+        let this = self.as_mut().get_mut();
+        if this.shutdown_sent {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        // Queues the bounded header without competing with a split reader for credit.
+        if buf.is_empty()
+            && this.is_tcp
+            && let Some(header) = &this.request_bytes
+        {
+            this.send
+                .send_data(header.clone(), false)
+                .map_err(|e| this.session.errors.map_with("H2 send_data failed", e))?;
+            this.request_bytes = None;
+            return Poll::Ready(Ok(0));
+        }
+        let header_len = this.request_bytes.as_ref().map_or(0, Bytes::len);
+        this.send.reserve_capacity(header_len + buf.len());
+        loop {
+            let capacity = std::task::ready!(credit::poll_credit(&mut this.send, cx, |e| {
+                this.session.errors.map_with("H2 poll_capacity error", e)
+            }))?;
+            let header_len = this.request_bytes.as_ref().map_or(0, Bytes::len);
+            let n = capacity.saturating_sub(header_len).min(buf.len());
+            let data = match &this.request_bytes {
+                Some(header) if n == 0 => header.slice(..capacity.min(header_len)),
+                Some(header) => {
+                    let mut combined = BytesMut::with_capacity(header_len + n);
+                    combined.put_slice(header);
+                    combined.put_slice(&buf[..n]);
+                    combined.freeze()
                 }
-                Poll::Ready(Some(Err(e))) => Poll::Ready(Err(self
-                    .session
-                    .errors
-                    .map_with("H2 poll_capacity error", e))),
-                Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "H2 stream closed",
-                ))),
-                Poll::Pending => {
-                    // No data sent yet - restore original request bytes only
-                    self.request_bytes = Some(request_bytes);
-                    Poll::Pending
-                }
+                None => Bytes::copy_from_slice(&buf[..n]),
+            };
+            this.send
+                .send_data(data, false)
+                .map_err(|e| this.session.errors.map_with("H2 send_data failed", e))?;
+            if capacity >= header_len {
+                this.request_bytes = None;
+            } else if let Some(header) = &mut this.request_bytes {
+                bytes::Buf::advance(header, capacity);
             }
-        } else {
-            self.poll_send_data(cx, buf)
+            if n > 0 || (buf.is_empty() && this.request_bytes.is_none()) {
+                return Poll::Ready(Ok(n));
+            }
         }
     }
 
@@ -465,10 +365,18 @@ impl AsyncWrite for H2MuxClientStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.shutdown_sent {
-            match self.send.send_data(Bytes::new(), true) {
-                Ok(()) => self.shutdown_sent = true,
+            let last = if self.is_tcp {
+                self.request_bytes.clone().unwrap_or_default()
+            } else {
+                Bytes::new()
+            };
+            match self.send.send_data(last, true) {
+                Ok(()) => {
+                    self.request_bytes = None;
+                    self.shutdown_sent = true;
+                }
                 Err(e) => {
                     return Poll::Ready(Err(self
                         .session
@@ -478,22 +386,11 @@ impl AsyncWrite for H2MuxClientStream {
             }
         }
 
-        match self.send.poll_reset(cx) {
-            Poll::Ready(Ok(_)) | Poll::Ready(Err(_)) => Poll::Ready(Ok(())),
-            Poll::Pending => Poll::Ready(Ok(())),
-        }
+        Poll::Ready(Ok(()))
     }
 }
 
-impl AsyncPing for H2MuxClientStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for H2MuxClientStream {}
 
 impl Unpin for H2MuxClientStream {}
 
@@ -503,7 +400,7 @@ impl AsyncStream for H2MuxClientStream {}
 mod tests {
     use super::*;
     use crate::h2mux::H2MuxOptions;
-    use crate::h2mux::h2mux_protocol::{SessionRequest, StreamResponse};
+    use crate::h2mux::h2mux_protocol::{SessionRequest, encode_error_response};
     use tokio::io::AsyncReadExt;
 
     async fn read_response(frames: Vec<Bytes>) -> io::Result<Vec<u8>> {
@@ -581,14 +478,111 @@ mod tests {
         );
     }
 
+    async fn check_response_credit(window: u32) {
+        // Keeps session accounting intact while substituting a connection with a tiny receive window.
+        let (owner, _peer) = tokio::io::duplex(65536);
+        let mut session = H2MuxClientSession::new(owner, &H2MuxOptions::default())
+            .await
+            .unwrap();
+        let dest = NetLocation::from_str("example.com:443", None).unwrap();
+        let mut stream = session.open_stream(&dest, true).await.unwrap();
+        let (client, peer) = tokio::io::duplex(65536);
+        let (client, driver) = h2::client::Builder::new()
+            .initial_window_size(window)
+            .handshake::<_, Bytes>(client)
+            .await
+            .unwrap();
+        let client_task = tokio::spawn(driver);
+        let mut server = h2::server::handshake(peer).await.unwrap();
+        let mut client = client.ready().await.unwrap();
+        let (response, send) = client.send_request(http::Request::new(()), false).unwrap();
+        stream.send = send;
+        stream.recv_pending = Some(response);
+        let (_req, mut respond) = server.accept().await.unwrap().unwrap();
+        let mut reply = respond
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        let server_task = tokio::spawn(async move { while server.accept().await.is_some() {} });
+        if window == 1 {
+            let error = encode_error_response("denied").freeze();
+            for byte in error.chunks(1) {
+                reply
+                    .send_data(Bytes::copy_from_slice(byte), false)
+                    .unwrap();
+            }
+            let err = stream.read_u8().await.unwrap_err();
+            assert!(err.to_string().ends_with("rejected: denied"), "{err}");
+        } else {
+            reply
+                .send_data(
+                    Bytes::from_static(&[STATUS_SUCCESS, b'a', b'b', b'c']),
+                    false,
+                )
+                .unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), b'a');
+            assert_eq!(
+                stream.recv.as_mut().unwrap().flow_control().used_capacity(),
+                2
+            );
+            reply
+                .send_data(Bytes::from_static(b"defghijklmnop"), true)
+                .unwrap();
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.unwrap();
+            assert_eq!(rest, b"bcdefghijklmnop");
+        }
+        assert_eq!(
+            stream.recv.as_mut().unwrap().flow_control().used_capacity(),
+            0
+        );
+        client_task.abort();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn split_window_credit_coalesced_success() {
+        for window in [4, 6, 8] {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                check_response_credit(window),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn split_window_credit_fragmented_rejection() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), check_response_credit(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn split_window_credit_skips_empty_payload_frames() {
+        let frames = vec![
+            Bytes::from_static(&[STATUS_SUCCESS, b'a']),
+            Bytes::new(),
+            Bytes::from_static(b"bc"),
+        ];
+        assert_eq!(read_response(frames).await.unwrap(), b"abc");
+    }
+
     #[tokio::test]
     async fn valid_and_truncated_responses_work_across_frames() {
         for len in [0, 127, 128, 4096] {
-            let encoded = StreamResponse::error("x".repeat(len)).encode().freeze();
-            let frames = encoded.chunks(1).map(Bytes::copy_from_slice).collect();
+            let message = "x".repeat(len);
+            let encoded = encode_error_response(&message);
+            // More small frames would make h2 close the connection for excessive load.
+            let frames = encoded
+                .chunks(1 + len / 256)
+                .map(Bytes::copy_from_slice)
+                .collect();
+            let error = read_response(frames).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Other);
             assert_eq!(
-                read_response(frames).await.unwrap_err().kind(),
-                io::ErrorKind::Other
+                error.to_string(),
+                format!("Stream to example.com:443 rejected: {message}")
             );
         }
         for payload in [
@@ -612,3 +606,403 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+    use crate::h2mux::{H2MuxOptions, h2mux_protocol::SessionRequest};
+    use crate::http2::transport::tests::Fault;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::oneshot;
+    use tokio::time::{Duration, timeout};
+
+    enum Scenario {
+        Tcp,
+        Udp,
+        Empty,
+        ReplaceSuffix,
+        CancelHeader,
+        ReadAfterCancel,
+        ShutdownAfterCancel,
+        CancelReservation,
+    }
+
+    async fn exercise(scenario: Scenario, split: isize) {
+        let tcp = !matches!(scenario, Scenario::Udp);
+        let credit = matches!(scenario, Scenario::CancelReservation);
+        timeout(Duration::from_secs(3), async {
+            let dest = NetLocation::from_str("example.com:443", None).unwrap();
+            let mut expected = if tcp {
+                StreamRequest::tcp(dest.clone())
+            } else {
+                StreamRequest::udp(dest.clone(), false)
+            }
+            .encode()
+            .unwrap();
+            let window = expected.len().checked_add_signed(split).unwrap();
+            let (client, mut peer) = tokio::io::duplex(65536);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let driver = tokio::spawn(async move {
+                SessionRequest::decode(&mut peer).await.unwrap();
+                let mut conn = h2::server::Builder::new()
+                    .initial_window_size(window as u32)
+                    .handshake::<_, Bytes>(peer)
+                    .await
+                    .unwrap();
+                let (req, mut response) = conn.accept().await.unwrap().unwrap();
+                let mut send = response
+                    .send_response(http::Response::new(()), false)
+                    .unwrap();
+                send.send_data(Bytes::from_static(&[STATUS_SUCCESS, 1]), false)
+                    .unwrap();
+                assert!(
+                    tx.send((req.into_body(), conn.ping_pong().unwrap()))
+                        .is_ok()
+                );
+                while conn.accept().await.is_some() {}
+            });
+            let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
+                .await
+                .unwrap();
+            let mut stream = session.open_stream(&dest, tcp).await.unwrap();
+            let (mut recv, mut ping) = rx.await.unwrap();
+            ping.ping(h2::Ping::opaque()).await.unwrap();
+            if !tcp {
+                assert_eq!(stream.read_u8().await.unwrap(), 1);
+                assert!(stream.request_bytes.is_some());
+            }
+            let mut got = Vec::new();
+            if credit {
+                stream.write_all(b"x").await.unwrap();
+                expected.put_u8(b'x');
+            }
+            if matches!(
+                scenario,
+                Scenario::CancelHeader | Scenario::ReadAfterCancel | Scenario::ShutdownAfterCancel
+            ) || credit
+            {
+                assert!(futures::poll!(std::pin::pin!(stream.write(&[42; 64]))).is_pending());
+                let data = recv.data().await.unwrap().unwrap();
+                got.extend_from_slice(&data);
+                assert_eq!(got.len(), window);
+                recv.flow_control().release_capacity(data.len()).unwrap();
+                if credit {
+                    // The second PING fences a WINDOW_UPDATE queued alongside the first.
+                    ping.ping(h2::Ping::opaque()).await.unwrap();
+                    ping.ping(h2::Ping::opaque()).await.unwrap();
+                }
+            }
+            if matches!(scenario, Scenario::ReplaceSuffix) {
+                assert_eq!(stream.write(b"abandoned").await.unwrap(), 2);
+                expected.extend_from_slice(b"ab");
+            }
+            let payload: &[u8] = if matches!(
+                scenario,
+                Scenario::Empty | Scenario::ReadAfterCancel | Scenario::ShutdownAfterCancel
+            ) {
+                b""
+            } else if credit {
+                b"ab"
+            } else if tcp {
+                b"payload"
+            } else {
+                b"\x00\x07payload"
+            };
+            expected.extend_from_slice(payload);
+            let write = async {
+                if matches!(scenario, Scenario::ReadAfterCancel) {
+                    assert_eq!(stream.read_u8().await.unwrap(), 1);
+                    assert!(stream.request_bytes.is_none());
+                } else if matches!(scenario, Scenario::Empty) {
+                    assert_eq!(stream.write(&[]).await.unwrap(), 0);
+                    assert!(stream.request_bytes.is_none());
+                    assert_eq!(stream.write(&[]).await.unwrap(), 0);
+                } else if credit {
+                    assert_eq!(stream.send.capacity(), window);
+                    crate::http2::stream::credit::tests::consume_grant(&mut stream.send);
+                    stream.write_all(b"a").await.unwrap();
+                    assert_eq!(stream.send.capacity(), 0);
+                    stream.write_all(b"b").await.unwrap();
+                } else {
+                    stream.write_all(payload).await.unwrap();
+                }
+                stream.shutdown().await.unwrap();
+                assert_eq!(
+                    stream.write(b"closed").await.unwrap_err().kind(),
+                    io::ErrorKind::BrokenPipe
+                );
+            };
+            let read = tokio::spawn(async move {
+                while let Some(data) = recv.data().await {
+                    let data = data.unwrap();
+                    got.extend_from_slice(&data);
+                    if !credit {
+                        recv.flow_control().release_capacity(data.len()).unwrap();
+                    }
+                }
+                got
+            });
+            write.await;
+            let got = read.await.unwrap();
+            driver.abort();
+            assert_eq!(got, expected);
+        })
+        .await
+        .expect("write stalled");
+    }
+
+    #[tokio::test]
+    async fn split_payload() {
+        exercise(Scenario::Tcp, 2).await;
+    }
+
+    #[tokio::test]
+    async fn split_tcp() {
+        for split in [-2, 0] {
+            exercise(Scenario::Tcp, split).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn split_udp() {
+        for split in [-2, 0, 2] {
+            exercise(Scenario::Udp, split).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_header() {
+        exercise(Scenario::CancelHeader, -2).await;
+        exercise(Scenario::ReadAfterCancel, -2).await;
+        exercise(Scenario::ShutdownAfterCancel, -2).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_reservation() {
+        exercise(Scenario::CancelReservation, 1).await;
+    }
+
+    #[tokio::test]
+    async fn empty_write_sends_only_request() {
+        for split in [-2, 0, 32] {
+            exercise(Scenario::Empty, split).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn first_write_reports_payload_before_window_update() {
+        exercise(Scenario::ReplaceSuffix, 2).await;
+    }
+
+    #[tokio::test]
+    async fn relay_receives_server_banner_before_client_payload() {
+        banner(false).await;
+    }
+
+    #[tokio::test]
+    async fn relay_receives_server_banner_after_immediate_half_close() {
+        banner(true).await;
+    }
+
+    async fn banner(half_close: bool) {
+        use std::sync::Arc;
+        use tokio::task::JoinSet;
+        timeout(Duration::from_secs(5), async {
+            let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dest =
+                NetLocation::from_str(&target.local_addr().unwrap().to_string(), None).unwrap();
+            let mut tasks = JoinSet::new();
+            let (confirmed, received) = tokio::sync::oneshot::channel();
+            tasks.spawn(async move {
+                let (mut socket, _) = target.accept().await.unwrap();
+                socket.write_all(b"220 ready\r\n").await.unwrap();
+                let mut byte = [0];
+                let n = socket.read(&mut byte).await.unwrap();
+                confirmed.send(byte[..n].to_vec()).unwrap();
+            });
+            let resolver = Arc::new(crate::resolver::NativeResolver::new());
+            let selector = crate::tcp_factory::tcp_client_handler_factory::create_test_selector(
+                vec![Default::default()],
+                resolver.clone(),
+            )
+            .unwrap();
+            let (client, server) = tokio::io::duplex(65536);
+            tasks.spawn(async move {
+                crate::h2mux::handle_h2mux_session(
+                    server,
+                    None,
+                    false,
+                    Arc::new(selector),
+                    resolver,
+                )
+                .await
+                .unwrap();
+            });
+            let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
+                .await
+                .unwrap();
+            let mut stream = session.open_tcp(&dest).await.unwrap();
+            let (mut app, mut relay) = tokio::io::duplex(1024);
+            if half_close {
+                app.shutdown().await.unwrap();
+            }
+            tasks.spawn(async move {
+                crate::copy_bidirectional::copy_spliceable(
+                    &mut relay,
+                    &mut *stream,
+                    false,
+                    Some(crate::util::SHUTDOWN_TIMEOUT),
+                )
+                .await
+                .unwrap();
+            });
+            let mut banner = [0; 11];
+            app.read_exact(&mut banner).await.unwrap();
+            assert_eq!(&banner, b"220 ready\r\n");
+            if half_close {
+                assert!(received.await.unwrap().is_empty());
+            } else {
+                app.write_u8(42).await.unwrap();
+                assert_eq!(received.await.unwrap(), [42]);
+            }
+        })
+        .await
+        .expect("server banner stalled");
+    }
+
+    async fn zero_window() -> (
+        H2MuxClientStream,
+        h2::server::SendResponse<Bytes>,
+        h2::RecvStream,
+        oneshot::Sender<()>,
+        Fault,
+    ) {
+        let (client, mut peer) = tokio::io::duplex(65536);
+        let (accepted, rx) = oneshot::channel();
+        let (grant, release) = oneshot::channel();
+        tokio::spawn(async move {
+            SessionRequest::decode(&mut peer).await.unwrap();
+            let mut conn = h2::server::Builder::new()
+                .initial_window_size(0)
+                .handshake::<_, Bytes>(peer)
+                .await
+                .unwrap();
+            let (req, response) = conn.accept().await.unwrap().unwrap();
+            assert!(
+                accepted
+                    .send((response, req.into_body(), conn.ping_pong().unwrap()))
+                    .is_ok()
+            );
+            tokio::select! {
+                result = release => {
+                    if result.is_ok() {
+                        conn.set_initial_window_size(64).unwrap();
+                    }
+                }
+                _ = conn.accept() => return,
+            }
+            while conn.accept().await.is_some() {}
+        });
+        let fault = Fault::new(crate::resources::exhausted);
+        let mut session = H2MuxClientSession::new(fault.wrap(client), &H2MuxOptions::default())
+            .await
+            .unwrap();
+        let dest = NetLocation::from_str("example.com:443", None).unwrap();
+        let stream = session.open_stream(&dest, true).await.unwrap();
+        let (response, recv, mut ping) = rx.await.unwrap();
+        ping.ping(h2::Ping::opaque()).await.unwrap();
+        (stream, response, recv, grant, fault)
+    }
+
+    #[tokio::test]
+    async fn rejection_does_not_wait_for_send_credit() {
+        timeout(Duration::from_secs(3), async {
+            for forbidden in [true, false] {
+                let (mut stream, mut response, _recv, _grant, _fault) = zero_window().await;
+                let mut send = response
+                    .send_response(
+                        http::Response::builder()
+                            .status(if forbidden { 403 } else { 200 })
+                            .body(())
+                            .unwrap(),
+                        false,
+                    )
+                    .unwrap();
+                if !forbidden {
+                    send.send_data(
+                        crate::h2mux::h2mux_protocol::encode_error_response("denied").freeze(),
+                        false,
+                    )
+                    .unwrap();
+                }
+                let err = stream.read_u8().await.unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains(if forbidden { "403" } else { "denied" }),
+                    "{err}"
+                );
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_connection_preserves_transport_error_before_first_write() {
+        timeout(Duration::from_secs(3), async {
+            let (mut stream, _response, _recv, _grant, fault) = zero_window().await;
+            fault.inject();
+            while stream.session.is_ready() {
+                tokio::task::yield_now().await;
+            }
+            let err = stream.read_u8().await.unwrap_err();
+            assert!(crate::clash_api::probes::local_failure(&err), "{err}");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn split_reader_preserves_writer_wakeup() {
+        split_write(false).await;
+        split_write(true).await;
+    }
+
+    async fn split_write(empty_first: bool) {
+        timeout(Duration::from_secs(3), async {
+            let (stream, mut response, mut recv, grant, _fault) = zero_window().await;
+            let mut expected = stream.request_bytes.clone().unwrap().to_vec();
+            expected.extend_from_slice(b"hello");
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let (waiting, blocked) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                let mut write = std::pin::pin!(async {
+                    if empty_first {
+                        assert_eq!(writer.write(&[]).await.unwrap(), 0);
+                    }
+                    writer.write_all(b"hello").await
+                });
+                assert!(futures::poll!(&mut write).is_pending());
+                waiting.send(()).unwrap();
+                write.await.unwrap();
+            });
+            blocked.await.unwrap();
+            assert!(futures::poll!(std::pin::pin!(reader.read_u8())).is_pending());
+            grant.send(()).unwrap();
+            let _send = response
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            task.await.unwrap();
+            let mut got = Vec::new();
+            while got.len() < expected.len() {
+                got.extend_from_slice(&recv.data().await.unwrap().unwrap());
+            }
+            assert_eq!(got, expected);
+        })
+        .await
+        .expect("writer lost its wakeup");
+    }
+}
+
+#[cfg(test)]
+include!("h2mux_client_stream_contract.rs");

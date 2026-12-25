@@ -3,25 +3,29 @@
 //! A Session manages multiple Streams over a single TLS connection,
 //! handling framing, multiplexing, padding, and stream routing.
 
-use crate::address::{Address, NetLocation};
-use crate::anytls::anytls_padding::{CHECK_MARK, PaddingFactory, append_padding};
+use crate::address::NetLocation;
+use crate::anytls::anytls_padding::PaddingFactory;
 use crate::anytls::anytls_stream::{AnyTlsStream, STREAM_CHANNEL_BUFFER};
 use crate::anytls::anytls_types::{Command, FRAME_HEADER_SIZE, Frame, FrameCodec, StringMap};
 use crate::async_stream::AsyncTargetedMessageStream;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::copy_bidirectional::copy_bidirectional;
+use crate::copy_bidirectional::copy_spliceable;
 use crate::copy_bidirectional_message::copy_bidirectional_message;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
 use crate::socks_handler::read_location_direct;
-use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS, UotV1ServerStream};
+use crate::special_destination::{
+    SpecialDestinationAction as Action, SpecialDestinationProtocol, special_destination_action,
+};
+use crate::tcp::relay::{Interrupted, send_initial, send_prefix};
+use crate::uot::UotV1ServerStream;
 use crate::vless::VlessMessageStream;
 use bytes::{Bytes, BytesMut};
 use parking_lot::{Mutex as SyncMutex, RwLock};
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc};
@@ -75,17 +79,6 @@ pub struct AnyTlsSession {
 
     /// Padding configuration
     padding: Arc<PaddingFactory>,
-
-    /// Client/Server mode
-    is_client: bool,
-
-    /// Padding state (client only)
-    send_padding: AtomicBool,
-    pkt_counter: AtomicU32,
-
-    /// Buffering state (for initial settings+SYN coalescing)
-    buffering: AtomicBool,
-    buffer: Mutex<Vec<u8>>,
 
     /// Reusable write buffer to avoid allocations in hot path
     write_buf: Mutex<BytesMut>,
@@ -148,11 +141,6 @@ impl AnyTlsSession {
             is_closed: Arc::new(AtomicBool::new(false)),
             cancel: CancellationToken::new(),
             padding,
-            is_client: false,
-            send_padding: AtomicBool::new(false), // Server doesn't pad by default
-            pkt_counter: AtomicU32::new(0),
-            buffering: AtomicBool::new(false),
-            buffer: Mutex::new(Vec::new()),
             // Pre-allocate write buffer for max frame size (64KB + header + some margin)
             write_buf: Mutex::new(BytesMut::with_capacity(65536 + FRAME_HEADER_SIZE + 64)),
             peer_version: AtomicU8::new(0),
@@ -199,11 +187,6 @@ impl AnyTlsSession {
             is_closed: Arc::new(AtomicBool::new(false)),
             cancel: CancellationToken::new(),
             padding,
-            is_client: false,
-            send_padding: AtomicBool::new(false),
-            pkt_counter: AtomicU32::new(0),
-            buffering: AtomicBool::new(false),
-            buffer: Mutex::new(Vec::new()),
             write_buf: Mutex::new(BytesMut::with_capacity(65536 + FRAME_HEADER_SIZE + 64)),
             peer_version: AtomicU8::new(0),
             received_client_settings: AtomicBool::new(false),
@@ -366,12 +349,6 @@ impl AnyTlsSession {
             }
 
             Command::Syn => {
-                // Stream open request (server side)
-                if self.is_client {
-                    log::warn!("Received SYN on client side");
-                    return Ok(());
-                }
-
                 // Check if we've received client settings
                 if !self.received_client_settings.load(Ordering::Relaxed) {
                     // Send alert - client must send settings first
@@ -453,23 +430,7 @@ impl AnyTlsSession {
             }
 
             Command::SynAck => {
-                // Server acknowledges stream (client side)
-                if !self.is_client {
-                    log::warn!("Received SYNACK on server side");
-                    return Ok(());
-                }
-
-                // Handle SYNACK - for now just log
-                if !frame.data.is_empty() {
-                    let error_msg = String::from_utf8_lossy(&frame.data);
-                    log::warn!(
-                        "Stream {} error from server: {}",
-                        frame.stream_id,
-                        error_msg
-                    );
-                } else {
-                    log::debug!("Stream {} acknowledged", frame.stream_id);
-                }
+                log::warn!("Received SYNACK on server side");
             }
 
             Command::Fin => {
@@ -494,11 +455,6 @@ impl AnyTlsSession {
             }
 
             Command::Settings => {
-                // Client settings (server side)
-                if self.is_client {
-                    return Ok(());
-                }
-
                 self.received_client_settings.store(true, Ordering::Relaxed);
 
                 let settings = StringMap::from_bytes(&frame.data);
@@ -538,26 +494,7 @@ impl AnyTlsSession {
                 }
             }
 
-            Command::ServerSettings => {
-                // Server settings (client side)
-                if !self.is_client {
-                    return Ok(());
-                }
-
-                let settings = StringMap::from_bytes(&frame.data);
-                if let Some(v) = settings.get("v").and_then(|s| s.parse::<u8>().ok()) {
-                    self.peer_version.store(v, Ordering::Relaxed);
-                }
-            }
-
-            Command::UpdatePaddingScheme => {
-                // Server updates padding scheme (client side)
-                if !self.is_client {
-                    return Ok(());
-                }
-                log::info!("Received padding scheme update from server");
-                // Note: In a full implementation, we'd update the padding factory here
-            }
+            Command::ServerSettings | Command::UpdatePaddingScheme => {}
 
             Command::Alert => {
                 // Alert - fatal error
@@ -581,89 +518,14 @@ impl AnyTlsSession {
         Ok(())
     }
 
-    /// Write a frame to the connection with padding applied
     async fn write_frame(&self, frame: &Frame) -> io::Result<()> {
         // Use reusable write buffer to avoid allocation
         let mut write_buf = self.write_buf.lock().await;
         write_buf.clear();
         frame.encode_into(&mut write_buf)?;
 
-        // Handle buffering
-        if self.buffering.load(Ordering::Relaxed) {
-            let mut buffer = self.buffer.lock().await;
-            buffer.extend_from_slice(&write_buf);
-            return Ok(());
-        }
-
-        // Flush any buffered data
-        {
-            let mut buffer = self.buffer.lock().await;
-            if !buffer.is_empty() {
-                // Prepend buffered data
-                let mut combined = BytesMut::from(&buffer[..]);
-                combined.extend_from_slice(&write_buf);
-                write_buf.clear();
-                write_buf.extend_from_slice(&combined);
-                buffer.clear();
-            }
-        }
-
-        // Apply padding if enabled
-        if self.send_padding.load(Ordering::Relaxed) {
-            // Use fetch_add + 1 to match Go's Add() semantics (returns new value)
-            // This ensures packets 1-7 get padded (not 0-7), matching reference implementations
-            let pkt = self.pkt_counter.fetch_add(1, Ordering::SeqCst) + 1;
-
-            if pkt < self.padding.stop() {
-                // Need to take ownership for padding function
-                let data = write_buf.split();
-                return self.write_with_padding(data, pkt).await;
-            } else {
-                self.send_padding.store(false, Ordering::Relaxed);
-            }
-        }
-
-        // Write directly
         let mut writer = self.writer.lock().await;
         writer.write_all(&write_buf).await?;
-        writer.flush().await
-    }
-
-    /// Write data with padding applied according to scheme
-    async fn write_with_padding(&self, mut data: BytesMut, pkt: u32) -> io::Result<()> {
-        let pkt_sizes = self.padding.generate_record_payload_sizes(pkt);
-
-        let mut writer = self.writer.lock().await;
-
-        for size in pkt_sizes {
-            if size == CHECK_MARK {
-                if data.is_empty() {
-                    break;
-                }
-                continue;
-            }
-
-            let size = size as usize;
-
-            if data.len() > size {
-                writer.write_all(&data[..size]).await?;
-                data = data.split_off(size);
-            } else {
-                let payload_len = data.len();
-                if data.is_empty() {
-                    append_padding(&mut data, size, false);
-                } else {
-                    append_padding(&mut data, size - payload_len, true);
-                }
-                writer.write_all(&data).await?;
-                data.clear();
-            }
-        }
-
-        if !data.is_empty() {
-            writer.write_all(&data).await?;
-        }
-
         writer.flush().await
     }
 
@@ -717,13 +579,11 @@ impl AnyTlsSession {
             destination
         );
 
-        // Check for UoT magic addresses
-        if let Address::Hostname(host) = destination.address() {
-            if host == UOT_V2_MAGIC_ADDRESS {
-                return self.handle_uot_v2(stream).await;
-            } else if host == UOT_V1_MAGIC_ADDRESS {
-                return self.handle_uot_v1(stream).await;
-            }
+        // Only the UDP-over-TCP names select a mode; a mux name is forwarded as written.
+        match special_destination_action(SpecialDestinationProtocol::AnyTls, &destination) {
+            Action::UotV1 => return self.handle_uot_v1(stream).await,
+            Action::UotV2 => return self.handle_uot_v2(stream).await,
+            Action::Forward | Action::H2Mux | Action::RejectH2Mux => {}
         }
 
         // Regular TCP forwarding with proper routing
@@ -793,33 +653,35 @@ impl AnyTlsSession {
                         }
                     }
                 }
-                if let Some(data) = client_result.early_data
-                    && let Err(error) = crate::control::tracked_stream::during_flow(
-                        flow.as_deref(),
-                        setup_timeout(async {
-                            stream.write_all(&data).await?;
-                            stream.flush().await
-                        }),
-                    )
-                    .await
-                {
-                    drop(client_stream);
-                    stream.close_read();
-                    if flow.as_ref().is_some_and(|flow| flow.cancel.is_cancelled()) {
-                        cancelled_fin(&mut stream).await;
+                let sent = async {
+                    if let Some(data) = client_result.early_data {
+                        crate::control::tracked_stream::during_flow(
+                            flow.as_deref(),
+                            setup_timeout(send_initial(
+                                Interrupted::Retry,
+                                &mut stream,
+                                None,
+                                Some(data),
+                                false,
+                            )),
+                        )
+                        .await?;
                     }
-                    return Err(error);
+                    if !routed.prefix.is_empty() {
+                        crate::control::tracked_stream::during_flow(
+                            flow.as_deref(),
+                            setup_timeout(send_prefix(
+                                Interrupted::Retry,
+                                &mut client_stream,
+                                &routed.prefix,
+                            )),
+                        )
+                        .await?;
+                    }
+                    std::io::Result::Ok(())
                 }
-                if !routed.prefix.is_empty()
-                    && let Err(error) = crate::control::tracked_stream::during_flow(
-                        flow.as_deref(),
-                        setup_timeout(async {
-                            client_stream.write_all(&routed.prefix).await?;
-                            client_stream.flush().await
-                        }),
-                    )
-                    .await
-                {
+                .await;
+                if let Err(error) = sent {
                     drop(client_stream);
                     stream.close_read();
                     if flow.as_ref().is_some_and(|flow| flow.cancel.is_cancelled()) {
@@ -831,9 +693,13 @@ impl AnyTlsSession {
                 drop(routed.prefix);
                 log::debug!("AnyTLS stream {} connected to destination", stream_id);
 
-                // Bidirectional copy
-                let result =
-                    copy_bidirectional(&mut stream, &mut *client_stream, false, false).await;
+                let result = copy_spliceable(
+                    &mut stream,
+                    &mut *client_stream,
+                    false,
+                    Some(crate::util::SHUTDOWN_TIMEOUT),
+                )
+                .await;
 
                 let cancelled = tokio::select! {
                     biased;
@@ -959,7 +825,7 @@ impl AnyTlsSession {
         }
         let mut server_stream =
             crate::routing::ingress::PeekMessageStream::new(VlessMessageStream::new(&mut stream));
-        // Only routing permission errors are policy blocks; dial errors retain their kind.
+        // A resolver or dial can also be denied, so only the routing cause marks a block.
         let setup = match setup_timeout(prepared.route(
             &mut server_stream,
             &self.proxy_provider,
@@ -968,7 +834,7 @@ impl AnyTlsSession {
         .await
         {
             Ok(route) => setup_timeout(route.with_source(self.peer).connect(&self.resolver)).await,
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            Err(error) if crate::routing::ingress::is_policy_block(&error) => {
                 drop(server_stream);
                 self.fail_udp(&mut stream, optimistic, "UDP blocked by rules")
                     .await;

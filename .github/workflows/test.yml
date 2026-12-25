@@ -25,6 +25,32 @@ env:
   NAIVE_CADDY_SHA256: ac97057c925bb098eb575e7b0cb8bd547d4c5f845b09a3dedfbe34444aa7ae88
 
 jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+      with:
+        toolchain: 1.100.1
+        targets: x86_64-pc-windows-msvc
+        components: clippy
+    - uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-msvc-${{ hashFiles('**/Cargo.lock', '.cargo/config.toml') }}
+    - run: cargo test --locked --lib --bins --target x86_64-pc-windows-msvc
+    - shell: bash
+      if: ${{ !cancelled() }}
+      run: .github/require-tests.sh cargo test -p shoes --locked --test process_contract --target x86_64-pc-windows-msvc config_tooling::help_prints_usage_to_stdout_and_errors_print_it_to_stderr -- --exact
+    - if: ${{ !cancelled() }}
+      run: cargo clippy --locked --lib --bins --target x86_64-pc-windows-msvc -- -D warnings
+
   dependency-notices:
     name: Dependency notices
     runs-on: ubuntu-latest
@@ -196,6 +222,91 @@ jobs:
         package-manager-cache: false
     - name: Test benchmark harness and manifests
       run: node --test benches/*.test.mjs scripts/coverage-lines.test.mjs scripts/require-tests.test.mjs
+
+  embedding:
+    name: Rust library embedding
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Check patch table consistency
+      run: |
+        python3 scripts/check-embedding-patches.py
+        python3 scripts/test-embedding-patches.py
+
+    - name: Cache cargo registry
+      uses: actions/cache@v6
+      with:
+        path: ~/.cargo/registry
+        key: ${{ runner.os }}-embedding-cargo-registry-${{ hashFiles('Cargo.lock') }}
+
+    - name: Cache cargo index
+      uses: actions/cache@v6
+      with:
+        path: ~/.cargo/git
+        key: ${{ runner.os }}-embedding-cargo-index-${{ hashFiles('Cargo.lock') }}
+
+    - name: Cache cargo build
+      uses: actions/cache@v6
+      with:
+        path: tests/embedding/target
+        key: ${{ runner.os }}-embedding-cargo-build-target-${{ hashFiles('Cargo.lock') }}
+
+    - name: Build embedding project
+      working-directory: tests/embedding
+      run: |
+        cp ../../Cargo.lock Cargo.lock
+        # Cargo must add shoes-embedding to the copied root lockfile before --locked applies.
+        cargo metadata --format-version 1 > /dev/null
+        python3 ../../scripts/check-embedding-patches.py --lock
+        cargo build --locked
+
+  fuzz-replay:
+    name: Fuzz target replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Check patch table consistency
+      run: python3 scripts/check-embedding-patches.py --embedding fuzz/Cargo.toml
+
+    - name: Cache cargo registry
+      uses: actions/cache@v6
+      with:
+        path: ~/.cargo/registry
+        key: ${{ runner.os }}-fuzz-cargo-registry-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.toml') }}
+
+    - name: Cache cargo index
+      uses: actions/cache@v6
+      with:
+        path: ~/.cargo/git
+        key: ${{ runner.os }}-fuzz-cargo-index-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.toml') }}
+
+    - name: Cache cargo build
+      uses: actions/cache@v6
+      with:
+        path: fuzz/target
+        key: ${{ runner.os }}-fuzz-cargo-build-target-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.toml', 'fuzz/.cargo/config.toml') }}
+
+    - name: Build fuzz targets
+      working-directory: fuzz
+      run: |
+        cp ../Cargo.lock Cargo.lock
+        # Cargo must add libfuzzer-sys to the copied root lockfile before --locked applies.
+        cargo metadata --format-version 1 > /dev/null
+        cargo build --locked
+
+    - name: Replay seeds
+      timeout-minutes: 10
+      run: fuzz/replay.sh
 
   tun-macos:
     name: Rootless TUN (macOS)
@@ -549,7 +660,7 @@ jobs:
         RUST_LOG: warn
       run: |
         if [ -z "$TEST_FILTERS" ]; then
-          cargo test -p shoes --locked \
+          .github/require-tests.sh cargo test -p shoes --locked \
             --features "${{ matrix.features }}" \
             --test "${{ matrix.target }}" \
             --verbose -- --test-threads=1

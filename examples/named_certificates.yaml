@@ -40,7 +40,7 @@
 - address: "0.0.0.0:8443"
   protocol:
     type: tls
-    sni_targets:
+    tls_targets:
       "example.com":
         cert: "main-server-cert"    # Reuse the same certificate
         key: "main-server-key"      # Reuse the same key

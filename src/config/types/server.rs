@@ -18,22 +18,64 @@ use super::shadowsocks::ShadowsocksConfig;
 use super::transport::{BindLocation, ServerQuicConfig, TcpConfig, Transport};
 
 /// AnyTLS user configuration
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnyTlsUserConfig {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub password: String,
 }
 
+impl std::fmt::Debug for AnyTlsUserConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnyTlsUserConfig")
+            .field("name", &self.name)
+            .field("password", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+fn deserialize_users<'de, D, T>(deserializer: D) -> Result<OneOrSome<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    use serde::de::Error;
+    let value = serde_yaml::Value::deserialize(deserializer)?;
+    // A misplaced password must not appear in a struct type error.
+    if !value.is_mapping()
+        && !value
+            .as_sequence()
+            .is_some_and(|users| users.iter().all(serde_yaml::Value::is_mapping))
+    {
+        return Err(D::Error::custom(
+            "expected a mapping or a list of mappings for users",
+        ));
+    }
+    OneOrSome::deserialize(value).map_err(D::Error::custom)
+}
+
 /// NaiveProxy user configuration
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NaiveUserConfig {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub username: String,
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub password: String,
+}
+
+impl std::fmt::Debug for NaiveUserConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NaiveUserConfig")
+            .field("name", &self.name)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 /// NaiveProxy fallback configuration for probe resistance
@@ -70,34 +112,6 @@ impl serde::Serialize for NaiveFallbackConfig {
     }
 }
 
-// Forward declarations for client types (used in ShadowTlsRemoteHandshake)
-use super::client::ClientConfig;
-
-/// Custom deserializer for ServerProxyConfig::Shadowsocks
-fn deserialize_shadowsocks_server<'de, D>(
-    deserializer: D,
-) -> Result<(ShadowsocksConfig, bool), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error;
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct ShadowsocksServerTemp {
-        cipher: String,
-        password: String,
-        #[serde(default = "default_true")]
-        udp_enabled: bool,
-    }
-
-    let temp = ShadowsocksServerTemp::deserialize(deserializer)?;
-    let config =
-        ShadowsocksConfig::from_fields(&temp.cipher, &temp.password).map_err(Error::custom)?;
-
-    Ok((config, temp.udp_enabled))
-}
-
 /// Custom serializer for ServerProxyConfig::Shadowsocks - flattens config fields
 fn serialize_shadowsocks_server<S>(
     config: &ShadowsocksConfig,
@@ -113,44 +127,6 @@ where
     config.serialize_fields(&mut state)?;
     state.serialize_field("udp_enabled", udp_enabled)?;
     state.end()
-}
-
-/// Custom deserializer for ServerProxyConfig::Vmess that validates legacy force_aead field
-fn deserialize_vmess_server<'de, D>(deserializer: D) -> Result<(String, String, bool), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error;
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct VmessServerTemp {
-        cipher: String,
-        user_id: String,
-        #[serde(default = "default_true")]
-        udp_enabled: bool,
-        #[serde(default)]
-        force_aead: Option<bool>,
-    }
-
-    let temp = VmessServerTemp::deserialize(deserializer)?;
-
-    // Check if force_aead was explicitly set
-    if let Some(force_aead_value) = temp.force_aead {
-        if !force_aead_value {
-            return Err(Error::custom(
-                "Non-AEAD VMess mode (force_aead=false) is no longer supported. \
-                 Please remove the force_aead field from your configuration, or set it to true.",
-            ));
-        }
-        // Warn about deprecated field
-        log::warn!(
-            "The 'force_aead' field in VMess server configuration is deprecated and will be removed in a future version. \
-             AEAD mode is now always enabled. Please remove this field from your configuration."
-        );
-    }
-
-    Ok((temp.cipher, temp.user_id, temp.udp_enabled))
 }
 
 pub fn direct_allow_rule() -> NoneOrSome<ConfigSelection<RuleConfig>> {
@@ -244,9 +220,11 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
 
         // Check for unknown fields
         for key in map.keys() {
-            if let Some(key_str) = key.as_str()
-                && !VALID_FIELDS.contains(&key_str)
-            {
+            // `as_str` would accept a tagged key, which the lookups below do not find.
+            let serde_yaml::Value::String(key_str) = key else {
+                return Err(Error::custom("expected a string server field"));
+            };
+            if !VALID_FIELDS.contains(&key_str.as_str()) {
                 return Err(Error::custom(format!(
                     "unknown field `{}` in server config. Expected one of: {}",
                     key_str,
@@ -393,16 +371,19 @@ impl<'de> serde::de::Deserialize<'de> for ServerConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(bound(deserialize = "P: Deserialize<'de>, R: Deserialize<'de>, H: Deserialize<'de>"))]
-pub struct RealityServerRecord<P, R, H> {
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RealityServerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub mldsa65_seed: Option<String>,
     /// X25519 private key (32 bytes, base64url encoded)
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub private_key: String,
 
     /// List of valid short IDs (hex strings, 0-16 chars each)
     #[serde(alias = "short_id", default = "default_reality_server_short_ids")]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub short_ids: OneOrSome<String>,
 
     /// Fallback destination (e.g., "example.com:443")
@@ -433,23 +414,33 @@ pub struct RealityServerRecord<P, R, H> {
     #[serde(default)]
     pub vision: bool,
     /// Inner protocol (VLESS, Trojan, etc.)
-    pub protocol: P,
+    pub protocol: ServerProxyConfig,
 
     /// Client chain for connecting to dest server (for fallback connections).
     /// If not specified, connects directly to dest.
     #[serde(default)]
-    pub dest_client_chain: NoneOrSome<H>,
+    pub dest_client_chain: NoneOrSome<ClientChainHop>,
 
     /// Override rules
     #[serde(alias = "override_rule", default)]
-    pub override_rules: NoneOrSome<R>,
+    pub override_rules: NoneOrSome<ConfigSelection<RuleConfig>>,
 }
 
-pub type RealityServerConfig =
-    RealityServerRecord<ServerProxyConfig, ConfigSelection<RuleConfig>, ClientChainHop>;
+impl std::fmt::Debug for RealityServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RealityServerConfig")
+            .field("dest", &self.dest)
+            .field("vision", &self.vision)
+            .field("mldsa65_seed", &"<redacted>")
+            .field("private_key", &"<redacted>")
+            .field("short_ids", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(bound(deserialize = "P: Deserialize<'de>, R: Deserialize<'de>"))]
+#[serde(deny_unknown_fields)]
 pub struct TlsServerRecord<P, R> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate_source: Option<String>,
@@ -461,8 +452,10 @@ pub struct TlsServerRecord<P, R> {
     )]
     pub key_exchange_groups: super::tls::TlsKeyExchangeGroups,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub cert: String,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub key: String,
     #[serde(alias = "alpn_protocol", default)]
     pub alpn_protocols: NoneOrSome<String>,
@@ -472,6 +465,7 @@ pub struct TlsServerRecord<P, R> {
     // it is validated even if the leaf certificate is not in `client_fingerprints`
     // below.
     #[serde(alias = "client_ca_cert", default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub client_ca_certs: NoneOrSome<String>,
 
     // sha256 fingerprint of allowed client certificates
@@ -488,6 +482,7 @@ pub struct TlsServerRecord<P, R> {
     // Each generated key pair will be unique. Multiple fingerprints can be specified
     // to allow multiple client certificates.
     #[serde(alias = "client_fingerprint", default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub client_fingerprints: NoneOrSome<String>,
 
     /// Enable XTLS-Vision protocol for TLS-in-TLS optimization.
@@ -502,17 +497,37 @@ pub struct TlsServerRecord<P, R> {
     pub override_rules: NoneOrSome<R>,
 }
 
+impl<P, R> std::fmt::Debug for TlsServerRecord<P, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsServerRecord")
+            .field("vision", &self.vision)
+            .field("alpn_protocols", &self.alpn_protocols)
+            .field("key", &"<redacted>")
+            .field("cert", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
 pub type TlsServerConfig = TlsServerRecord<ServerProxyConfig, ConfigSelection<RuleConfig>>;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 #[serde(bound(deserialize = "P: Deserialize<'de>, R: Deserialize<'de>, H: Deserialize<'de>"))]
 pub struct ShadowTlsServerRecord<P, R, H> {
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub password: String,
     pub handshake: H,
     pub protocol: P,
     #[serde(alias = "override_rule", default)]
     pub override_rules: NoneOrSome<R>,
+}
+
+impl<P, R, H> std::fmt::Debug for ShadowTlsServerRecord<P, R, H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShadowTlsServerRecord")
+            .field("password", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 pub type ShadowTlsServerConfig = ShadowTlsServerRecord<
@@ -521,10 +536,12 @@ pub type ShadowTlsServerConfig = ShadowTlsServerRecord<
     ShadowTlsServerHandshakeConfig,
 >;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowTlsLocalHandshake {
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub cert: String,
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub key: String,
     #[serde(
         alias = "alpn_protocol",
@@ -537,13 +554,25 @@ pub struct ShadowTlsLocalHandshake {
         default,
         skip_serializing_if = "NoneOrSome::is_unspecified"
     )]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub client_ca_certs: NoneOrSome<String>,
     #[serde(
         alias = "client_fingerprint",
         default,
         skip_serializing_if = "NoneOrSome::is_unspecified"
     )]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub client_fingerprints: NoneOrSome<String>,
+}
+
+impl std::fmt::Debug for ShadowTlsLocalHandshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShadowTlsLocalHandshake")
+            .field("alpn_protocols", &self.alpn_protocols)
+            .field("key", &"<redacted>")
+            .field("cert", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -561,66 +590,22 @@ impl<'de> Deserialize<'de> for ShadowTlsRemoteHandshake {
     where
         D: serde::Deserializer<'de>,
     {
-        use serde::de::Error;
-
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct ShadowTlsRemoteHandshakeTemp {
             address: NetLocation,
-            /// Legacy field - will be converted to client_chain
-            #[serde(alias = "client_proxy", default)]
-            client_proxies: NoneOrSome<ConfigSelection<ClientConfig>>,
-            /// New field
             #[serde(default)]
             client_chain: NoneOrSome<ClientChainHop>,
         }
 
         let temp = ShadowTlsRemoteHandshakeTemp::deserialize(deserializer)?;
 
-        // Check for conflicting fields
-        let has_client_proxies = !temp.client_proxies.is_empty();
-        let has_client_chain = !temp.client_chain.is_empty();
-
-        if has_client_proxies && has_client_chain {
-            return Err(D::Error::custom(
-                "cannot specify both 'client_proxies' and 'client_chain' in ShadowTLS remote handshake. \
-                 'client_proxies' is deprecated - please use 'client_chain' instead.",
-            ));
-        }
-
-        // Convert client_proxies to client_chain if present
-        let client_chain: OneOrSome<ClientChainHop> = if has_client_proxies {
-            log::warn!(
-                "client_proxy/client_proxies in ShadowTLS remote handshake is deprecated; use client_chain. \
-                 Preserve a proxy list's alternatives with [{{pool: [a, b]}}]; \
-                 a bare [a, b] specifies sequential hops."
-            );
-
-            // Convert to client_chain format:
-            // - Single proxy -> Single hop
-            // - Multiple proxies -> Pool hop
-            let proxy_list = temp.client_proxies.into_vec();
-            if proxy_list.len() == 1 {
-                let selection = proxy_list.into_iter().next().unwrap();
-                OneOrSome::One(ClientChainHop::Single(selection))
-            } else {
-                // Multiple client_proxies entries mean a pool
-                let selections: Vec<ConfigSelection<ClientConfig>> = proxy_list;
-                OneOrSome::One(ClientChainHop::Pool(OneOrSome::Some(selections)))
+        let client_chain = match temp.client_chain {
+            NoneOrSome::One(hop) => OneOrSome::One(hop),
+            NoneOrSome::Some(hops) if !hops.is_empty() => {
+                OneOrSome::try_from(hops).map_err(serde::de::Error::custom)?
             }
-        } else if has_client_chain {
-            // client_chain specified - convert NoneOrSome to OneOrSome
-            let hops = temp.client_chain.into_vec();
-            if hops.len() == 1 {
-                OneOrSome::One(hops.into_iter().next().unwrap())
-            } else {
-                OneOrSome::Some(hops)
-            }
-        } else {
-            // Default: single direct hop
-            OneOrSome::One(ClientChainHop::Single(ConfigSelection::Config(
-                ClientConfig::default(),
-            )))
+            _ => super::rules::ClientChain::default().hops,
         };
 
         Ok(ShadowTlsRemoteHandshake {
@@ -726,12 +711,14 @@ impl serde::ser::Serialize for ShadowTlsServerHandshakeConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(bound(deserialize = "P: Deserialize<'de>, R: Deserialize<'de>"))]
+#[serde(deny_unknown_fields)]
 pub struct WebsocketServerRecord<P, R> {
     #[serde(default)]
     pub matching_path: Option<String>,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub matching_headers: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing_if = "crate::websocket::is_zero")]
     pub max_early_data: usize,
@@ -743,6 +730,16 @@ pub struct WebsocketServerRecord<P, R> {
 
     #[serde(alias = "override_rule", default)]
     pub override_rules: NoneOrSome<R>,
+}
+
+impl<P, R> std::fmt::Debug for WebsocketServerRecord<P, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebsocketServerRecord")
+            .field("matching_path", &self.matching_path)
+            .field("ping_type", &self.ping_type)
+            .field("matching_headers", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 pub type WebsocketServerConfig =
@@ -770,8 +767,8 @@ impl WebsocketPingType {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ServerProxyConfig {
     #[serde(rename = "sudoku_mask")]
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ServerProxyConfig>),
@@ -780,15 +777,19 @@ pub enum ServerProxyConfig {
     Xhttp(super::xhttp::XhttpServerConfig),
     Http {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         username: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: Option<String>,
     },
     #[serde(alias = "socks5")]
     Socks {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         username: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: Option<String>,
         /// Enable UDP functionality (UDP ASSOCIATE and UDP-over-TCP).
         /// When false (default), UDP ASSOCIATE returns "command not supported".
@@ -797,7 +798,7 @@ pub enum ServerProxyConfig {
     },
     #[serde(
         alias = "ss",
-        deserialize_with = "deserialize_shadowsocks_server",
+        deserialize_with = "super::shadowsocks::deserialize_shared",
         serialize_with = "serialize_shadowsocks_server"
     )]
     Shadowsocks {
@@ -807,11 +808,13 @@ pub enum ServerProxyConfig {
     },
     Snell {
         cipher: String,
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: String,
         #[serde(default = "default_true")]
         udp_enabled: bool,
     },
     Vless {
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         user_id: String,
         #[serde(
             default,
@@ -837,20 +840,15 @@ pub enum ServerProxyConfig {
         fallback: Option<NetLocation>,
     },
     Trojan {
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shadowsocks: Option<ShadowsocksConfig>,
     },
     Tls {
-        // sni_targets is the previous field name
-        #[serde(default, alias = "sni_targets", alias = "targets")]
+        #[serde(default)]
         tls_targets: HashMap<String, TlsServerConfig>,
-        // default_target is the previous field name
-        #[serde(
-            default,
-            alias = "default_target",
-            skip_serializing_if = "Option::is_none"
-        )]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         default_tls_target: Option<Box<TlsServerConfig>>,
         #[serde(default)]
         shadowtls_targets: HashMap<String, ShadowTlsServerConfig>,
@@ -860,9 +858,9 @@ pub enum ServerProxyConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tls_buffer_size: Option<usize>,
     },
-    #[serde(deserialize_with = "deserialize_vmess_server")]
     Vmess {
         cipher: String,
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         user_id: String,
         #[serde(default = "default_true")]
         udp_enabled: bool,
@@ -870,7 +868,7 @@ pub enum ServerProxyConfig {
     /// AnyTLS inner protocol handler
     /// Used as inner protocol within TLS/Reality/etc.
     Anytls {
-        #[serde(alias = "user")]
+        #[serde(alias = "user", deserialize_with = "deserialize_users")]
         users: OneOrSome<AnyTlsUserConfig>,
         #[serde(alias = "padding")]
         padding_scheme: Option<Vec<String>>,
@@ -892,13 +890,16 @@ pub enum ServerProxyConfig {
         targets: OneOrSome<NetLocation>,
     },
     Hysteria2 {
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: String,
         #[serde(default = "default_true")]
         udp_enabled: bool,
     },
     #[serde(alias = "tuic")]
     TuicV5 {
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         uuid: String,
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: String,
         /// Enable 0-RTT (0.5-RTT for server) handshake for faster connection establishment.
         /// Default is false for security - 0-RTT data is vulnerable to replay attacks.
@@ -911,8 +912,10 @@ pub enum ServerProxyConfig {
     #[serde(alias = "http+socks", alias = "socks+http")]
     Mixed {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         username: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: Option<String>,
         /// Enable UDP functionality for SOCKS5 (UDP ASSOCIATE and UDP-over-TCP)
         #[serde(default = "default_true")]
@@ -923,7 +926,7 @@ pub enum ServerProxyConfig {
     #[serde(alias = "naive")]
     Naiveproxy {
         /// List of authorized users
-        #[serde(alias = "user")]
+        #[serde(alias = "user", deserialize_with = "deserialize_users")]
         users: OneOrSome<NaiveUserConfig>,
         /// Enable padding protocol (default: true)
         #[serde(default = "default_true")]
@@ -936,6 +939,12 @@ pub enum ServerProxyConfig {
         #[serde(default = "default_true")]
         udp_enabled: bool,
     },
+}
+
+impl std::fmt::Debug for ServerProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ServerProxyConfig({} <redacted>)", self)
+    }
 }
 
 impl std::fmt::Display for ServerProxyConfig {
@@ -990,7 +999,7 @@ impl std::fmt::Display for ServerProxyConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ResolvedServerProxyConfig {
     #[serde(rename = "sudoku_mask")]
@@ -1016,16 +1025,14 @@ pub enum ResolvedServerProxyConfig {
         udp_enabled: bool,
     },
     Snell {
-        cipher: String,
+        cipher: crate::config::Compiled<crate::shadowsocks::ShadowsocksCipher>,
         password: String,
         udp_enabled: bool,
     },
     Vless {
-        user_id: String,
+        user_id: crate::config::Compiled<[u8; 16]>,
         #[serde(skip_serializing_if = "super::vless::VlessEncryptionSetting::is_disabled")]
         decryption: super::vless::VlessEncryptionSetting,
-        #[serde(rename = "encryption", skip_serializing)]
-        _invalid_encryption: (),
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         vision: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1050,8 +1057,8 @@ pub enum ResolvedServerProxyConfig {
         tls_buffer_size: Option<usize>,
     },
     Vmess {
-        cipher: String,
-        user_id: String,
+        cipher: crate::config::VmessCipher,
+        user_id: crate::config::Compiled<[u8; 16]>,
         udp_enabled: bool,
     },
     Anytls {
@@ -1072,7 +1079,7 @@ pub enum ResolvedServerProxyConfig {
         udp_enabled: bool,
     },
     TuicV5 {
-        uuid: String,
+        uuid: crate::config::Compiled<[u8; 16]>,
         password: String,
         zero_rtt_handshake: bool,
     },
@@ -1090,6 +1097,12 @@ pub enum ResolvedServerProxyConfig {
         fallback: Option<NaiveFallbackConfig>,
         udp_enabled: bool,
     },
+}
+
+impl std::fmt::Debug for ResolvedServerProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ResolvedServerProxyConfig({} <redacted>)", self)
+    }
 }
 
 impl std::fmt::Display for ResolvedServerProxyConfig {

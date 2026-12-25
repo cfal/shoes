@@ -29,6 +29,22 @@ async fn ephemeral_tcp_activation_does_not_cache_automatic_ports() {
 }
 
 #[tokio::test]
+async fn tcp_preparation_prebinds_ipv6_loopback_beside_retiring_ipv4_wildcard() {
+    let Ok(reservation) = std::net::TcpListener::bind("[::1]:0") else {
+        return;
+    };
+    let address = reservation.local_addr().unwrap();
+    let retiring = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), address.port());
+    let config = format!("- address: '{address}'\n  protocol: {{type: http}}\n");
+    let configs =
+        crate::config::create_server_configs(serde_yaml::from_str(&config).unwrap()).unwrap();
+    drop(reservation);
+    let next =
+        TcpListeners::prepare(&configs.configs, &TcpListeners::default(), &[retiring]).unwrap();
+    assert!(next.sockets.contains_key(&address));
+}
+
+#[tokio::test]
 async fn tcp_preparation_defers_reported_http_overlap_before_binding() {
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reservation.local_addr().unwrap();
@@ -604,13 +620,13 @@ async fn protocol_response_precedes_chained_greeting() {
     use tokio::io::AsyncReadExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rule = crate::config::test_support::from_yaml(&format!(
-        "masks: '0.0.0.0/0'\nclient_proxy:\n  address: '{}'\n  protocol: {{type: socks}}\n",
+        "masks: '0.0.0.0/0'\nclient_chain:\n  address: '{}'\n  protocol: {{type: socks}}\n",
         listener.local_addr().unwrap()
     ))
     .unwrap();
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     let handler = Arc::new(Handler(Arc::new(
-        super::super::tcp_client_handler_factory::create_test_selector(
+        crate::tcp_factory::tcp_client_handler_factory::create_test_selector(
             vec![rule],
             resolver.clone(),
         )
@@ -913,7 +929,8 @@ async fn socks_dial_failures_flush_exact_reply_before_eof() {
     timeout(Duration::from_secs(5), async {
         for (blocked, kind, expected) in [
             (true, io::ErrorKind::Other, 2),
-            (false, io::ErrorKind::PermissionDenied, 2),
+            // A local firewall can deny a dial independently of routing.
+            (false, io::ErrorKind::PermissionDenied, 1),
             (false, io::ErrorKind::NetworkUnreachable, 3),
             (false, io::ErrorKind::HostUnreachable, 4),
             (false, io::ErrorKind::ConnectionRefused, 5),
@@ -968,7 +985,7 @@ async fn failure_reply_write_and_flush_stalls_are_bounded() {
         let start = tokio::time::Instant::now();
         timeout(
             crate::util::SHUTDOWN_TIMEOUT * 2,
-            send_connect_failure(&mut stream, Some(|_| vec![0; 64]), io::ErrorKind::TimedOut),
+            send_connect_failure(&mut stream, Some(|_| vec![0; 64]), ConnectFailure::Timeout),
         )
         .await
         .expect("failure reply stalled beyond its cleanup deadline");
@@ -989,7 +1006,7 @@ async fn failure_reply_and_shutdown_share_the_cleanup_deadline() {
     let start = tokio::time::Instant::now();
     timeout(
         crate::util::SHUTDOWN_TIMEOUT * 2,
-        send_connect_failure(&mut stream, Some(|_| vec![0; 64]), io::ErrorKind::TimedOut),
+        send_connect_failure(&mut stream, Some(|_| vec![0; 64]), ConnectFailure::Timeout),
     )
     .await
     .expect("shutdown stalled beyond the shared cleanup deadline");
@@ -1100,8 +1117,13 @@ async fn failure_reply_errors_preserve_cleanup_order() {
             accepted: 0,
             flush_delay: None,
         });
-        let response = respond.then_some((|_| vec![42; 8]) as fn(io::ErrorKind) -> Vec<u8>);
-        send_connect_failure(&mut stream, response, io::ErrorKind::ConnectionRefused).await;
+        let response = respond.then_some((|_| vec![42; 8]) as fn(ConnectFailure) -> Vec<u8>);
+        send_connect_failure(
+            &mut stream,
+            response,
+            ConnectFailure::Dial(io::ErrorKind::ConnectionRefused),
+        )
+        .await;
         assert_eq!(
             *events.lock().unwrap(),
             expected,

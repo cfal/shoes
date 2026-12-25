@@ -105,6 +105,18 @@ fn compile(yaml: &str) -> io::Result<crate::config::ValidatedConfigs> {
 }
 
 #[test]
+fn http01_ipv4_wildcard_allows_ipv6_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = managed_yaml(
+        dir.path(),
+        "type: http01, listen: ['0.0.0.0:18443']",
+        "certificate_source: public",
+    )
+    .replace("127.0.0.1:18443", "'[::1]:18443'");
+    compile(&yaml).unwrap();
+}
+
+#[test]
 fn managed_validation_has_no_state_or_network_side_effects() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("not-created");
@@ -153,6 +165,11 @@ fn managed_directory_urls_reject_http_uri_normalization() {
 fn managed_schema_references_and_coverage() {
     let dir = tempfile::tempdir().unwrap();
     let good = managed_yaml(dir.path(), "type: tls_alpn01", "certificate_source: public");
+    assert!(
+        compile(&good.replace("type: tls_alpn01", "type: tls_alpn01, typo: true"))
+            .err()
+            .is_some_and(|e| e.to_string().contains("typo"))
+    );
     for bad in [
         good.replace(
             "certificate_source: public\n        protocol",

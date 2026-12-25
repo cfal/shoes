@@ -1749,7 +1749,8 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
             server_config[1]["quic_settings"] = json!({"cert":certificate.cert.pem(), "key":certificate.signing_key.serialize_pem(), "alpn_protocols":["h3"], "num_endpoints":1});
             let outbound = &mut client_config[0]["rules"][0]["client_chain"][0];
             outbound["transport"] = json!("quic");
-            outbound["quic_settings"] = json!({"verify":false, "sni_hostname":"localhost", "alpn_protocols":["h3"], "num_endpoints":1});
+            outbound["quic_settings"] =
+                json!({"verify":false, "sni_hostname":"localhost", "alpn_protocols":["h3"]});
         }
         std::fs::write(&server_path, serde_yaml::to_string(&server_config).unwrap()).unwrap();
         std::fs::write(&client_path, serde_yaml::to_string(&client_config).unwrap()).unwrap();

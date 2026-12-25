@@ -1303,7 +1303,7 @@ mod tests {
                 })
                 .unwrap();
             let log = Arc::new(Mutex::new(WriteLog::default()));
-            let mut writer = Box::pin(ClientSessionState::writer_loop(
+            let mut writer = std::pin::pin!(ClientSessionState::writer_loop(
                 Arc::downgrade(&state),
                 RecordingWriter(log.clone()),
                 rx,
@@ -1408,7 +1408,7 @@ mod tests {
                 .try_send(OutgoingMessage::Fin { stream_id: 1 })
                 .unwrap();
             let log = Arc::new(Mutex::new(WriteLog::default()));
-            let mut writer = Box::pin(ClientSessionState::writer_loop(
+            let mut writer = std::pin::pin!(ClientSessionState::writer_loop(
                 Arc::downgrade(&state),
                 RecordingWriter(log.clone()),
                 rx,
@@ -1457,7 +1457,7 @@ mod tests {
             })
             .unwrap();
         let log = Arc::new(Mutex::new(WriteLog::default()));
-        let mut writer = Box::pin(ClientSessionState::writer_loop(
+        let mut writer = std::pin::pin!(ClientSessionState::writer_loop(
             Arc::downgrade(&state),
             RecordingWriter(log.clone()),
             rx,

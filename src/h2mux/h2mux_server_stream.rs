@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::async_stream::{AsyncPing, AsyncStream};
 use crate::util::write_all;
 
-use super::h2mux_protocol::{STATUS_SUCCESS, StreamResponse};
+use super::h2mux_protocol::{STATUS_SUCCESS, encode_error_response};
 use super::h2mux_stream::H2MuxStream;
 
 /// Server stream wrapper that prepends status response to first write.
@@ -37,12 +37,6 @@ impl H2MuxServerStream {
         }
     }
 
-    /// Get reference to inner stream.
-    #[allow(dead_code)]
-    pub fn inner_mut(&mut self) -> &mut H2MuxStream {
-        &mut self.inner
-    }
-
     /// Send an error response to the client before closing.
     ///
     /// This should be called when rejecting a stream (e.g., UDP disabled).
@@ -56,9 +50,7 @@ impl H2MuxServerStream {
             ));
         }
 
-        let response = StreamResponse::error(message);
-        let encoded = response.encode();
-        write_all(&mut self.inner, &encoded).await?;
+        write_all(&mut self.inner, &encode_error_response(message)).await?;
         self.response_written = true;
         Ok(())
     }
@@ -118,15 +110,7 @@ impl AsyncWrite for H2MuxServerStream {
     }
 }
 
-impl AsyncPing for H2MuxServerStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for H2MuxServerStream {}
 
 impl Unpin for H2MuxServerStream {}
 

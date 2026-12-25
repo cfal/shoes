@@ -11,19 +11,28 @@ use crate::naiveproxy::UserLookup;
 use crate::reality::{RealityServerTarget, setup_reality_server_stream};
 use crate::resolver::Resolver;
 use crate::rustls_connection_util::feed_rustls_server_connection;
-use crate::shadow_tls::{
-    ParsedClientHello, ShadowTlsServerTarget, read_client_hello, setup_shadowtls_server_stream,
-};
+use crate::shadow_tls::{ShadowTlsServerTarget, setup_shadowtls_server_stream};
 use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
+use crate::tls::wire::{ParsedClientHello, read_client_hello};
 
 use crate::address::NetLocation;
 
 /// Configuration for Vision VLESS inner protocol
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VisionVlessConfig {
     pub user_id: Box<[u8]>,
     pub udp_enabled: bool,
     pub fallback: Option<NetLocation>,
+}
+
+impl std::fmt::Debug for VisionVlessConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VisionVlessConfig")
+            .field("udp_enabled", &self.udp_enabled)
+            .field("fallback", &self.fallback)
+            .field("user_id", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Configuration for NaiveProxy inner protocol
@@ -304,7 +313,7 @@ mod tests {
     #[tokio::test]
     async fn acme_offers_preserve_reality_forwarding_and_case_sensitive_routing() {
         use crate::client_proxy_chain::{ClientProxyChain, InitialHopEntry};
-        use crate::tcp::socket_connector_impl::SocketConnectorImpl;
+        use crate::tcp_factory::socket_connector_impl::SocketConnectorImpl;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {

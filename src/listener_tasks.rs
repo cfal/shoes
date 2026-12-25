@@ -217,12 +217,20 @@ mod tests {
         drop((connecting, client));
         let pending = incoming.accept().unwrap();
         drop(pending);
+        {
+            let mut releases = retirements.0.lock();
+            assert_eq!(releases.len(), 1);
+            assert_eq!(
+                releases[0].try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            );
+        }
         drop(listener);
         tokio::time::timeout(Duration::from_secs(3), retirements.wait())
             .await
             .unwrap()
             .unwrap();
-        drop(std::net::UdpSocket::bind(address).unwrap());
+        assert!(retirements.0.lock().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

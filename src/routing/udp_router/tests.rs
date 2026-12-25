@@ -34,7 +34,9 @@ async fn protocol_blocks_are_not_destination_cached_and_active_flows_stay_pinned
                             "127.0.0.1".parse().unwrap(),
                             socket.local_addr().unwrap().port(),
                         )),
-                        crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                        crate::tcp_factory::chain_builder::build_direct_chain_group(
+                            resolver.clone(),
+                        ),
                     ),
                 )],
                 true,
@@ -192,7 +194,7 @@ async fn fake_unknown_and_blocked_routes_recover_without_poisoning_wire_cache() 
                     "127.0.0.1".parse().unwrap(),
                     socket.local_addr().unwrap().port(),
                 )),
-                crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone()),
             ),
         )])
         .with_fake_dns_context(Some(context.clone()))
@@ -1027,7 +1029,7 @@ async fn startup_admission_precedes_setup_and_timeout_releases_the_burst() {
         vec![crate::address::NetLocationMask::from("0.0.0.0/0").unwrap()],
         ConnectAction::new_allow(
             None,
-            crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+            crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone()),
         ),
     )]));
     let mut router = UdpRouter::new(&mut server, selector, resolver, false);
@@ -1260,7 +1262,7 @@ async fn xudp_isolates_direct_lookups_and_leaves_proxy_names_unresolved() {
     use crate::client_proxy_selector::{ConnectAction, ConnectRule};
     use crate::config::{ResolvedClientHop, test_support};
     use crate::option_util::OneOrSome;
-    use crate::tcp::chain_builder::{build_client_proxy_chain, build_direct_chain_group};
+    use crate::tcp_factory::chain_builder::{build_client_proxy_chain, build_direct_chain_group};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[derive(Debug, Default)]

@@ -4,7 +4,9 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -852,12 +854,14 @@ async fn tun_worker_failure_exits_nonzero_and_releases_other_listeners() {
     }
 }
 
+#[cfg(unix)]
 fn forward(address: SocketAddr, target: SocketAddr) -> String {
     format!(
         "- global_settings: {{reload_grace_secs: 2}}\n- address: '{address}'\n  protocol:\n    type: forward\n    target: '{target}'\n"
     )
 }
 
+#[cfg(unix)]
 async fn roundtrip(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
     timeout(Duration::from_secs(2), async {
         stream.write_all(b"still serving").await.unwrap();
@@ -905,7 +909,7 @@ fn invalid_protocol_configs(address: SocketAddr) -> Vec<String> {
         .map(|protocol| {
             serde_yaml::to_string(&json!([{
                 "address": address.to_string(), "protocol": {"type": "http"},
-                "rules": [{"masks": "0.0.0.0/0", "client_proxy": {
+                "rules": [{"masks": "0.0.0.0/0", "client_chain": {
                     "address": "127.0.0.1:443", "protocol": protocol
                 }}]
             }]))
@@ -958,13 +962,13 @@ fn invalid_server_auth_configs(address: SocketAddr) -> Vec<String> {
     let mut protocols = vec![
         empty.clone(),
         xhttp.clone(),
-        json!({"type": "tls", "default_target": xhttp_tls_target}),
+        json!({"type": "tls", "default_tls_target": xhttp_tls_target}),
         json!({"type": "snell", "cipher": "aes-128-gcm", "password": ""}),
         json!({"type": "shadowsocks", "cipher": "aes-128-gcm", "password": ""}),
         json!({"type": "trojan", "password": "do-not-log-this-secret", "shadowsocks": {"cipher": "aes-128-gcm", "password": ""}}),
         json!({"type": "anytls", "users": [{"password": "do-not-log-this-secret"}, {"password": ""}]}),
         json!({"type": "websocket", "targets": {"protocol": empty}}),
-        json!({"type": "tls", "default_target": tls_target}),
+        json!({"type": "tls", "default_tls_target": tls_target}),
         json!({"type": "tls", "tls_targets": {"localhost": tls_target}}),
         json!({"type": "tls", "reality_targets": {"localhost": {
             "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "dest": "localhost:443", "protocol": empty
@@ -986,7 +990,7 @@ fn invalid_server_auth_configs(address: SocketAddr) -> Vec<String> {
         {"username": "valid", "password": "do-not-log-this-secret"},
         {"username": "invalid", "password": ""}
     ]});
-    protocols.push(json!({"type": "tls", "default_target": naive}));
+    protocols.push(json!({"type": "tls", "default_tls_target": naive}));
     for cipher in ["2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm"] {
         for password in ["", "eA=="] {
             protocols.push(json!({"type": "shadowsocks", "cipher": cipher, "password": password}));
@@ -1041,7 +1045,7 @@ fn invalid_server_protocol_configs(address: SocketAddr) -> Vec<String> {
         }}}));
         if inner["type"] != "naive" {
             let tls_target = json!({"cert": cert.cert.pem(), "key": cert.signing_key.serialize_pem(), "protocol": inner});
-            protocols.push(json!({"type": "tls", "default_target": tls_target}));
+            protocols.push(json!({"type": "tls", "default_tls_target": tls_target}));
             protocols.push(json!({"type": "tls", "tls_targets": {"localhost": tls_target}}));
             protocols.push(json!({"type": "tls", "reality_targets": {"localhost": {
                 "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "dest": "localhost:443", "protocol": inner
@@ -1053,7 +1057,7 @@ fn invalid_server_protocol_configs(address: SocketAddr) -> Vec<String> {
         json!({"type": "naive", "users": [{"username": "user", "password": "do-not-log-this-secret"}]}),
     ] {
         let target = json!({"cert": cert.cert.pem(), "key": cert.signing_key.serialize_pem(), "vision": true, "protocol": inner});
-        protocols.push(json!({"type": "tls", "default_target": target}));
+        protocols.push(json!({"type": "tls", "default_tls_target": target}));
         protocols.push(json!({"type": "tls", "tls_targets": {"localhost": target}}));
         protocols.push(json!({"type": "tls", "reality_targets": {"localhost": {
             "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "dest": "localhost:443", "vision": true, "protocol": inner

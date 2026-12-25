@@ -1,5 +1,5 @@
 use super::*;
-use crate::tcp::tcp_client_handler_factory::create_test_selector;
+use crate::tcp_factory::tcp_client_handler_factory::create_test_selector;
 use etherparse::PacketBuilder;
 use futures::FutureExt;
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, Ipv6Packet, UdpPacket};
@@ -46,7 +46,7 @@ async fn raw_fd_udp_protocol_routes_and_media_stays_on_selected_outbound() {
                         "127.0.0.1".parse().unwrap(),
                         socket.local_addr().unwrap().port(),
                     )),
-                    crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                    crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone()),
                 ),
             ));
         }

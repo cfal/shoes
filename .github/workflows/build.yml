@@ -85,6 +85,11 @@ jobs:
             os: ubuntu-24.04
             use_cross: false
             build_std: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            use_cross: false
+            extension: zip
+            prebuilt_nasm: 1
           - target: x86_64-apple-darwin
             os: macos-15-intel
             use_cross: false
@@ -93,8 +98,14 @@ jobs:
             use_cross: false
     env:
       TARGET: ${{ matrix.target }}
+      AWS_LC_SYS_PREBUILT_NASM: ${{ matrix.prebuilt_nasm }}
+      ARCHIVE: artifacts/shoes-${{ matrix.target }}.${{ matrix.extension || 'tar.gz' }}
 
     steps:
+      - name: Preserve notice bytes across runners
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -168,7 +179,26 @@ jobs:
         run: git diff --exit-code -- Cargo.lock
 
       # Cargo's release profile strips with the target toolchain before packaging.
+      - name: Verify static Visual C++ runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          $imports = & $dumpbin /DEPENDENTS "target\$env:TARGET\release\shoes.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($imports -match 'VCRUNTIME140.*\.dll') { throw "Dynamic Visual C++ runtime dependency" }
+
+      - name: Package Windows binary and notices
+        if: runner.os == 'Windows'
+        run: |
+          mkdir artifacts
+          python -m zipfile -c "$ARCHIVE" "target/$TARGET/release/shoes.exe" LICENSE THIRD_PARTY_NOTICES.md licenses
+          python scripts/check-release-notices.py "$ARCHIVE"
+          python scripts/smoke-release.py "$ARCHIVE"
+
       - name: Package binary and notices
+        if: runner.os != 'Windows'
         run: |
           test -x "target/$TARGET/release/shoes"
           file "target/$TARGET/release/shoes"
@@ -178,9 +208,9 @@ jobs:
           mkdir -p package artifacts smoke
           cp "target/$TARGET/release/shoes" LICENSE THIRD_PARTY_NOTICES.md package/
           cp -R licenses package/
-          tar -czf "artifacts/shoes-$TARGET.tar.gz" -C package shoes LICENSE THIRD_PARTY_NOTICES.md licenses
-          python3 scripts/check-release-notices.py "artifacts/shoes-$TARGET.tar.gz"
-          tar -xzf "artifacts/shoes-$TARGET.tar.gz" -C smoke
+          tar -czf "$ARCHIVE" -C package shoes LICENSE THIRD_PARTY_NOTICES.md licenses
+          python3 scripts/check-release-notices.py "$ARCHIVE"
+          tar -xzf "$ARCHIVE" -C smoke
 
       - name: Verify MIPS ABI and smoke-test packaged binary
         if: matrix.build_std
@@ -194,7 +224,7 @@ jobs:
             echo "MIPS executable must be fully static" >&2
             exit 1
           fi
-          python3 scripts/smoke-release.py qemu-mips-static -cpu 24Kc ./smoke/shoes
+          python3 scripts/smoke-release.py "$ARCHIVE" qemu-mips-static -cpu 24Kc
 
       - name: Smoke-test packaged binary (cross/QEMU)
         if: matrix.use_cross
@@ -205,20 +235,20 @@ jobs:
           case "$TARGET" in
             *musl*) runner=/qemu-runner ;;
           esac
-          python3 scripts/smoke-release.py docker run --rm \
+          python3 scripts/smoke-release.py "$ARCHIVE" docker run --rm \
             --volume "$PWD:/work:ro" --workdir /work \
-            "$image" "$runner" "${TARGET%%-*}" ./smoke/shoes
+            "$image" "$runner" "${TARGET%%-*}"
 
       - name: Smoke-test packaged binary (native)
-        if: ${{ !matrix.use_cross && !matrix.build_std }}
+        if: ${{ runner.os != 'Windows' && !matrix.use_cross && !matrix.build_std }}
         timeout-minutes: 5
-        run: python3 scripts/smoke-release.py ./smoke/shoes
+        run: python3 scripts/smoke-release.py "$ARCHIVE"
 
       - name: Upload verified archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: shoes-${{ matrix.target }}
-          path: artifacts/shoes-${{ matrix.target }}.tar.gz
+          path: ${{ env.ARCHIVE }}
           if-no-files-found: error
 
   release:
@@ -256,13 +286,13 @@ jobs:
 
       - name: Verify notices and checksum final archives
         run: |
-          archives=(release-artifacts/shoes-*.tar.gz)
-          test "${#archives[@]}" -eq 9
+          archives=(release-artifacts/shoes-*.tar.gz release-artifacts/shoes-*.zip)
+          test "${#archives[@]}" -eq 10
           for archive in "${archives[@]}"; do
             python3 scripts/check-release-notices.py "$archive"
           done
           cd release-artifacts
-          sha256sum shoes-*.tar.gz > SHA256SUMS
+          sha256sum shoes-*.tar.gz shoes-*.zip > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
 
       - name: Attest final release artifacts

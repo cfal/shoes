@@ -7,7 +7,9 @@ use crate::{
     client_proxy_chain::{ClientProxyChain, InitialHopEntry},
     config::Config,
     resolver::{NativeResolver, Resolver},
-    tcp::{proxy_connector_impl::ProxyConnectorImpl, socket_connector_impl::SocketConnectorImpl},
+    tcp_factory::{
+        proxy_connector_impl::ProxyConnectorImpl, socket_connector_impl::SocketConnectorImpl,
+    },
 };
 
 #[tokio::test]
@@ -142,7 +144,7 @@ async fn all_modes_and_carriers_exchange_data_before_upload_eof() {
                 )
             } else {
                 (
-                    json!({"address":format!("0.0.0.0:{port}"),"protocol":{"type":"tls","default_target":{"cert":certificate.cert.pem(),"key":certificate.signing_key.serialize_pem(),"protocol":server_protocol}}}),
+                    json!({"address":format!("0.0.0.0:{port}"),"protocol":{"type":"tls","default_tls_target":{"cert":certificate.cert.pem(),"key":certificate.signing_key.serialize_pem(),"protocol":server_protocol}}}),
                     json!({"address":address,"protocol":{"type":"tls","verify":false,"sni_hostname":"localhost","protocol":client_protocol}}),
                 )
             };

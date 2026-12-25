@@ -252,7 +252,7 @@ impl Fixture {
             vec!["X25519MLKEM768"]
         };
         let config = serde_yaml::to_string(&json!([
-            {"address":format!("0.0.0.0:{destination}"),"protocol":{"type":"tls","default_target":{
+            {"address":format!("0.0.0.0:{destination}"),"protocol":{"type":"tls","default_tls_target":{
                 "cert":cert,"key":key,"key_exchange_groups":groups,
                 "alpn_protocols":["h2","http/1.1"],"protocol":{"type":"http"}
             }}},
@@ -334,7 +334,7 @@ impl Fixture {
             endpoint["protocol"] = if client {
                 json!({"type":"tls","verify":false,"sni_hostname":"localhost","protocol":xhttp})
             } else {
-                json!({"type":"tls","default_target":{"cert":self.cert,"key":self.key,"protocol":xhttp}})
+                json!({"type":"tls","default_tls_target":{"cert":self.cert,"key":self.key,"protocol":xhttp}})
             };
         }
         endpoint

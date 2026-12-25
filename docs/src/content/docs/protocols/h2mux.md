@@ -7,14 +7,12 @@ description: shoes h2mux configuration.
 
 ## Client
 
+Shoes opens one stream per H2MUX client session. H2MUX is compatible with sing-box and available for VMess, VLESS, and Trojan clients.
 
-H2MUX multiplexes multiple proxy streams over a single HTTP/2 connection, reducing connection overhead. Compatible with sing-box. Available for VMess, VLESS, and Trojan client protocols.
+Use `h2mux: {}` to enable H2MUX with its defaults. Omitting the field or leaving `h2mux:` empty keeps H2MUX disabled.
 
 ```yaml
 h2mux:
-  max_connections: 4           # Maximum connections to maintain (default: 4)
-  min_streams: 4               # Min streams before opening new connection (default: 4)
-  max_streams: 0               # Max streams per connection, 0 = unlimited (default: 0)
   padding: false               # Enable padding for traffic obfuscation (default: false)
 ```
 

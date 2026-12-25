@@ -32,7 +32,7 @@ use crate::tcp::tcp_handler::TcpClientSetupResult;
 ///
 /// ## Implementations
 ///
-/// - `TcpClientConnector`: For all proxy protocols (SOCKS5, HTTP, VMess, VLESS, etc.)
+/// - `ProxyConnectorImpl`: For all proxy protocols (SOCKS5, HTTP, VMess, VLESS, etc.)
 #[async_trait]
 #[allow(
     clippy::double_must_use,
@@ -51,12 +51,15 @@ pub trait ProxyConnector: Send + Sync + Debug {
         false
     }
 
-    async fn connect_tcp_with_dialer(
+    /// Connects through the hops before this one. `matches` tells whether a pooled session's
+    /// route is this prefix, and `dial` builds the dialer for a new connection over it.
+    async fn connect_tcp_with_prefix(
         &self,
-        dialer: Arc<dyn CarrierDialer>,
+        _matches: &(dyn for<'k> Fn(&'k [usize]) -> bool + Sync),
+        dial: &(dyn Fn() -> Arc<dyn CarrierDialer> + Sync),
         target: &ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
-        self.setup_tcp_stream(dialer.open_stream().await?, target)
+        self.setup_tcp_stream(dial().open_stream().await?, target)
             .await
     }
 
@@ -77,13 +80,6 @@ pub trait ProxyConnector: Send + Sync + Debug {
 
     /// Whether the connector can relay UDP, independently of its carrier transport.
     fn supports_udp(&self) -> bool;
-
-    async fn try_reuse_tcp_stream(
-        &self,
-        _target: &ResolvedLocation,
-    ) -> std::io::Result<Option<TcpClientSetupResult>> {
-        Ok(None)
-    }
 
     /// Setup protocol on existing stream.
     ///

@@ -3,13 +3,8 @@ use std::{io, sync::Arc};
 use async_trait::async_trait;
 
 use crate::{
-    address::ResolvedLocation,
-    async_stream::{AsyncMessageStream, AsyncStream},
-    resolver::Resolver,
-    tcp::tcp_handler::{
-        ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpServerHandler,
-        TcpServerSetupResult,
-    },
+    async_stream::AsyncStream,
+    tcp::tcp_handler::{Layered, TcpClientHandler, TcpServerHandler, TcpServerSetupResult},
 };
 
 use super::{Prepared, Role, stream::SudokuStream};
@@ -20,81 +15,19 @@ pub(crate) struct ClientHandler {
     pub inner: Box<dyn TcpClientHandler>,
 }
 
-#[async_trait]
-impl TcpClientHandler for ClientHandler {
-    fn has_session_pool(&self) -> bool {
-        self.inner.has_session_pool()
+impl Layered for ClientHandler {
+    fn inner(&self) -> &dyn TcpClientHandler {
+        self.inner.as_ref()
     }
-
-    async fn connect_client_tcp(
-        &self,
-        transport: ClientTransport<'_>,
-        target: ResolvedLocation,
-    ) -> io::Result<TcpClientSetupResult> {
-        let transport = transport.wrap(|stream| async move {
-            Ok(SudokuStream::new(stream, self.config.clone(), Role::Client))
-        });
-        self.inner.connect_client_tcp(transport, target).await
-    }
-
-    async fn connect_client_udp(
-        &self,
-        transport: ClientTransport<'_>,
-        target: ResolvedLocation,
-    ) -> io::Result<Box<dyn AsyncMessageStream>> {
-        let transport = transport.wrap(|stream| async move {
-            Ok(SudokuStream::new(stream, self.config.clone(), Role::Client))
-        });
-        self.inner.connect_client_udp(transport, target).await
-    }
-
-    async fn prepare_target(
-        &self,
-        target: ResolvedLocation,
-        resolver: &Arc<dyn Resolver>,
-    ) -> io::Result<ResolvedLocation> {
-        self.inner.prepare_target(target, resolver).await
-    }
-
-    fn validate_alpn(&self, alpn: Option<&[u8]>) -> io::Result<()> {
-        self.inner.validate_alpn(alpn)
-    }
-
-    async fn try_reuse_tcp_stream(
-        &self,
-        target: &ResolvedLocation,
-    ) -> io::Result<Option<TcpClientSetupResult>> {
-        self.inner.try_reuse_tcp_stream(target).await
-    }
-
-    async fn setup_client_tcp_stream(
+    async fn wrap_stream(
         &self,
         stream: Box<dyn AsyncStream>,
-        target: ResolvedLocation,
-    ) -> io::Result<TcpClientSetupResult> {
-        self.inner
-            .setup_client_tcp_stream(
-                Box::new(SudokuStream::new(stream, self.config.clone(), Role::Client)),
-                target,
-            )
-            .await
-    }
-
-    fn supports_udp_over_tcp(&self) -> bool {
-        self.inner.supports_udp_over_tcp()
-    }
-
-    async fn setup_client_udp_bidirectional(
-        &self,
-        stream: Box<dyn AsyncStream>,
-        target: ResolvedLocation,
-    ) -> io::Result<Box<dyn AsyncMessageStream>> {
-        self.inner
-            .setup_client_udp_bidirectional(
-                Box::new(SudokuStream::new(stream, self.config.clone(), Role::Client)),
-                target,
-            )
-            .await
+    ) -> std::io::Result<Box<dyn AsyncStream>> {
+        Ok(Box::new(SudokuStream::new(
+            stream,
+            self.config.clone(),
+            Role::Client,
+        )))
     }
 }
 

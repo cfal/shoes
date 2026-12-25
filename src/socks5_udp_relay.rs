@@ -2,7 +2,9 @@
 //!
 //! This module provides UDP relay functionality for SOCKS5 UDP ASSOCIATE.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(test)]
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -13,11 +15,11 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 use crate::address::{Address, NetLocation};
+use crate::address_codec::{SOCKS, location_len};
 use crate::async_stream::{
     AsyncFlushMessage, AsyncPing, AsyncReadTargetedMessage, AsyncShutdownMessage,
     AsyncTargetedMessageStream, AsyncWriteSourcedMessage,
 };
-use crate::socks_handler::{ADDR_TYPE_DOMAIN_NAME, ADDR_TYPE_IPV4, ADDR_TYPE_IPV6};
 
 /// Minimum SOCKS5 UDP header size: RSV(2) + FRAG(1) + ATYP(1) + min_addr(4 for IPv4) + PORT(2) = 10
 const MIN_HEADER_SIZE: usize = 10;
@@ -60,119 +62,42 @@ pub fn parse_socks5_udp_packet(data: &[u8]) -> std::io::Result<(NetLocation, &[u
         ));
     }
 
-    let atyp = data[3];
-    let (address, header_len) = match atyp {
-        ADDR_TYPE_IPV4 => {
-            // 4 bytes for IPv4 + 2 bytes for port
-            if data.len() < 4 + 4 + 2 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "SOCKS5 UDP packet too short for IPv4 address",
-                ));
-            }
-            let addr = Ipv4Addr::new(data[4], data[5], data[6], data[7]);
-            let port = u16::from_be_bytes([data[8], data[9]]);
-            (NetLocation::new(Address::Ipv4(addr), port), 10)
-        }
-        ADDR_TYPE_IPV6 => {
-            // 16 bytes for IPv6 + 2 bytes for port
-            if data.len() < 4 + 16 + 2 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "SOCKS5 UDP packet too short for IPv6 address",
-                ));
-            }
-            let addr = Ipv6Addr::new(
-                u16::from_be_bytes([data[4], data[5]]),
-                u16::from_be_bytes([data[6], data[7]]),
-                u16::from_be_bytes([data[8], data[9]]),
-                u16::from_be_bytes([data[10], data[11]]),
-                u16::from_be_bytes([data[12], data[13]]),
-                u16::from_be_bytes([data[14], data[15]]),
-                u16::from_be_bytes([data[16], data[17]]),
-                u16::from_be_bytes([data[18], data[19]]),
-            );
-            let port = u16::from_be_bytes([data[20], data[21]]);
-            (NetLocation::new(Address::Ipv6(addr), port), 22)
-        }
-        ADDR_TYPE_DOMAIN_NAME => {
-            // 1 byte length + domain + 2 bytes port
-            if data.len() < 5 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "SOCKS5 UDP packet too short for domain length",
-                ));
-            }
-            let domain_len = data[4] as usize;
-            let header_len = 4 + 1 + domain_len + 2;
-            if data.len() < header_len {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "SOCKS5 UDP packet too short for domain (need {}, have {})",
-                        header_len,
-                        data.len()
-                    ),
-                ));
-            }
-            let domain = std::str::from_utf8(&data[5..5 + domain_len]).map_err(|e| {
+    let (address, len) = SOCKS
+        .parse(
+            &data[3..],
+            |tag| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("Invalid UTF-8 in domain name: {}", e),
+                    format!("Unknown SOCKS5 address type: {tag}"),
                 )
-            })?;
-            let port_offset = 5 + domain_len;
-            let port = u16::from_be_bytes([data[port_offset], data[port_offset + 1]]);
-            (
-                NetLocation::new(Address::Hostname(domain.to_string()), port),
-                header_len,
-            )
-        }
-        _ => {
-            return Err(std::io::Error::new(
+            },
+            |data| {
+                let domain = std::str::from_utf8(data).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("Invalid UTF-8 in domain name: {e}"),
+                    )
+                })?;
+                Ok(Address::Hostname(domain.to_owned()))
+            },
+        )?
+        .ok_or_else(|| {
+            std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("Unknown SOCKS5 address type: {}", atyp),
-            ));
-        }
-    };
-
-    Ok((address, &data[header_len..]))
+                "SOCKS5 UDP packet too short for address",
+            )
+        })?;
+    Ok((address, &data[3 + len..]))
 }
 
 /// Encode a SOCKS5 UDP packet with the given source address and payload.
 ///
 /// Replaces the output with the complete packet ready to send to the client.
 pub fn encode_socks5_udp_packet(source: &NetLocation, payload: &[u8], packet: &mut Vec<u8>) {
-    let (address, port) = source.components();
-
-    let addr_size = match address {
-        Address::Ipv4(_) => 1 + 4,               // ATYP + 4 bytes
-        Address::Ipv6(_) => 1 + 16,              // ATYP + 16 bytes
-        Address::Hostname(h) => 1 + 1 + h.len(), // ATYP + len + domain
-    };
-    let header_size = 2 + 1 + addr_size + 2; // RSV + FRAG + addr + PORT
     packet.clear();
-    packet.reserve(header_size + payload.len());
-
-    packet.extend_from_slice(&[0, 0, 0]); // RSV + FRAG
-
-    match address {
-        Address::Ipv4(addr) => {
-            packet.push(ADDR_TYPE_IPV4);
-            packet.extend_from_slice(&addr.octets());
-        }
-        Address::Ipv6(addr) => {
-            packet.push(ADDR_TYPE_IPV6);
-            packet.extend_from_slice(&addr.octets());
-        }
-        Address::Hostname(domain) => {
-            packet.push(ADDR_TYPE_DOMAIN_NAME);
-            packet.push(domain.len() as u8);
-            packet.extend_from_slice(domain.as_bytes());
-        }
-    }
-
-    packet.extend_from_slice(&port.to_be_bytes());
+    packet.reserve(3 + location_len(source) + payload.len());
+    packet.extend_from_slice(&[0, 0, 0]);
+    SOCKS.put(packet, source);
     packet.extend_from_slice(payload);
 }
 
@@ -376,15 +301,7 @@ impl AsyncShutdownMessage for Socks5UdpRelayStream {
     }
 }
 
-impl AsyncPing for Socks5UdpRelayStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for Socks5UdpRelayStream {}
 
 impl AsyncTargetedMessageStream for Socks5UdpRelayStream {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
@@ -596,3 +513,6 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("reserved"));
     }
 }
+
+#[cfg(test)]
+mod wire_vectors;

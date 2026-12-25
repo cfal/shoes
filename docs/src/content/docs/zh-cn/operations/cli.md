@@ -13,6 +13,7 @@ OPTIONS:
   --no-reload          Disable automatic reloads on file changes
   -V                   Print the short version
   --version            Print version, target, and compiler
+  -h, --help           Print this usage and exit
 
 COMMANDS:
   check <config.yaml>                            Alias for --dry-run
@@ -26,7 +27,7 @@ COMMANDS:
   generate-tendns-txt [options]                  Generate an encrypted tendns TXT value
 ```
 
-`generate-vless-encryption` 接受重复的 `--auth x25519|mlkem768`、`--mode native|xorpub|random`、`--rtt 0rtt|1rtt` 和 `--lifetime 600s|N-Ms|0s`。请参阅[VLESS 加密](/zh-cn/protocols/vless-encryption/)。即使使用 `--no-reload`，SIGHUP 也会重新加载配置； SIGINT/SIGTERM 停止监听器，无需等待 TCP 重新加载耗尽。
+`generate-vless-encryption` 接受重复的 `--auth x25519|mlkem768`、`--mode native|xorpub|random`、`--rtt 0rtt|1rtt` 和 `--lifetime 600s|N-Ms|0s`。请参阅[VLESS 加密](/zh-cn/protocols/vless-encryption/)。在 Unix 上，即使使用 `--no-reload`，SIGHUP 也会重新加载配置；SIGINT/SIGTERM 停止监听器，无需等待 TCP 重新加载耗尽。在 Windows 上，Ctrl-C 停止监听器，只有文件更改会重新加载配置。
 
 `check` 和 `--dry-run` 退出，状态 0 表示配置有效，状态 1 表示错误。它们不打开监听器、创建文件观察器或执行 DNS 引导程序网络。成功检查后，仍然可能出现运行时故障，例如不可用的绑定地址。
 

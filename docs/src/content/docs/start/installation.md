@@ -6,13 +6,29 @@ description: Install shoes and check which version your configuration targets.
 ## Release binaries
 
 Download the archive for your operating system and architecture from
-[GitHub Releases](https://github.com/cfal/shoes/releases). Extract it and put
-the `shoes` executable on your `PATH`. Read that release's notes for supported
-platforms, checksums, and installation requirements.
+[GitHub Releases](https://github.com/cfal/shoes/releases). Unix archives contain
+`shoes`. The Windows `shoes-x86_64-pc-windows-msvc.zip` archive contains
+`shoes.exe`. Extract the archive and put the executable on your `PATH`, or invoke
+it directly from the extraction directory. Read that release's notes for
+supported platforms, checksums, and installation requirements.
 
 ```sh
 shoes --version
 ```
+
+On Windows, PowerShell can extract and run the binary without installing it
+system-wide.
+
+```powershell
+Expand-Archive .\shoes-x86_64-pc-windows-msvc.zip -DestinationPath .\shoes
+.\shoes\shoes.exe --version
+```
+
+Windows builds do not support TUN, WireGuard, Unix-domain sockets (including
+`path` listeners and `clash_api_path`), remote rule updates or `rule_cache_dir`,
+or binding sockets to an interface with `bind_interface`. Configurations that
+require these features are rejected. Local file-based rule sources remain
+available.
 
 This site's header identifies the documented source revision.
 Development documentation can describe features absent from the latest release.
@@ -62,5 +78,31 @@ a deleted tracked file without Git, run `cargo clean -p shoes` before rebuilding
 Local smoke checks require any explicit
 revision to include `.dirty` when the binary was built from tracked changes;
 omit the revision input to accept either local development form.
+
+## Use as a Rust library
+
+Shoes is not published on crates.io. Depend on it through Git; Cargo pins the commit in `Cargo.lock`:
+
+```toml
+[dependencies]
+shoes = { git = "https://github.com/cfal/shoes" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync"] }
+```
+
+Cargo ignores a dependency's `[patch.crates-io]` table without warning, and Shoes does not compile without
+its nine fork patches. Copy every `[patch]` table (currently `[patch.crates-io]`) from the root `Cargo.toml`
+of the exact revision you depend on (the commit in `Cargo.lock`) into your own root `Cargo.toml`, not from
+master, and keep them in sync when updating. See [`tests/embedding/Cargo.toml`](https://github.com/cfal/shoes/blob/master/tests/embedding/Cargo.toml),
+checked by `python3 scripts/check-embedding-patches.py`.
+
+On Unix, a host runs a TUN service with `config::load_configs`, `config::compile_configs`,
+`dns::build_dns_registry`, and `tun::run_tun_from_config`. See
+[`tests/embedding/src/main.rs`](https://github.com/cfal/shoes/blob/master/tests/embedding/src/main.rs)
+for a complete program that CI builds on Linux. This entry point only runs unmanaged TUN devices:
+`auto_route: true` is not supported and fails, so leave `auto_route` at its default `false`.
+
+Public Rust modules may change between releases, with a changelog entry for each change in
+[`CHANGELOG.md`](https://github.com/cfal/shoes/blob/master/CHANGELOG.md). Git dependencies stay on the
+pinned commit until updated, so review it before updating Shoes.
 
 Continue with [your first configuration](/start/first-config/).

@@ -167,14 +167,7 @@ impl AsyncShutdownMessage for ChannelStream {
         Poll::Ready(Ok(()))
     }
 }
-impl AsyncPing for ChannelStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for ChannelStream {}
 impl AsyncTargetedMessageStream for ChannelStream {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         self.peer
@@ -208,7 +201,7 @@ mod tests {
             vec![crate::address::NetLocationMask::from("0.0.0.0/0").unwrap()],
             ConnectAction::new_allow(
                 None,
-                crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone()),
             ),
         )]));
         let relay = network
@@ -302,7 +295,7 @@ mod tests {
             vec![crate::address::NetLocationMask::from("0.0.0.0/0").unwrap()],
             ConnectAction::new_allow(
                 Some(target),
-                crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone()),
             ),
         )]));
         let relay = UdpRelay::new(selector, resolver, None).unwrap();
@@ -346,7 +339,7 @@ mod tests {
                 vec![crate::address::NetLocationMask::from(mask).unwrap()],
                 ConnectAction::new_allow(
                     Some(target.clone()),
-                    crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                    crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone()),
                 ),
             )]));
             let relay = UdpRelay::new(selector, resolver.clone(), None).unwrap();

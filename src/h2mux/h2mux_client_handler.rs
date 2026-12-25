@@ -5,7 +5,6 @@
 
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
@@ -30,14 +29,14 @@ use super::{H2MuxOptions, MUX_DESTINATION_HOST, MUX_DESTINATION_PORT};
 #[derive(Debug)]
 pub struct H2MuxClientHandler {
     /// Inner protocol handler used to establish connections to the proxy server
-    inner: Arc<dyn TcpClientHandler>,
+    inner: Box<dyn TcpClientHandler>,
     /// H2MUX configuration options
     options: H2MuxOptions,
 }
 
 impl H2MuxClientHandler {
     /// Create a new H2MUX client handler wrapping the given inner handler.
-    pub fn new(inner: Arc<dyn TcpClientHandler>, options: H2MuxOptions) -> Self {
+    pub fn new(inner: Box<dyn TcpClientHandler>, options: H2MuxOptions) -> Self {
         Self { inner, options }
     }
 
@@ -130,15 +129,12 @@ impl H2MuxUdpMessageStream {
     }
 
     fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.write_pos < self.write_buffer.len() {
-            let n = std::task::ready!(
-                Pin::new(&mut self.stream).poll_write(cx, &self.write_buffer[self.write_pos..])
-            )?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.write_pos += n;
-        }
+        std::task::ready!(crate::drain::poll_drain(
+            &mut self.stream,
+            cx,
+            &self.write_buffer,
+            &mut self.write_pos,
+        ))?;
         self.write_buffer.clear();
         self.write_pos = 0;
         Poll::Ready(Ok(()))
@@ -374,3 +370,9 @@ mod tests {
         assert_eq!(&bytes, b"\0\x03abc\0\x04defg");
     }
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::messages(|s| H2MuxUdpMessageStream::new(Box::new(s)), 65535)
+);

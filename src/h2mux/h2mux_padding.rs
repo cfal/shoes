@@ -21,6 +21,7 @@ use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::async_stream::{AsyncPing, AsyncStream};
+use crate::drain::{poll_drain, poll_progress};
 
 use super::h2mux_protocol::{MAX_PADDING, MIN_PADDING};
 
@@ -50,8 +51,6 @@ enum ReadState {
 enum WriteState {
     /// Ready to accept new write
     Ready,
-    /// Frame built, write returned Pending, need to flush then report Ok
-    Pending { pos: usize, payload_len: usize },
     /// Frame partially written, already reported Ok, need to flush before next write
     Partial { pos: usize },
     /// Direct passthrough (padding phase complete)
@@ -228,6 +227,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for H2MuxPaddingStream<S> {
     }
 }
 
+impl<S: AsyncWrite + Unpin> H2MuxPaddingStream<S> {
+    fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let WriteState::Partial { pos } = &mut self.write_state {
+            std::task::ready!(poll_drain(&mut self.inner, cx, &self.write_buffer, pos))?;
+            self.finish_write_flush();
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
 impl<S: AsyncWrite + Unpin> AsyncWrite for H2MuxPaddingStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -235,173 +244,48 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for H2MuxPaddingStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-
-        loop {
-            match this.write_state {
-                WriteState::Passthrough => {
-                    return Pin::new(&mut this.inner).poll_write(cx, buf);
-                }
-
-                WriteState::Pending {
-                    mut pos,
-                    payload_len,
-                } => {
-                    // Flush buffer, then return Ok(payload_len)
-                    while pos < this.write_buffer.len() {
-                        let remaining = &this.write_buffer[pos..];
-                        match Pin::new(&mut this.inner).poll_write(cx, remaining) {
-                            Poll::Ready(Ok(n)) => pos += n,
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            Poll::Pending => {
-                                this.write_state = WriteState::Pending { pos, payload_len };
-                                return Poll::Pending;
-                            }
-                        }
-                    }
-                    this.finish_write_flush();
-                    return Poll::Ready(Ok(payload_len));
-                }
-
-                WriteState::Partial { mut pos } => {
-                    // Flush buffer, then continue to Ready state
-                    while pos < this.write_buffer.len() {
-                        let remaining = &this.write_buffer[pos..];
-                        match Pin::new(&mut this.inner).poll_write(cx, remaining) {
-                            Poll::Ready(Ok(n)) => pos += n,
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            Poll::Pending => {
-                                this.write_state = WriteState::Partial { pos };
-                                return Poll::Pending;
-                            }
-                        }
-                    }
-                    this.finish_write_flush();
-                    // Continue loop to handle new data in Ready state
-                }
-
-                WriteState::Ready => {
-                    if buf.is_empty() {
-                        return Poll::Ready(Ok(0));
-                    }
-
-                    // Build padded frame
-                    let payload_len = buf.len().min(MAX_PAYLOAD_SIZE);
-                    let payload = &buf[..payload_len];
-                    let padding_len = rand::rng().random_range(MIN_PADDING..=MAX_PADDING) as usize;
-
-                    this.write_buffer.clear();
-                    this.write_buffer.put_u16(payload_len as u16);
-                    this.write_buffer.put_u16(padding_len as u16);
-                    this.write_buffer.put_slice(payload);
-                    this.write_buffer
-                        .resize(HEADER_SIZE + payload_len + padding_len, 0);
-
-                    match Pin::new(&mut this.inner).poll_write(cx, &this.write_buffer) {
-                        Poll::Ready(Ok(n)) => {
-                            if n == this.write_buffer.len() {
-                                this.finish_write_flush();
-                            } else {
-                                this.write_state = WriteState::Partial { pos: n };
-                            }
-                            return Poll::Ready(Ok(payload_len));
-                        }
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => {
-                            this.write_state = WriteState::Pending {
-                                pos: 0,
-                                payload_len,
-                            };
-                            return Poll::Pending;
-                        }
-                    }
-                }
-            }
+        std::task::ready!(this.poll_frame(cx))?;
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
-    }
+        if matches!(this.write_state, WriteState::Passthrough) {
+            return poll_progress(&mut this.inner, cx, buf);
+        }
+        // Build padded frame
+        let payload_len = buf.len().min(MAX_PAYLOAD_SIZE);
+        let payload = &buf[..payload_len];
+        let padding_len = rand::rng().random_range(MIN_PADDING..=MAX_PADDING) as usize;
 
+        this.write_buffer.clear();
+        this.write_buffer.put_u16(payload_len as u16);
+        this.write_buffer.put_u16(padding_len as u16);
+        this.write_buffer.put_slice(payload);
+        this.write_buffer
+            .resize(HEADER_SIZE + payload_len + padding_len, 0);
+
+        let pos = match poll_progress(&mut this.inner, cx, &this.write_buffer) {
+            Poll::Ready(Ok(n)) => n,
+            result => {
+                // No prefix reached the wire, so the caller still owns the payload.
+                this.write_buffer.clear();
+                return result;
+            }
+        };
+        if pos == this.write_buffer.len() {
+            this.finish_write_flush();
+        } else {
+            this.write_state = WriteState::Partial { pos };
+        }
+        Poll::Ready(Ok(payload_len))
+    }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-
-        // Drain any pending buffer first
-        match this.write_state {
-            WriteState::Passthrough | WriteState::Ready => {}
-            WriteState::Pending {
-                mut pos,
-                payload_len,
-            } => {
-                while pos < this.write_buffer.len() {
-                    let remaining = &this.write_buffer[pos..];
-                    match Pin::new(&mut this.inner).poll_write(cx, remaining) {
-                        Poll::Ready(Ok(n)) => pos += n,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => {
-                            this.write_state = WriteState::Pending { pos, payload_len };
-                            return Poll::Pending;
-                        }
-                    }
-                }
-                this.finish_write_flush();
-            }
-            WriteState::Partial { mut pos } => {
-                while pos < this.write_buffer.len() {
-                    let remaining = &this.write_buffer[pos..];
-                    match Pin::new(&mut this.inner).poll_write(cx, remaining) {
-                        Poll::Ready(Ok(n)) => pos += n,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => {
-                            this.write_state = WriteState::Partial { pos };
-                            return Poll::Pending;
-                        }
-                    }
-                }
-                this.finish_write_flush();
-            }
-        }
-
+        std::task::ready!(this.poll_frame(cx))?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
-
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-
-        // Drain any pending buffer first
-        match this.write_state {
-            WriteState::Passthrough | WriteState::Ready => {}
-            WriteState::Pending { mut pos, .. } => {
-                while pos < this.write_buffer.len() {
-                    let remaining = &this.write_buffer[pos..];
-                    match Pin::new(&mut this.inner).poll_write(cx, remaining) {
-                        Poll::Ready(Ok(n)) => pos += n,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => {
-                            this.write_state = WriteState::Pending {
-                                pos,
-                                payload_len: 0, // doesn't matter during shutdown
-                            };
-                            return Poll::Pending;
-                        }
-                    }
-                }
-                this.write_buffer.clear();
-                this.write_state = WriteState::Ready;
-            }
-            WriteState::Partial { mut pos } => {
-                while pos < this.write_buffer.len() {
-                    let remaining = &this.write_buffer[pos..];
-                    match Pin::new(&mut this.inner).poll_write(cx, remaining) {
-                        Poll::Ready(Ok(n)) => pos += n,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => {
-                            this.write_state = WriteState::Partial { pos };
-                            return Poll::Pending;
-                        }
-                    }
-                }
-                this.write_buffer.clear();
-                this.write_state = WriteState::Ready;
-            }
-        }
-
+        std::task::ready!(this.poll_frame(cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
@@ -449,13 +333,18 @@ mod tests {
 
             if initially_pending {
                 assert!(futures::poll!(std::pin::pin!(stream.write(payload))).is_pending());
-                assert!(matches!(stream.write_state, WriteState::Pending { .. }));
+                assert!(matches!(stream.write_state, WriteState::Ready));
             } else {
                 assert_eq!(stream.write(payload).await.unwrap(), payload.len());
                 assert!(matches!(stream.write_state, WriteState::Partial { .. }));
             }
-            let expected_wire = stream.write_buffer.to_vec();
-            assert!(futures::poll!(std::pin::pin!(stream.flush())).is_pending());
+            let mut expected_wire = stream.write_buffer.to_vec();
+            if initially_pending {
+                assert!(expected_wire.is_empty());
+                stream.flush().await.unwrap();
+            } else {
+                assert!(futures::poll!(std::pin::pin!(stream.flush())).is_pending());
+            }
 
             for i in 0..FIRST_PADDINGS {
                 inbound.write_all(&[0, 1, 1, 0]).await.unwrap();
@@ -476,6 +365,8 @@ mod tests {
                 match resume {
                     ResumeWrite::Pending => {
                         assert_eq!(stream.write(payload).await.unwrap(), payload.len());
+                        expected_wire = stream.write_buffer.to_vec();
+                        assert_eq!(&expected_wire[4..4 + payload.len()], payload);
                     }
                     ResumeWrite::Partial => {
                         assert_eq!(stream.write(&[]).await.unwrap(), 0);
@@ -657,3 +548,83 @@ mod tests {
         assert_eq!(FIRST_PADDINGS, 16);
     }
 }
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+    use crate::drain::ShortWriter;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn zero_write() {
+        let mut stream = H2MuxPaddingStream::new(ShortWriter::default());
+        stream.inner.zero = true;
+        assert_eq!(stream.write(&[]).await.unwrap(), 0);
+        assert_eq!(
+            stream.write(b"x").await.unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_drain() {
+        for op in 0..3 {
+            for zero in [true, false] {
+                let mut stream = H2MuxPaddingStream::new(ShortWriter::default());
+                stream.write_all(b"abc").await.unwrap();
+                let frame = stream.write_buffer.clone();
+                stream.inner.zero = zero;
+                stream.inner.pending_at = Some(2);
+                let result = match op {
+                    0 => stream.write(&[]).await.map(|_| ()),
+                    1 => stream.flush().await,
+                    _ => stream.shutdown().await,
+                };
+                if zero {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WriteZero)
+                } else {
+                    result.unwrap();
+                    assert_eq!(*stream.inner.bytes.lock().unwrap(), frame);
+                }
+            }
+        }
+    }
+    async fn cancelled() -> H2MuxPaddingStream<ShortWriter> {
+        let mut stream = H2MuxPaddingStream::new(ShortWriter::default());
+        stream.inner.pending_at = Some(0);
+        assert!(futures::poll!(std::pin::pin!(stream.write(b"abandoned"))).is_pending());
+        stream
+    }
+
+    #[tokio::test]
+    async fn shorter_retry() {
+        let mut stream = cancelled().await;
+        assert_eq!(stream.write(b"x").await.unwrap(), 1);
+        stream.flush().await.unwrap();
+        assert_eq!(&stream.inner.bytes.lock().unwrap()[..2], &[0, 1]);
+        assert_eq!(stream.inner.bytes.lock().unwrap()[4], b'x');
+    }
+
+    #[tokio::test]
+    async fn cancelled_flush() {
+        let mut stream = cancelled().await;
+        stream.flush().await.unwrap();
+        assert!(stream.inner.bytes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_shutdown() {
+        let mut stream = cancelled().await;
+        stream.shutdown().await.unwrap();
+        assert!(stream.inner.bytes.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::byte_cases(
+        |a, b| (H2MuxPaddingStream::new(a), H2MuxPaddingStream::new(b)),
+        crate::stream_contract::Close::TruncatedHeader
+    )
+);

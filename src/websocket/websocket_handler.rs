@@ -15,23 +15,33 @@ use super::early_data::{
 };
 use super::early_stream::EarlyWebsocketStream;
 use super::websocket_stream::WebsocketStream;
-use crate::address::ResolvedLocation;
-use crate::async_stream::AsyncMessageStream;
 use crate::async_stream::AsyncStream;
 use crate::config::WebsocketPingType;
 use crate::prepend_stream::PrependStream;
 use crate::stream_reader::StreamReader;
-use crate::tcp::tcp_handler::{
-    ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
-};
+use crate::tcp::tcp_handler::{Layered, TcpClientHandler, TcpServerHandler, TcpServerSetupResult};
 
-#[derive(Debug)]
 pub struct WebsocketServerTarget {
     pub matching_path: Option<String>,
     pub matching_headers: Option<FxHashMap<String, String>>,
     pub early_data: EarlyData,
     pub ping_type: WebsocketPingType,
     pub handler: Box<dyn TcpServerHandler>,
+}
+
+impl std::fmt::Debug for WebsocketServerTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebsocketServerTarget")
+            .field("matching_path", &self.matching_path)
+            .field(
+                "matching_headers",
+                &self.matching_headers.as_ref().map(|headers| headers.keys()),
+            )
+            .field("early_data", &self.early_data)
+            .field("ping_type", &self.ping_type)
+            .field("handler", &self.handler)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -156,12 +166,13 @@ mod request_tests {
                     "type: websocket\n{headers}protocol: {{type: noop}}\n"
                 ))
                 .unwrap();
-                let handler = crate::tcp::tcp_client_handler_factory::create_tcp_client_handler(
-                    config,
-                    &crate::address::NetLocation::from_str(authority, None).unwrap(),
-                    Arc::new(NativeResolver::new()),
-                )
-                .unwrap();
+                let handler =
+                    crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_handler(
+                        config,
+                        &crate::address::NetLocation::from_str(authority, None).unwrap(),
+                        Arc::new(NativeResolver::new()),
+                    )
+                    .unwrap();
                 let expected = override_host.unwrap_or(authority).to_owned();
                 let check = async {
                     let mut io: Box<dyn AsyncStream> = Box::new(peer);
@@ -435,13 +446,28 @@ pub struct WebsocketTcpClientHandler {
     handler: Box<dyn TcpClientHandler>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct ClientHandshake {
     authority: String,
     matching_path: Option<String>,
     matching_headers: Option<FxHashMap<String, String>>,
     pub ping_type: WebsocketPingType,
     pub early_data: EarlyData,
+}
+
+impl std::fmt::Debug for ClientHandshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientHandshake")
+            .field("authority", &self.authority)
+            .field("matching_path", &self.matching_path)
+            .field(
+                "matching_headers",
+                &self.matching_headers.as_ref().map(|headers| headers.keys()),
+            )
+            .field("ping_type", &self.ping_type)
+            .field("early_data", &self.early_data)
+            .finish()
+    }
 }
 
 impl WebsocketTcpClientHandler {
@@ -467,20 +493,6 @@ impl WebsocketTcpClientHandler {
     pub fn with_early_data(mut self, max: usize, header: Option<&str>) -> Self {
         Arc::make_mut(&mut self.handshake).early_data = EarlyData::new(max, header);
         self
-    }
-
-    async fn setup_client_stream_common(
-        &self,
-        client_stream: Box<dyn AsyncStream>,
-    ) -> std::io::Result<Box<dyn AsyncStream>> {
-        if self.handshake.early_data.max > 0 {
-            Ok(Box::new(EarlyWebsocketStream::new(
-                client_stream,
-                self.handshake.clone(),
-            )))
-        } else {
-            Ok(Box::new(self.handshake.upgrade(client_stream, &[]).await?))
-        }
     }
 }
 
@@ -593,62 +605,23 @@ impl ClientHandshake {
     }
 }
 
-#[async_trait]
-impl TcpClientHandler for WebsocketTcpClientHandler {
-    fn has_session_pool(&self) -> bool {
-        self.handler.has_session_pool()
+impl Layered for WebsocketTcpClientHandler {
+    fn inner(&self) -> &dyn TcpClientHandler {
+        self.handler.as_ref()
     }
 
-    async fn connect_client_tcp(
-        &self,
-        transport: ClientTransport<'_>,
-        target: ResolvedLocation,
-    ) -> std::io::Result<TcpClientSetupResult> {
-        let transport = transport.wrap(|stream| self.setup_client_stream_common(stream));
-        self.handler.connect_client_tcp(transport, target).await
-    }
-
-    async fn connect_client_udp(
-        &self,
-        transport: ClientTransport<'_>,
-        target: ResolvedLocation,
-    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        let transport = transport.wrap(|stream| self.setup_client_stream_common(stream));
-        self.handler.connect_client_udp(transport, target).await
-    }
-
-    async fn prepare_target(
-        &self,
-        target: ResolvedLocation,
-        resolver: &std::sync::Arc<dyn crate::resolver::Resolver>,
-    ) -> std::io::Result<ResolvedLocation> {
-        self.handler.prepare_target(target, resolver).await
-    }
-
-    async fn setup_client_tcp_stream(
+    async fn wrap_stream(
         &self,
         client_stream: Box<dyn AsyncStream>,
-        remote_location: ResolvedLocation,
-    ) -> std::io::Result<TcpClientSetupResult> {
-        let websocket_stream = self.setup_client_stream_common(client_stream).await?;
-        self.handler
-            .setup_client_tcp_stream(websocket_stream, remote_location)
-            .await
-    }
-
-    fn supports_udp_over_tcp(&self) -> bool {
-        self.handler.supports_udp_over_tcp()
-    }
-
-    async fn setup_client_udp_bidirectional(
-        &self,
-        client_stream: Box<dyn AsyncStream>,
-        target: ResolvedLocation,
-    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        let websocket_stream = self.setup_client_stream_common(client_stream).await?;
-        self.handler
-            .setup_client_udp_bidirectional(websocket_stream, target)
-            .await
+    ) -> std::io::Result<Box<dyn AsyncStream>> {
+        if self.handshake.early_data.max > 0 {
+            Ok(Box::new(EarlyWebsocketStream::new(
+                client_stream,
+                self.handshake.clone(),
+            )))
+        } else {
+            Ok(Box::new(self.handshake.upgrade(client_stream, &[]).await?))
+        }
     }
 }
 
@@ -730,7 +703,7 @@ fn create_websocket_key() -> String {
     BASE64.encode(key)
 }
 
-fn create_websocket_key_response(key: String) -> String {
+pub(crate) fn create_websocket_key_response(key: String) -> String {
     const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     let mut input = key.into_bytes();
     input.extend_from_slice(WS_GUID);

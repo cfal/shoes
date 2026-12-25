@@ -7,16 +7,20 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::address::{Address, NetLocation, ResolvedLocation};
+use crate::address_codec::{SOCKS, location_len, parse_name};
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
 use crate::socks5_udp_relay::Socks5UdpRelayStream;
+use crate::special_destination::{
+    SpecialDestinationAction as Action, SpecialDestinationProtocol, special_destination_action,
+};
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{
-    TcpClientHandler, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
+    ConnectFailure, TcpClientHandler, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
 };
-use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS, UotV1ServerStream, UotV2Stream};
+use crate::uot::{UotV1ServerStream, UotV2Stream};
 use crate::util::write_all;
 
 pub const VER_SOCKS5: u8 = 0x05;
@@ -25,10 +29,6 @@ pub const VER_AUTH: u8 = 0x01;
 pub const METHOD_NONE: u8 = 0x00;
 pub const METHOD_USERNAME: u8 = 0x02;
 pub const METHOD_INVALID: u8 = 0xff;
-
-pub const ADDR_TYPE_IPV4: u8 = 0x01;
-pub const ADDR_TYPE_DOMAIN_NAME: u8 = 0x03;
-pub const ADDR_TYPE_IPV6: u8 = 0x04;
 
 pub const RESULT_SUCCESS: u8 = 0x0;
 const RESULT_FAILURE: u8 = 0x01;
@@ -41,7 +41,6 @@ pub const REPLY_SUCCESS: u8 = 0x00;
 pub const REPLY_GENERAL_FAILURE: u8 = 0x01;
 pub const REPLY_COMMAND_NOT_SUPPORTED: u8 = 0x07;
 
-#[derive(Debug)]
 pub struct SocksTcpServerHandler {
     auth_info: Option<(String, String)>,
     /// Enable UDP functionality (UDP ASSOCIATE and UDP-over-TCP)
@@ -52,6 +51,16 @@ pub struct SocksTcpServerHandler {
     proxy_selector: Arc<ClientProxySelector>,
     /// DNS resolver
     resolver: Arc<dyn Resolver>,
+}
+
+impl std::fmt::Debug for SocksTcpServerHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SocksTcpServerHandler")
+            .field("udp_enabled", &self.udp_enabled)
+            .field("bind_ip", &self.bind_ip)
+            .field("auth_info", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl SocksTcpServerHandler {
@@ -291,16 +300,17 @@ pub async fn setup_socks_server_stream_inner(
 
     let location = read_location(&mut server_stream, &mut stream_reader).await?;
 
-    // Checks for UDP-over-TCP (UoT) magic addresses.
-    if let Address::Hostname(host) = location.address() {
-        if host == UOT_V1_MAGIC_ADDRESS {
-            if udp_bind_ip.is_none() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "UDP-over-TCP not enabled",
-                ));
-            }
-
+    match special_destination_action(SpecialDestinationProtocol::Socks, &location) {
+        // SOCKS has no multiplexing to offer, so a mux name is forwarded as written.
+        Action::Forward | Action::H2Mux | Action::RejectH2Mux => {}
+        // The V2 header is not read when UDP is off, so both versions are refused alike.
+        Action::UotV1 | Action::UotV2 if udp_bind_ip.is_none() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "UDP-over-TCP not enabled",
+            ));
+        }
+        Action::UotV1 => {
             // UoT V1: Multi-destination UDP (ATYP + address + port + length + data per packet).
             write_all(&mut server_stream, connection_success_response).await?;
             server_stream.flush().await?;
@@ -322,14 +332,8 @@ pub async fn setup_socks_server_stream_inner(
                 need_initial_flush: false,
                 proxy_selector: proxy_selector.clone(),
             });
-        } else if host == UOT_V2_MAGIC_ADDRESS {
-            if udp_bind_ip.is_none() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "UDP-over-TCP not enabled",
-                ));
-            }
-
+        }
+        Action::UotV2 => {
             // UoT V2: Request format is isConnect(u8) + ATYP + address + port.
             write_all(&mut server_stream, connection_success_response).await?;
             server_stream.flush().await?;
@@ -456,47 +460,31 @@ async fn handle_udp_associate(
 /// Build a SOCKS5 error response.
 fn build_error_response(reply_code: u8) -> Vec<u8> {
     vec![
-        VER_SOCKS5,
-        reply_code,
-        0x00, // RSV
-        ADDR_TYPE_IPV4,
-        0,
-        0,
-        0,
-        0, // 0.0.0.0
-        0,
-        0, // port 0
+        VER_SOCKS5, reply_code, 0x00, // RSV
+        SOCKS.ipv4, 0, 0, 0, 0, // 0.0.0.0
+        0, 0, // port 0
     ]
 }
 
-fn connect_failure_response(kind: std::io::ErrorKind) -> Vec<u8> {
+fn connect_failure_response(failure: ConnectFailure) -> Vec<u8> {
     use std::io::ErrorKind;
-    build_error_response(match kind {
-        ErrorKind::PermissionDenied => 2,
-        ErrorKind::NetworkUnreachable => 3,
-        ErrorKind::HostUnreachable | ErrorKind::NotFound | ErrorKind::AddrNotAvailable => 4,
-        ErrorKind::ConnectionRefused => 5,
+    build_error_response(match failure {
+        ConnectFailure::Blocked => 2,
+        ConnectFailure::Dial(ErrorKind::NetworkUnreachable) => 3,
+        ConnectFailure::Dial(
+            ErrorKind::HostUnreachable | ErrorKind::NotFound | ErrorKind::AddrNotAvailable,
+        ) => 4,
+        ConnectFailure::Dial(ErrorKind::ConnectionRefused) => 5,
         _ => REPLY_GENERAL_FAILURE,
     })
 }
 
 /// Build a SOCKS5 UDP ASSOCIATE success response.
 fn build_udp_associate_response(bound_addr: SocketAddr) -> Vec<u8> {
-    let mut response = vec![VER_SOCKS5, REPLY_SUCCESS, 0x00];
-
-    match SocketAddr::new(bound_addr.ip().to_canonical(), bound_addr.port()) {
-        SocketAddr::V4(v4) => {
-            response.push(ADDR_TYPE_IPV4);
-            response.extend_from_slice(&v4.ip().octets());
-            response.extend_from_slice(&v4.port().to_be_bytes());
-        }
-        SocketAddr::V6(v6) => {
-            response.push(ADDR_TYPE_IPV6);
-            response.extend_from_slice(&v6.ip().octets());
-            response.extend_from_slice(&v6.port().to_be_bytes());
-        }
-    }
-
+    let bound = NetLocation::from_ip_addr(bound_addr.ip().to_canonical(), bound_addr.port());
+    let mut response = Vec::with_capacity(3 + location_len(&bound));
+    response.extend_from_slice(&[VER_SOCKS5, REPLY_SUCCESS, 0]);
+    SOCKS.put(&mut response, &bound);
     response
 }
 
@@ -543,10 +531,18 @@ async fn monitor_tcp_close(stream: &mut Box<dyn AsyncStream>) -> std::io::Result
     }
 }
 
-#[derive(Debug)]
 pub struct SocksTcpClientHandler {
     method: u8,
     auth_request: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for SocksTcpClientHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SocksTcpClientHandler")
+            .field("method", &self.method)
+            .field("auth_request", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl SocksTcpClientHandler {
@@ -682,70 +678,9 @@ pub async fn read_location<T: AsyncReadExt + Unpin>(
     stream: &mut T,
     stream_reader: &mut StreamReader,
 ) -> std::io::Result<NetLocation> {
-    let address_type = stream_reader.read_u8(stream).await?;
-    match address_type {
-        ADDR_TYPE_IPV4 => {
-            let address_bytes = stream_reader.read_slice(stream, 6).await?;
-
-            let v4addr = Ipv4Addr::new(
-                address_bytes[0],
-                address_bytes[1],
-                address_bytes[2],
-                address_bytes[3],
-            );
-
-            let port = u16::from_be_bytes(address_bytes[4..6].try_into().unwrap());
-
-            Ok(NetLocation::new(Address::Ipv4(v4addr), port))
-        }
-        ADDR_TYPE_IPV6 => {
-            let address_bytes = stream_reader.read_slice(stream, 18).await?;
-
-            let v6addr = std::net::Ipv6Addr::new(
-                u16::from_be_bytes(address_bytes[0..2].try_into().unwrap()),
-                u16::from_be_bytes(address_bytes[2..4].try_into().unwrap()),
-                u16::from_be_bytes(address_bytes[4..6].try_into().unwrap()),
-                u16::from_be_bytes(address_bytes[6..8].try_into().unwrap()),
-                u16::from_be_bytes(address_bytes[8..10].try_into().unwrap()),
-                u16::from_be_bytes(address_bytes[10..12].try_into().unwrap()),
-                u16::from_be_bytes(address_bytes[12..14].try_into().unwrap()),
-                u16::from_be_bytes(address_bytes[14..16].try_into().unwrap()),
-            );
-
-            let port = u16::from_be_bytes(address_bytes[16..18].try_into().unwrap());
-
-            Ok(NetLocation::new(Address::Ipv6(v6addr), port))
-        }
-        ADDR_TYPE_DOMAIN_NAME => {
-            let address_len = stream_reader.read_u8(stream).await? as usize;
-
-            let address_bytes = stream_reader.read_slice(stream, address_len + 2).await?;
-
-            let address_str = match std::str::from_utf8(&address_bytes[0..address_len]) {
-                Ok(s) => s,
-                Err(e) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("Failed to decode address: {e}"),
-                    ));
-                }
-            };
-
-            let port = u16::from_be_bytes(
-                address_bytes[address_len..address_len + 2]
-                    .try_into()
-                    .unwrap(),
-            );
-
-            // Parses as Address since some clients pass IP addresses as hostnames.
-            Ok(NetLocation::new(Address::from(address_str)?, port))
-        }
-
-        _ => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("Unknown address type: {address_type}"),
-        )),
-    }
+    SOCKS
+        .read(stream, Some(stream_reader), unknown_type, parse_name)
+        .await
 }
 
 /// Read a SOCKS5-format address directly from an AsyncRead stream.
@@ -760,84 +695,28 @@ pub async fn read_location<T: AsyncReadExt + Unpin>(
 pub async fn read_location_direct<T: AsyncReadExt + Unpin>(
     stream: &mut T,
 ) -> std::io::Result<NetLocation> {
-    let mut addr_type = [0u8; 1];
-    stream.read_exact(&mut addr_type).await?;
+    SOCKS.read(stream, None, unknown_type, parse_name).await
+}
 
-    match addr_type[0] {
-        ADDR_TYPE_IPV4 => {
-            let mut buf = [0u8; 6];
-            stream.read_exact(&mut buf).await?;
-            let addr = Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]);
-            let port = u16::from_be_bytes([buf[4], buf[5]]);
-            Ok(NetLocation::new(Address::Ipv4(addr), port))
-        }
-        ADDR_TYPE_IPV6 => {
-            let mut buf = [0u8; 18];
-            stream.read_exact(&mut buf).await?;
-            let addr = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&buf[0..16]).unwrap());
-            let port = u16::from_be_bytes([buf[16], buf[17]]);
-            Ok(NetLocation::new(Address::Ipv6(addr), port))
-        }
-        ADDR_TYPE_DOMAIN_NAME => {
-            let mut len = [0u8; 1];
-            stream.read_exact(&mut len).await?;
-            let domain_len = len[0] as usize;
-
-            let mut buf = vec![0u8; domain_len + 2];
-            stream.read_exact(&mut buf).await?;
-
-            let domain = std::str::from_utf8(&buf[..domain_len]).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("Invalid domain encoding: {e}"),
-                )
-            })?;
-            let port = u16::from_be_bytes([buf[domain_len], buf[domain_len + 1]]);
-
-            // Parse as Address to handle IP literals passed as domain
-            Ok(NetLocation::new(Address::from(domain)?, port))
-        }
-        _ => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("Unknown address type: {}", addr_type[0]),
-        )),
-    }
+fn unknown_type(tag: u8) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("Unknown address type: {tag}"),
+    )
 }
 
 pub fn write_location_to_vec(location: &NetLocation) -> std::io::Result<Vec<u8>> {
-    let (address, port) = location.components();
-    let mut vec = match address {
-        Address::Ipv4(v4addr) => {
-            let mut vec = Vec::with_capacity(7);
-            vec.push(ADDR_TYPE_IPV4);
-            vec.extend_from_slice(&v4addr.octets());
-            vec
-        }
-        Address::Ipv6(v6addr) => {
-            let mut vec = Vec::with_capacity(19);
-            vec.push(ADDR_TYPE_IPV6);
-            vec.extend_from_slice(&v6addr.octets());
-            vec
-        }
-        Address::Hostname(domain_name) => {
-            let domain_name_bytes = domain_name.as_bytes();
-            let length = u8::try_from(domain_name_bytes.len()).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "SOCKS hostname exceeds 255 bytes",
-                )
-            })?;
-            let mut vec = Vec::with_capacity(4 + domain_name_bytes.len());
-            vec.push(ADDR_TYPE_DOMAIN_NAME);
-            vec.push(length);
-            vec.extend_from_slice(domain_name_bytes);
-            vec
-        }
-    };
-
-    vec.push((port >> 8) as u8);
-    vec.push((port & 0xff) as u8);
-    Ok(vec)
+    if let Address::Hostname(name) = location.address()
+        && name.len() > 255
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "SOCKS hostname exceeds 255 bytes",
+        ));
+    }
+    let mut out = Vec::with_capacity(location_len(location));
+    SOCKS.put(&mut out, location);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -849,6 +728,20 @@ mod tests {
     use std::time::Duration;
     use tokio::io::DuplexStream;
 
+    #[test]
+    fn udp_bind_reply_canonicalizes_mapped_ipv4_and_keeps_ipv6() {
+        assert_eq!(
+            build_udp_associate_response("[::ffff:192.0.2.1]:4660".parse().unwrap()),
+            [5, 0, 0, 1, 192, 0, 2, 1, 0x12, 0x34]
+        );
+        assert_eq!(
+            build_udp_associate_response("[::1]:4660".parse().unwrap()),
+            [
+                5, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x12, 0x34
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn wildcard_udp_replies_use_control_local_address_through_wrappers() {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -858,13 +751,18 @@ mod tests {
                         .parse()
                         .unwrap();
                     let loopback: IpAddr = if ipv6 { "::1" } else { "127.0.0.1" }.parse().unwrap();
-                    let listener = tokio::net::TcpListener::bind((wildcard, 0)).await.unwrap();
+                    let listener = crate::socket_util::new_tcp_listener(
+                        std::net::SocketAddr::new(wildcard, 0),
+                        16,
+                        None,
+                    )
+                    .unwrap();
                     let echo = tokio::net::UdpSocket::bind((loopback, 0)).await.unwrap();
                     let target = echo.local_addr().unwrap();
                     let resolver: Arc<dyn Resolver> =
                         Arc::new(crate::resolver::NativeResolver::new());
                     let selector = Arc::new(
-                        crate::tcp::tcp_client_handler_factory::create_test_selector(
+                        crate::tcp_factory::tcp_client_handler_factory::create_test_selector(
                             vec![crate::config::ResolvedRuleConfig::default()],
                             resolver.clone(),
                         )
@@ -1300,3 +1198,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod wire_vectors;

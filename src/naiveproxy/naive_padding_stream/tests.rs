@@ -225,16 +225,9 @@ async fn batched_flushes_do_not_duplicate_pending_naive_frames() {
         PaddingDirection::Server,
         PaddingType::Variant1,
     );
-    crate::copy_bidirectional::copy_bidirectional_with_sizes(
-        &mut source,
-        &mut writer,
-        false,
-        false,
-        512,
-        512,
-    )
-    .await
-    .unwrap();
+    crate::copy_bidirectional::copy_buffered(&mut source, &mut writer, 512)
+        .await
+        .unwrap();
     let mut reader = NaivePaddingStream::new(
         MockStream::from_data(writer.inner.written),
         PaddingDirection::Client,

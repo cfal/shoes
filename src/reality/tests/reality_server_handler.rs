@@ -169,7 +169,7 @@ async fn incompatible_hellos_and_small_targets_forward_unchanged() {
         configs, separate_target_records, target_with_unknown_extension, write_record_header,
     };
     use crate::reality::{CipherSuite, mldsa65_signing_key};
-    use crate::tcp::socket_connector_impl::SocketConnectorImpl;
+    use crate::tcp_factory::socket_connector_impl::SocketConnectorImpl;
 
     for case in [
         "small",
@@ -340,7 +340,7 @@ async fn incompatible_hellos_and_small_targets_forward_unchanged() {
         flight.extend_from_slice(b"pending");
         peer.write_all(&flight).await.unwrap();
         let mut io: Box<dyn AsyncStream> = Box::new(io);
-        let parsed = crate::shadow_tls::read_client_hello(&mut io).await.unwrap();
+        let parsed = crate::tls::wire::read_client_hello(&mut io).await.unwrap();
         assert!(parsed.supports_tls13);
         assert_eq!(parsed.client_reader.unparsed_data(), b"pending");
         let decoy_io = async {
@@ -407,7 +407,7 @@ async fn authenticated_non_vision_oversized_preread_returns_error_without_panick
     use crate::client_proxy_chain::InitialHopEntry;
     use crate::port_forward_handler::PortForwardServerHandler;
     use crate::reality::RealityClientConfig;
-    use crate::tcp::socket_connector_impl::SocketConnectorImpl;
+    use crate::tcp_factory::socket_connector_impl::SocketConnectorImpl;
     use aws_lc_rs::agreement;
 
     let private_key = [1; 32];
@@ -486,7 +486,7 @@ async fn authenticated_non_vision_oversized_preread_returns_error_without_panick
         flight.extend_from_slice(&[0x17, 0x03, 0x03, 0, 1, 0].repeat(6000));
         peer.write_all(&flight).await.unwrap();
         let mut io: Box<dyn AsyncStream> = Box::new(io);
-        let parsed = crate::shadow_tls::read_client_hello(&mut io).await.unwrap();
+        let parsed = crate::tls::wire::read_client_hello(&mut io).await.unwrap();
         assert!(parsed.client_reader.unparsed_data().len() > 33290);
 
         let decoy_io = async {
@@ -515,7 +515,7 @@ async fn authenticated_vless_handoff_flushes_buffered_response() {
     use crate::client_proxy_chain::InitialHopEntry;
     use crate::reality::CipherSuite;
     use crate::reality::tests::reality_fixtures::configs;
-    use crate::tcp::socket_connector_impl::SocketConnectorImpl;
+    use crate::tcp_factory::socket_connector_impl::SocketConnectorImpl;
     use crate::vless::vless_server_handler::VlessTcpServerHandler;
 
     const USER_ID: &str = "b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4";
@@ -567,7 +567,7 @@ async fn authenticated_vless_handoff_flushes_buffered_response() {
     let (io, mut peer) = tokio::io::duplex(64);
     let server = async {
         let mut io: Box<dyn AsyncStream> = Box::new(FlushGatedStream::new(io));
-        let parsed = crate::shadow_tls::read_client_hello(&mut io).await.unwrap();
+        let parsed = crate::tls::wire::read_client_hello(&mut io).await.unwrap();
         let setup = setup_reality_server_stream(io, &target, parsed, &resolver)
             .await
             .unwrap();

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::address::NetLocation;
-use crate::h2mux::{H2MuxOptions, MuxProtocol};
+use crate::h2mux::H2MuxOptions;
 use crate::option_util::{NoneOrOne, NoneOrSome};
 
 use super::common::{
@@ -16,24 +16,9 @@ use super::shadowsocks::ShadowsocksConfig;
 use super::transport::{ClientQuicConfig, TcpConfig, Transport};
 
 /// Configuration for h2mux (HTTP/2 multiplexing) on protocols that support it.
-///
-/// H2MUX multiplexes multiple proxy streams over a single HTTP/2 connection,
-/// reducing connection overhead and improving performance for many concurrent streams.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(PartialEq, Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct H2MuxConfig {
-    /// Maximum number of connections to maintain
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_connections: Option<u32>,
-
-    /// Minimum number of streams before opening a new connection
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_streams: Option<u32>,
-
-    /// Maximum number of streams per connection (0 = unlimited)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_streams: Option<u32>,
-
     /// Enable padding for traffic obfuscation
     #[serde(default, skip_serializing_if = "is_false")]
     pub padding: bool,
@@ -43,38 +28,9 @@ impl H2MuxConfig {
     /// Converts this config to H2MuxOptions for the client handler.
     pub fn to_options(&self) -> H2MuxOptions {
         H2MuxOptions {
-            protocol: MuxProtocol::H2Mux,
-            max_connections: self.max_connections.unwrap_or(4),
-            min_streams: self.min_streams.unwrap_or(4),
-            max_streams: self.max_streams.unwrap_or(0),
             padding: self.padding,
         }
     }
-}
-
-/// Custom deserializer for ClientProxyConfig::Shadowsocks
-fn deserialize_shadowsocks_client<'de, D>(
-    deserializer: D,
-) -> Result<(ShadowsocksConfig, bool), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error;
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct ShadowsocksClientTemp {
-        cipher: String,
-        password: String,
-        #[serde(default = "default_true")]
-        udp_enabled: bool,
-    }
-
-    let temp = ShadowsocksClientTemp::deserialize(deserializer)?;
-    let config = ShadowsocksConfig::from_client_fields(&temp.cipher, &temp.password)
-        .map_err(Error::custom)?;
-
-    Ok((config, temp.udp_enabled))
 }
 
 /// Custom serializer for ClientProxyConfig::Shadowsocks - flattens config fields
@@ -98,29 +54,6 @@ where
     state.end()
 }
 
-/// Custom deserializer for ClientProxyConfig::Snell - flattens config fields
-fn deserialize_snell_client<'de, D>(deserializer: D) -> Result<(ShadowsocksConfig, bool), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error;
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct SnellClientTemp {
-        cipher: String,
-        password: String,
-        #[serde(default = "default_true")]
-        udp_enabled: bool,
-    }
-
-    let temp = SnellClientTemp::deserialize(deserializer)?;
-    let config =
-        ShadowsocksConfig::from_fields(&temp.cipher, &temp.password).map_err(Error::custom)?;
-
-    Ok((config, temp.udp_enabled))
-}
-
 /// Custom serializer for ClientProxyConfig::Snell - flattens config fields
 fn serialize_snell_client<S>(
     config: &ShadowsocksConfig,
@@ -140,165 +73,6 @@ where
         state.serialize_field("udp_enabled", udp_enabled)?;
     }
     state.end()
-}
-
-/// Custom deserializer for ClientProxyConfig::Vmess that validates legacy aead field
-fn deserialize_vmess_client<'de, D>(
-    deserializer: D,
-) -> Result<(String, String, bool, Option<H2MuxConfig>), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error;
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct VmessClientTemp {
-        cipher: String,
-        user_id: String,
-        #[serde(default, alias = "force_aead")]
-        aead: Option<bool>,
-        #[serde(default = "default_true")]
-        udp_enabled: bool,
-        #[serde(default)]
-        h2mux: Option<H2MuxConfig>,
-    }
-
-    let temp = VmessClientTemp::deserialize(deserializer)?;
-
-    // Check if aead/force_aead was explicitly set
-    if let Some(aead_value) = temp.aead {
-        if !aead_value {
-            return Err(Error::custom(
-                "Non-AEAD VMess mode (aead=false or force_aead=false) is no longer supported. \
-                 Please remove the aead/force_aead field from your configuration, or set it to true.",
-            ));
-        }
-        // Warn about deprecated field
-        log::warn!(
-            "The 'aead'/'force_aead' field in VMess client configuration is deprecated and will be removed in a future version. \
-             AEAD mode is now always enabled. Please remove this field from your configuration."
-        );
-    }
-
-    Ok((temp.cipher, temp.user_id, temp.udp_enabled, temp.h2mux))
-}
-
-/// Custom deserializer for TlsClientConfig that handles deprecated shadowtls_password field
-fn deserialize_tls_client_config<'de, D>(deserializer: D) -> Result<TlsClientConfig, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error;
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct TlsClientConfigTemp {
-        #[serde(default)]
-        key_exchange_groups: super::tls::TlsKeyExchangeGroups,
-        #[serde(default = "default_true")]
-        verify: bool,
-        #[serde(alias = "server_fingerprint", default)]
-        server_fingerprints: NoneOrSome<String>,
-        #[serde(default)]
-        sni_hostname: NoneOrOne<String>,
-        #[serde(alias = "alpn_protocol", default)]
-        alpn_protocols: NoneOrSome<String>,
-        #[serde(default)]
-        tls_buffer_size: Option<usize>,
-        #[serde(default)]
-        key: Option<String>,
-        #[serde(default)]
-        cert: Option<String>,
-        #[serde(default)]
-        shadowtls_password: Option<String>,
-        #[serde(default)]
-        vision: bool,
-        protocol: Box<ClientProxyConfig>,
-    }
-
-    let temp = TlsClientConfigTemp::deserialize(deserializer)?;
-
-    // Check for mutually exclusive fields
-    if temp.vision && temp.shadowtls_password.is_some() {
-        return Err(Error::custom(
-            "TLS client config cannot have both vision=true and shadowtls_password set. \
-             Vision and ShadowTLS are incompatible. \
-             Use either 'vision: true' with regular TLS, or 'type: shadowtls' for ShadowTLS.",
-        ));
-    }
-
-    // Check if deprecated shadowtls_password was used
-    if let Some(password) = temp.shadowtls_password {
-        if !temp.key_exchange_groups.is_default() {
-            return Err(Error::custom(
-                "key_exchange_groups requires ordinary TLS, not deprecated shadowtls_password",
-            ));
-        }
-        log::warn!(
-            "The 'shadowtls_password' field in TLS client configuration is deprecated. \
-             Please use 'type: shadowtls' with 'password' field instead. \
-             This field will be removed in a future version."
-        );
-
-        // Transform to ShadowTLS variant internally by wrapping protocol
-        return Ok(TlsClientConfig {
-            key_exchange_groups: temp.key_exchange_groups,
-            verify: temp.verify,
-            server_fingerprints: temp.server_fingerprints,
-            sni_hostname: temp.sni_hostname.clone(),
-            alpn_protocols: temp.alpn_protocols,
-            tls_buffer_size: temp.tls_buffer_size,
-            key: temp.key,
-            cert: temp.cert,
-            vision: false,
-            protocol: Box::new(ClientProxyConfig::ShadowTls {
-                password,
-                sni_hostname: temp.sni_hostname.into_option(),
-                protocol: temp.protocol,
-            }),
-        });
-    }
-
-    // Normal case - no shadowtls_password
-    Ok(TlsClientConfig {
-        key_exchange_groups: temp.key_exchange_groups,
-        verify: temp.verify,
-        server_fingerprints: temp.server_fingerprints,
-        sni_hostname: temp.sni_hostname,
-        alpn_protocols: temp.alpn_protocols,
-        tls_buffer_size: temp.tls_buffer_size,
-        key: temp.key,
-        cert: temp.cert,
-        vision: temp.vision,
-        protocol: temp.protocol,
-    })
-}
-
-/// Variant deserializer for Tls in ClientProxyConfig enum
-fn deserialize_tls_variant<'de, D>(deserializer: D) -> Result<TlsClientConfig, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    deserialize_tls_client_config(deserializer)
-}
-
-fn deserialize_shadowtls_variant<'de, D>(
-    deserializer: D,
-) -> Result<(String, Option<String>, Box<ClientProxyConfig>), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct ShadowTlsFields {
-        password: String,
-        #[serde(default)]
-        sni_hostname: Option<String>,
-        protocol: Box<ClientProxyConfig>,
-    }
-    let fields = ShadowTlsFields::deserialize(deserializer)?;
-    Ok((fields.password, fields.sni_hostname, fields.protocol))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -377,7 +151,7 @@ impl Default for ClientConfig {
             control: None,
             bind_interface: NoneOrOne::None,
             address: unspecified_address(),
-            protocol: ClientProxyConfig::Direct,
+            protocol: ClientProxyConfig::Direct {},
             transport: Transport::default(),
             tcp_settings: None,
             quic_settings: None,
@@ -425,12 +199,12 @@ pub enum HttpVersion {
     H2,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ClientProxyConfig {
     #[serde(rename = "sudoku_mask")]
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ClientProxyConfig>),
-    Direct,
+    Direct {},
     Wireguard(Box<super::wireguard::WireguardClientConfig>),
     #[serde(alias = "hy2")]
     Hysteria2(super::quic_client::Hysteria2ClientConfig),
@@ -438,8 +212,10 @@ pub enum ClientProxyConfig {
     Tuic(super::quic_client::TuicClientConfig),
     Http {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         username: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: Option<String>,
         /// When true, resolve hostnames to IP addresses before passing to HTTP CONNECT.
         /// Used when the upstream proxy blocks by hostname.
@@ -451,13 +227,15 @@ pub enum ClientProxyConfig {
     #[serde(alias = "socks5")]
     Socks {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         username: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: Option<String>,
     },
     #[serde(
         alias = "ss",
-        deserialize_with = "deserialize_shadowsocks_client",
+        deserialize_with = "super::shadowsocks::deserialize_shadowsocks_client",
         serialize_with = "serialize_shadowsocks_client"
     )]
     Shadowsocks {
@@ -465,7 +243,7 @@ pub enum ClientProxyConfig {
         udp_enabled: bool,
     },
     #[serde(
-        deserialize_with = "deserialize_snell_client",
+        deserialize_with = "super::shadowsocks::deserialize_shared",
         serialize_with = "serialize_snell_client"
     )]
     Snell {
@@ -473,6 +251,7 @@ pub enum ClientProxyConfig {
         udp_enabled: bool,
     },
     Vless {
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         user_id: String,
         #[serde(
             default,
@@ -495,6 +274,7 @@ pub enum ClientProxyConfig {
         h2mux: Option<H2MuxConfig>,
     },
     Trojan {
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shadowsocks: Option<ShadowsocksConfig>,
@@ -504,9 +284,12 @@ pub enum ClientProxyConfig {
     },
     Reality {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         mldsa65_verify: Option<String>,
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         public_key: String,
         #[serde(default = "default_reality_client_short_id")]
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         short_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sni_hostname: Option<String>,
@@ -528,12 +311,9 @@ pub enum ClientProxyConfig {
 
         protocol: Box<ClientProxyConfig>,
     },
-    #[serde(
-        alias = "shadowtls",
-        deserialize_with = "deserialize_shadowtls_variant"
-    )]
     ShadowTls {
         /// ShadowTLS password for authentication
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: String,
 
         /// Optional SNI hostname override
@@ -543,11 +323,10 @@ pub enum ClientProxyConfig {
         /// Inner protocol (typically VLESS, Trojan, etc.)
         protocol: Box<ClientProxyConfig>,
     },
-    #[serde(deserialize_with = "deserialize_tls_variant")]
     Tls(TlsClientConfig),
-    #[serde(deserialize_with = "deserialize_vmess_client")]
     Vmess {
         cipher: String,
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         user_id: String,
         #[serde(default = "default_true", skip_serializing_if = "is_true")]
         udp_enabled: bool,
@@ -560,10 +339,11 @@ pub enum ClientProxyConfig {
     #[serde(alias = "splithttp")]
     Xhttp(Box<super::xhttp::XhttpClientConfig>),
     #[serde(alias = "noop")]
-    PortForward,
+    PortForward {},
     /// AnyTLS outbound protocol
     Anytls {
         /// Authentication password
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: String,
         /// UDP over TCP support (default: true)
         #[serde(default = "default_true", skip_serializing_if = "is_true")]
@@ -587,13 +367,21 @@ pub enum ClientProxyConfig {
     #[serde(alias = "naive")]
     Naiveproxy {
         /// Username for Basic Auth
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         username: String,
         /// Password for Basic Auth
+        #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
         password: String,
         /// Enable padding protocol (default: true)
         #[serde(default = "default_true", skip_serializing_if = "is_true")]
         padding: bool,
     },
+}
+
+impl std::fmt::Debug for ClientProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ClientProxyConfig({} <redacted>)", self.protocol_name())
+    }
 }
 
 fn default_anytls_idle_secs() -> u32 {
@@ -610,14 +398,14 @@ impl ClientProxyConfig {
     }
 
     pub fn is_direct(&self) -> bool {
-        matches!(self, ClientProxyConfig::Direct)
+        matches!(self, ClientProxyConfig::Direct {})
     }
 
     /// Returns the protocol name for display/error messages
     pub fn protocol_name(&self) -> &str {
         match self {
             ClientProxyConfig::SudokuMask(_) => "Sudoku mask",
-            ClientProxyConfig::Direct => "Direct",
+            ClientProxyConfig::Direct {} => "Direct",
             ClientProxyConfig::Wireguard(_) => "WireGuard",
             ClientProxyConfig::Hysteria2(_) => "Hysteria2",
             ClientProxyConfig::Tuic(_) => "TUIC",
@@ -633,14 +421,15 @@ impl ClientProxyConfig {
             ClientProxyConfig::Vmess { .. } => "VMess",
             ClientProxyConfig::Websocket(..) => "WebSocket",
             ClientProxyConfig::Xhttp(..) => "XHTTP",
-            ClientProxyConfig::PortForward => "PortForward",
+            ClientProxyConfig::PortForward {} => "PortForward",
             ClientProxyConfig::Anytls { .. } => "AnyTLS",
             ClientProxyConfig::Naiveproxy { .. } => "NaiveProxy",
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct TlsClientRecord<P> {
     #[serde(
         default,
@@ -654,6 +443,7 @@ pub struct TlsClientRecord<P> {
         default,
         skip_serializing_if = "NoneOrSome::is_unspecified"
     )]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub server_fingerprints: NoneOrSome<String>,
     #[serde(default, skip_serializing_if = "NoneOrOne::is_unspecified")]
     pub sni_hostname: NoneOrOne<String>,
@@ -666,8 +456,10 @@ pub struct TlsClientRecord<P> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_buffer_size: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub cert: Option<String>,
 
     /// Enable XTLS-Vision protocol for TLS-in-TLS optimization.
@@ -679,13 +471,27 @@ pub struct TlsClientRecord<P> {
     pub protocol: Box<P>,
 }
 
+impl<P> std::fmt::Debug for TlsClientRecord<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsClientRecord")
+            .field("verify", &self.verify)
+            .field("vision", &self.vision)
+            .field("key", &"<redacted>")
+            .field("cert", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
 pub type TlsClientConfig = TlsClientRecord<ClientProxyConfig>;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct WebsocketClientRecord<P> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matching_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(serialize_with = "serialize_headers")]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub matching_headers: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing_if = "crate::websocket::is_zero")]
     pub max_early_data: usize,
@@ -696,9 +502,30 @@ pub struct WebsocketClientRecord<P> {
     pub protocol: Box<P>,
 }
 
+impl<P> std::fmt::Debug for WebsocketClientRecord<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebsocketClientRecord")
+            .field("matching_path", &self.matching_path)
+            .field("ping_type", &self.ping_type)
+            .field("matching_headers", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+// Keeps exported header maps deterministic.
+fn serialize_headers<S: serde::Serializer>(
+    headers: &Option<HashMap<String, String>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    headers
+        .as_ref()
+        .map(|map| map.iter().collect::<std::collections::BTreeMap<_, _>>())
+        .serialize(serializer)
+}
+
 pub type WebsocketClientConfig = WebsocketClientRecord<ClientProxyConfig>;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ResolvedClientProxyConfig {
     #[serde(rename = "sudoku_mask")]
@@ -706,7 +533,7 @@ pub enum ResolvedClientProxyConfig {
     Direct,
     Wireguard(Box<crate::config::resolved::ResolvedWireguardClientConfig>),
     Hysteria2(super::quic_client::Hysteria2ClientConfig),
-    Tuic(super::quic_client::TuicClientConfig),
+    Tuic(super::quic_client::ResolvedTuicClientConfig),
     Http {
         #[serde(skip_serializing_if = "Option::is_none")]
         username: Option<String>,
@@ -733,11 +560,9 @@ pub enum ResolvedClientProxyConfig {
         udp_enabled: bool,
     },
     Vless {
-        user_id: String,
+        user_id: crate::config::Compiled<[u8; 16]>,
         #[serde(skip_serializing_if = "super::vless::VlessEncryptionSetting::is_disabled")]
         encryption: super::vless::VlessEncryptionSetting,
-        #[serde(rename = "decryption", skip_serializing)]
-        _invalid_decryption: (),
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         vision: bool,
         #[serde(skip_serializing_if = "is_true")]
@@ -754,9 +579,9 @@ pub enum ResolvedClientProxyConfig {
     },
     Reality {
         #[serde(skip_serializing_if = "Option::is_none")]
-        mldsa65_verify: Option<String>,
-        public_key: String,
-        short_id: String,
+        mldsa65_verify: Option<crate::config::Compiled<crate::reality::Mldsa65VerifyKey>>,
+        public_key: crate::config::Compiled<[u8; 32]>,
+        short_id: crate::config::Compiled<[u8; 8]>,
         #[serde(skip_serializing_if = "Option::is_none")]
         sni_hostname: Option<String>,
 
@@ -778,8 +603,8 @@ pub enum ResolvedClientProxyConfig {
     },
     Tls(crate::config::resolved::ResolvedTlsClientConfig),
     Vmess {
-        cipher: String,
-        user_id: String,
+        cipher: crate::config::VmessCipher,
+        user_id: crate::config::Compiled<[u8; 16]>,
         #[serde(skip_serializing_if = "is_true")]
         udp_enabled: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -806,6 +631,16 @@ pub enum ResolvedClientProxyConfig {
         #[serde(skip_serializing_if = "is_true")]
         padding: bool,
     },
+}
+
+impl std::fmt::Debug for ResolvedClientProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ResolvedClientProxyConfig({} <redacted>)",
+            self.protocol_name()
+        )
+    }
 }
 
 impl ResolvedClientProxyConfig {
@@ -845,6 +680,28 @@ impl ResolvedClientProxyConfig {
             ResolvedClientProxyConfig::Anytls { .. } => "AnyTLS",
             ResolvedClientProxyConfig::Naiveproxy { .. } => "NaiveProxy",
         }
+    }
+}
+
+impl<P: PartialEq> PartialEq for ClientRecord<P> {
+    fn eq(&self, other: &Self) -> bool {
+        // Selection paths are compared separately from dialing settings.
+        let Self {
+            name: _,
+            control: _,
+            address,
+            bind_interface,
+            transport,
+            tcp_settings,
+            quic_settings,
+            protocol,
+        } = self;
+        address == &other.address
+            && bind_interface == &other.bind_interface
+            && transport == &other.transport
+            && tcp_settings == &other.tcp_settings
+            && quic_settings == &other.quic_settings
+            && protocol == &other.protocol
     }
 }
 
@@ -980,5 +837,53 @@ protocol:
         let result: Result<ClientProxyConfig, _> = serde_yaml::from_str(yaml);
         assert!(result.is_ok());
         assert!(matches!(result.unwrap(), ClientProxyConfig::Websocket(_)));
+    }
+
+    fn protocol_with_h2mux(protocol: &str, h2mux: &str) -> String {
+        let credentials = match protocol {
+            "vless" => "user_id: b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4",
+            "vmess" => "cipher: aes-128-gcm\nuser_id: b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4",
+            "trojan" => "password: secret",
+            _ => unreachable!(),
+        };
+        format!("type: {protocol}\n{credentials}\nh2mux: {h2mux}")
+    }
+
+    fn h2mux(config: &ClientProxyConfig) -> &Option<H2MuxConfig> {
+        match config {
+            ClientProxyConfig::Vless { h2mux, .. }
+            | ClientProxyConfig::Vmess { h2mux, .. }
+            | ClientProxyConfig::Trojan { h2mux, .. } => h2mux,
+            _ => panic!("expected an H2MUX-capable client"),
+        }
+    }
+
+    #[test]
+    fn h2mux_requires_a_mapping_to_be_enabled() {
+        for protocol in ["vless", "vmess", "trojan"] {
+            for (value, enabled) in [("{}", true), ("", false), ("null", false)] {
+                let config: ClientProxyConfig =
+                    serde_yaml::from_str(&protocol_with_h2mux(protocol, value)).unwrap();
+                assert_eq!(h2mux(&config).is_some(), enabled, "{protocol}: {value}");
+                if enabled {
+                    assert!(!h2mux(&config).as_ref().unwrap().padding);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn h2mux_rejects_removed_connection_options() {
+        for protocol in ["vless", "vmess", "trojan"] {
+            for option in ["max_connections", "min_streams", "max_streams"] {
+                let error = serde_yaml::from_str::<ClientProxyConfig>(&protocol_with_h2mux(
+                    protocol,
+                    &format!("{{{option}: 1}}"),
+                ))
+                .unwrap_err()
+                .to_string();
+                assert!(error.contains(option), "{protocol}: {error}");
+            }
+        }
     }
 }

@@ -1153,6 +1153,10 @@ impl AsyncWrite for ShadowsocksStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
         // TODO: This might not be optimal because we always immediately packetize `buf`, should we
         // do something smarter?
         let this = self.get_mut();
@@ -1230,6 +1234,9 @@ impl AsyncWrite for ShadowsocksStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
+        if self.write_cache_end_offset > 0 && !self.do_write_cache(cx)? {
+            return Poll::Pending;
+        }
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
@@ -1247,7 +1254,7 @@ impl AsyncReadMessage for ShadowsocksStream {
 impl AsyncWriteMessage for ShadowsocksStream {
     fn poll_write_message(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
@@ -1294,7 +1301,7 @@ impl AsyncWriteMessage for ShadowsocksStream {
         let packet_size = buf.len() + METADATA_SIZE;
         assert!(packet_size <= this.write_cache.len());
 
-        if packet_size > write_cache_space {
+        if packet_size > write_cache_space && !this.do_write_cache(cx)? {
             return Poll::Pending;
         }
 
@@ -1528,3 +1535,6 @@ mod replay_tests {
         }
     }
 }
+
+#[cfg(test)]
+include!("shadowsocks_stream_contract.rs");

@@ -217,3 +217,33 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(stream_contract, async {
+    use crate::stream_contract as suite;
+    suite::byte_cases(
+        |a, b| (VlessResponseStream::new(a), b),
+        suite::Close::Response,
+    )
+    .await;
+    suite::bounded(async {
+        use tokio::io::AsyncWriteExt;
+        let (mut a, b) = suite::pair();
+        let (mut partial, reader) = suite::pair();
+        partial.write_all(&[0]).await?;
+        partial.shutdown().await?;
+        use tokio::io::AsyncReadExt;
+        assert_eq!(
+            VlessResponseStream::new(reader)
+                .read_u8()
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        a.write_all(&[0, 0]).await?;
+        a.flush().await?;
+        suite::controlled_session(a, VlessResponseStream::new(b)).await
+    })
+    .await
+});

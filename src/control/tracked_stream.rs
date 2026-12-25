@@ -468,8 +468,13 @@ mod tests {
         let mut tracked = TrackedStream::new(Box::new(outbound), guard);
         let (mut inbound, mut client) = tokio::io::duplex(4);
         let relay = tokio::spawn(async move {
-            crate::copy_bidirectional::copy_bidirectional(&mut inbound, &mut tracked, false, false)
-                .await
+            crate::copy_bidirectional::copy_spliceable(
+                &mut inbound,
+                &mut tracked,
+                false,
+                Some(crate::util::SHUTDOWN_TIMEOUT),
+            )
+            .await
         });
         let exchange = async {
             let send = async {
@@ -524,8 +529,13 @@ mod tests {
         let mut tracked = TrackedStream::new(Box::new(outbound), guard);
         assert!(tracked.plain_tcp().is_some());
         let relay = tokio::spawn(async move {
-            crate::copy_bidirectional::copy_bidirectional(&mut inbound, &mut tracked, false, false)
-                .await
+            crate::copy_bidirectional::copy_spliceable(
+                &mut inbound,
+                &mut tracked,
+                false,
+                Some(crate::util::SHUTDOWN_TIMEOUT),
+            )
+            .await
         });
         let payload = vec![37; 1024 * 1024];
         let exchange = async {
@@ -560,3 +570,24 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::bytes(|a, b| (
+        TrackedStream::new(Box::new(a), super::flows::test_guard()),
+        TrackedStream::new(Box::new(b), super::flows::test_guard())
+    ))
+);
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    message_stream_contract,
+    crate::stream_contract::messages(
+        |s| TrackedMessageStream::new(
+            Box::new(crate::vless::VlessMessageStream::new(s)),
+            super::flows::test_guard()
+        ),
+        65535
+    )
+);

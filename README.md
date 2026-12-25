@@ -94,7 +94,8 @@ See [dependency maintenance](DEPENDENCIES.md) for protected forks, update
 constraints and required integration checks.
 
 Precompiled binaries are available on [GitHub Releases](https://github.com/cfal/shoes/releases)
-for Linux x86_64/aarch64 and macOS Intel/Apple Silicon. Since v0.3.7, releases also include
+for Windows x86_64 (ZIP), Linux x86_64/aarch64 and macOS Intel/Apple Silicon.
+Since v0.3.7, releases also include
 Linux ARMv7 hard-float (`armv7-unknown-linux-gnueabihf` and
 `armv7-unknown-linux-musleabihf`), for CPUs that support 32-bit ARMv7 hard-float
 execution, not ARMv6 devices. GNU builds require a matching glibc userspace;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::time::{Duration, timeout};
 
@@ -20,7 +21,7 @@ async fn read_frame(stream: &mut tokio::io::DuplexStream) -> Frame {
 }
 
 #[tokio::test]
-async fn padding_segments_preserve_empty_mixed_and_payload_only_writes() {
+async fn server_flushes_each_frame_without_applying_client_padding() {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
@@ -62,10 +63,10 @@ async fn padding_segments_preserve_empty_mixed_and_payload_only_writes() {
             let session = AnyTlsSession::new_server_test(transport, padding);
             let events = Arc::new(SyncMutex::new(Vec::new()));
             *session.writer.lock().await = Box::new(RecordingWriter(events.clone()));
-            let mut expected_events: Vec<_> =
-                case.writes.into_iter().map(WriteEvent::Data).collect();
-            expected_events.push(WriteEvent::Flush);
-            session.write_with_padding(case.payload, 1).await.unwrap();
+            let frame = Frame::data(1, case.payload.freeze());
+            let expected_events =
+                vec![WriteEvent::Data(frame.encode().to_vec()), WriteEvent::Flush];
+            session.write_frame(&frame).await.unwrap();
             assert_eq!(
                 *events.lock(),
                 expected_events,
@@ -419,6 +420,41 @@ async fn sniff_failures_send_one_synack_then_fin() {
             .unwrap();
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_resolver_denial_is_not_a_policy_block() {
+    use crate::routing::ingress::tests::{DeniedResolver, ip_rule_selector};
+    let (transport, mut peer) = duplex(8192);
+    let session = AnyTlsSession::new_server_with_initial_data(
+        transport,
+        PaddingFactory::default_factory(),
+        Arc::new(DeniedResolver),
+        ip_rule_selector(),
+        true,
+        "test".into(),
+        None,
+    );
+    session.peer_version.store(2, Ordering::Relaxed);
+    let (_sender, receiver) = mpsc::channel(1);
+    let stream = AnyTlsStream::new(
+        1,
+        receiver,
+        session.outgoing_tx.clone(),
+        session.is_closed.clone(),
+    );
+    let target = NetLocation::from_str("target.test:443", None).unwrap();
+    let error = session
+        .handle_uot_v2_connect(stream, target)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    let status = read_frame(&mut peer).await;
+    assert_eq!(status.cmd, Command::SynAck);
+    assert_eq!(
+        status.data.as_ref(),
+        format!("UDP connect failed: {error}").as_bytes()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -808,7 +844,7 @@ async fn cancelled_flows_release_reads_and_egress_before_bounded_fin() {
                     Vec::new(),
                 )
             } else {
-                crate::tcp::chain_builder::try_build_client_proxy_chain(
+                crate::tcp_factory::chain_builder::try_build_client_proxy_chain(
                     crate::option_util::OneOrSome::One(crate::config::ResolvedClientHop::Single(
                         crate::config::test_support::client(client),
                     )),
@@ -1070,7 +1106,7 @@ async fn test_session_creation() {
     let session = AnyTlsSession::new_server_test(client, padding);
 
     assert!(!session.is_closed());
-    assert!(!session.is_client);
+    assert!(!session.received_client_settings.load(Ordering::Relaxed));
 }
 
 #[tokio::test]

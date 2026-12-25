@@ -2,8 +2,8 @@ use super::*;
 use crate::async_stream::AsyncMessageStream;
 use crate::client_proxy_chain::{ClientProxyChain, InitialHopEntry};
 use crate::resolver::NativeResolver;
-use crate::tcp::chain_builder::build_direct_chain_group;
 use crate::tcp::socket_connector::SocketConnector;
+use crate::tcp_factory::chain_builder::build_direct_chain_group;
 use async_trait::async_trait;
 
 #[tokio::test]
@@ -79,7 +79,7 @@ async fn downstream_dns_proxy_names_remain_remote_for_forwarding() {
     ]))
     .unwrap();
     let chains = Arc::new(
-        crate::tcp::chain_builder::build_client_chain_group_with_limits(
+        crate::tcp_factory::chain_builder::build_client_chain_group_with_limits(
             crate::option_util::NoneOrSome::One(chain),
             resolver.clone(),
             Default::default(),
@@ -192,7 +192,7 @@ async fn new_dns_sockets_follow_direct_selector_changes() {
         .unwrap();
     let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
     let chains = validated.dns_groups.remove(0).specs.remove(0).client_chains;
-    let group = crate::tcp::chain_builder::try_build_client_chain_group(
+    let group = crate::tcp_factory::chain_builder::try_build_client_chain_group(
         crate::option_util::NoneOrSome::Some(chains),
         resolver.clone(),
     )

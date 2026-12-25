@@ -53,14 +53,7 @@ impl AsyncShutdownMessage for StalledFlush {
     }
 }
 
-impl AsyncPing for StalledFlush {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for StalledFlush {}
 
 impl AsyncMessageStream for StalledFlush {}
 
@@ -107,6 +100,7 @@ async fn buffered_xudp_replies_survive_response_queue_backpressure() {
         write_rx,
         response_tx,
         slots.acquire(1).unwrap(),
+        None,
     ));
     tokio::time::timeout(Duration::from_secs(1), async {
         for sequence in 0..COUNT {
@@ -185,6 +179,7 @@ async fn backpressured_reply_releases_destination_on_every_exit_path() {
             write_rx,
             response_tx,
             slots.acquire(1).unwrap(),
+            None,
         ));
         assert!(futures::poll!(task.as_mut()).is_pending());
         assert_eq!(slots.available_permits(), 0);
@@ -230,6 +225,7 @@ async fn buffered_reply_bursts_share_capacity_without_losing_other_flows() {
             rx,
             responses.clone(),
             slots.acquire(1).unwrap(),
+            None,
         ));
     }
     drop(responses);
@@ -250,11 +246,12 @@ async fn buffered_reply_bursts_share_capacity_without_losing_other_flows() {
     assert_eq!(slots.available_permits(), FLOWS);
 }
 
-#[tokio::test(start_paused = true)]
-async fn closed_tun_output_stops_the_udp_manager() {
-    let (_input, from_tun) = mpsc::channel(1);
-    let (to_tun, output) = mpsc::channel(1);
-    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
+fn test_manager(
+    from_tun: mpsc::Receiver<PacketBuffer>,
+    to_tun: mpsc::Sender<PacketBuffer>,
+    limits: TunResourceLimits,
+) -> (super::super::wake::WakeReceiver, TunUdpManager) {
+    let (wake, receiver) = super::super::wake::Wake::new().unwrap();
     let (reader, writer) =
         super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
     let manager = TunUdpManager::new(
@@ -262,8 +259,16 @@ async fn closed_tun_output_stops_the_udp_manager() {
         writer,
         Arc::new(ClientProxySelector::new(Vec::new())),
         Arc::new(crate::resolver::NativeResolver::new()),
-        TunResourceLimits::default(),
+        limits,
     );
+    (receiver, manager)
+}
+
+#[tokio::test(start_paused = true)]
+async fn closed_tun_output_stops_the_udp_manager() {
+    let (_input, from_tun) = mpsc::channel(1);
+    let (to_tun, output) = mpsc::channel(1);
+    let (_receiver, manager) = test_manager(from_tun, to_tun, TunResourceLimits::default());
     manager
         .response_tx
         .send((
@@ -343,6 +348,7 @@ async fn queued_fake_dns_writes_continue_polling_delayed_replies() {
         rx,
         responses,
         slots.acquire(1).unwrap(),
+        None,
     ));
     tokio::time::timeout(Duration::from_secs(1), async {
         for id in 0..8 {
@@ -378,6 +384,7 @@ async fn packet_permit_survives_pending_flush_and_all_termination_paths() {
             write_rx,
             response_tx,
             slots.acquire(1).unwrap(),
+            None,
         ));
         state.entered.notified().await;
         assert_eq!(budget.available_permits(), 0);
@@ -419,19 +426,55 @@ fn rejected_queue_packets_release_their_payload_permits() {
 }
 
 #[tokio::test]
+async fn manager_shares_setup_limit_across_sockets() {
+    let (_, from_tun) = mpsc::channel(1);
+    let (to_tun, _) = mpsc::channel(1);
+    let (_receiver, mut manager) = test_manager(from_tun, to_tun, TunResourceLimits::default());
+    manager.total_setup.destinations = Arc::new(Budget::new(Some(1)));
+    let budget = manager.total_setup.destinations.clone();
+    let (started, mut attempts) = mpsc::unbounded_channel();
+    manager.setup_gate = Some(started);
+    let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
+    let send = |manager: &mut TunUdpManager, source, target| {
+        manager.handle_packet(
+            addr(source),
+            addr(target),
+            PacketBuffer::copy_from_slice(b"x"),
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        send(&mut manager, 1000, 1);
+        let (port, first) = attempts.recv().await.unwrap();
+        assert_eq!(port, 1);
+        assert_eq!(budget.snapshot().active, 1);
+        send(&mut manager, 2000, 2);
+        let (port, _exempt) = attempts.recv().await.unwrap();
+        assert_eq!(port, 2);
+        assert_eq!(budget.snapshot().rejected, 1);
+        send(&mut manager, 2000, 3);
+        while budget.snapshot().rejected < 2 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(manager.destination_slots.snapshot().active, 2);
+        assert!(attempts.is_empty());
+        drop(first);
+        while budget.snapshot().active != 0 {
+            tokio::task::yield_now().await;
+        }
+        send(&mut manager, 2000, 3);
+        let (port, _retry) = attempts.recv().await.unwrap();
+        assert_eq!(port, 3);
+        assert_eq!(budget.snapshot().active, 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn default_session_admission_does_not_evict_at_the_old_limit() {
     let (_, from_tun) = mpsc::channel(1);
     let (to_tun, _) = mpsc::channel(1);
-    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
-    let (reader, writer) =
-        super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
-    let mut manager = TunUdpManager::new(
-        reader,
-        writer,
-        Arc::new(ClientProxySelector::new(Vec::new())),
-        Arc::new(crate::resolver::NativeResolver::new()),
-        TunResourceLimits::default(),
-    );
+    let (_receiver, mut manager) = test_manager(from_tun, to_tun, TunResourceLimits::default());
     for port in 10000..10300 {
         manager.create_session(SocketAddr::from(([127, 0, 0, 1], port)));
     }
@@ -452,16 +495,7 @@ fn session_limit_does_not_preallocate_entries() {
     limits.validate().unwrap();
     let (_, from_tun) = mpsc::channel(1);
     let (to_tun, _) = mpsc::channel(1);
-    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
-    let (reader, writer) =
-        super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
-    let manager = TunUdpManager::new(
-        reader,
-        writer,
-        Arc::new(ClientProxySelector::new(Vec::new())),
-        Arc::new(crate::resolver::NativeResolver::new()),
-        limits,
-    );
+    let (_receiver, manager) = test_manager(from_tun, to_tun, limits);
     assert!(manager.sessions.is_empty());
     assert_eq!(manager.sessions.cap().get(), usize::MAX);
 }
@@ -521,6 +555,7 @@ async fn empty_udp_reply_does_not_close_destination() {
         write_rx,
         response_tx,
         permit,
+        None,
     ));
     for payload in [b"".as_slice(), b"still open".as_slice()] {
         assert!(
@@ -550,16 +585,7 @@ async fn empty_udp_reply_does_not_close_destination() {
 async fn reply_only_sessions_expire_only_after_inactivity() {
     let (_input, from_tun) = mpsc::channel(1);
     let (to_tun, mut output) = mpsc::channel(1);
-    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
-    let (reader, writer) =
-        super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
-    let mut manager = TunUdpManager::new(
-        reader,
-        writer,
-        Arc::new(ClientProxySelector::new(Vec::new())),
-        Arc::new(crate::resolver::NativeResolver::new()),
-        TunResourceLimits::default(),
-    );
+    let (_receiver, mut manager) = test_manager(from_tun, to_tun, TunResourceLimits::default());
     let (tx, _rx) = mpsc::channel(1);
     let (alive, mut closed) = tokio::sync::oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
@@ -625,4 +651,261 @@ async fn lru_eviction_aborts_stalled_session() {
     sessions.push(2, make_session(Arc::new(())));
     tokio::task::yield_now().await;
     assert_eq!(weak.strong_count(), 0);
+}
+
+struct TestSession {
+    session: Session,
+    started: mpsc::UnboundedReceiver<u16>,
+    release: Arc<tokio::sync::Notify>,
+    bytes: Arc<Budget>,
+    slots: Arc<Budget>,
+    remote: tokio::net::UdpSocket,
+}
+impl TestSession {
+    async fn new(limit: Option<usize>) -> Self {
+        Self::with_budget(limit, SetupBudget::new(2)).await
+    }
+
+    async fn with_budget(limit: Option<usize>, total: SetupBudget) -> Self {
+        let (tx, rx) = mpsc::channel(CHANNEL_SIZE);
+        let (responses, _) = mpsc::channel(1);
+        let (events, started) = mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        let slots = Arc::new(Budget::new(None));
+        let remote = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = remote.local_addr().unwrap();
+        let handle = tokio::spawn(session_task(
+            addr,
+            rx,
+            responses,
+            move |dest, packet| {
+                let gate = gate.clone();
+                let events = events.clone();
+                async move {
+                    events.send(dest.port()).unwrap();
+                    match dest.port() {
+                        1 | 1000.. => return Err(io::ErrorKind::ConnectionRefused.into()),
+                        2 => (),
+                        _ => gate.notified().await,
+                    }
+                    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+                    socket.connect(addr).await?;
+                    Ok((Box::new(socket) as Box<dyn AsyncMessageStream>, packet))
+                }
+            },
+            slots.clone(),
+            limit,
+            total,
+        ));
+        Self {
+            session: Session {
+                tx,
+                handle,
+                last_active: Instant::now(),
+            },
+            started,
+            release,
+            slots,
+            remote,
+            bytes: Arc::new(Budget::new(Some(1 << 24))),
+        }
+    }
+    async fn send(&self, port: u16, data: &[u8]) {
+        let packet =
+            QueuedPacket::reserve(PacketBuffer::copy_from_slice(data), &self.bytes, true).unwrap();
+        self.session
+            .tx
+            .send((SocketAddr::from(([127, 0, 0, 1], port)), packet))
+            .await
+            .unwrap();
+    }
+    async fn receive(&self) -> u8 {
+        let mut buf = [0; 2];
+        // A paused clock jumps ahead while the runtime is idle, but loopback delivery takes real
+        // time on some platforms. Yielding keeps the runtime busy.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let n = loop {
+            match self.remote.try_recv(&mut buf) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::task::yield_now().await
+                }
+                result => break result.unwrap(),
+            }
+        };
+        assert_eq!(n, 1);
+        buf[0]
+    }
+
+    async fn next(&mut self) -> u16 {
+        tokio::time::timeout(Duration::from_secs(1), self.started.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_setup_keeps_first_packets_in_order() {
+    let mut s = TestSession::new(None).await;
+    for i in 0..128 {
+        s.send(3, &[i]).await;
+    }
+    assert_eq!(s.next().await, 3);
+    s.send(2, &[255]).await;
+    assert_eq!(s.next().await, 2);
+    assert_eq!(s.receive().await, 255);
+    assert_eq!(s.bytes.snapshot().active, 128);
+    s.release.notify_one();
+    for i in 0..128 {
+        assert_eq!(s.receive().await, i);
+    }
+    let mut buf = [0; 2];
+    assert!(s.remote.try_recv(&mut buf).is_err());
+    assert_eq!(s.bytes.snapshot().active, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_setup_reclaims_failed_destination() {
+    let mut s = TestSession::new(Some(1)).await;
+    s.send(1, b"x").await;
+    assert_eq!(s.next().await, 1);
+    s.send(2, b"x").await;
+    assert_eq!(s.next().await, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_setup_bounds_and_cancellation() {
+    let total = SetupBudget::new(2);
+    let mut s = TestSession::with_budget(None, total.clone()).await;
+    let mut other = TestSession::with_budget(None, total.clone()).await;
+    for session in [&mut s, &mut other] {
+        session.send(9, b"x").await;
+        assert_eq!(session.next().await, 9);
+        for port in 10..138 {
+            session.send(port, b"x").await;
+        }
+        for _ in 0..128 {
+            session.next().await;
+        }
+        session.send(200, b"x").await;
+        for port in 10..138 {
+            session.send(port, b"a").await;
+            session.send(port, b"b").await;
+        }
+        drop(session.session.tx.reserve_many(CHANNEL_SIZE).await.unwrap());
+        assert_eq!(session.slots.snapshot().active, 129);
+    }
+    assert_eq!(total.destinations.snapshot().active, 258);
+    assert_eq!(total.packets.snapshot().active, 512);
+    let mut third = TestSession::with_budget(None, total.clone()).await;
+    third.send(2, b"z").await;
+    assert_eq!(third.next().await, 2);
+    assert_eq!(third.receive().await, b'z');
+    third.send(3, b"x").await;
+    assert_eq!(third.next().await, 3);
+    third.send(4, b"y").await;
+    drop(third.session.tx.reserve_many(CHANNEL_SIZE).await.unwrap());
+    assert_eq!(third.slots.snapshot().active, 2);
+    drop(third);
+    drop(s.session);
+    drop(other.session);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while total.destinations.snapshot().active != 0 {
+            total.destinations.released().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(total.bytes.snapshot().active, 0);
+    assert_eq!(total.packets.snapshot().active, 0);
+    assert_eq!(s.slots.snapshot().active, 0);
+    assert_eq!(s.bytes.snapshot().active, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_setup_timeout_and_eviction_release_queues() {
+    for evict in [false, true] {
+        let mut s = TestSession::new(None).await;
+        for port in 3..6 {
+            s.send(port, b"first").await;
+            s.send(port, b"second").await;
+        }
+        for _ in 3..6 {
+            s.next().await;
+        }
+        let mut sessions = LruCache::new(NonZeroUsize::new(1).unwrap());
+        sessions.push(1, s.session);
+        if evict {
+            sessions.push(2, TestSession::new(None).await.session);
+        } else {
+            tokio::time::advance(WRITE_TIMEOUT).await;
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while s.slots.snapshot().active != 0 {
+                s.slots.released().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(s.bytes.snapshot().active, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_setup_reclaims_finished_destination() {
+    let mut s = TestSession::new(Some(1)).await;
+    s.send(2, b"x").await;
+    assert_eq!(s.next().await, 2);
+    s.receive().await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    s.send(2, b"y").await;
+    s.receive().await;
+    tokio::time::advance(CONNECTION_TIMEOUT).await;
+    tokio::task::yield_now().await;
+    assert_eq!(s.slots.snapshot().active, 0);
+    s.send(3, b"z").await;
+    assert_eq!(s.next().await, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_setup_packet_and_byte_limits() {
+    for size in [1, 65535] {
+        let total = SetupBudget::new(2);
+        let mut sessions = Vec::new();
+        let payload = vec![0; size];
+        let capacity = if size == 1 { 256 } else { 128 };
+        for i in 0..3 {
+            let s = TestSession::with_budget(None, total.clone()).await;
+            for n in 0..=capacity + 3 {
+                s.send(10 + (n % 3) as u16, &payload).await;
+            }
+            drop(s.session.tx.reserve_many(CHANNEL_SIZE).await.unwrap());
+            let expected = (3 + if i == 2 { 0 } else { capacity }) * size;
+            assert_eq!(s.bytes.snapshot().active, expected);
+            sessions.push(s);
+        }
+        assert_eq!(total.packets.snapshot().active, capacity * 2);
+        assert_eq!(total.bytes.snapshot().active, capacity * size * 2);
+        drop(sessions);
+        tokio::time::advance(WRITE_TIMEOUT).await;
+        tokio::task::yield_now().await;
+        assert_eq!(total.bytes.snapshot().active, 0);
+        assert_eq!(total.packets.snapshot().active, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_setup_prunes_failures_without_waiting_for_timer() {
+    let mut s = TestSession::new(None).await;
+    let now = Instant::now();
+    for port in 1000..2000 {
+        s.send(port, b"x").await;
+        assert_eq!(s.next().await, port);
+        assert!(ENTRY_COUNT.get() <= 32);
+    }
+    assert_eq!(Instant::now(), now);
 }

@@ -705,7 +705,7 @@ async fn vision_udp_small_tls_buffers_keep_the_initial_prefix_in_one_record() {
         AsyncFlushMessage, AsyncReadSessionMessage, AsyncShutdownMessageExt,
         AsyncWriteSessionMessage,
     };
-    use crate::tcp::tcp_client_handler_factory::create_tcp_client_handler;
+    use crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_handler;
     use crate::xudp::message_stream::XudpMessageStream;
     use futures::future::poll_fn;
     use tokio::io::AsyncReadExt;
@@ -1306,3 +1306,18 @@ fn initial_direct_preserves_session_plaintext() {
 fn initial_direct_accepts_empty_session() {
     assert_initial_mode_transition(UnpadCommand::Direct, b"");
 }
+
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::byte_cases(
+        |a, b| {
+            let (c, s) = connection_pair(Backend::Tls13);
+            let make = |io, session| CryptoTlsStream::new(io, session, Some(TlsDeframer::new()));
+            (
+                VisionStream::new_client(make(a, c), [7; 16]).unwrap(),
+                VisionStream::new_server(make(b, s), [7; 16], b"").unwrap(),
+            )
+        },
+        crate::stream_contract::Close::TruncatedHeader
+    )
+);

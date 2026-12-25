@@ -238,7 +238,7 @@ where
         output.bytes_before_shutdown = output.data.len();
     }
     reader.pending_at_eof = false;
-    let mut state = TransferState::Running;
+    let mut state = TransferState::Running(Some(crate::util::SHUTDOWN_TIMEOUT));
     std::future::poll_fn(|cx| {
         transfer_one_direction(cx, &mut state, &mut buffer, &mut reader, &mut writer)
     })
@@ -426,9 +426,14 @@ async fn legacy_shadowsocks_copy_avoids_one_byte_records() {
         input: std::io::Cursor::new(payload.clone()),
         ..Default::default()
     };
-    copy_bidirectional(&mut source, &mut writer, false, false)
-        .await
-        .unwrap();
+    copy_spliceable(
+        &mut source,
+        &mut writer,
+        false,
+        Some(crate::util::SHUTDOWN_TIMEOUT),
+    )
+    .await
+    .unwrap();
     let wire = {
         let captured = capture.lock().unwrap();
         assert_eq!(captured.writes.len(), 65);
@@ -490,9 +495,14 @@ impl AsyncStream for StalledShutdown {}
 #[tokio::test(start_paused = true)]
 async fn stalled_shutdown_and_error_cleanup_have_deadlines() {
     let start = tokio::time::Instant::now();
-    let error = copy_bidirectional(&mut StalledShutdown, &mut StalledShutdown, false, false)
-        .await
-        .unwrap_err();
+    let error = copy_spliceable(
+        &mut StalledShutdown,
+        &mut StalledShutdown,
+        false,
+        Some(crate::util::SHUTDOWN_TIMEOUT),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert_eq!(start.elapsed(), crate::util::SHUTDOWN_TIMEOUT);
     let start = tokio::time::Instant::now();
@@ -505,7 +515,13 @@ async fn half_close_does_not_limit_response_lifetime() {
     let (mut client, mut downstream) = tokio::io::duplex(64);
     let (mut upstream, mut server) = tokio::io::duplex(64);
     let copy = tokio::spawn(async move {
-        copy_bidirectional(&mut downstream, &mut upstream, false, false).await
+        copy_spliceable(
+            &mut downstream,
+            &mut upstream,
+            false,
+            Some(crate::util::SHUTDOWN_TIMEOUT),
+        )
+        .await
     });
     client.write_all(b"request").await.unwrap();
     client.shutdown().await.unwrap();

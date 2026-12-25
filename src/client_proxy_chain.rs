@@ -19,10 +19,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use log::debug;
 
 use crate::address::{NetLocation, ResolvedLocation};
-use crate::async_stream::AsyncMessageStream;
+use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::control::catalog::{MemberOrigin, RuleDescription};
 use crate::control::connection_notes::{self, Phase};
 use crate::control::flows::{FlowContext, FlowGuard, FlowInfo};
+use crate::prepend_stream::PrependStream;
 use crate::resolver::Resolver;
 use crate::tcp::carrier_dialer::{CarrierDialer, QuicCarrier, RouteKey};
 use crate::tcp::proxy_connector::ProxyConnector;
@@ -209,6 +210,7 @@ impl ClientProxyChain {
         }
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) fn record_carrier_demand(&self) {
         if crate::control::url_test::is_background() {
             return;
@@ -262,6 +264,7 @@ impl ClientProxyChain {
             .await
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) async fn connect_tcp_pinned(
         &self,
         target: ResolvedLocation,
@@ -355,6 +358,17 @@ async fn local_target(
         return Ok(NetLocation::from_ip_addr(address.ip(), address.port()).into());
     }
     Ok(target)
+}
+
+/// Replays bytes read ahead with a hop's reply so the next hop reads them before the stream.
+fn into_next_hop_stream(result: TcpClientSetupResult) -> Box<dyn AsyncStream> {
+    match result.early_data {
+        Some(data) if !data.is_empty() => Box::new(PrependStream::new(
+            result.client_stream,
+            Some(data.into_boxed_slice()),
+        )) as Box<dyn AsyncStream>,
+        _ => result.client_stream,
+    }
 }
 
 impl SelectedPath {
@@ -464,7 +478,9 @@ impl SelectedPath {
         target: ResolvedLocation,
         resolver: &Arc<dyn Resolver>,
     ) -> std::io::Result<TcpClientSetupResult> {
-        if self.needs_carrier_dialer() {
+        let single_proxy = self.subsequent.is_empty()
+            && matches!(self.initial.as_ref(), InitialHopEntry::Proxy { .. });
+        if single_proxy || self.needs_carrier_dialer() {
             return self.selected_route(resolver).connect(target).await;
         }
         let mut hops = self.linear_hops(resolver).await?;
@@ -488,11 +504,6 @@ impl SelectedPath {
             }
             InitialHopEntry::Proxy { socket, proxy } => {
                 let first_target = proxy.prepare_target(first_target, resolver).await?;
-                if self.subsequent.is_empty()
-                    && let Some(result) = proxy.try_reuse_tcp_stream(&first_target).await?
-                {
-                    return Ok(result);
-                }
                 debug!(
                     "Initial hop: Proxy {} -> {}",
                     proxy.proxy_location(),
@@ -514,19 +525,9 @@ impl SelectedPath {
                 proxy.proxy_location(),
                 next.location()
             );
-            result = proxy.setup_tcp_stream(result.client_stream, &next).await?;
-            if let Some(data) = &result.early_data
-                && index + 1 < self.subsequent.len()
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "Unexpected early data ({} bytes) from intermediate hop {}",
-                        data.len(),
-                        index + 1
-                    ),
-                ));
-            }
+            result = proxy
+                .setup_tcp_stream(into_next_hop_stream(result), &next)
+                .await?;
         }
         debug!(
             "Chain TCP complete: {} total hop(s) to {}",
@@ -604,10 +605,8 @@ impl SelectedPath {
                 let stream = socket
                     .connect(resolver, &proxy.proxy_location().into())
                     .await?;
-                proxy
-                    .setup_tcp_stream(stream, &first_target)
-                    .await?
-                    .client_stream
+                let result = proxy.setup_tcp_stream(stream, &first_target).await?;
+                into_next_hop_stream(result)
             }
         };
         for (index, (proxy, next)) in intermediate.iter().zip(hops).enumerate() {
@@ -619,7 +618,8 @@ impl SelectedPath {
                 proxy.proxy_location(),
                 next.location()
             );
-            stream = proxy.setup_tcp_stream(stream, &next).await?.client_stream;
+            let result = proxy.setup_tcp_stream(stream, &next).await?;
+            stream = into_next_hop_stream(result);
         }
         debug!(
             "Chain UDP final hop: {} (UDP)",
@@ -659,26 +659,30 @@ impl SelectedRoute {
             })
     }
 
+    fn prefix_identities(&self) -> impl Iterator<Item = usize> {
+        let (initial, subsequent) = match self.subsequent.split_last() {
+            Some((_, prefix)) => (self.initial.as_ref(), prefix),
+            None => (None, &[][..]),
+        };
+        std::iter::once(Arc::as_ptr(&self.socket) as *const () as usize)
+            .chain(initial.map(|entry| Arc::as_ptr(entry) as usize))
+            .chain(
+                subsequent
+                    .iter()
+                    .map(|proxy| Arc::as_ptr(proxy) as *const () as usize),
+            )
+    }
+
     fn prefix(&self, target: ResolvedLocation) -> Arc<dyn CarrierDialer> {
         let mut route = self.clone();
         if route.subsequent.pop().is_none() {
             // A pooled prefix must not retain the connector that owns its pool.
             route.initial = None;
         }
-        let mut identities = vec![Arc::as_ptr(&route.socket) as *const () as usize];
-        if let Some(initial) = &route.initial {
-            identities.push(Arc::as_ptr(initial) as usize);
-        }
-        identities.extend(
-            route
-                .subsequent
-                .iter()
-                .map(|p| Arc::as_ptr(p) as *const () as usize),
-        );
         Arc::new(PrefixDialer {
             route,
             target,
-            key: RouteKey(identities),
+            key: RouteKey(self.prefix_identities().collect()),
         })
     }
 
@@ -686,14 +690,12 @@ impl SelectedRoute {
         match self.last_proxy() {
             Some(proxy) => {
                 let target = proxy.prepare_target(target, &self.resolver).await?;
-                if self.subsequent.is_empty()
-                    && !proxy.needs_carrier_dialer()
-                    && let Some(result) = proxy.try_reuse_tcp_stream(&target).await?
-                {
-                    return Ok(result);
-                }
                 proxy
-                    .connect_tcp_with_dialer(self.prefix(proxy.proxy_location().into()), &target)
+                    .connect_tcp_with_prefix(
+                        &|key| self.prefix_identities().eq(key.iter().copied()),
+                        &|| self.prefix(proxy.proxy_location().into()),
+                        &target,
+                    )
                     .await
             }
             None => Ok(TcpClientSetupResult {
@@ -720,13 +722,13 @@ impl CarrierDialer for PrefixDialer {
         &self.key
     }
 
-    async fn open_stream(&self) -> std::io::Result<Box<dyn crate::async_stream::AsyncStream>> {
+    async fn open_stream(&self) -> std::io::Result<Box<dyn AsyncStream>> {
         let result = if self.route.last_proxy().is_none() {
             self.route.connect(self.target.clone()).await?
         } else if let Some(pinned) = &self.route.pinned_proxies
             && let Some(addresses) = pinned.endpoints.get(self.target.location())
         {
-            crate::tcp::socket_connector_impl::connect_tcp_candidates_bounded(
+            crate::tcp_factory::socket_connector_impl::connect_tcp_candidates_bounded(
                 addresses.clone(),
                 Some(&pinned.extra_attempts),
                 |address| {
@@ -741,17 +743,7 @@ impl CarrierDialer for PrefixDialer {
             let target = local_target(self.target.clone(), &self.route.resolver).await?;
             self.route.connect(target).await?
         };
-        if result
-            .early_data
-            .as_ref()
-            .is_some_and(|data| !data.is_empty())
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "unexpected early data from intermediate proxy",
-            ));
-        }
-        Ok(result.client_stream)
+        Ok(into_next_hop_stream(result))
     }
 
     async fn open_quic(&self) -> std::io::Result<QuicCarrier> {

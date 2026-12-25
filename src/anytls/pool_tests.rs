@@ -83,7 +83,7 @@ fn handler(options: PoolOptions) -> AnyTlsClientHandler {
 }
 
 fn configured_handler(config: serde_json::Value) -> Box<dyn TcpClientHandler> {
-    crate::tcp::tcp_client_handler_factory::create_tcp_client_handler(
+    crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_handler(
         crate::config::test_support::from_json(config).unwrap(),
         &NetLocation::from_str("127.0.0.1:443", None).unwrap(),
         Arc::new(crate::resolver::NativeResolver::new()),
@@ -102,7 +102,7 @@ async fn connect<D: CarrierDialer + 'static>(
     dialer: &Arc<D>,
 ) -> Box<dyn AsyncStream> {
     handler
-        .connect_client_tcp(transport(dialer), target())
+        .connect_client_tcp(transport(dialer).into(), target())
         .await
         .unwrap()
         .client_stream
@@ -215,7 +215,7 @@ async fn transport_wrappers_run_in_order_only_on_pool_miss() {
     assert!(order.lock().is_empty());
     assert_eq!(dialer.calls.load(Ordering::Relaxed), 0);
     let stream = handler
-        .connect_client_tcp(transport, target())
+        .connect_client_tcp(transport.into(), target())
         .await
         .unwrap();
     let mut peer = Peer::new(peers.recv().await.unwrap()).await;
@@ -224,7 +224,13 @@ async fn transport_wrappers_run_in_order_only_on_pool_miss() {
     drop(stream);
     assert_eq!(peer.frame().await.cmd, Command::Fin);
     let _next = handler
-        .connect_client_tcp(wrapped_transport(), target())
+        .connect_client_tcp(
+            crate::tcp::tcp_handler::TcpTransport::Deferred {
+                matches: &|key| key == dialer.route_key().0,
+                build: &|| panic!("warm checkout built a transport"),
+            },
+            target(),
+        )
         .await
         .unwrap();
     peer.opened(2).await;
@@ -244,7 +250,7 @@ async fn invalid_destination_does_not_consume_an_idle_session() {
     let invalid: ResolvedLocation =
         NetLocation::new(crate::address::Address::Hostname("x".repeat(256)), 443).into();
     let tcp_error = handler
-        .connect_client_tcp(transport(&dialer), invalid.clone())
+        .connect_client_tcp(transport(&dialer).into(), invalid.clone())
         .await
         .err()
         .unwrap();
@@ -651,11 +657,11 @@ async fn peer_fin_preserves_buffered_response_during_a_relay_upload() {
         let (mut client, mut inbound) = tokio::io::duplex(64);
         client.write_all(b"upload still arriving").await.unwrap();
         client.shutdown().await.unwrap();
-        let mut relay = Box::pin(crate::copy_bidirectional::copy_bidirectional(
+        let mut relay = Box::pin(crate::copy_bidirectional::copy_spliceable(
             &mut inbound,
             &mut *stream,
             false,
-            false,
+            Some(crate::util::SHUTDOWN_TIMEOUT),
         ));
         assert!(
             relay
@@ -1166,7 +1172,7 @@ impl crate::tcp::socket_connector::SocketConnector for Dialer {
 async fn chains_reuse_tls_once_per_selected_prefix_for_tcp_and_udp() {
     use crate::{
         client_proxy_chain::{ClientProxyChain, InitialHopEntry},
-        tcp::proxy_connector_impl::ProxyConnectorImpl,
+        tcp_factory::proxy_connector_impl::ProxyConnectorImpl,
     };
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let server_config = Arc::new(
@@ -1321,10 +1327,8 @@ async fn dropping_chained_idle_pools_closes_every_carrier() {
         address::NetLocationMask,
         client_proxy_chain::{ClientChainGroup, ClientProxyChain, InitialHopEntry},
         client_proxy_selector::{ClientProxySelector, ConnectAction, ConnectRule},
-        tcp::{
-            proxy_connector_impl::ProxyConnectorImpl,
-            tcp_handler::{TcpServerHandler, TcpServerSetupResult},
-        },
+        tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult},
+        tcp_factory::proxy_connector_impl::ProxyConnectorImpl,
     };
 
     tokio::time::timeout(Duration::from_secs(5), async {

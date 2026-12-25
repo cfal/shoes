@@ -75,7 +75,7 @@ fn legacy_vision(kind: Kind, config: &mut Value, server: bool, transport: Transp
         let target = if !server {
             outer
         } else if matches!(transport, Transport::Tls) {
-            &mut outer["default_target"]
+            &mut outer["default_tls_target"]
         } else {
             &mut outer["reality_targets"]["localhost"]
         };
@@ -384,8 +384,7 @@ async fn later_hop_mixed_pool_preserves_masks_and_carrier_reuse() {
                     "path":"/pooled", "protocol":inner});
             }
         } else {
-            shoes_protocol_mut(&mut client, false)["h2mux"] =
-                json!({"max_connections":1,"min_streams":8,"padding":true});
+            shoes_protocol_mut(&mut client, false)["h2mux"] = json!({"padding":true});
         }
         let masks = [json!({"password":format!("pool-{index}"),"ascii":"ascii","padding_min":100})];
         mask_protocol(shoes_protocol_mut(&mut server, true), &masks);

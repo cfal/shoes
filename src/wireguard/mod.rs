@@ -623,7 +623,7 @@ impl PreparedEndpoint {
         let Some(config) = &self.config.peer_client_chain else {
             return Ok(None);
         };
-        let chain = crate::tcp::chain_builder::build_client_proxy_chain_with_limits(
+        let chain = crate::tcp_factory::chain_builder::build_client_proxy_chain_with_limits(
             config.hops.clone(),
             self.outer_resolver.clone(),
             self.global_limits,
@@ -643,7 +643,7 @@ impl PreparedEndpoint {
             let resolver = dns.get_for_server(inbound.dns.as_ref());
             let rules = inbound.rules.clone().into_vec();
             let selector = Arc::new(
-                crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector(
+                crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_proxy_selector(
                     rules,
                     resolver.clone(),
                 )?

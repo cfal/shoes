@@ -21,7 +21,7 @@ use log::debug;
 use rand::RngExt;
 use tokio::sync::oneshot;
 
-use crate::address::{Address, NetLocation};
+use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::http2::transport::TransportErrors;
 
@@ -114,7 +114,7 @@ impl NaiveClientSession {
         auth_header: &str,
         padding_enabled: bool,
     ) -> io::Result<Box<dyn AsyncStream>> {
-        let authority = format_authority(target);
+        let authority = target.authority();
 
         let mut request = Request::builder()
             .method(Method::CONNECT)
@@ -193,15 +193,6 @@ impl NaiveClientSession {
         debug!("NaiveClientSession: opened stream to {}", target);
 
         Ok(client_stream)
-    }
-}
-
-/// Format authority for CONNECT request
-fn format_authority(location: &NetLocation) -> String {
-    match location.address() {
-        Address::Ipv6(addr) => format!("[{}]:{}", addr, location.port()),
-        Address::Ipv4(addr) => format!("{}:{}", addr, location.port()),
-        Address::Hostname(host) => format!("{}:{}", host, location.port()),
     }
 }
 
@@ -316,25 +307,5 @@ mod tests {
         assert!(weak.upgrade().is_none());
         server.abort();
         let _ = server.await;
-    }
-
-    #[test]
-    fn test_format_authority_ipv4() {
-        use std::net::Ipv4Addr;
-        let loc = NetLocation::new(Address::Ipv4(Ipv4Addr::new(192, 168, 1, 1)), 8080);
-        assert_eq!(format_authority(&loc), "192.168.1.1:8080");
-    }
-
-    #[test]
-    fn test_format_authority_ipv6() {
-        use std::net::Ipv6Addr;
-        let loc = NetLocation::new(Address::Ipv6(Ipv6Addr::LOCALHOST), 443);
-        assert_eq!(format_authority(&loc), "[::1]:443");
-    }
-
-    #[test]
-    fn test_format_authority_hostname() {
-        let loc = NetLocation::new(Address::Hostname("example.com".to_string()), 443);
-        assert_eq!(format_authority(&loc), "example.com:443");
     }
 }

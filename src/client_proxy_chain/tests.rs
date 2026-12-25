@@ -6,6 +6,7 @@ use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::tcp::proxy_connector::ProxyConnector;
 use crate::tcp::socket_connector::SocketConnector;
+use tokio::io::AsyncReadExt;
 
 /// Mock SocketConnector that fails on connect (for unit testing structure).
 #[derive(Debug)]
@@ -68,18 +69,20 @@ impl ProxyConnector for ReusableProxy {
     fn supports_udp(&self) -> bool {
         false
     }
-    async fn try_reuse_tcp_stream(
+    async fn connect_tcp_with_prefix(
         &self,
+        _: &(dyn for<'k> Fn(&'k [usize]) -> bool + Sync),
+        _: &(dyn Fn() -> Arc<dyn CarrierDialer> + Sync),
         target: &ResolvedLocation,
-    ) -> std::io::Result<Option<TcpClientSetupResult>> {
+    ) -> std::io::Result<TcpClientSetupResult> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         if self.fail {
             return Err(std::io::Error::other("CONNECT rejected"));
         }
-        Ok(Some(TcpClientSetupResult {
+        Ok(TcpClientSetupResult {
             client_stream: Box::new(tokio::io::duplex(8).0),
             early_data: Some(target.to_string().into_bytes()),
-        }))
+        })
     }
     async fn setup_tcp_stream(
         &self,
@@ -88,6 +91,45 @@ impl ProxyConnector for ReusableProxy {
     ) -> std::io::Result<TcpClientSetupResult> {
         panic!("a warm proxy must not run cold setup")
     }
+    async fn setup_udp_bidirectional(
+        &self,
+        _: Box<dyn AsyncStream>,
+        _: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        unreachable!()
+    }
+}
+
+#[derive(Debug)]
+struct RecordingProxy {
+    location: NetLocation,
+    received: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+#[async_trait]
+impl ProxyConnector for RecordingProxy {
+    fn proxy_location(&self) -> &NetLocation {
+        &self.location
+    }
+
+    fn supports_udp(&self) -> bool {
+        false
+    }
+
+    async fn setup_tcp_stream(
+        &self,
+        mut stream: Box<dyn AsyncStream>,
+        _: &ResolvedLocation,
+    ) -> std::io::Result<TcpClientSetupResult> {
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await?;
+        *self.received.lock().unwrap() = bytes;
+        Ok(TcpClientSetupResult {
+            client_stream: stream,
+            early_data: None,
+        })
+    }
+
     async fn setup_udp_bidirectional(
         &self,
         _: Box<dyn AsyncStream>,
@@ -130,19 +172,21 @@ async fn reuse_respects_selected_entry_target_and_multihop_boundaries() {
             .is_err()
     );
     assert_eq!(calls.load(Ordering::Relaxed), 2);
-    let chain = ClientProxyChain::new(vec![warm()], vec![vec![mock_proxy(1082, false)]]);
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let chain = ClientProxyChain::new(
+        vec![warm()],
+        vec![vec![Box::new(RecordingProxy {
+            location: NetLocation::from_str("127.0.0.1:1082", None).unwrap(),
+            received: received.clone(),
+        }) as Box<dyn ProxyConnector>]],
+    );
     assert!(chain.connect_tcp(target.clone(), &resolver).await.is_err());
     assert_eq!(calls.load(Ordering::Relaxed), 2);
-    let error = chain
-        .connect_tcp_pinned(target, &resolver)
+    chain
+        .connect_tcp_pinned(target.clone(), &resolver)
         .await
-        .err()
         .unwrap();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-    assert_eq!(
-        error.to_string(),
-        "unexpected early data from intermediate proxy"
-    );
+    assert_eq!(received.lock().unwrap().as_slice(), b"127.0.0.1:1082");
     assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
 
@@ -757,7 +801,7 @@ fn compiled_routes_keep_flat_fast_path_and_independent_choice_counters() {
         };
         let plan = client_chains.into_vec().remove(0);
         let build = || {
-            crate::tcp::chain_builder::try_build_client_proxy_chain(
+            crate::tcp_factory::chain_builder::try_build_client_proxy_chain(
                 plan.hops.clone(),
                 Arc::new(crate::resolver::NativeResolver::new()),
             )

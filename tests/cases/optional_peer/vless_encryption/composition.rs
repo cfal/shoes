@@ -36,7 +36,7 @@ pub(super) fn wrap_xhttp(
                 } else if version == "reality" {
                     &mut protocol["reality_targets"]["localhost"]["protocol"]
                 } else {
-                    &mut protocol["default_target"]["protocol"]
+                    &mut protocol["default_tls_target"]["protocol"]
                 };
             } else if protocol["type"] == "reality" {
                 protocol = &mut protocol["protocol"];

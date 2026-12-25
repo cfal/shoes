@@ -1395,8 +1395,6 @@ fn test_h2mux_client_config_parsing() {
               type: vless
               user_id: "a3482e88-686a-4a58-8126-99c9034e4b09"
               h2mux:
-                max_connections: 4
-                min_streams: 2
                 padding: true
 "#;
 
@@ -1429,14 +1427,51 @@ fn test_h2mux_client_config_parsing() {
         panic!("expected a VLESS client with H2MUX")
     };
 
-    assert_eq!(h2mux.max_connections, Some(4));
-    assert_eq!(h2mux.min_streams, Some(2));
     assert!(h2mux.padding);
 }
 
-/// Test shoes as h2mux client connecting to shoes h2mux server
-#[tokio::test]
-async fn test_h2mux_shoes_client_to_shoes_server() -> Result<(), Box<dyn std::error::Error>> {
+/// SOCKS5 server that sends its traffic to a VLESS+TLS server over default H2MUX
+fn socks_h2mux_client_config(
+    socks_ip: &str,
+    socks_port: u16,
+    upstream_ip: &str,
+    upstream_port: u16,
+) -> String {
+    format!(
+        r#"- address: "{}:{}"
+  protocol:
+    type: socks
+  rules:
+    - mask: 0.0.0.0/0
+      action: allow
+      client_chains:
+        - address: "{}:{}"
+          protocol:
+            type: tls
+            verify: false
+            sni_hostname: "test.local"
+            protocol:
+              type: vless
+              user_id: "{}"
+              h2mux: {{}}
+"#,
+        socks_ip, socks_port, upstream_ip, upstream_port, TEST_UUID
+    )
+}
+
+#[derive(Clone)]
+struct H2muxEndpoint {
+    socks_ip: String,
+    socks_port: u16,
+    echo_ip: String,
+    echo_port: u16,
+}
+
+/// Starts a VLESS+TLS+H2MUX server, a SOCKS5 server that reaches it over H2MUX and an EOF echo
+/// server, then hands their addresses to the test
+async fn run_shoes_h2mux_pair(
+    run: impl AsyncFnOnce(H2muxEndpoint) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut port_helper = PortHelper::new();
     // Server A: VLESS + h2mux server (the upstream)
     let (server_a_ip, server_a_port) = port_helper.get_localhost_listener_port();
@@ -1445,13 +1480,10 @@ async fn test_h2mux_shoes_client_to_shoes_server() -> Result<(), Box<dyn std::er
     // Echo server (the final destination)
     let (tcp_echo_ip, tcp_echo_port) = port_helper.get_localhost_listener_port();
 
-    eprintln!("[TEST] H2MUX shoes client to shoes server");
-    eprintln!("  Server A (upstream): {}:{}", server_a_ip, server_a_port);
     eprintln!(
-        "  Server B (h2mux client proxy): {}:{}",
-        server_b_ip, server_b_port
+        "[TEST] Server A (upstream): {}:{}, Server B (h2mux client proxy): {}:{}, echo server: {}:{}",
+        server_a_ip, server_a_port, server_b_ip, server_b_port, tcp_echo_ip, tcp_echo_port
     );
-    eprintln!("  Echo server: {}:{}", tcp_echo_ip, tcp_echo_port);
 
     // Start TCP echo server
     let _tcp_echo_server = start_tcp_eof_echo_server(&tcp_echo_ip, tcp_echo_port).await?;
@@ -1480,28 +1512,8 @@ async fn test_h2mux_shoes_client_to_shoes_server() -> Result<(), Box<dyn std::er
     );
 
     // Server B config: SOCKS5 proxy that uses h2mux client to connect to Server A
-    let server_b_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: socks
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_chains:
-        - address: "{}:{}"
-          protocol:
-            type: tls
-            verify: false
-            sni_hostname: "test.local"
-            protocol:
-              type: vless
-              user_id: "{}"
-              h2mux:
-                max_connections: 2
-                min_streams: 2
-"#,
-        server_b_ip, server_b_port, server_a_ip, server_a_port, TEST_UUID,
-    );
+    let server_b_config =
+        socks_h2mux_client_config(&server_b_ip, server_b_port, &server_a_ip, server_a_port);
 
     // Start Server A (upstream)
     let (_server_a_guard, _server_a_config_file) = start_shoes_server(&server_a_config)?;
@@ -1513,126 +1525,82 @@ async fn test_h2mux_shoes_client_to_shoes_server() -> Result<(), Box<dyn std::er
     port_helper.wait_for_all_ports().await?;
     sleep(Duration::from_millis(500)).await;
 
-    // Connect through Server B (SOCKS5) which uses h2mux to Server A
-    let response = send_tcp_via_socks5(
-        &server_b_ip,
-        server_b_port,
-        &tcp_echo_ip,
-        tcp_echo_port,
-        b"H2MUX Client Test Message",
-    )
-    .await?;
+    run(H2muxEndpoint {
+        socks_ip: server_b_ip,
+        socks_port: server_b_port,
+        echo_ip: tcp_echo_ip,
+        echo_port: tcp_echo_port,
+    })
+    .await
+}
 
-    let response_str = std::str::from_utf8(&response)?;
-    eprintln!("[TEST] Response: {}", response_str);
-    assert!(response_str.contains("H2MUX Client Test Message"));
-    assert!(response_str.ends_with(" [ECHO]"));
+/// Test shoes as h2mux client connecting to shoes h2mux server
+#[tokio::test]
+async fn test_h2mux_shoes_client_to_shoes_server() -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!("[TEST] H2MUX shoes client to shoes server");
+    run_shoes_h2mux_pair(async |endpoint| {
+        // Connect through Server B (SOCKS5) which uses h2mux to Server A
+        let response = send_tcp_via_socks5(
+            &endpoint.socks_ip,
+            endpoint.socks_port,
+            &endpoint.echo_ip,
+            endpoint.echo_port,
+            b"H2MUX Client Test Message",
+        )
+        .await?;
 
-    eprintln!("[TEST] H2MUX shoes client to shoes server test passed!");
-    Ok(())
+        let response_str = std::str::from_utf8(&response)?;
+        eprintln!("[TEST] Response: {}", response_str);
+        assert!(response_str.contains("H2MUX Client Test Message"));
+        assert!(response_str.ends_with(" [ECHO]"));
+
+        eprintln!("[TEST] H2MUX shoes client to shoes server test passed!");
+        Ok(())
+    })
+    .await
 }
 
 /// Test h2mux client with multiple concurrent connections
 #[tokio::test]
 async fn test_h2mux_client_concurrent_streams() -> Result<(), Box<dyn std::error::Error>> {
-    let mut port_helper = PortHelper::new();
-    let (server_a_ip, server_a_port) = port_helper.get_localhost_listener_port();
-    let (server_b_ip, server_b_port) = port_helper.get_localhost_listener_port();
-    let (tcp_echo_ip, tcp_echo_port) = port_helper.get_localhost_listener_port();
-
     eprintln!("[TEST] H2MUX client concurrent streams");
+    run_shoes_h2mux_pair(async |endpoint| {
+        // Send multiple concurrent requests
+        let mut handles = Vec::new();
+        for i in 0..5 {
+            let endpoint = endpoint.clone();
+            let handle = tokio::spawn(async move {
+                let msg = format!("Concurrent Message #{}", i);
+                let response = send_tcp_via_socks5(
+                    &endpoint.socks_ip,
+                    endpoint.socks_port,
+                    &endpoint.echo_ip,
+                    endpoint.echo_port,
+                    msg.as_bytes(),
+                )
+                .await
+                .expect("Failed to send request");
 
-    // Start TCP echo server
-    let _tcp_echo_server = start_tcp_eof_echo_server(&tcp_echo_ip, tcp_echo_port).await?;
+                let response_str = std::str::from_utf8(&response).expect("Invalid UTF-8");
+                assert!(
+                    response_str.contains(&msg),
+                    "Response should contain message: {}",
+                    response_str
+                );
+                eprintln!("[TEST] Concurrent request {} completed", i);
+            });
+            handles.push(handle);
+        }
 
-    // Generate certs
-    let (cert_path, key_path) = generate_test_cert_files()?;
+        // Wait for all requests to complete
+        for handle in handles {
+            handle.await?;
+        }
 
-    // Server A config (upstream)
-    let server_a_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: tls
-    tls_targets:
-      "test.local":
-        cert: {}
-        key: {}
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true"#,
-        server_a_ip,
-        server_a_port,
-        AsRef::<Path>::as_ref(&cert_path).to_str().unwrap(),
-        AsRef::<Path>::as_ref(&key_path).to_str().unwrap(),
-        TEST_UUID,
-    );
-
-    // Server B config (h2mux client)
-    let server_b_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: socks
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_chains:
-        - address: "{}:{}"
-          protocol:
-            type: tls
-            verify: false
-            sni_hostname: "test.local"
-            protocol:
-              type: vless
-              user_id: "{}"
-              h2mux:
-                max_connections: 1
-                min_streams: 4
-"#,
-        server_b_ip, server_b_port, server_a_ip, server_a_port, TEST_UUID,
-    );
-
-    let (_server_a_guard, _server_a_config_file) = start_shoes_server(&server_a_config)?;
-    let (_server_b_guard, _server_b_config_file) = start_shoes_server(&server_b_config)?;
-
-    port_helper.wait_for_all_ports().await?;
-    sleep(Duration::from_millis(500)).await;
-
-    // Send multiple concurrent requests
-    let mut handles = Vec::new();
-    for i in 0..5 {
-        let server_b_ip = server_b_ip.clone();
-        let tcp_echo_ip = tcp_echo_ip.clone();
-        let handle = tokio::spawn(async move {
-            let msg = format!("Concurrent Message #{}", i);
-            let response = send_tcp_via_socks5(
-                &server_b_ip,
-                server_b_port,
-                &tcp_echo_ip,
-                tcp_echo_port,
-                msg.as_bytes(),
-            )
-            .await
-            .expect("Failed to send request");
-
-            let response_str = std::str::from_utf8(&response).expect("Invalid UTF-8");
-            assert!(
-                response_str.contains(&msg),
-                "Response should contain message: {}",
-                response_str
-            );
-            eprintln!("[TEST] Concurrent request {} completed", i);
-        });
-        handles.push(handle);
-    }
-
-    // Wait for all requests to complete
-    for handle in handles {
-        handle.await?;
-    }
-
-    eprintln!("[TEST] H2MUX client concurrent streams test passed!");
-    Ok(())
+        eprintln!("[TEST] H2MUX client concurrent streams test passed!");
+        Ok(())
+    })
+    .await
 }
 
 // Additional coverage tests for all client/server combinations
@@ -1779,25 +1747,11 @@ async fn test_h2mux_shoes_client_to_singbox_server() -> Result<(), Box<dyn std::
     );
 
     // shoes as SOCKS5 proxy using h2mux client to connect to sing-box
-    let shoes_config = format!(
-        r#"- address: "{}:{}"
-  protocol:
-    type: socks
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_chains:
-        - address: "{}:{}"
-          protocol:
-            type: tls
-            verify: false
-            sni_hostname: "test.local"
-            protocol:
-              type: vless
-              user_id: "{}"
-              h2mux: {{}}
-"#,
-        shoes_proxy_ip, shoes_proxy_port, singbox_server_ip, singbox_server_port, TEST_UUID,
+    let shoes_config = socks_h2mux_client_config(
+        &shoes_proxy_ip,
+        shoes_proxy_port,
+        &singbox_server_ip,
+        singbox_server_port,
     );
 
     let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;

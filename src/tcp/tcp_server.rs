@@ -8,30 +8,34 @@ use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use super::tcp_client_handler_factory::create_tcp_client_proxy_selector;
-use super::tcp_server_handler_factory::create_tcp_server_handler;
+use crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_proxy_selector;
+#[cfg(unix)]
+use crate::tcp_factory::tcp_server_handler_factory::create_tcp_server_handler;
 
+use super::relay::{Interrupted, send_initial, send_prefix};
 use crate::async_stream::{AsyncFlushMessage, AsyncMessageStream, AsyncStream};
 use crate::config::{BindLocation, ResolvedConfig, ResolvedServerConfig, TcpConfig, Transport};
-use crate::copy_bidirectional::copy_bidirectional;
+use crate::copy_bidirectional::copy_spliceable;
 use crate::copy_bidirectional_message::copy_bidirectional_message;
 use crate::quic_server::start_quic_servers;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
 use crate::socket_util::{new_tcp_listener, set_tcp_keepalive};
-use crate::tcp::tcp_handler::{TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult};
+use crate::tcp::tcp_handler::{
+    ConnectFailure, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
+};
 #[cfg(unix)]
 use crate::tun::start_tun_server;
 use crate::util::write_all;
 
 async fn send_connect_failure(
     stream: &mut Box<dyn AsyncStream>,
-    response: Option<fn(std::io::ErrorKind) -> Vec<u8>>,
-    kind: std::io::ErrorKind,
+    response: Option<fn(ConnectFailure) -> Vec<u8>>,
+    failure: ConnectFailure,
 ) {
     let _ = timeout(crate::util::SHUTDOWN_TIMEOUT, async {
         if let Some(response) = response
-            && stream.write_all(&response(kind)).await.is_ok()
+            && stream.write_all(&response(failure)).await.is_ok()
         {
             let _ = stream.flush().await;
         }
@@ -234,8 +238,12 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
             let routed = match setup_client_stream_future.await {
                 Ok(Ok(routed)) => routed,
                 Ok(Err(e)) => {
-                    send_connect_failure(&mut server_stream, connection_failure_response, e.kind())
-                        .await;
+                    send_connect_failure(
+                        &mut server_stream,
+                        connection_failure_response,
+                        e.kind().into(),
+                    )
+                    .await;
                     return Err(std::io::Error::new(
                         e.kind(),
                         format!("failed to setup client stream to {remote_location}: {e}"),
@@ -245,7 +253,7 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
                     send_connect_failure(
                         &mut server_stream,
                         connection_failure_response,
-                        std::io::ErrorKind::TimedOut,
+                        ConnectFailure::Timeout,
                     )
                     .await;
                     return Err(std::io::Error::new(
@@ -264,7 +272,7 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
                 send_connect_failure(
                     &mut server_stream,
                     connection_failure_response,
-                    std::io::ErrorKind::PermissionDenied,
+                    ConnectFailure::Blocked,
                 )
                 .await;
                 return Ok(());
@@ -272,39 +280,37 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
             log::debug!("TCP setup completed for {}", routed.wire_destination);
 
             let flow = client_stream.flow().cloned();
-            crate::control::tracked_stream::during_flow(
+            server_stream = crate::control::tracked_stream::during_flow(
                 flow.as_deref(),
                 crate::util::timeout_stream_setup(async {
-                    let flush_server = server_need_initial_flush || early_data.is_some();
-                    if let Some(data) = connection_success_response {
-                        write_all(&mut server_stream, &data).await?;
+                    send_initial(
+                        Interrupted::Propagate,
+                        &mut server_stream,
+                        connection_success_response.as_deref(),
+                        early_data,
+                        server_need_initial_flush,
+                    )
+                    .await?;
+                    drop(connection_success_response);
+                    if routed.is_local_dns {
+                        // Local DNS can produce replies before it consumes a pipelined prefix.
+                        return Ok(Box::new(crate::prepend_stream::PrependStream::new(
+                            server_stream,
+                            Some(routed.prefix.into_boxed_slice()),
+                        )) as Box<dyn AsyncStream>);
                     }
-                    if let Some(data) = early_data {
-                        write_all(&mut server_stream, &data).await?;
-                    }
-                    if flush_server {
-                        server_stream.flush().await?;
-                    }
-                    if !routed.is_local_dns && !routed.prefix.is_empty() {
-                        write_all(&mut client_stream, &routed.prefix).await?;
-                        client_stream.flush().await?;
-                    }
-                    Ok(())
+                    send_prefix(Interrupted::Propagate, &mut client_stream, &routed.prefix).await?;
+                    Ok(server_stream)
                 }),
             )
             .await?;
-            // Local DNS can produce replies before it consumes a pipelined prefix.
-            if routed.is_local_dns {
-                server_stream = Box::new(crate::prepend_stream::PrependStream::new(
-                    server_stream,
-                    Some(routed.prefix.into_boxed_slice()),
-                ));
-            } else {
-                drop(routed.prefix);
-            }
-
-            let copy_result =
-                copy_bidirectional(&mut server_stream, &mut client_stream, false, false).await;
+            let copy_result = copy_spliceable(
+                &mut server_stream,
+                &mut client_stream,
+                false,
+                Some(crate::util::SHUTDOWN_TIMEOUT),
+            )
+            .await;
 
             crate::util::shutdown_stream_pair(&mut server_stream, &mut client_stream).await;
 
@@ -508,14 +514,7 @@ impl TcpListeners {
                         .filter_map(|listener| listener.local_addr().ok())
                         .chain(automatic_addresses)
                         .chain(retiring_http.iter().copied())
-                        .any(|bound| {
-                            let bound_ip = bound.ip().to_canonical();
-                            let requested_ip = address.ip().to_canonical();
-                            bound.port() == address.port()
-                                && (bound_ip == requested_ip
-                                    || bound_ip.is_unspecified()
-                                    || requested_ip.is_unspecified())
-                        });
+                        .any(|bound| crate::address::listeners_overlap(bound, address));
                     // SO_REUSEADDR may permit overlapping binds before the old socket retires.
                     if overlaps_retiring_listener {
                         continue;
@@ -543,6 +542,15 @@ impl TcpListeners {
                 .get(address)
                 .is_some_and(|next| Arc::ptr_eq(listener, next))
         });
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn automatic_addresses(&self) -> Vec<SocketAddr> {
+        self.automatic_sockets
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|listener| listener.local_addr().unwrap())
+            .collect()
     }
 
     /// Gates subsequently started listeners without affecting already draining flows.
@@ -681,7 +689,8 @@ async fn start_tcp_servers(
         BindLocation::Address(addresses) => {
             // Shares protocol state across ports without reusing an interface-specific UDP bind IP.
             let mut handlers: HashMap<IpAddr, Arc<dyn TcpServerHandler>> = HashMap::new();
-            let mut services = super::tcp_server_handler_factory::HandlerServices::default();
+            let mut services =
+                crate::tcp_factory::tcp_server_handler_factory::HandlerServices::default();
             let mut listeners = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for address in addresses.into_vec() {
@@ -696,7 +705,7 @@ async fn start_tcp_servers(
                     let tcp_handler = match handlers.entry(socket_addr.ip()) {
                         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                            super::tcp_server_handler_factory::create_tcp_server_handler_shared(
+                            crate::tcp_factory::tcp_server_handler_factory::create_tcp_server_handler_shared(
                                 protocol.clone(),
                                 &client_proxy_selector,
                                 &resolver,
@@ -747,8 +756,8 @@ async fn start_tcp_servers(
             }
             #[cfg(not(target_family = "unix"))]
             {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
+                let _ = path_buf;
+                return Err(std::io::Error::other(
                     "Unix sockets are not supported on this platform",
                 ));
             }

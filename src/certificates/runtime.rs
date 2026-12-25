@@ -179,7 +179,7 @@ impl Registry {
             *source = worker.source.clone();
             registry.workers.push(worker);
         }
-        visit_resolved(&mut validated.configs, &mut |binding, _, _, _, _| {
+        visit_resolved(&mut validated.configs, &mut |binding| {
             if let Some(source) = binding {
                 *source = registry
                     .workers
@@ -189,8 +189,7 @@ impl Registry {
                     .source
                     .clone();
             }
-            Ok(())
-        })?;
+        });
         Ok(registry)
     }
 
@@ -323,6 +322,7 @@ fn http_bind_error(source: &Source, address: std::net::SocketAddr, error: io::Er
     )
 }
 
+/// Requires the retiring listener to cover the entire requested binding.
 fn retiring_proxy_covers(configs: &[ResolvedConfig], address: std::net::SocketAddr) -> bool {
     configs.iter().any(|config| {
         let ResolvedConfig::Server(server) = config else {
@@ -424,6 +424,7 @@ mod tests {
             ("0.0.0.0:18443", "[::1]:18443", false),
             ("[::]:18443", "127.0.0.1:18443", false),
             ("[::]:18443", "[::1]:18443", true),
+            ("[::1]:18443", "[::]:18443", false),
             ("127.0.0.1:18443", "127.0.0.1:18444", false),
         ] {
             let configs: Vec<ResolvedConfig> = crate::config::test_support::from_yaml(&format!(

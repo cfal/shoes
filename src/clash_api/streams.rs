@@ -581,9 +581,9 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_snapshot_closes_websocket_with_size_reason() {
+        let error = json_bytes(&"x".repeat(32 * 1024 * 1024)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
         tokio::time::timeout(Duration::from_secs(3), async {
-            let error = json_bytes(&"x".repeat(32 * 1024 * 1024)).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
             let service = ControlService::new(Default::default()).unwrap();
             let (sender, samples) = watch::channel(Sample::initial());
             let state = Arc::new(ApiState {

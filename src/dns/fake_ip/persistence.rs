@@ -1,5 +1,6 @@
+use crate::private_file as private;
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -163,6 +164,38 @@ fn state_path(path: &Path) -> io::Result<PathBuf> {
     Ok(parent.join(filename))
 }
 
+fn open_state_file(path: &Path, lock: bool) -> io::Result<File> {
+    let mut options = private::options(true);
+    options.read(true).write(lock).create(lock);
+    let context =
+        |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", path.display()));
+    let file = options.open(path).map_err(|error| {
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return context(invalid("fake DNS state must not be a symbolic link"));
+        }
+        if error.kind() == io::ErrorKind::IsADirectory {
+            context(invalid("fake DNS state must be a regular file"))
+        } else {
+            context(error)
+        }
+    })?;
+    #[cfg(unix)]
+    check_metadata(&file.metadata().map_err(context)?, private::effective_uid())
+        .map_err(context)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn check_metadata(metadata: &std::fs::Metadata, expected_uid: u32) -> io::Result<()> {
+    use private::Violation;
+    private::check_regular(metadata, expected_uid, 0o077).map_err(|reason| match reason {
+        Violation::Type => invalid("fake DNS state must be a regular file"),
+        Violation::Owner => invalid("fake DNS state must belong to the current user"),
+        Violation::Mode => invalid("fake DNS state must have private permissions (0600)"),
+    })
+}
+
 impl SnapshotStore {
     pub(super) fn matches_path(&self, path: &Path) -> io::Result<bool> {
         Ok(self.path == state_path(path)?)
@@ -191,14 +224,7 @@ impl SnapshotStore {
             "{}.lock",
             path.file_name().unwrap().to_string_lossy()
         ));
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let lock = options.open(lock_path)?;
+        let lock = open_state_file(&lock_path, true)?;
         lock.try_lock().map_err(|error| {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -210,19 +236,10 @@ impl SnapshotStore {
             _lock: lock,
             serial: parking_lot::Mutex::new(()),
         };
-        match File::open(&store.path) {
+        match open_state_file(&store.path, false) {
             Ok(file) => {
                 if file.metadata()?.len() > limit {
                     return Err(invalid("fake DNS snapshot exceeds configured bound"));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if file.metadata()?.permissions().mode() & 0o077 != 0 {
-                        return Err(invalid(
-                            "fake DNS snapshot must have private permissions (0600)",
-                        ));
-                    }
                 }
                 let snapshot: Snapshot =
                     serde_json::from_reader(BufReader::new(file.take(limit + 1)))
@@ -256,14 +273,10 @@ impl SnapshotStore {
             self.path.file_name().unwrap().to_string_lossy(),
             rand::random::<u64>()
         ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&path)?;
+        let mut file = private::options(false)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
         let result = (|| {
             let mut writer = BufWriter::new(&mut file);
             serde_json::to_writer(&mut writer, snapshot).map_err(invalid_json)?;
@@ -631,5 +644,236 @@ mod tests {
         pool.shutdown_checkpoint().unwrap();
         assert!(pool.allocate("a.test", false).is_err());
         assert!(pool.allocate("after.test", true).is_err());
+    }
+
+    #[cfg(unix)]
+    fn lock_path(path: &Path) -> PathBuf {
+        path.with_file_name(format!(
+            "{}.lock",
+            path.file_name().unwrap().to_string_lossy()
+        ))
+    }
+
+    #[cfg(unix)]
+    fn create_private(path: &Path) {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn symlink_rejected(lock: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let options = options(&path);
+        let target = directory.path().join("target.json");
+        let link = if lock {
+            create_private(&target);
+            lock_path(&path)
+        } else {
+            let pool = FakeIpPool::new(&options).unwrap();
+            pool.allocate("a.test", false).unwrap();
+            pool.checkpoint().unwrap();
+            drop(pool);
+            std::fs::rename(&path, &target).unwrap();
+            path.clone()
+        };
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let error = FakeIpPool::new(&options).unwrap_err().to_string();
+        assert!(
+            error.contains("symbolic link") && error.contains(&link.display().to_string()),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_symlink_is_rejected() {
+        symlink_rejected(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_symlink_is_rejected() {
+        symlink_rejected(true);
+    }
+
+    #[cfg(unix)]
+    fn fifo_rejected_without_waiting(lock: bool) {
+        use std::os::unix::ffi::OsStrExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let fifo = if lock { lock_path(&path) } else { path.clone() };
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = FakeIpPool::new(&options(&path))
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        });
+        match receiver.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(Ok(())) => panic!("FIFO was accepted as fake DNS state"),
+            Ok(Err(error)) => assert!(error.contains("regular file"), "{error}"),
+            Err(error) => panic!("opening a FIFO without a writer did not finish: {error}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_fifo_without_writer_is_rejected_under_watchdog() {
+        fifo_rejected_without_waiting(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_fifo_without_writer_is_rejected_under_watchdog() {
+        fifo_rejected_without_waiting(true);
+    }
+
+    #[cfg(unix)]
+    fn directory_rejected(lock: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let target = if lock { lock_path(&path) } else { path.clone() };
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = FakeIpPool::new(&options(&path)).unwrap_err();
+        assert!(
+            error.to_string().contains("regular file"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_directory_is_rejected_as_a_nonregular_file() {
+        directory_rejected(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_directory_is_rejected_as_a_nonregular_file() {
+        directory_rejected(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_file_requires_expected_owner() {
+        use std::os::unix::fs::MetadataExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        create_private(&path);
+        let metadata = std::fs::File::open(path).unwrap().metadata().unwrap();
+        check_metadata(&metadata, metadata.uid()).unwrap();
+        let error = check_metadata(&metadata, metadata.uid().wrapping_add(1)).unwrap_err();
+        assert!(error.to_string().contains("belong to the current user"));
+    }
+
+    #[cfg(unix)]
+    fn wrong_owner_rejected(lock: bool) {
+        use std::os::unix::ffi::OsStrExt;
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipping wrong-owner check: changing file ownership requires root");
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let options = options(&path);
+        let target = if lock {
+            let target = lock_path(&path);
+            create_private(&target);
+            target
+        } else {
+            let pool = FakeIpPool::new(&options).unwrap();
+            pool.allocate("a.test", false).unwrap();
+            pool.checkpoint().unwrap();
+            drop(pool);
+            path.clone()
+        };
+        let name = std::ffi::CString::new(target.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::chown(name.as_ptr(), 1, 1) }, 0);
+        let error = FakeIpPool::new(&options).unwrap_err().to_string();
+        assert!(error.contains("belong to the current user"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_with_wrong_owner_is_rejected() {
+        wrong_owner_rejected(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_with_wrong_owner_is_rejected() {
+        wrong_owner_rejected(true);
+    }
+
+    #[cfg(unix)]
+    fn wide_mode_rejected(lock: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let options = options(&path);
+        let target = if lock {
+            let target = lock_path(&path);
+            create_private(&target);
+            target
+        } else {
+            let pool = FakeIpPool::new(&options).unwrap();
+            pool.allocate("a.test", false).unwrap();
+            pool.checkpoint().unwrap();
+            drop(pool);
+            path.clone()
+        };
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = FakeIpPool::new(&options).unwrap_err();
+        assert!(
+            error.to_string().contains("private permissions"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_with_wide_mode_is_rejected() {
+        wide_mode_rejected(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_with_wide_mode_is_rejected() {
+        wide_mode_rejected(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn held_lock_is_rejected_and_private_files_restart_normally() {
+        use std::os::unix::fs::MetadataExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let options = options(&path);
+        let pool = FakeIpPool::new(&options).unwrap();
+        let ip = pool.allocate("a.test", false).unwrap();
+        pool.checkpoint().unwrap();
+        assert_eq!(
+            FakeIpPool::new(&options).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(pool);
+        let pool = FakeIpPool::new(&options).unwrap();
+        assert_eq!(pool.restore(ip).unwrap().as_deref(), Some("a.test"));
+        for target in [&path, &lock_path(&path)] {
+            let metadata = std::fs::metadata(target).unwrap();
+            assert!(metadata.is_file());
+            assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+            assert_eq!(metadata.mode() & 0o077, 0);
+        }
     }
 }

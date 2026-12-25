@@ -6,51 +6,57 @@ use crate::address::ResolvedLocation;
 use crate::async_stream::AsyncMessageStream;
 use crate::async_stream::AsyncStream;
 use crate::crypto::{CryptoTlsStream, TlsConnection, TlsReadMode};
-use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupResult};
+use crate::tcp::tcp_handler::{Layered, TcpClientHandler, TcpClientSetupResult};
+use std::io;
 
-#[derive(Debug)]
-pub struct TlsClientHandler {
-    pub client_config: Arc<rustls::ClientConfig>,
-    pub tls_buffer_size: Option<usize>,
-    pub server_name: rustls::pki_types::ServerName<'static>,
-    pub handler: TlsInnerClientHandler,
+pub(crate) trait TlsConnect: std::fmt::Debug + Send + Sync {
+    fn connect(
+        &self,
+        stream: Box<dyn AsyncStream>,
+        mode: TlsReadMode,
+    ) -> impl Future<Output = io::Result<CryptoTlsStream<Box<dyn AsyncStream>>>> + Send;
 }
 
 #[derive(Debug)]
-pub enum TlsInnerClientHandler {
-    Default(Box<dyn TcpClientHandler>),
-    VisionVless { uuid: Box<[u8]>, udp_enabled: bool },
+pub(crate) struct TlsConnector {
+    client_config: Arc<rustls::ClientConfig>,
+    tls_buffer_size: Option<usize>,
+    server_name: rustls::pki_types::ServerName<'static>,
 }
 
-impl TlsClientHandler {
-    fn create_connection(&self) -> Result<rustls::ClientConnection, rustls::Error> {
+impl TlsConnector {
+    fn create_connection(&self) -> Result<TlsConnection, rustls::Error> {
         let mut connection =
             rustls::ClientConnection::new(self.client_config.clone(), self.server_name.clone())?;
         if let Some(size) = self.tls_buffer_size {
-            // Vision peers require the UUID and first frame header in one TLS record.
-            let size = match self.handler {
-                TlsInnerClientHandler::VisionVless { .. } => size.max(21),
-                TlsInnerClientHandler::Default(_) => size,
-            };
             connection.set_buffer_limit(Some(size));
         }
-        Ok(connection)
+        Ok(TlsConnection::new(connection))
     }
+}
 
-    async fn wrap_pooled_transport(
+impl TlsConnect for TlsConnector {
+    async fn connect(
         &self,
         stream: Box<dyn AsyncStream>,
-    ) -> std::io::Result<CryptoTlsStream<Box<dyn AsyncStream>>> {
-        let connection = self.create_connection().map_err(std::io::Error::other)?;
-        CryptoTlsStream::handshake(
-            stream,
-            TlsConnection::new(connection),
-            TlsReadMode::Stream,
-            &[],
-        )
-        .await
+        mode: TlsReadMode,
+    ) -> io::Result<CryptoTlsStream<Box<dyn AsyncStream>>> {
+        let connection = self.create_connection().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Failed to create client connection: {e}"),
+            )
+        })?;
+        CryptoTlsStream::handshake(stream, connection, mode, &[]).await
     }
+}
 
+#[derive(Debug)]
+pub struct TlsClientHandler {
+    tls: TlsConnector,
+    handler: Box<dyn TcpClientHandler>,
+}
+impl TlsClientHandler {
     pub fn new(
         client_config: Arc<rustls::ClientConfig>,
         tls_buffer_size: Option<usize>,
@@ -58,170 +64,108 @@ impl TlsClientHandler {
         handler: Box<dyn TcpClientHandler>,
     ) -> Self {
         Self {
-            client_config,
-            tls_buffer_size,
-            server_name,
-            handler: TlsInnerClientHandler::Default(handler),
+            tls: TlsConnector {
+                client_config,
+                tls_buffer_size,
+                server_name,
+            },
+            handler,
         }
     }
 
-    pub fn new_vision_vless(
+    pub(crate) fn new_vision_vless(
         client_config: Arc<rustls::ClientConfig>,
         tls_buffer_size: Option<usize>,
         server_name: rustls::pki_types::ServerName<'static>,
         uuid: Box<[u8]>,
         udp_enabled: bool,
-    ) -> Self {
-        Self {
-            client_config,
-            tls_buffer_size,
-            server_name,
-            handler: TlsInnerClientHandler::VisionVless { uuid, udp_enabled },
+    ) -> VisionVlessClientHandler<TlsConnector> {
+        // Vision peers require the UUID and first frame header in one TLS record.
+        let tls_buffer_size = tls_buffer_size.map(|size| size.max(21));
+        VisionVlessClientHandler {
+            tls: TlsConnector {
+                client_config,
+                tls_buffer_size,
+                server_name,
+            },
+            uuid,
+            udp_enabled,
         }
-    }
-
-    async fn setup_client_stream_common(
-        &self,
-        client_stream: Box<dyn AsyncStream>,
-    ) -> std::io::Result<CryptoTlsStream<Box<dyn AsyncStream>>> {
-        let client_conn = self.create_connection().map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("Failed to create client connection: {e}"),
-            )
-        })?;
-
-        let connection = TlsConnection::new(client_conn);
-        let mode = match self.handler {
-            TlsInnerClientHandler::VisionVless { .. } => TlsReadMode::PreserveRecords,
-            TlsInnerClientHandler::Default(_) => TlsReadMode::Stream,
-        };
-        CryptoTlsStream::handshake(client_stream, connection, mode, &[]).await
     }
 }
 
+impl Layered for TlsClientHandler {
+    fn inner(&self) -> &dyn TcpClientHandler {
+        self.handler.as_ref()
+    }
+
+    async fn wrap_stream(&self, stream: Box<dyn AsyncStream>) -> io::Result<Box<dyn AsyncStream>> {
+        let stream = self.tls.connect(stream, TlsReadMode::Stream).await?;
+        self.handler.validate_alpn(stream.alpn_protocol())?;
+        Ok(Box::new(stream))
+    }
+}
+
+pub(crate) struct VisionVlessClientHandler<T> {
+    pub(crate) tls: T,
+    pub(crate) uuid: Box<[u8]>,
+    pub(crate) udp_enabled: bool,
+}
+impl<T: std::fmt::Debug> std::fmt::Debug for VisionVlessClientHandler<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VisionVless")
+            .field("tls", &self.tls)
+            .field("uuid", &"<redacted>")
+            .field("udp_enabled", &self.udp_enabled)
+            .finish()
+    }
+}
 #[async_trait]
-impl TcpClientHandler for TlsClientHandler {
-    fn has_session_pool(&self) -> bool {
-        matches!(&self.handler, TlsInnerClientHandler::Default(handler) if handler.has_session_pool())
-    }
-
-    async fn connect_client_tcp(
-        &self,
-        transport: ClientTransport<'_>,
-        target: ResolvedLocation,
-    ) -> std::io::Result<TcpClientSetupResult> {
-        if let TlsInnerClientHandler::Default(handler) = &self.handler {
-            let transport = transport.wrap(|stream| async move {
-                let stream = self.wrap_pooled_transport(stream).await?;
-                handler.validate_alpn(stream.alpn_protocol())?;
-                Ok(stream)
-            });
-            handler.connect_client_tcp(transport, target).await
-        } else {
-            self.setup_client_tcp_stream(transport.open.await?, target)
-                .await
-        }
-    }
-
-    async fn connect_client_udp(
-        &self,
-        transport: ClientTransport<'_>,
-        target: ResolvedLocation,
-    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        if let TlsInnerClientHandler::Default(handler) = &self.handler {
-            let transport = transport.wrap(|stream| self.wrap_pooled_transport(stream));
-            handler.connect_client_udp(transport, target).await
-        } else {
-            self.setup_client_udp_bidirectional(transport.open.await?, target)
-                .await
-        }
-    }
-
-    async fn prepare_target(
-        &self,
-        target: ResolvedLocation,
-        resolver: &std::sync::Arc<dyn crate::resolver::Resolver>,
-    ) -> std::io::Result<ResolvedLocation> {
-        match &self.handler {
-            TlsInnerClientHandler::Default(handler) => {
-                handler.prepare_target(target, resolver).await
-            }
-            TlsInnerClientHandler::VisionVless { .. } => Ok(target),
-        }
-    }
-
-    async fn try_reuse_tcp_stream(
-        &self,
-        target: &ResolvedLocation,
-    ) -> std::io::Result<Option<TcpClientSetupResult>> {
-        match &self.handler {
-            TlsInnerClientHandler::Default(handler) => handler.try_reuse_tcp_stream(target).await,
-            TlsInnerClientHandler::VisionVless { .. } => Ok(None),
-        }
-    }
-
+impl<T: TlsConnect> TcpClientHandler for VisionVlessClientHandler<T> {
     async fn setup_client_tcp_stream(
         &self,
-        client_stream: Box<dyn AsyncStream>,
-        remote_location: ResolvedLocation,
-    ) -> std::io::Result<TcpClientSetupResult> {
-        let tls_stream = self.setup_client_stream_common(client_stream).await?;
-
-        match &self.handler {
-            TlsInnerClientHandler::Default(handler) => {
-                handler.validate_alpn(tls_stream.alpn_protocol())?;
-                handler
-                    .setup_client_tcp_stream(Box::new(tls_stream), remote_location)
-                    .await
-            }
-            TlsInnerClientHandler::VisionVless { uuid, .. } => {
-                crate::vless::vless_client_handler::setup_custom_tls_vision_vless_client_stream(
-                    tls_stream,
-                    uuid,
-                    remote_location.location(),
-                )
-                .await
-            }
-        }
+        stream: Box<dyn AsyncStream>,
+        target: ResolvedLocation,
+    ) -> io::Result<TcpClientSetupResult> {
+        let stream = self
+            .tls
+            .connect(stream, TlsReadMode::PreserveRecords)
+            .await?;
+        crate::vless::vless_client_handler::setup_custom_tls_vision_vless_client_stream(
+            stream,
+            &self.uuid,
+            target.location(),
+        )
+        .await
     }
 
     fn supports_udp_over_tcp(&self) -> bool {
-        match &self.handler {
-            TlsInnerClientHandler::Default(handler) => handler.supports_udp_over_tcp(),
-            TlsInnerClientHandler::VisionVless { udp_enabled, .. } => *udp_enabled, // VLESS supports XUDP when enabled
-        }
+        self.udp_enabled
     }
 
     async fn setup_client_udp_bidirectional(
         &self,
-        client_stream: Box<dyn AsyncStream>,
+        stream: Box<dyn AsyncStream>,
         target: ResolvedLocation,
-    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        let tls_stream = self.setup_client_stream_common(client_stream).await?;
-
-        match &self.handler {
-            TlsInnerClientHandler::Default(handler) => {
-                handler
-                    .setup_client_udp_bidirectional(Box::new(tls_stream), target)
-                    .await
-            }
-            TlsInnerClientHandler::VisionVless { uuid, .. } => {
-                crate::vless::vless_client_handler::setup_vision_vless_udp_bidirectional(
-                    tls_stream,
-                    uuid,
-                    target.into_location(),
-                    crate::vless::VisionWriteErrorPolicy::Legacy,
-                )
-                .await
-            }
-        }
+    ) -> io::Result<Box<dyn AsyncMessageStream>> {
+        let stream = self
+            .tls
+            .connect(stream, TlsReadMode::PreserveRecords)
+            .await?;
+        crate::vless::vless_client_handler::setup_vision_vless_udp_bidirectional(
+            stream,
+            &self.uuid,
+            target.into_location(),
+            crate::vless::VisionWriteErrorPolicy::Legacy,
+        )
+        .await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tcp::tcp_handler::TcpTransport;
 
     enum IdentityPath {
         Tcp,
@@ -247,7 +191,7 @@ mod tests {
     async fn check_hop_identity(path: IdentityPath) {
         use crate::address::NetLocation;
         use crate::async_stream::{AsyncFlushMessage, AsyncReadMessage, AsyncWriteMessage};
-        use crate::tcp::tcp_client_handler_factory::create_tcp_client_handler;
+        use crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_handler;
         use std::future::poll_fn;
         use std::pin::Pin;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -272,7 +216,8 @@ mod tests {
 
         let udp = matches!(path, IdentityPath::Udp);
         let xhttp = matches!(path, IdentityPath::Xhttp);
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        // Dozens of certificates and handshakes take over ten seconds on slow CI machines.
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             for nested in [false, true] {
                 for (hop, sni, expected, wire_sni) in [
                     (
@@ -481,10 +426,11 @@ mod tests {
             ))
         }
 
-        async fn try_reuse_tcp_stream(
+        async fn connect_client_tcp(
             &self,
-            _: &ResolvedLocation,
-        ) -> std::io::Result<Option<TcpClientSetupResult>> {
+            _: TcpTransport<'_>,
+            _: ResolvedLocation,
+        ) -> std::io::Result<TcpClientSetupResult> {
             Err(std::io::Error::other("CONNECT rejected"))
         }
         async fn setup_client_tcp_stream(
@@ -504,9 +450,10 @@ mod tests {
                 .with_root_certificates(rustls::RootCertStore::empty())
                 .with_no_client_auth(),
         );
-        let target = crate::address::NetLocation::from_str("example.com:443", None)
-            .unwrap()
-            .into();
+        let target: ResolvedLocation =
+            crate::address::NetLocation::from_str("example.com:443", None)
+                .unwrap()
+                .into();
         let defaults: Vec<Box<dyn TcpClientHandler>> = vec![
             Box::new(TlsClientHandler::new(
                 config.clone(),
@@ -515,10 +462,13 @@ mod tests {
                 Box::new(RejectReuse),
             )),
             Box::new(RealityClientHandler::new(
-                [0; 32],
-                [0; 8],
-                "localhost".try_into().unwrap(),
-                vec![],
+                crate::reality::RealityClientConfig {
+                    public_key: [0; 32],
+                    short_id: [0; 8],
+                    server_name: "localhost".try_into().unwrap(),
+                    cipher_suites: vec![],
+                    mldsa65_verify: None,
+                },
                 Box::new(RejectReuse),
             )),
         ];
@@ -527,7 +477,10 @@ mod tests {
         for handler in &defaults {
             assert_eq!(
                 handler
-                    .try_reuse_tcp_stream(&target)
+                    .connect_client_tcp(
+                        crate::http_handler::h2_tests::transport(1, None).into(),
+                        target.clone()
+                    )
                     .await
                     .err()
                     .unwrap()
@@ -569,10 +522,13 @@ mod tests {
                 false,
             )),
             Box::new(RealityClientHandler::new_vision_vless(
-                [0; 32],
-                [0; 8],
-                "localhost".try_into().unwrap(),
-                vec![],
+                crate::reality::RealityClientConfig {
+                    public_key: [0; 32],
+                    short_id: [0; 8],
+                    server_name: "localhost".try_into().unwrap(),
+                    cipher_suites: vec![],
+                    mldsa65_verify: None,
+                },
                 Box::new([0; 16]),
                 false,
             )),
@@ -588,8 +544,7 @@ mod tests {
                 target.location()
             );
             assert!(
-                handler
-                    .try_reuse_tcp_stream(&target)
+                crate::http_handler::h2_tests::probe(handler.as_ref(), &target, 1)
                     .await
                     .unwrap()
                     .is_none()

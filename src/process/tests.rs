@@ -1022,40 +1022,55 @@ async fn unchanged_tcp_socket_queues_connections_between_generations() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
-        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = reservation.local_addr().unwrap();
-        drop(reservation);
-        std::fs::write(
-            &path,
-            format!("- address: '{address}'\n  protocol: {{type: socks}}\n"),
-        )
-        .unwrap();
-        let paths = [path.to_str().unwrap().to_owned()];
-        let mut previous = prepare(&paths, None).await.unwrap();
-        let mut running = RunningServers::default();
-        running.start(&mut previous).await.unwrap();
-        let mut next = prepare(&paths, Some(&previous.dns)).await.unwrap();
-        next.tcp = TcpListeners::prepare(&next.validated.configs, &previous.tcp, &[]).unwrap();
-        running.stop().await;
-        previous.tcp.retain_shared(&next.tcp);
-        let mut queued = tokio::net::TcpStream::connect(address).await.unwrap();
-        queued.write_all(&[5, 1, 0]).await.unwrap();
-        drop(previous);
-        assert!(std::net::TcpListener::bind(address).is_err());
-        running.start(&mut next).await.unwrap();
-        let mut response = [0; 2];
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), queued.read_exact(&mut response))
-                .await
-                .is_err()
-        );
-        next.tcp.activate();
-        queued.read_exact(&mut response).await.unwrap();
-        assert_eq!(response, [5, 0]);
-        drop(queued);
-        running.shutdown(&[&next]).await.unwrap();
-        drop(next);
-        crate::socket_util::new_tcp_listener(address, 128, None).unwrap();
+        let attempt = || async {
+            let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = reservation.local_addr().unwrap();
+            std::fs::write(
+                &path,
+                format!("- address: '{address}'\n  protocol: {{type: socks}}\n"),
+            )
+            .unwrap();
+            let paths = [path.to_str().unwrap().to_owned()];
+            let mut previous = prepare(&paths, None).await.unwrap();
+            let mut running = RunningServers::default();
+            drop(reservation);
+            if let Err(error) = running.start(&mut previous).await {
+                running.shutdown(&[&previous]).await.unwrap();
+                return Err(error);
+            }
+            let mut next = prepare(&paths, Some(&previous.dns)).await.unwrap();
+            next.tcp = TcpListeners::prepare(&next.validated.configs, &previous.tcp, &[]).unwrap();
+            running.stop().await;
+            previous.tcp.retain_shared(&next.tcp);
+            let mut queued = tokio::net::TcpStream::connect(address).await.unwrap();
+            queued.write_all(&[5, 1, 0]).await.unwrap();
+            drop(previous);
+            assert!(std::net::TcpListener::bind(address).is_err());
+            running.start(&mut next).await.unwrap();
+            let mut response = [0; 2];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), queued.read_exact(&mut response))
+                    .await
+                    .is_err()
+            );
+            next.tcp.activate();
+            queued.read_exact(&mut response).await.unwrap();
+            assert_eq!(response, [5, 0]);
+            drop(queued);
+            running.shutdown(&[&next]).await.unwrap();
+            drop(next);
+            crate::socket_util::new_tcp_listener(address, 128, None).map(drop)
+        };
+        let mut retries = 3;
+        loop {
+            match attempt().await {
+                Ok(()) => break,
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse && retries > 0 => {
+                    retries -= 1;
+                }
+                Err(error) => panic!("TCP listener bind failed: {error}"),
+            }
+        }
     })
     .await
     .unwrap();
@@ -1495,9 +1510,6 @@ async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
             let mut running = RunningServers::default();
             running.start(&mut previous).await.unwrap();
 
-            let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = reservation.local_addr().unwrap();
-            drop(reservation);
             let unix_path = directory.path().join("listener.sock");
             std::fs::write(
                 &path,
@@ -1505,7 +1517,7 @@ async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
                     {"dns_group":"candidate", "dns_servers":"udp://127.0.0.1:9", "fake_ip":{
                         "state_file":directory.path().join("state.json"), "max_entries":16
                     }},
-                    {"address":address.to_string(), "protocol":{"type":"socks"},
+                    {"address":"127.0.0.1:0", "protocol":{"type":"socks"},
                      "dns":{"servers":"candidate"}},
                     {"path":unix_path, "protocol":{"type":"socks"},
                      "dns":{"servers":"candidate"}}
@@ -1521,6 +1533,9 @@ async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
             running.stop().await;
             previous.tcp.retain_shared(&candidate.tcp);
             running.start(&mut candidate).await.unwrap();
+            let automatic = candidate.tcp.automatic_addresses();
+            assert_eq!(automatic.len(), 1);
+            let address = automatic[0];
             let mut tcp = tokio::net::TcpStream::connect(address).await.unwrap();
             let mut unix = tokio::net::UnixStream::connect(&unix_path).await.unwrap();
             // Pipelined negotiation would open a lease-owning DNS stream without the gate.
@@ -1931,9 +1946,15 @@ async fn fake_dns_terminal_shutdown_closes_all_registries_after_checkpoint_error
         let _owned = owned;
         std::future::pending::<()>().await;
     }));
+    let candidate = registries.pop().unwrap();
+    let current = registries.pop().unwrap();
+    let mut live = LiveServers {
+        running,
+        current,
+        candidate: Some(candidate),
+    };
     assert!(
-        running
-            .shutdown(&[&registries[0], &registries[1]])
+        live.shutdown(&mut crate::desktop::NetworkSession::default())
             .await
             .is_err()
     );
@@ -1983,4 +2004,35 @@ async fn preparation_preserves_ipv6_scope_ids_and_port_ranges() {
             "[fe80::1%2]:8081".parse().unwrap()
         ]
     );
+}
+
+#[test]
+fn supervisor_preserves_shutdown_error_precedence() {
+    let failed = || Err(io::Error::other("cleanup"));
+    assert!(finish_supervision(Ok(()), Ok(())).is_ok());
+    assert_eq!(
+        finish_supervision(Ok(()), failed())
+            .unwrap_err()
+            .to_string(),
+        "cleanup"
+    );
+    for cleanup in [Ok(()), failed()] {
+        let error = io::Error::from(io::ErrorKind::Interrupted);
+        assert_eq!(
+            finish_supervision(Err(error.into()), cleanup)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+    for cleanup in [Ok(()), failed()] {
+        let expected = format!("controller activation failed: refused; shutdown: {cleanup:?}");
+        let reason = SupervisorError::WithCleanup("controller activation failed: refused".into());
+        assert_eq!(
+            finish_supervision(Err(reason), cleanup)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+    }
 }

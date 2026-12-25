@@ -1,7 +1,9 @@
 use super::*;
 use crate::address::NetLocation;
-use crate::async_stream::AsyncStream;
+use crate::async_stream::{AsyncReadMessage, AsyncStream};
+use crate::tcp::tcp_handler::TcpClientHandler;
 use std::sync::Mutex;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const TRANSPORT_DATA: &[u8] = b"transport";
@@ -48,9 +50,11 @@ fn url_test_nested_groups_and_each_chain_hop_preserve_udp_eligibility() {
             panic!()
         };
         let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-        let group =
-            crate::tcp::chain_builder::try_build_client_chain_group(client_chains, resolver)
-                .unwrap();
+        let group = crate::tcp_factory::chain_builder::try_build_client_chain_group(
+            client_chains,
+            resolver,
+        )
+        .unwrap();
         let chain = &group.chains[0];
         let auto = &catalog.selection.automatic;
         auto.record("http", "http://inner.invalid/", Some(10));
@@ -109,9 +113,11 @@ fn url_test_deep_udp_selection_survives_dashboard_reads() {
         panic!()
     };
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-    let group =
-        crate::tcp::chain_builder::try_build_client_chain_group(client_chains, resolver.clone())
-            .unwrap();
+    let group = crate::tcp_factory::chain_builder::try_build_client_chain_group(
+        client_chains,
+        resolver.clone(),
+    )
+    .unwrap();
     let generation = crate::control::runtime::Generation {
         id: 1,
         leaf_udp_support: crate::clash_api::dto::leaf_udp_support(&catalog).unwrap(),
@@ -166,9 +172,11 @@ fn nonterminal_url_test_udp_selection_survives_dashboard_reads() {
         panic!()
     };
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-    let group =
-        crate::tcp::chain_builder::try_build_client_chain_group(client_chains, resolver.clone())
-            .unwrap();
+    let group = crate::tcp_factory::chain_builder::try_build_client_chain_group(
+        client_chains,
+        resolver.clone(),
+    )
+    .unwrap();
     let generation = crate::control::runtime::Generation {
         id: 1,
         leaf_udp_support: crate::clash_api::dto::leaf_udp_support(&catalog).unwrap(),
@@ -245,7 +253,8 @@ fn selectors_preserve_declared_branch_weights_and_duplicate_tickets() {
     };
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     let group =
-        crate::tcp::chain_builder::try_build_client_chain_group(client_chains, resolver).unwrap();
+        crate::tcp_factory::chain_builder::try_build_client_chain_group(client_chains, resolver)
+            .unwrap();
     let chain = &group.chains[0];
     for index in [0, 2, 4, 1, 3, 4, 0, 2, 4, 1, 3, 4] {
         assert_eq!(chain.select_indices(false).unwrap(), [index]);
@@ -300,9 +309,11 @@ async fn udp_selection_rejects_ineligible_member_without_falling_back() {
         panic!()
     };
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-    let group =
-        crate::tcp::chain_builder::try_build_client_chain_group(client_chains, resolver.clone())
-            .unwrap();
+    let group = crate::tcp_factory::chain_builder::try_build_client_chain_group(
+        client_chains,
+        resolver.clone(),
+    )
+    .unwrap();
     let chain = &group.chains[0];
     let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
     owner.activate(catalog.selection.clone()).unwrap();
@@ -391,22 +402,30 @@ impl ProxyConnector for Proxy {
             .push(format!("prepare {} -> {}", self.location, target));
         Ok(target)
     }
-    async fn try_reuse_tcp_stream(
+    async fn connect_tcp_with_prefix(
         &self,
+        _: &(dyn for<'k> Fn(&'k [usize]) -> bool + Sync),
+        dial: &(dyn Fn() -> Arc<dyn CarrierDialer> + Sync),
         target: &ResolvedLocation,
-    ) -> std::io::Result<Option<TcpClientSetupResult>> {
+    ) -> std::io::Result<TcpClientSetupResult> {
         private_targets::assert_public(target);
         if !self.reusable {
-            return Ok(None);
+            let dialer = dial();
+            if self.lazy {
+                drop(dialer.open_stream().await?);
+            }
+            return self
+                .setup_tcp_stream(dialer.open_stream().await?, target)
+                .await;
         }
         self.calls
             .lock()
             .unwrap()
             .push(format!("reuse {} -> {}", self.location, target));
-        Ok(Some(TcpClientSetupResult {
+        Ok(TcpClientSetupResult {
             client_stream: Box::new(tokio::io::duplex(64).0),
             early_data: None,
-        }))
+        })
     }
     async fn setup_tcp_stream(
         &self,
@@ -423,23 +442,6 @@ impl ProxyConnector for Proxy {
             early_data: self.early_data.clone(),
         })
     }
-    async fn connect_tcp_with_dialer(
-        &self,
-        dialer: Arc<dyn CarrierDialer>,
-        target: &ResolvedLocation,
-    ) -> std::io::Result<TcpClientSetupResult> {
-        private_targets::assert_public(target);
-        if self.lazy
-            && let Some(stream) = self.try_reuse_tcp_stream(target).await?
-        {
-            return Ok(stream);
-        }
-        if self.lazy {
-            drop(dialer.open_stream().await?);
-        }
-        self.setup_tcp_stream(dialer.open_stream().await?, target)
-            .await
-    }
     async fn setup_udp_bidirectional(
         &self,
         mut stream: Box<dyn AsyncStream>,
@@ -451,13 +453,13 @@ impl ProxyConnector for Proxy {
             .unwrap()
             .push(format!("udp {} -> {}", self.location, target));
         let mut bytes = Vec::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            stream.read_to_end(&mut bytes),
-        )
-        .await
-        .expect("UDP chain transport did not reach EOF")?;
-        assert_eq!(bytes, TRANSPORT_DATA, "intermediate early data leaked");
+        tokio::time::timeout(Duration::from_secs(1), stream.read_to_end(&mut bytes))
+            .await
+            .expect("UDP chain transport did not reach EOF")?;
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("udp-read {bytes:?}"));
         Ok(Box::new(crate::vless::VlessMessageStream::new(stream)))
     }
 }
@@ -866,7 +868,7 @@ async fn redial_replays_exact_selected_prefix_without_round_robin_or_direct_bypa
 async fn linear_tcp_preserves_early_data_boundaries_on_fixed_and_composed_paths() {
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     for composed in [false, true] {
-        for hops in [1, 3] {
+        for hops in [1, 2, 3] {
             for early_hop in 0..hops {
                 for early_data in [None, Some(vec![]), Some(vec![1, 2, 3])] {
                     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -897,20 +899,18 @@ async fn linear_tcp_preserves_early_data_boundaries_on_fixed_and_composed_paths(
                                 .into(),
                             &resolver,
                         )
-                        .await;
-                    if early_hop > 0 && early_hop + 1 < hops && early_data.is_some() {
-                        assert_eq!(
-                            result.err().unwrap().kind(),
-                            std::io::ErrorKind::InvalidData
-                        );
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!("composed={composed}/hops={hops}/early_hop={early_hop}: {error}")
+                        });
+                    // Intermediate early bytes go to the next hop, so only the last hop
+                    // can return them to the caller.
+                    let expected = if early_hop + 1 == hops {
+                        early_data.clone()
                     } else {
-                        let expected = if early_hop + 1 == hops {
-                            early_data
-                        } else {
-                            None
-                        };
-                        assert_eq!(result.unwrap().early_data, expected);
-                    }
+                        None
+                    };
+                    assert_eq!(result.early_data, expected);
                 }
             }
         }
@@ -918,7 +918,7 @@ async fn linear_tcp_preserves_early_data_boundaries_on_fixed_and_composed_paths(
 }
 
 #[tokio::test]
-async fn udp_chain_preserves_preparation_order_and_ignores_intermediate_early_data() {
+async fn udp_chain_preserves_preparation_order_and_forwards_intermediate_early_data() {
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     for initial in ["direct", "wireguard", "proxy"] {
         for intermediates in [0, 2] {
@@ -982,12 +982,658 @@ async fn udp_chain_preserves_preparation_order_and_ignores_intermediate_early_da
                 ]);
             }
             expected.push("udp final.test:80 -> target.test:53".into());
+            let mut final_bytes = Vec::new();
+            for _ in 0..usize::from(initial == "proxy") + intermediates {
+                final_bytes.extend_from_slice(&[1, 2, 3]);
+            }
+            final_bytes.extend_from_slice(TRANSPORT_DATA);
+            expected.push(format!("udp-read {final_bytes:?}"));
             assert_eq!(
                 *calls.lock().unwrap(),
                 expected,
                 "{initial}/{intermediates}"
             );
         }
+    }
+}
+
+async fn wire_socket(wire: &[u8]) -> StreamSocket {
+    let (stream, mut peer) = tokio::io::duplex(wire.len() + 64);
+    peer.write_all(wire).await.unwrap();
+    StreamSocket(Mutex::new(Some(Box::new(stream))))
+}
+
+struct StreamSocket(Mutex<Option<Box<dyn AsyncStream>>>);
+
+impl std::fmt::Debug for StreamSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StreamSocket")
+    }
+}
+
+#[async_trait::async_trait]
+impl SocketConnector for StreamSocket {
+    async fn connect(
+        &self,
+        _: &Arc<dyn Resolver>,
+        _: &ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncStream>> {
+        self.0
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| std::io::Error::other("socket already used"))
+    }
+
+    async fn connect_udp_bidirectional(
+        &self,
+        _: &Arc<dyn Resolver>,
+        _: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        unreachable!("proxy hops ahead of the last hop dial TCP")
+    }
+
+    fn bind_interface(&self) -> Option<&str> {
+        None
+    }
+}
+
+type Reads = Arc<Mutex<Vec<(usize, Vec<u8>)>>>;
+
+#[derive(Debug)]
+struct TcpHop {
+    index: usize,
+    location: NetLocation,
+    pooled: bool,
+    reply: Vec<u8>,
+    read_ahead: Vec<u8>,
+    calls: Arc<Mutex<Vec<String>>>,
+    reads: Reads,
+}
+
+#[async_trait::async_trait]
+impl ProxyConnector for TcpHop {
+    fn proxy_location(&self) -> &NetLocation {
+        &self.location
+    }
+
+    fn supports_udp(&self) -> bool {
+        true
+    }
+
+    fn needs_carrier_dialer(&self) -> bool {
+        self.pooled
+    }
+
+    async fn setup_tcp_stream(
+        &self,
+        mut stream: Box<dyn AsyncStream>,
+        _: &ResolvedLocation,
+    ) -> std::io::Result<TcpClientSetupResult> {
+        let mut buf = vec![0u8; self.reply.len() + self.read_ahead.len()];
+        tokio::time::timeout(Duration::from_secs(1), stream.read_exact(&mut buf))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("hop {} read timed out", self.index),
+                )
+            })??;
+        if !buf.starts_with(&self.reply) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "hop {} expected {:?}, read {:?}",
+                    self.index, self.reply, buf
+                ),
+            ));
+        }
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("setup {}", self.index));
+        self.reads.lock().unwrap().push((self.index, buf));
+        Ok(TcpClientSetupResult {
+            client_stream: stream,
+            early_data: (!self.read_ahead.is_empty()).then(|| self.read_ahead.clone()),
+        })
+    }
+
+    async fn setup_udp_bidirectional(
+        &self,
+        _: Box<dyn AsyncStream>,
+        _: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        unreachable!("only the last UDP hop sets up a message stream")
+    }
+}
+
+#[derive(Debug)]
+struct UdpHop {
+    index: usize,
+    location: NetLocation,
+    pooled: bool,
+    handshake: Vec<u8>,
+    buffered: Vec<u8>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl ProxyConnector for UdpHop {
+    fn proxy_location(&self) -> &NetLocation {
+        &self.location
+    }
+
+    fn supports_udp(&self) -> bool {
+        true
+    }
+
+    fn needs_carrier_dialer(&self) -> bool {
+        self.pooled
+    }
+
+    async fn setup_tcp_stream(
+        &self,
+        _: Box<dyn AsyncStream>,
+        _: &ResolvedLocation,
+    ) -> std::io::Result<TcpClientSetupResult> {
+        unreachable!("only the last UDP hop runs setup")
+    }
+
+    async fn setup_udp_bidirectional(
+        &self,
+        mut stream: Box<dyn AsyncStream>,
+        _: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("udp {}", self.index));
+        let mut handshake = vec![0u8; self.handshake.len()];
+        tokio::time::timeout(Duration::from_secs(1), stream.read_exact(&mut handshake))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("udp hop {} handshake timed out", self.index),
+                )
+            })??;
+        if handshake != self.handshake {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "udp hop {} expected handshake {:?}, read {:?}",
+                    self.index, self.handshake, handshake
+                ),
+            ));
+        }
+        let mut buffered = vec![0u8; self.buffered.len()];
+        if !buffered.is_empty() {
+            tokio::time::timeout(Duration::from_secs(1), stream.read_exact(&mut buffered))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("udp hop {} buffered read timed out", self.index),
+                    )
+                })??;
+        }
+        let mut messages = crate::vless::VlessMessageStream::new(stream);
+        if !buffered.is_empty() {
+            messages.feed_initial_read_data(&buffered)?;
+        }
+        Ok(Box::new(messages))
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct PlainProbeHop {
+    location: NetLocation,
+    early_data: Option<Vec<u8>>,
+    saw_plain: Option<Arc<Mutex<Vec<bool>>>>,
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait::async_trait]
+impl ProxyConnector for PlainProbeHop {
+    fn proxy_location(&self) -> &NetLocation {
+        &self.location
+    }
+
+    fn supports_udp(&self) -> bool {
+        false
+    }
+
+    async fn setup_tcp_stream(
+        &self,
+        stream: Box<dyn AsyncStream>,
+        _: &ResolvedLocation,
+    ) -> std::io::Result<TcpClientSetupResult> {
+        if let Some(saw_plain) = &self.saw_plain {
+            saw_plain.lock().unwrap().push(stream.plain_tcp().is_some());
+        }
+        Ok(TcpClientSetupResult {
+            client_stream: stream,
+            early_data: self.early_data.clone(),
+        })
+    }
+
+    async fn setup_udp_bidirectional(
+        &self,
+        _: Box<dyn AsyncStream>,
+        _: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        unreachable!()
+    }
+}
+
+#[derive(Debug)]
+struct HttpConnectHop {
+    location: NetLocation,
+    handler: crate::http_handler::HttpTcpClientHandler,
+}
+
+#[async_trait::async_trait]
+impl ProxyConnector for HttpConnectHop {
+    fn proxy_location(&self) -> &NetLocation {
+        &self.location
+    }
+
+    fn supports_udp(&self) -> bool {
+        false
+    }
+
+    async fn setup_tcp_stream(
+        &self,
+        stream: Box<dyn AsyncStream>,
+        target: &ResolvedLocation,
+    ) -> std::io::Result<TcpClientSetupResult> {
+        self.handler
+            .setup_client_tcp_stream(stream, target.clone())
+            .await
+    }
+
+    async fn setup_udp_bidirectional(
+        &self,
+        _: Box<dyn AsyncStream>,
+        _: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        unreachable!()
+    }
+}
+
+fn hop_location(index: usize) -> NetLocation {
+    NetLocation::from_str(&format!("127.0.0.1:{}", 21_000 + index), None).unwrap()
+}
+
+fn datagram_frame(payload: &[u8]) -> Vec<u8> {
+    let mut frame = (payload.len() as u16).to_be_bytes().to_vec();
+    frame.extend_from_slice(payload);
+    frame
+}
+
+async fn read_datagram(
+    stream: &mut Box<dyn AsyncMessageStream>,
+    capacity: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut bytes = vec![0u8; capacity];
+    let mut buffer = tokio::io::ReadBuf::new(&mut bytes);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        std::future::poll_fn(|cx| {
+            std::pin::Pin::new(&mut *stream).poll_read_message(cx, &mut buffer)
+        }),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "datagram read timed out"))??;
+    Ok(buffer.filled().to_vec())
+}
+
+#[tokio::test]
+async fn tcp_early_bytes_reach_next_hop_on_fixed_pooled_and_pinned_chains() {
+    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+    let target: ResolvedLocation = NetLocation::from_str("127.0.0.1:443", None).unwrap().into();
+    for hops in [1, 2, 3] {
+        let replies: Vec<Vec<u8>> = (0..hops)
+            .map(|index| format!("reply-{index}").into_bytes())
+            .collect();
+        let tail = b"client-tail".to_vec();
+        let mut wire = Vec::new();
+        for reply in &replies {
+            wire.extend_from_slice(reply);
+        }
+        wire.extend_from_slice(&tail);
+        let mut paths: Vec<(String, Option<usize>, bool)> = vec![
+            ("fixed".to_string(), None, false),
+            ("pinned".to_string(), None, true),
+        ];
+        for pooled_hop in 0..hops {
+            paths.push((format!("pooled@{pooled_hop}"), Some(pooled_hop), false));
+        }
+        for (path_name, pooled_hop, pinned) in paths {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let proxy = |index: usize| -> Box<dyn ProxyConnector> {
+                Box::new(TcpHop {
+                    index,
+                    location: hop_location(index),
+                    pooled: pooled_hop == Some(index),
+                    reply: replies[index].clone(),
+                    read_ahead: if index + 1 < hops {
+                        replies[index + 1].clone()
+                    } else {
+                        tail.clone()
+                    },
+                    calls: calls.clone(),
+                    reads: reads.clone(),
+                })
+            };
+            let chain = ClientProxyChain::fixed(
+                InitialHopEntry::Proxy {
+                    socket: Arc::new(wire_socket(&wire).await),
+                    proxy: proxy(0),
+                },
+                (1..hops).map(proxy).collect(),
+                Vec::new(),
+            );
+            let context = format!("{path_name}/hops={hops}");
+            assert_eq!(
+                chain.select(false).unwrap().needs_carrier_dialer(),
+                pooled_hop.is_some(),
+                "{context}"
+            );
+            let mut result = if pinned {
+                chain.connect_tcp_pinned(target.clone(), &resolver).await
+            } else {
+                chain.connect_tcp(target.clone(), &resolver).await
+            }
+            .unwrap_or_else(|error| panic!("{context}: {error}"));
+            assert_eq!(
+                result.early_data.as_deref(),
+                Some(tail.as_slice()),
+                "{context}"
+            );
+            let mut remaining = Vec::new();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                result.client_stream.read_to_end(&mut remaining),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{context}: drain timed out"))
+            .unwrap();
+            assert!(remaining.is_empty(), "{context}: leftover {remaining:?}");
+            let mut expected_reads = Vec::new();
+            for index in 0..hops {
+                let mut expected = replies[index].clone();
+                if index + 1 < hops {
+                    expected.extend_from_slice(&replies[index + 1]);
+                } else {
+                    expected.extend_from_slice(&tail);
+                }
+                expected_reads.push((index, expected));
+            }
+            assert_eq!(*reads.lock().unwrap(), expected_reads, "{context}");
+            let mut expected_calls = Vec::new();
+            expected_calls.extend((0..hops).map(|index| format!("setup {index}")));
+            assert_eq!(*calls.lock().unwrap(), expected_calls, "{context}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn udp_early_bytes_and_buffered_datagram_reach_next_hop_once_on_loop_and_pooled_chains() {
+    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+    let target: ResolvedLocation = NetLocation::from_str("127.0.0.1:53", None).unwrap().into();
+    let handshake = b"uot-handshake".to_vec();
+    let early = handshake[..5].to_vec();
+    let first = b"first-datagram".to_vec();
+    let second = b"second-datagram".to_vec();
+    let first_frame = datagram_frame(&first);
+    let second_frame = datagram_frame(&second);
+    for hops in [1, 2, 3] {
+        let replies: Vec<Vec<u8>> = (0..hops - 1)
+            .map(|index| format!("udp-reply-{index}").into_bytes())
+            .collect();
+        let mut wire = Vec::new();
+        for reply in &replies {
+            wire.extend_from_slice(reply);
+        }
+        wire.extend_from_slice(&handshake);
+        wire.extend_from_slice(&first_frame);
+        wire.extend_from_slice(&second_frame);
+        let mut paths: Vec<(String, Option<usize>)> = vec![("loop".to_string(), None)];
+        for pooled_hop in 0..hops {
+            paths.push((format!("pooled@{pooled_hop}"), Some(pooled_hop)));
+        }
+        for (path_name, pooled_hop) in paths {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let proxy = |index: usize| -> Box<dyn ProxyConnector> {
+                let pooled = pooled_hop == Some(index);
+                if index + 1 == hops {
+                    Box::new(UdpHop {
+                        index,
+                        location: hop_location(index),
+                        pooled,
+                        handshake: handshake.clone(),
+                        buffered: first_frame.clone(),
+                        calls: calls.clone(),
+                    })
+                } else {
+                    let read_ahead = if index + 2 == hops {
+                        early.clone()
+                    } else {
+                        replies[index + 1].clone()
+                    };
+                    Box::new(TcpHop {
+                        index,
+                        location: hop_location(index),
+                        pooled,
+                        reply: replies[index].clone(),
+                        read_ahead,
+                        calls: calls.clone(),
+                        reads: reads.clone(),
+                    })
+                }
+            };
+            let chain = ClientProxyChain::fixed(
+                InitialHopEntry::Proxy {
+                    socket: Arc::new(wire_socket(&wire).await),
+                    proxy: proxy(0),
+                },
+                (1..hops).map(proxy).collect(),
+                Vec::new(),
+            );
+            let context = format!("{path_name}/hops={hops}");
+            assert_eq!(
+                chain.select(true).unwrap().needs_carrier_dialer(),
+                pooled_hop.is_some(),
+                "{context}"
+            );
+            let mut stream = chain
+                .connect_udp_bidirectional(&resolver, target.clone())
+                .await
+                .unwrap_or_else(|error| panic!("{context}: {error}"));
+            assert_eq!(
+                read_datagram(&mut stream, 64).await.unwrap(),
+                first,
+                "{context}"
+            );
+            assert_eq!(
+                read_datagram(&mut stream, 64).await.unwrap(),
+                second,
+                "{context}"
+            );
+            assert!(
+                read_datagram(&mut stream, 64).await.unwrap().is_empty(),
+                "{context}"
+            );
+            let mut expected_reads = Vec::new();
+            for index in 0..hops - 1 {
+                let mut expected = replies[index].clone();
+                if index + 2 == hops {
+                    expected.extend_from_slice(&early);
+                } else {
+                    expected.extend_from_slice(&replies[index + 1]);
+                }
+                expected_reads.push((index, expected));
+            }
+            assert_eq!(*reads.lock().unwrap(), expected_reads, "{context}");
+            let mut expected_calls = Vec::new();
+            expected_calls.extend((0..hops - 1).map(|index| format!("setup {index}")));
+            expected_calls.push(format!("udp {}", hops - 1));
+            assert_eq!(*calls.lock().unwrap(), expected_calls, "{context}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tcp_next_hop_stream_is_unwrapped_without_early_bytes() {
+    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+    let target: ResolvedLocation = NetLocation::from_str("127.0.0.1:443", None).unwrap().into();
+    async fn tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, server) =
+            tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
+        (client.unwrap(), server.unwrap().0)
+    }
+    for early_data in [None, Some(Vec::new()), Some(b"early".to_vec())] {
+        let (client, _server) = tcp_pair().await;
+        let stream: Box<dyn AsyncStream> = Box::new(client);
+        let saw_plain = Arc::new(Mutex::new(Vec::new()));
+        let chain = ClientProxyChain::fixed(
+            InitialHopEntry::Proxy {
+                socket: Arc::new(StreamSocket(Mutex::new(Some(stream)))),
+                proxy: Box::new(PlainProbeHop {
+                    location: NetLocation::from_str("127.0.0.1:8080", None).unwrap(),
+                    early_data: early_data.clone(),
+                    saw_plain: None,
+                }),
+            },
+            vec![Box::new(PlainProbeHop {
+                location: NetLocation::from_str("127.0.0.1:8081", None).unwrap(),
+                early_data: None,
+                saw_plain: Some(saw_plain.clone()),
+            })],
+            Vec::new(),
+        );
+        let result = chain.connect_tcp(target.clone(), &resolver).await.unwrap();
+        let context = format!("early_data={early_data:?}");
+        let unwrapped = early_data.as_ref().is_none_or(Vec::is_empty);
+        assert_eq!(*saw_plain.lock().unwrap(), vec![unwrapped], "{context}");
+        assert!(result.early_data.is_none(), "{context}");
+        assert_eq!(
+            result.client_stream.plain_tcp().is_some(),
+            unwrapped,
+            "{context}"
+        );
+    }
+    let (client, _server) = tcp_pair().await;
+    let stream: Box<dyn AsyncStream> = Box::new(client);
+    let chain = ClientProxyChain::fixed(
+        InitialHopEntry::Proxy {
+            socket: Arc::new(StreamSocket(Mutex::new(Some(stream)))),
+            proxy: Box::new(PlainProbeHop {
+                location: NetLocation::from_str("127.0.0.1:8080", None).unwrap(),
+                early_data: Some(b"last".to_vec()),
+                saw_plain: None,
+            }),
+        },
+        Vec::new(),
+        Vec::new(),
+    );
+    let result = chain.connect_tcp(target, &resolver).await.unwrap();
+    assert_eq!(result.early_data.as_deref(), Some(&b"last"[..]));
+    assert!(result.client_stream.plain_tcp().is_some());
+}
+
+#[tokio::test]
+async fn http_connect_hop_passes_reply_adjacent_bytes_to_next_hop() {
+    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+    let target: ResolvedLocation = NetLocation::from_str("127.0.0.1:443", None).unwrap().into();
+    let next_reply = b"next-hop-reply".to_vec();
+    let tail = b"client-tail".to_vec();
+    for pooled in [false, true] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let (client_stream, mut server) = tokio::io::duplex(4096);
+        let mut response = b"HTTP/1.1 200 Connection established\r\n\r\n".to_vec();
+        response.extend_from_slice(&next_reply);
+        response.extend_from_slice(&tail);
+        let server_task = tokio::spawn(async move {
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 64];
+            while !request.ends_with(b"\r\n\r\n") {
+                let count = server.read(&mut chunk).await.unwrap();
+                assert!(count > 0, "CONNECT request ended early");
+                request.extend_from_slice(&chunk[..count]);
+            }
+            assert!(
+                request.starts_with(b"CONNECT 127.0.0.1:8081 HTTP/1.1\r\n"),
+                "{:?}",
+                String::from_utf8_lossy(&request)
+            );
+            // One write so the CONNECT reply and the next hop's bytes arrive in one read.
+            server.write_all(&response).await.unwrap();
+        });
+        let stream: Box<dyn AsyncStream> = Box::new(client_stream);
+        let chain = ClientProxyChain::fixed(
+            InitialHopEntry::Proxy {
+                socket: Arc::new(StreamSocket(Mutex::new(Some(stream)))),
+                proxy: Box::new(HttpConnectHop {
+                    location: NetLocation::from_str("127.0.0.1:8080", None).unwrap(),
+                    handler: crate::http_handler::HttpTcpClientHandler::new(
+                        None,
+                        None,
+                        crate::config::HttpVersion::H1,
+                    ),
+                }),
+            },
+            vec![Box::new(TcpHop {
+                index: 1,
+                location: NetLocation::from_str("127.0.0.1:8081", None).unwrap(),
+                pooled,
+                reply: next_reply.clone(),
+                read_ahead: Vec::new(),
+                calls: calls.clone(),
+                reads: reads.clone(),
+            })],
+            Vec::new(),
+        );
+        let context = format!("pooled={pooled}");
+        assert_eq!(
+            chain.select(false).unwrap().needs_carrier_dialer(),
+            pooled,
+            "{context}"
+        );
+        let mut result = chain
+            .connect_tcp(target.clone(), &resolver)
+            .await
+            .unwrap_or_else(|error| panic!("{context}: {error}"));
+        assert!(result.early_data.is_none(), "{context}");
+        let mut remaining = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            result.client_stream.read_to_end(&mut remaining),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{context}: drain timed out"))
+        .unwrap();
+        assert_eq!(remaining, tail, "{context}");
+        server_task.await.unwrap();
+        assert_eq!(
+            *reads.lock().unwrap(),
+            vec![(1, next_reply.clone())],
+            "{context}"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["setup 1".to_string()],
+            "{context}"
+        );
     }
 }
 

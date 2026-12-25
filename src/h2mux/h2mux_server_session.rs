@@ -5,7 +5,6 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use http::Response;
@@ -16,9 +15,10 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Duration, interval, timeout};
 
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::copy_bidirectional::copy_bidirectional;
+use crate::copy_bidirectional::copy_spliceable;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
+use crate::tcp::relay::exchange_separately;
 use crate::tcp::tcp_server::run_udp_copy;
 use crate::uot::SocksPacketAddrStream;
 use crate::util::{SHUTDOWN_TIMEOUT, shutdown_stream, timeout_stream_setup};
@@ -56,18 +56,13 @@ pub struct H2MuxServerSession {
     driver: AbortHandle,
     /// Receiver for incoming streams
     inbound_rx: mpsc::Receiver<InboundStream>,
-    /// Session closed flag (shared with accept loop)
-    #[allow(dead_code)]
-    is_closed: Arc<AtomicBool>,
-    /// Session protocol
-    protocol: MuxProtocol,
     /// Padding enabled
     padding_enabled: bool,
 }
 
 impl Drop for H2MuxServerSession {
     fn drop(&mut self) {
-        self.close();
+        self.driver.abort();
     }
 }
 
@@ -101,24 +96,19 @@ impl H2MuxServerSession {
         // Apply padding layer and perform handshake
         if session_req.padding {
             let padded = H2MuxPaddingStream::new(conn);
-            Self::handshake_and_spawn(padded, session_req.protocol, session_req.padding).await
+            Self::handshake_and_spawn(padded, session_req.padding).await
         } else {
-            Self::handshake_and_spawn(conn, session_req.protocol, session_req.padding).await
+            Self::handshake_and_spawn(conn, session_req.padding).await
         }
     }
 
     /// Perform HTTP/2 handshake and spawn acceptor task.
-    async fn handshake_and_spawn<IO>(
-        conn: IO,
-        protocol: MuxProtocol,
-        padding_enabled: bool,
-    ) -> io::Result<Self>
+    async fn handshake_and_spawn<IO>(conn: IO, padding_enabled: bool) -> io::Result<Self>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         // Create channel for inbound streams
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_BUFFER);
-        let is_closed = Arc::new(AtomicBool::new(false));
 
         // Create activity tracker for idle timeout.
         // Wrap the connection with ActivityTrackedStream so that ALL HTTP/2 frames
@@ -144,16 +134,12 @@ impl H2MuxServerSession {
         debug!("H2MuxServerSession: H2 handshake complete");
 
         // Spawn acceptor task with idle timeout monitoring
-        let is_closed_clone = Arc::clone(&is_closed);
-        let driver = crate::network_tasks::spawn(async move {
-            Self::accept_loop(connection, inbound_tx, is_closed_clone, activity).await;
-        });
+        let driver =
+            crate::network_tasks::spawn(Self::accept_loop(connection, inbound_tx, activity));
 
         Ok(Self {
             driver: driver.abort_handle(),
             inbound_rx,
-            is_closed,
-            protocol,
             padding_enabled,
         })
     }
@@ -165,7 +151,6 @@ impl H2MuxServerSession {
     async fn accept_loop(
         mut connection: h2::server::Connection<impl AsyncRead + AsyncWrite + Unpin, Bytes>,
         inbound_tx: mpsc::Sender<InboundStream>,
-        is_closed: Arc<AtomicBool>,
         activity: ActivityTracker,
     ) {
         // Check idle timeout periodically (6 times per timeout period)
@@ -204,10 +189,6 @@ impl H2MuxServerSession {
 
                 // Check for idle timeout
                 _ = idle_timer.tick() => {
-                    if is_closed.load(Ordering::Relaxed) {
-                        break;
-                    }
-
                     if activity.is_idle(IDLE_TIMEOUT) {
                         debug!("H2MuxServerSession: idle timeout, initiating graceful shutdown");
                         // Send GOAWAY and allow existing streams to complete
@@ -250,7 +231,6 @@ impl H2MuxServerSession {
             }
         }
 
-        is_closed.store(true, Ordering::Relaxed);
         debug!("H2MuxServerSession: accept loop ended");
     }
 
@@ -325,56 +305,28 @@ impl H2MuxServerSession {
         self.inbound_rx.recv().await
     }
 
-    /// Check if the session is closed.
-    #[allow(dead_code)]
-    pub fn is_closed(&self) -> bool {
-        self.is_closed.load(Ordering::Relaxed)
-    }
-
-    /// Close the session.
-    #[allow(dead_code)]
-    pub fn close(&self) {
-        self.is_closed.store(true, Ordering::Relaxed);
-        self.driver.abort();
-    }
-
-    /// Get the protocol being used
-    pub fn protocol(&self) -> MuxProtocol {
-        self.protocol
-    }
-
     /// Check if padding is enabled
     pub fn padding_enabled(&self) -> bool {
         self.padding_enabled
     }
 }
 
-/// Run an H2MUX server session, forwarding each stream to a handler.
-#[allow(dead_code)]
-pub async fn run_h2mux_server<IO, F, Fut>(conn: IO, handler: F) -> io::Result<()>
-where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    F: Fn(InboundStream) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = io::Result<()>> + Send + 'static,
-{
-    let mut session = timeout(Duration::from_secs(30), H2MuxServerSession::new(conn)).await??;
-    let mut tasks = JoinSet::new();
-
-    loop {
-        let inbound = tokio::select! {
-            inbound = session.accept() => inbound,
-            _ = tasks.join_next(), if !tasks.is_empty() => continue,
-        };
-        let Some(inbound) = inbound else { break };
-        let fut = handler(inbound);
-        crate::network_tasks::spawn_in(&mut tasks, async move {
-            if let Err(e) = fut.await {
-                debug!("H2MUX stream handler error: {}", e);
-            }
-        });
-    }
-
-    Ok(())
+pub(crate) fn h2mux_session<S: crate::async_stream::AsyncStream + 'static>(
+    stream: S,
+    initial_data: Option<Box<[u8]>>,
+    udp_enabled: bool,
+    proxy_selector: Arc<ClientProxySelector>,
+    resolver: Arc<dyn Resolver>,
+    target: &'static str,
+    label: &'static str,
+) -> crate::tcp::tcp_handler::TcpServerSetupResult {
+    crate::tcp::tcp_handler::TcpServerSetupResult::Session(Box::pin(async move {
+        if let Err(e) =
+            handle_h2mux_session(stream, initial_data, udp_enabled, proxy_selector, resolver).await
+        {
+            debug!(target: target, "{label} session ended: {e}");
+        }
+    }))
 }
 
 /// Handle an H2MUX session on a stream.
@@ -401,7 +353,7 @@ where
 
     info!(
         "H2MUX: Session established (protocol={:?}, padding={})",
-        session.protocol(),
+        MuxProtocol::H2Mux,
         session.padding_enabled()
     );
 
@@ -499,28 +451,22 @@ async fn handle_h2mux_tcp(
                 routed.wire_destination
             );
             let mut client_stream = client_result.client_stream;
-            let flow = client_stream.flow().cloned();
-
-            if let Some(data) = client_result.early_data {
-                crate::control::tracked_stream::during_flow(
-                    flow.as_deref(),
-                    timeout_stream_setup(async {
-                        stream.write_all(&data).await?;
-                        stream.flush().await
-                    }),
-                )
-                .await?;
-            }
-            if !routed.prefix.is_empty() {
-                timeout_stream_setup(async {
-                    client_stream.write_all(&routed.prefix).await?;
-                    client_stream.flush().await
-                })
-                .await?;
-            }
-
+            // H2MUX sends status with the first output so sniffing can still reject the stream.
+            exchange_separately(
+                &mut stream,
+                &mut client_stream,
+                client_result.early_data,
+                &routed.prefix,
+            )
+            .await?;
             drop(routed.prefix);
-            let result = copy_bidirectional(&mut stream, &mut *client_stream, false, false).await;
+            let result = copy_spliceable(
+                &mut stream,
+                &mut *client_stream,
+                false,
+                Some(crate::util::SHUTDOWN_TIMEOUT),
+            )
+            .await;
 
             crate::util::shutdown_stream_pair(&mut stream, &mut client_stream).await;
 
@@ -564,7 +510,7 @@ async fn handle_h2mux_udp(
             .await
         {
             Ok(route) => route.with_source(peer),
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            Err(error) if crate::routing::ingress::is_policy_block(&error) => {
                 drop(server_stream);
                 if optimistic {
                     shutdown_stream(&mut stream).await;
@@ -687,6 +633,33 @@ mod tests {
                     }
                 }
             }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_resolver_denial_is_not_a_policy_block() {
+        use crate::routing::ingress::tests::{DeniedResolver, ip_rule_selector};
+        timeout(Duration::from_secs(5), async {
+            let target = NetLocation::from_str("target.test:443", None).unwrap();
+            let (client, server) = tokio::io::duplex(8192);
+            let options = H2MuxOptions::default();
+            let (client, server) = tokio::join!(
+                H2MuxClientSession::new(client, &options),
+                H2MuxServerSession::new(server)
+            );
+            let mut client = client.unwrap();
+            let mut server = server.unwrap();
+            let mut stream = client.open_udp(&target, false).await.unwrap();
+            stream.write_all(&[0, 1, 42]).await.unwrap();
+            stream.flush().await.unwrap();
+            let inbound = server.accept().await.unwrap();
+            let error =
+                handle_h2mux_stream(inbound, true, ip_rule_selector(), Arc::new(DeniedResolver))
+                    .await
+                    .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         })
         .await
         .unwrap();
@@ -869,20 +842,14 @@ mod tests {
         let mut server = server.unwrap();
         let mut ping = server.ping_pong().unwrap();
         let (inbound_tx, mut inbound_rx) = mpsc::channel(8);
-        let closed = Arc::new(AtomicBool::new(false));
         let mut drivers = JoinSet::new();
-        let closed_flag = closed.clone();
-        drivers.spawn(async move {
-            // Synthetic inactivity isolates the idle branch from control-frame
-            // activity; the real-peer test covers normal PING keepalive.
-            H2MuxServerSession::accept_loop(
-                server,
-                inbound_tx,
-                closed_flag,
-                ActivityTracker::already_idle(),
-            )
-            .await;
-        });
+        // Synthetic inactivity isolates the idle branch from control-frame
+        // activity; the real-peer test covers normal PING keepalive.
+        let driver = drivers.spawn(H2MuxServerSession::accept_loop(
+            server,
+            inbound_tx,
+            ActivityTracker::already_idle(),
+        ));
         drivers.spawn(async move { client.await.unwrap() });
 
         let location = crate::address::NetLocation::from_str("echo.test:1234", None).unwrap();
@@ -915,7 +882,7 @@ mod tests {
         let error = sender.ready().await.unwrap_err();
         assert!(error.is_go_away());
         assert_eq!(error.reason(), Some(h2::Reason::NO_ERROR));
-        assert!(!closed.load(Ordering::Relaxed));
+        assert!(!driver.is_finished());
 
         if finish_stream {
             stream.write_all(b"after").await.unwrap();
@@ -934,7 +901,7 @@ mod tests {
         } else {
             let before_deadline = SHUTDOWN_DRAIN_TIMEOUT - Duration::from_millis(1);
             tokio::time::advance(before_deadline).await;
-            assert!(!closed.load(Ordering::Relaxed));
+            assert!(!driver.is_finished());
             let mut byte = [0];
             let read = inbound.stream.read(&mut byte);
             tokio::pin!(read);
@@ -948,7 +915,6 @@ mod tests {
         while let Some(result) = drivers.join_next().await {
             result.unwrap();
         }
-        assert!(closed.load(Ordering::Relaxed));
         writes.assert_graceful_goaway();
     }
 

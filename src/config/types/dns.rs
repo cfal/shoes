@@ -30,8 +30,8 @@ fn deserialize_native_cache_secs<'de, D: serde::Deserializer<'de>>(
 }
 
 /// A DNS server specification in config.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(untagged, deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 pub enum DnsServerSpec {
     /// Simple URL string: "system", "udp://8.8.8.8", etc.
@@ -40,39 +40,80 @@ pub enum DnsServerSpec {
     /// Object with URL and optional client_chain, bootstrap_url, server_name, ip_strategy.
     WithOptions {
         url: String,
-        #[serde(default, alias = "client_chains")]
         client_chain: NoneOrSome<ClientChain>,
         /// Bootstrap resolver for hostname resolution.
         /// Can be a URL string (e.g., "udp://8.8.8.8") or a dns_group name.
-        #[serde(default)]
         bootstrap_url: Option<String>,
         /// SNI server name override for TLS/HTTPS. Defaults to hostname from URL.
-        #[serde(default)]
         server_name: Option<String>,
         /// IP lookup strategy for DNS resolution. Defaults to ipv4_then_ipv6.
-        #[serde(default)]
         ip_strategy: IpStrategy,
         /// Timeout for DNS resolution in seconds. Defaults to 5. Set to 0 to disable.
-        #[serde(default = "default_timeout_secs")]
         timeout_secs: u32,
         /// Timeout for establishing connections to DNS upstreams in seconds.
         /// Defaults to 5. Separate from timeout_secs which covers the full request.
         /// For plain `tcp://` upstreams, hickory also passes the request timeout
         /// into `connect_tcp`, so the runtime uses the shorter of that value and
         /// this connect timeout.
-        #[serde(default = "default_connect_timeout_secs")]
         connect_timeout_secs: u32,
         /// Number of retry attempts for failed queries. Defaults to 1.
-        #[serde(default = "default_attempts")]
         attempts: usize,
         /// Fixed OS/NSS lookup memoization window. System only; omitted or 0 disables it.
-        #[serde(
-            default,
-            deserialize_with = "deserialize_native_cache_secs",
-            skip_serializing_if = "Option::is_none"
-        )]
+        #[serde(skip_serializing_if = "Option::is_none")]
         native_cache_secs: Option<u32>,
     },
+}
+
+impl<'de> Deserialize<'de> for DnsServerSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Options {
+            url: String,
+            #[serde(default, alias = "client_chains")]
+            client_chain: NoneOrSome<ClientChain>,
+            #[serde(default)]
+            bootstrap_url: Option<String>,
+            #[serde(default)]
+            server_name: Option<String>,
+            #[serde(default)]
+            ip_strategy: IpStrategy,
+            #[serde(default = "default_timeout_secs")]
+            timeout_secs: u32,
+            #[serde(default = "default_connect_timeout_secs")]
+            connect_timeout_secs: u32,
+            #[serde(default = "default_attempts")]
+            attempts: usize,
+            #[serde(default, deserialize_with = "deserialize_native_cache_secs")]
+            native_cache_secs: Option<u32>,
+        }
+        let value = serde_yaml::Value::deserialize(deserializer)?;
+        if let serde_yaml::Value::String(url) = value {
+            return Ok(Self::Simple(url));
+        }
+        let Options {
+            url,
+            client_chain,
+            bootstrap_url,
+            server_name,
+            ip_strategy,
+            timeout_secs,
+            connect_timeout_secs,
+            attempts,
+            native_cache_secs,
+        } = Options::deserialize(value).map_err(serde::de::Error::custom)?;
+        Ok(Self::WithOptions {
+            url,
+            client_chain,
+            bootstrap_url,
+            server_name,
+            ip_strategy,
+            timeout_secs,
+            connect_timeout_secs,
+            attempts,
+            native_cache_secs,
+        })
+    }
 }
 
 impl DnsServerSpec {

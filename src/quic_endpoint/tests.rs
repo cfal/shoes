@@ -111,8 +111,23 @@ async fn network_reset_retires_external_quinn_runtime_through_dns_socket() {
     .unwrap();
 }
 
+/// Runs a port rebind test in a child process. Children that other tests start briefly inherit
+/// the sockets of this process, which keeps a closed port in use.
+fn runs_without_forks(test: &str) -> bool {
+    const CHILD: &str = "SHOES_QUIC_REBIND_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let test = format!("quic_endpoint::tests::{test}");
+    shoes_test_support::isolated::run_isolated(&test, CHILD, "1");
+    false
+}
+
 #[tokio::test]
 async fn endpoint_cancellation_wakes_retained_handles_before_releasing_memory() {
+    if !runs_without_forks("endpoint_cancellation_wakes_retained_handles_before_releasing_memory") {
+        return;
+    }
     let (client_config, server_config) = configs();
     let (server, mut released) = QuicEndpoint::listen(
         server_config,
@@ -167,6 +182,9 @@ async fn endpoint_cancellation_wakes_retained_handles_before_releasing_memory() 
 
 #[tokio::test]
 async fn socket_release_waits_for_delegated_poller() {
+    if !runs_without_forks("socket_release_waits_for_delegated_poller") {
+        return;
+    }
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
     let (release, mut released) = oneshot::channel();
@@ -291,7 +309,8 @@ async fn pending_handshake_backlog_does_not_limit_active_connections() {
     );
 
     let mut active = Vec::new();
-    timeout(Duration::from_secs(10), async {
+    // Slow CI machines need over ten seconds for this many handshakes.
+    timeout(Duration::from_secs(30), async {
         for (connecting, incoming) in pending {
             let (connected, accepted) = tokio::join!(connecting, incoming.accept().unwrap());
             active.push((connected.unwrap(), accepted.unwrap()));

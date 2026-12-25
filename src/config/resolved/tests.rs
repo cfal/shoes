@@ -2,6 +2,7 @@ use super::*;
 use crate::config::{
     ClientChain, ClientChainHop, ClientConfigGroup, ValidatedConfigs, create_server_configs,
 };
+#[cfg(unix)]
 use crate::control::catalog::CatalogNode;
 use serde_json::{Value, json};
 
@@ -40,12 +41,12 @@ fn resolved_client_protocol_serialization_matches_source_bytes() {
         json!({"type":"socks5","username":"user","password":"secret"}),
         json!({"type":"ss","cipher":"aes-128-gcm","password":"secret"}),
         json!({"type":"snell","cipher":"aes-128-gcm","password":"secret","udp_enabled":false}),
-        json!({"type":"vless","user_id":"test","vision":true,"udp_enabled":false,"h2mux":{}}),
+        json!({"type":"vless","user_id":"550e8400-e29b-41d4-a716-446655440000","vision":true,"udp_enabled":false,"h2mux":{}}),
         json!({"type":"trojan","password":"secret"}),
-        json!({"type":"reality","public_key":"test","protocol":{"type":"socks"}}),
+        json!({"type":"reality","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","protocol":{"type":"socks"}}),
         json!({"type":"shadowtls","password":"secret","protocol":{"type":"socks"}}),
         json!({"type":"tls","protocol":{"type":"socks"}}),
-        json!({"type":"vmess","cipher":"aes-128-gcm","user_id":"test"}),
+        json!({"type":"vmess","cipher":"aes-128-gcm","user_id":"550e8400-e29b-41d4-a716-446655440000"}),
         json!({"type":"ws","protocol":{"type":"socks"}}),
         json!({"type":"splithttp","protocol":{"type":"socks"}}),
         json!({"type":"sudoku_mask","protocol":{"type":"socks"}}),
@@ -75,17 +76,17 @@ fn resolved_server_protocol_serialization_matches_source_bytes() {
         json!({"type":"socks5","udp_enabled":false}),
         json!({"type":"ss","cipher":"aes-128-gcm","password":"secret"}),
         json!({"type":"snell","cipher":"aes-128-gcm","password":"secret"}),
-        json!({"type":"vless","user_id":"test","vision":true}),
+        json!({"type":"vless","user_id":"550e8400-e29b-41d4-a716-446655440000","vision":true}),
         json!({"type":"trojan","password":"secret"}),
         json!({"type":"tls"}),
-        json!({"type":"vmess","cipher":"aes-128-gcm","user_id":"test"}),
+        json!({"type":"vmess","cipher":"aes-128-gcm","user_id":"550e8400-e29b-41d4-a716-446655440000"}),
         json!({"type":"anytls","user":{"password":"secret"}}),
         json!({"type":"ws","target":{"protocol":{"type":"socks"}}}),
         json!({"type":"splithttp","protocol":{"type":"socks"}}),
         json!({"type":"sudoku_mask","protocol":{"type":"socks"}}),
         json!({"type":"forward","target":"127.0.0.1:443"}),
         json!({"type":"hysteria2","password":"secret"}),
-        json!({"type":"tuic","uuid":"test","password":"secret"}),
+        json!({"type":"tuic","uuid":"550e8400-e29b-41d4-a716-446655440000","password":"secret"}),
         json!({"type":"http+socks"}),
         json!({"type":"naive","user":{"username":"user","password":"secret"}}),
     ] {
@@ -261,7 +262,7 @@ fn recursive_carriers_are_resolved_at_every_consumer_and_in_unused_catalog_leave
     let target = json!({"cert":certificate.cert.pem(),"key":certificate.signing_key.serialize_pem(),
         "protocol":{"type":"socks"},"override_rules":[rule]});
     for protocol in [
-        json!({"type":"tls","default_target":target}),
+        json!({"type":"tls","default_tls_target":target}),
         json!({"type":"tls","tls_targets":{"localhost":target}}),
         json!({"type":"tls","shadowtls_targets":{"localhost":{
             "password":"secret","protocol":{"type":"socks"},

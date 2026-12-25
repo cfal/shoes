@@ -23,20 +23,16 @@ async fn message_padding_and_rejection_preserve_masks_and_nonces() {
             for payload in [b"first".as_slice(), b"next", b""] {
                 let invalid = vec![0; 65536];
                 assert_eq!(
-                    std::future::poll_fn(
-                        |cx| Pin::new(&mut writer).poll_write_message(cx, &invalid)
-                    )
-                    .await
-                    .unwrap_err()
-                    .kind(),
+                    crate::stream_contract::send(&mut writer, &invalid)
+                        .await
+                        .unwrap_err()
+                        .kind(),
                     std::io::ErrorKind::InvalidInput
                 );
-                std::future::poll_fn(|cx| Pin::new(&mut writer).poll_write_message(cx, payload))
+                crate::stream_contract::send(&mut writer, payload)
                     .await
                     .unwrap();
-                std::future::poll_fn(|cx| Pin::new(&mut writer).poll_flush_message(cx))
-                    .await
-                    .unwrap();
+                crate::stream_contract::flush(&mut writer).await.unwrap();
                 let (pad, mask) = masks.next_values();
                 let length = peer.read_u16().await.unwrap() ^ mask;
                 assert_eq!(length as usize, payload.len() + writer.tag_len + pad);
@@ -59,7 +55,7 @@ async fn full_output_chunk_is_accepted_with_or_without_pending_length() {
     for pending in [false, true] {
         let (transport, _) = tokio::io::duplex(1);
         let mut stream = response_test_stream(Box::new(transport), None, false, false, None);
-        let len = stream.processed_buf.len();
+        let len = stream.processed_buf.remaining_capacity();
         assert!(len <= u16::MAX as usize);
         stream.unprocessed_buf[..2].copy_from_slice(&(len as u16).to_be_bytes());
         stream.unprocessed_buf[2..2 + len].fill(42);
@@ -72,7 +68,7 @@ async fn full_output_chunk_is_accepted_with_or_without_pending_length() {
             stream.try_decrypt().unwrap(),
             DecryptState::Success
         ));
-        assert_eq!(&*stream.processed_buf, vec![42; len]);
+        assert_eq!(stream.processed_buf.as_slice(), vec![42; len]);
     }
 }
 
@@ -457,4 +453,210 @@ fn test_response_header_format() {
     // Response with options set (should still succeed)
     let header_with_opts = [response_v, 0x01, 0x00, 0x00];
     assert!(check_header_response(&header_with_opts, response_v).is_ok());
+}
+
+#[tokio::test]
+async fn maximum_message_survives_partial_flush_and_shutdown() {
+    use std::future::poll_fn;
+    for padding in [false, true] {
+        for encrypted in [false, true] {
+            let (transport, mut peer) = tokio::io::duplex(512);
+            let keys = encrypted.then(|| {
+                (
+                    OpeningKey::new(
+                        UnboundKey::new(&AES_128_GCM, &[42; 16]).unwrap(),
+                        VmessNonceSequence::new(&[23; 16]),
+                    ),
+                    SealingKey::new(
+                        UnboundKey::new(&AES_128_GCM, &[42; 16]).unwrap(),
+                        VmessNonceSequence::new(&[23; 16]),
+                    ),
+                )
+            });
+            let mut writer = VmessStream::new(
+                Box::new(transport),
+                true,
+                keys,
+                None,
+                Some(create_shake128_reader(&[23; 16])),
+                padding,
+                Some(BytesMut::from(&[7; 38][..])),
+                None,
+            );
+            let tag = if encrypted { 16 } else { 0 };
+            let max = 65535 - tag - if padding { 63 } else { 0 };
+            assert!(
+                writer.write_cache.len() + writer.write_packet.len() <= 65537 + 38 + 2 + 64 + tag
+            );
+            let data = vec![5; max + 1];
+            assert_eq!(
+                crate::stream_contract::send(&mut writer, &data)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            crate::stream_contract::send(&mut writer, &data[..max])
+                .await
+                .unwrap();
+            assert!(
+                futures::poll!(std::pin::pin!(crate::stream_contract::flush(&mut writer)))
+                    .is_pending()
+            );
+            assert!(writer.write_packet_start_offset > 0);
+            let mut wire = Vec::new();
+            let (closed, read) = tokio::join!(
+                poll_fn(|cx| Pin::new(&mut writer).poll_shutdown_message(cx)),
+                peer.read_to_end(&mut wire)
+            );
+            closed.unwrap();
+            read.unwrap();
+            assert_eq!(&wire[..38], &[7; 38]);
+            let mut masks = LengthMask::new(create_shake128_reader(&[23; 16]), padding);
+            let mut pos = 38;
+            for size in [max, 0] {
+                let (pad, mask) = masks.next_values();
+                let len = (u16::from_be_bytes([wire[pos], wire[pos + 1]]) ^ mask) as usize;
+                assert_eq!(len, size + tag + pad);
+                pos += 2;
+                let frame = &mut wire[pos..pos + len - pad];
+                if let Some(key) = writer.opening_key.as_mut() {
+                    assert_eq!(
+                        key.open_in_place(Aad::empty(), frame).unwrap(),
+                        &data[..size]
+                    );
+                } else {
+                    assert_eq!(frame, &data[..size]);
+                }
+                pos += len;
+            }
+            assert_eq!(pos, wire.len());
+        }
+    }
+}
+
+#[tokio::test]
+async fn response_header_and_two_replies_preserve_datagram_boundaries() {
+    use tokio::io::AsyncWriteExt;
+    let info = ReadHeaderInfo {
+        response_header_key: [3; 16],
+        response_header_iv: [5; 16],
+        response_authentication_v: 7,
+    };
+    let mut wire = Vec::new();
+    for (key_label, iv_label, payload) in [
+        (
+            b"AEAD Resp Header Len Key".as_slice(),
+            b"AEAD Resp Header Len IV".as_slice(),
+            &[0, 4][..],
+        ),
+        (
+            b"AEAD Resp Header Key",
+            b"AEAD Resp Header IV",
+            &[7, 0, 0, 0],
+        ),
+    ] {
+        let key = super::super::sha2::kdf(&info.response_header_key, &[key_label]);
+        let iv = super::super::sha2::kdf(&info.response_header_iv, &[iv_label]);
+        let mut seal = SealingKey::new(
+            UnboundKey::new(&AES_128_GCM, &key[..16]).unwrap(),
+            SingleUseNonce::new(&iv[..12]),
+        );
+        let mut block = payload.to_vec();
+        seal.seal_in_place_append_tag(Aad::empty(), &mut block)
+            .unwrap();
+        wire.extend_from_slice(&block);
+    }
+    wire.extend_from_slice(b"\x00\x01A\x00\x04AAAA");
+    let (transport, mut peer) = tokio::io::duplex(128);
+    peer.write_all(&wire).await.unwrap();
+    drop(peer);
+    let mut client = VmessStream::new(
+        Box::new(transport),
+        true,
+        None,
+        None,
+        None,
+        false,
+        None,
+        Some(info),
+    );
+    for expected in [b"A".as_slice(), b"AAAA"] {
+        assert_eq!(
+            crate::stream_contract::receive(&mut client).await.unwrap(),
+            expected
+        );
+    }
+}
+
+#[cfg(test)]
+include!("tests_contract.rs");
+
+#[tokio::test]
+async fn partial_initial_datagram_resumes_after_buffered_messages() {
+    use tokio::io::AsyncWriteExt;
+    let (transport, mut peer) = tokio::io::duplex(128);
+    let mut server = VmessStream::new(
+        Box::new(transport),
+        true,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
+    );
+    server
+        .feed_initial_read_data(b"\x00\x03abc\x00\x01d\x00\x03e")
+        .unwrap();
+    peer.write_all(b"fg").await.unwrap();
+    drop(peer);
+    for (capacity, expected) in [(1, b"a".as_slice()), (32, b"bc"), (32, b"d"), (32, b"efg")] {
+        let mut data = [0; 32];
+        let mut buf = ReadBuf::new(&mut data[..capacity]);
+        std::future::poll_fn(|cx| Pin::new(&mut server).poll_read_message(cx, &mut buf))
+            .await
+            .unwrap();
+        assert_eq!(buf.filled(), expected);
+    }
+}
+
+#[tokio::test]
+async fn end_marker_after_a_datagram_is_read_once() {
+    use futures::FutureExt;
+    // With this key, a second look at the marker decodes a length below the padding and fails.
+    let reader = || {
+        let mut hasher = shake::Shake128::default();
+        hasher.update(&3116_u128.to_be_bytes());
+        hasher.finalize_xof()
+    };
+    let mut mask = LengthMask::new(reader(), true);
+    let mut wire = Vec::new();
+    for data in [b"A".as_slice(), b""] {
+        let (padding, mask) = mask.next_values();
+        wire.extend_from_slice(&((data.len() + padding) as u16 ^ mask).to_be_bytes());
+        wire.extend_from_slice(data);
+        wire.resize(wire.len() + padding, 0);
+    }
+    let (transport, _peer) = tokio::io::duplex(128);
+    let mut server = VmessStream::new(
+        Box::new(transport),
+        true,
+        None,
+        Some(reader()),
+        None,
+        true,
+        None,
+        None,
+    );
+    server.feed_initial_read_data(&wire).unwrap();
+    for expected in [b"A".as_slice(), b"", b""] {
+        let mut data = [0; 32];
+        let mut buf = ReadBuf::new(&mut data);
+        std::future::poll_fn(|cx| Pin::new(&mut server).poll_read_message(cx, &mut buf))
+            .now_or_never()
+            .expect("read waited for input after the end marker")
+            .unwrap();
+        assert_eq!(buf.filled(), expected);
+    }
 }

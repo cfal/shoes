@@ -1,5 +1,5 @@
 use super::*;
-use crate::tcp::tcp_client_handler_factory::create_test_selector;
+use crate::tcp_factory::tcp_client_handler_factory::create_test_selector;
 use etherparse::PacketBuilder;
 use futures::FutureExt;
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket};
@@ -140,4 +140,118 @@ async fn raw_fd_tcp_sniffs_http_and_replays_through_packet_ingress() {
         Ok(result) => result.expect("raw-FD TCP pipeline stalled"),
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+async fn reset_upstream() -> (Arc<ClientProxySelector>, Arc<dyn Resolver>, TcpListener) {
+    let exit = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+    let rule = crate::config::test_support::from_yaml(&format!(
+        "masks: 198.51.100.9\naction: allow\noverride_address: {}",
+        exit.local_addr().unwrap(),
+    ))
+    .unwrap();
+    (
+        Arc::new(create_test_selector(vec![rule], resolver.clone()).unwrap()),
+        resolver,
+        exit,
+    )
+}
+
+async fn reset_peer(exit: TcpListener) {
+    let (mut stream, _) = exit.accept().await.unwrap();
+    // Waits until the relay is active so the reset cannot race the upstream dial.
+    assert_eq!(stream.read_u8().await.unwrap(), b'x');
+    socket2::SockRef::from(&stream)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+}
+
+fn is_reset(bytes: &[u8]) -> bool {
+    let ip = Ipv4Packet::new_checked(bytes).unwrap();
+    let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+    assert!(!tcp.fin());
+    tcp.rst()
+}
+
+#[tokio::test]
+async fn relay_tests_wireguard_stack_resets_on_upstream_error() {
+    timeout(Duration::from_secs(5), async {
+        let (selector, resolver, exit) = reset_upstream().await;
+        let mut stack = crate::ip_stack::driver::PacketStack::new(
+            vec!["10.23.0.1".parse().unwrap()],
+            1408,
+            true,
+            Default::default(),
+        )
+        .unwrap();
+        let mut output = stack.output.take().unwrap();
+        let mut accepted = stack.tcp.take().unwrap();
+        let send = async |data: Vec<u8>| {
+            stack
+                .input
+                .send(PacketBuffer::copy_from_slice(&data))
+                .await
+                .unwrap();
+            stack.handle.wake.notify();
+        };
+        send(packet(100, None, false, &[])).await;
+        let syn_ack = output.recv().await.unwrap();
+        let ack = (reply(&syn_ack).seq_number().0 as u32).wrapping_add(1);
+        send(packet(101, Some(ack), false, &[])).await;
+        let flow = accepted.recv().await.unwrap();
+        let task = tokio::spawn(handle_tcp_connection(
+            flow.connection,
+            NetLocation::from_ip_addr(flow.target.ip(), flow.target.port()),
+            selector,
+            resolver,
+            Some(flow.source),
+        ));
+        send(packet(101, Some(ack), false, b"x")).await;
+        reset_peer(exit).await;
+        while !is_reset(&output.recv().await.unwrap()) {}
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn relay_tests_raw_tun_resets_on_upstream_error() {
+    let (selector, resolver, exit) = reset_upstream().await;
+    let (wire, tun) = UnixDatagram::pair().unwrap();
+    wire.set_nonblocking(true).unwrap();
+    let wire = AsyncDatagram::from_std(wire).unwrap();
+    let config = TunServerConfig::new()
+        .raw_fd(tun.as_raw_fd())
+        .close_fd_on_drop(false)
+        .packet_information(false);
+    let (shutdown, rx) = oneshot::channel();
+    let server = tokio::spawn(run_tun_server(config, selector, resolver, rx));
+    let result = timeout(Duration::from_secs(5), async {
+        wire.send(&packet(100, None, false, &[])).await.unwrap();
+        let mut bytes = [0; 2048];
+        let n = wire.recv(&mut bytes).await.unwrap();
+        let ack = (reply(&bytes[..n]).seq_number().0 as u32).wrapping_add(1);
+        wire.send(&packet(101, Some(ack), false, &[]))
+            .await
+            .unwrap();
+        wire.send(&packet(101, Some(ack), false, b"x"))
+            .await
+            .unwrap();
+        reset_peer(exit).await;
+        loop {
+            let n = wire.recv(&mut bytes).await.unwrap();
+            if is_reset(&bytes[..n]) {
+                break;
+            }
+        }
+    })
+    .await;
+    let _ = shutdown.send(());
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    result.unwrap();
 }

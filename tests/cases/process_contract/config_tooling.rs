@@ -9,11 +9,37 @@ fn diagnostic_contains_path(diagnostic: &str, path: &Path) -> bool {
 }
 
 #[test]
-fn legacy_global_limits_warns_but_canonical_settings_do_not() {
+fn help_prints_usage_to_stdout_and_errors_print_it_to_stderr() {
+    let binary = env!("CARGO_BIN_EXE_shoes");
+    let usage_start = format!("{binary} [OPTIONS] <config.yaml> [config.yaml...]\n");
+    for flag in ["--help", "-h"] {
+        let output = Command::new(binary).arg(flag).output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{flag}: {stderr}");
+        assert!(stdout.starts_with(&usage_start), "{flag}: {stdout}");
+        assert!(stdout.contains("COMMANDS:"), "{flag}: {stdout}");
+        assert!(stdout.contains("-h, --help"), "{flag}: {stdout}");
+        assert!(stderr.is_empty(), "{flag}: {stderr}");
+    }
+
+    let output = Command::new(binary).arg("--bogus").output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.starts_with("Invalid argument: --bogus\n"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&usage_start), "{stderr}");
+    assert!(stderr.contains("COMMANDS:"), "{stderr}");
+}
+
+#[test]
+fn check_accepts_only_canonical_global_settings() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("settings.yaml");
-    let warning =
-        "global_limits will be deprecated in the next version; rename it to global_settings";
     for name in ["global_settings", "global_limits"] {
         std::fs::write(&path, format!("- {name}: {{max_connections: 42}}\n")).unwrap();
         for mode in ["check", "--dry-run"] {
@@ -24,12 +50,17 @@ fn legacy_global_limits_warns_but_canonical_settings_do_not() {
                 .output()
                 .unwrap();
             let diagnostic = String::from_utf8_lossy(&output.stderr);
-            assert!(output.status.success(), "{diagnostic}");
             assert_eq!(
-                diagnostic.contains(warning),
+                output.status.success(),
+                name == "global_settings",
+                "{diagnostic}"
+            );
+            assert_eq!(
+                diagnostic.contains("global_limits"),
                 name == "global_limits",
                 "{diagnostic}"
             );
+            assert!(!diagnostic.contains("deprecated"), "{diagnostic}");
         }
     }
 }
@@ -84,7 +115,7 @@ fn check_diagnostic_paths_accept_display_and_debug_formats() {
 }
 
 #[test]
-fn check_warns_for_legacy_proxy_aliases_without_changing_alternatives() {
+fn check_rejects_removed_proxy_fields() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("legacy.yaml");
     for field in ["client_proxy", "client_proxies"] {
@@ -106,16 +137,8 @@ fn check_warns_for_legacy_proxy_aliases_without_changing_alternatives() {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(output.status.success(), "{diagnostic}");
-            assert!(
-                diagnostic.contains("client_proxy/client_proxies is deprecated"),
-                "{diagnostic}"
-            );
-            assert!(
-                diagnostic.contains("client_chain/client_chains"),
-                "{diagnostic}"
-            );
-            assert!(diagnostic.contains("sequential hops"), "{diagnostic}");
+            assert!(!output.status.success(), "{diagnostic}");
+            assert!(diagnostic.contains(field), "{diagnostic}");
         }
     }
 }
@@ -214,7 +237,7 @@ fn removed_fallback_groups_fail_before_runtime_side_effects() {
     let base = serde_json::json!([
         {"cache_file_path": directory.path().join("selectors.db")},
         {"address": occupied.local_addr().unwrap().to_string(), "protocol": {"type": "socks"}},
-        {"client_group": "removed", "type": "fallback", "client_proxies": ["direct"]}
+        {"client_group": "removed", "type": "fallback", "client_chains": [{"chain":["direct"]}]}
     ]);
     for check in [
         None,

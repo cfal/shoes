@@ -9,6 +9,22 @@ use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream, AsyncTargetedMessageStream};
 use crate::client_proxy_selector::ClientProxySelector;
 
+#[derive(Debug, Clone, Copy)]
+pub enum ConnectFailure {
+    Blocked,
+    Timeout,
+    Dial(std::io::ErrorKind),
+}
+
+impl From<std::io::ErrorKind> for ConnectFailure {
+    fn from(kind: std::io::ErrorKind) -> Self {
+        match kind {
+            std::io::ErrorKind::TimedOut => Self::Timeout,
+            kind => Self::Dial(kind),
+        }
+    }
+}
+
 pub enum TcpServerSetupResult {
     TcpForward {
         remote_location: NetLocation,
@@ -16,7 +32,7 @@ pub enum TcpServerSetupResult {
         need_initial_flush: bool,
         /// Response to write to the server stream after connection to remote location succeeds
         connection_success_response: Option<Box<[u8]>>,
-        connection_failure_response: Option<fn(std::io::ErrorKind) -> Vec<u8>>,
+        connection_failure_response: Option<fn(ConnectFailure) -> Vec<u8>>,
         /// Initial data to send to the remote location
         initial_remote_data: Option<Box<[u8]>>,
         /// The proxy selector to use for routing this connection
@@ -86,9 +102,9 @@ pub trait TcpServerHandler: Send + Sync + Debug {
 
 pub struct TcpClientSetupResult {
     pub client_stream: Box<dyn AsyncStream>,
-    /// Early application data that was buffered during protocol handshake.
-    /// Only expected from the final destination - intermediate hops should not
-    /// return early data (all proxy protocols are client-initiated).
+    /// Bytes buffered during the protocol handshake.
+    /// An intermediate hop's bytes belong to the next hop's handshake and are replayed to it;
+    /// the final hop's bytes go to the client.
     pub early_data: Option<Vec<u8>>,
 }
 
@@ -99,6 +115,7 @@ pub struct ClientTransport<'a> {
     pub open: futures::future::BoxFuture<'a, std::io::Result<Box<dyn AsyncStream>>>,
 }
 
+#[cfg(test)]
 impl<'a> ClientTransport<'a> {
     pub fn wrap<F, Fut, S>(self, wrap: F) -> Self
     where
@@ -116,6 +133,67 @@ impl<'a> ClientTransport<'a> {
     }
 }
 
+/// Defers carrier ownership and wrapper futures until a TCP pool misses.
+pub enum TcpTransport<'a> {
+    Ready(ClientTransport<'a>),
+    Deferred {
+        matches: &'a (dyn Fn(&[usize]) -> bool + Sync),
+        build: &'a (dyn Fn() -> ClientTransport<'a> + Sync),
+    },
+}
+
+impl<'a> From<ClientTransport<'a>> for TcpTransport<'a> {
+    fn from(transport: ClientTransport<'a>) -> Self {
+        Self::Ready(transport)
+    }
+}
+
+impl<'a> TcpTransport<'a> {
+    pub fn matches(&self, key: &[usize]) -> bool {
+        match self {
+            Self::Ready(transport) => transport.route.route_key().0 == key,
+            Self::Deferred { matches, .. } => matches(key),
+        }
+    }
+
+    pub fn build(self) -> ClientTransport<'a> {
+        match self {
+            Self::Ready(transport) => transport,
+            Self::Deferred { build, .. } => build(),
+        }
+    }
+
+    pub async fn through<'b>(
+        self,
+        handler: &'b dyn TcpClientHandler,
+        target: ResolvedLocation,
+        wrap: impl Fn(ClientTransport<'b>) -> ClientTransport<'b> + Send + Sync,
+    ) -> std::io::Result<TcpClientSetupResult>
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Ready(transport) => {
+                handler
+                    .connect_client_tcp(wrap(transport).into(), target)
+                    .await
+            }
+            Self::Deferred { matches, build } => {
+                let wrapped = || wrap(build());
+                handler
+                    .connect_client_tcp(
+                        TcpTransport::Deferred {
+                            matches,
+                            build: &wrapped,
+                        },
+                        target,
+                    )
+                    .await
+            }
+        }
+    }
+}
+
 #[async_trait]
 #[allow(
     clippy::double_must_use,
@@ -128,10 +206,10 @@ pub trait TcpClientHandler: Send + Sync + Debug {
 
     async fn connect_client_tcp(
         &self,
-        transport: ClientTransport<'_>,
+        transport: TcpTransport<'_>,
         target: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
-        self.setup_client_tcp_stream(transport.open.await?, target)
+        self.setup_client_tcp_stream(transport.build().open.await?, target)
             .await
     }
 
@@ -158,15 +236,6 @@ pub trait TcpClientHandler: Send + Sync + Debug {
         Ok(())
     }
 
-    /// Opens a logical stream on an existing session without acquiring a new transport.
-    /// Only a miss permits cold setup; an open error must not retry the request.
-    async fn try_reuse_tcp_stream(
-        &self,
-        _target: &ResolvedLocation,
-    ) -> std::io::Result<Option<TcpClientSetupResult>> {
-        Ok(None)
-    }
-
     /// Setup a client connection through this proxy.
     ///
     /// # Arguments
@@ -176,7 +245,7 @@ pub trait TcpClientHandler: Send + Sync + Debug {
     ///
     /// # Returns
     /// * `client_stream` - The wrapped stream ready for application data
-    /// * `early_data` - Any application data received during handshake (from final destination)
+    /// * `early_data` - Bytes received during the handshake for the next hop or the client
     async fn setup_client_tcp_stream(
         &self,
         client_stream: Box<dyn AsyncStream>,
@@ -207,5 +276,81 @@ pub trait TcpClientHandler: Send + Sync + Debug {
             std::io::ErrorKind::Unsupported,
             "UDP-over-TCP not supported by this protocol",
         ))
+    }
+}
+
+pub(crate) trait Layered: Debug + Send + Sync {
+    fn inner(&self) -> &dyn TcpClientHandler;
+    fn wrap_stream(
+        &self,
+        stream: Box<dyn AsyncStream>,
+    ) -> impl Future<Output = std::io::Result<Box<dyn AsyncStream>>> + Send;
+
+    fn wrap_transport<'a>(&'a self, transport: ClientTransport<'a>) -> ClientTransport<'a> {
+        ClientTransport {
+            route: transport.route,
+            open: Box::pin(async move { self.wrap_stream(transport.open.await?).await }),
+        }
+    }
+}
+
+#[async_trait]
+impl<L: Layered> TcpClientHandler for L {
+    fn has_session_pool(&self) -> bool {
+        self.inner().has_session_pool()
+    }
+
+    async fn connect_client_tcp(
+        &self,
+        transport: TcpTransport<'_>,
+        target: ResolvedLocation,
+    ) -> std::io::Result<TcpClientSetupResult> {
+        transport
+            .through(self.inner(), target, |transport| {
+                self.wrap_transport(transport)
+            })
+            .await
+    }
+
+    async fn connect_client_udp(
+        &self,
+        transport: ClientTransport<'_>,
+        target: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        self.inner()
+            .connect_client_udp(self.wrap_transport(transport), target)
+            .await
+    }
+
+    async fn prepare_target(
+        &self,
+        target: ResolvedLocation,
+        resolver: &Arc<dyn crate::resolver::Resolver>,
+    ) -> std::io::Result<ResolvedLocation> {
+        self.inner().prepare_target(target, resolver).await
+    }
+
+    async fn setup_client_tcp_stream(
+        &self,
+        stream: Box<dyn AsyncStream>,
+        target: ResolvedLocation,
+    ) -> std::io::Result<TcpClientSetupResult> {
+        self.inner()
+            .setup_client_tcp_stream(self.wrap_stream(stream).await?, target)
+            .await
+    }
+
+    fn supports_udp_over_tcp(&self) -> bool {
+        self.inner().supports_udp_over_tcp()
+    }
+
+    async fn setup_client_udp_bidirectional(
+        &self,
+        stream: Box<dyn AsyncStream>,
+        target: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        self.inner()
+            .setup_client_udp_bidirectional(self.wrap_stream(stream).await?, target)
+            .await
     }
 }

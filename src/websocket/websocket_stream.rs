@@ -1170,3 +1170,15 @@ mod tests {
         .unwrap();
     }
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::byte_cases(
+        |a, b| (
+            WebsocketStream::new(Box::new(a), true, WebsocketPingType::Disabled, &[]),
+            WebsocketStream::new(Box::new(b), false, WebsocketPingType::Disabled, &[])
+        ),
+        crate::stream_contract::Close::DiscardedHeader
+    )
+);

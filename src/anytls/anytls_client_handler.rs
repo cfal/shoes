@@ -14,7 +14,9 @@ use crate::anytls::anytls_padding::{PaddingFactory, SharedPadding};
 use crate::async_stream::AsyncMessageStream;
 use crate::async_stream::AsyncStream;
 use crate::socks_handler::write_location_to_vec;
-use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupResult};
+use crate::tcp::tcp_handler::{
+    ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpTransport,
+};
 use crate::uot::UOT_V2_MAGIC_ADDRESS;
 use crate::vless::VlessMessageStream;
 
@@ -58,19 +60,33 @@ impl AnyTlsClientHandler {
 
     async fn open_stream(
         &self,
-        transport: ClientTransport<'_>,
+        transport: TcpTransport<'_>,
         destination: NetLocation,
-    ) -> std::io::Result<(OpeningSession, AnyTlsStream)> {
-        if let Some(session) = self.pool.take(transport.route.route_key()) {
+    ) -> std::io::Result<(
+        OpeningSession,
+        AnyTlsStream,
+        Arc<dyn crate::tcp::carrier_dialer::CarrierDialer>,
+    )> {
+        // A ready carrier replaces the idle route before the session is rechecked.
+        // Deferred carriers keep the idle route alive without building a replacement.
+        let cached = match &transport {
+            TcpTransport::Ready(ready) => self
+                .pool
+                .take(ready.route.route_key())
+                .map(|session| (session, ready.route.clone())),
+            TcpTransport::Deferred { matches, .. } => self.pool.take_matching(*matches),
+        };
+        if let Some((session, route)) = cached {
             let opening = OpeningSession::new(session);
             // Errors may follow queued frames; only None permits a fresh transport.
             if let Some(stream) = opening.session.try_open_stream(destination.clone()).await? {
-                return Ok((opening, stream));
+                return Ok((opening, stream, route));
             }
         }
+        let transport = transport.build();
         let opening = self.create(transport.open.await?).await?;
         let stream = opening.session.open_stream(destination).await?;
-        Ok((opening, stream))
+        Ok((opening, stream, transport.route))
     }
 
     async fn create(&self, transport: Box<dyn AsyncStream>) -> std::io::Result<OpeningSession> {
@@ -113,12 +129,11 @@ impl TcpClientHandler for AnyTlsClientHandler {
 
     async fn connect_client_tcp(
         &self,
-        transport: ClientTransport<'_>,
+        transport: TcpTransport<'_>,
         target: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
         validate_destination(target.location())?;
-        let route = transport.route.clone();
-        let (opening, stream) = self.open_stream(transport, target.into_location()).await?;
+        let (opening, stream, route) = self.open_stream(transport, target.into_location()).await?;
         stream.attach_pool(&self.pool, route);
         opening.disarm();
         Ok(TcpClientSetupResult {
@@ -133,8 +148,9 @@ impl TcpClientHandler for AnyTlsClientHandler {
         target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
         self.validate_udp(&target)?;
-        let route = transport.route.clone();
-        let (opening, mut stream) = self.open_stream(transport, Self::udp_destination()).await?;
+        let (opening, mut stream, route) = self
+            .open_stream(transport.into(), Self::udp_destination())
+            .await?;
         Self::write_udp_request(&mut stream, &target).await?;
         stream.attach_pool(&self.pool, route);
         opening.disarm();

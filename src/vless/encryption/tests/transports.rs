@@ -375,20 +375,13 @@ async fn h2mux_multiplexes_concurrent_streams_over_one_encrypted_connection() {
                     .await
                     .unwrap()
                     .client_stream;
-                let mut session = H2MuxClientSession::new(
-                    carrier,
-                    &H2MuxOptions {
-                        padding,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
+                let mut session = H2MuxClientSession::new(carrier, &H2MuxOptions { padding })
+                    .await
+                    .unwrap();
                 let mut streams = Vec::new();
                 for _ in 0..16 {
                     streams.push(session.open_tcp(&target).await.unwrap());
                 }
-                assert_eq!(session.active_streams(), 16);
                 let mut tasks = JoinSet::new();
                 for (id, mut stream) in streams.into_iter().enumerate() {
                     tasks.spawn(async move {
@@ -413,7 +406,6 @@ async fn h2mux_multiplexes_concurrent_streams_over_one_encrypted_connection() {
                 while let Some(result) = tasks.join_next().await {
                     result.unwrap();
                 }
-                assert_eq!(session.active_streams(), 0);
             })
             .await
             .unwrap_or_else(|error| panic!("{mode}, padding={padding}: {error}"));

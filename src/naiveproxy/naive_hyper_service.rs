@@ -23,18 +23,21 @@ use rand::RngExt;
 use tokio::task::JoinSet;
 use tokio_util::io::ReaderStream;
 
-use crate::address::{Address, NetLocation};
+use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
-use crate::copy_bidirectional::copy_bidirectional_with_sizes;
 use crate::crypto::CryptoTlsStream;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
 use crate::socks_handler::read_location_direct;
+use crate::special_destination::{
+    SpecialDestinationAction as Action, SpecialDestinationProtocol, special_destination_action,
+};
+use crate::tcp::relay::{exchange_separately, relay_buffered};
 use crate::tcp::tcp_handler::TcpServerSetupResult;
 use crate::tcp::tcp_server::run_udp_copy;
 use crate::tls_server_handler::NaiveConfig;
-use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS, UotV1ServerStream, UotV2Stream};
+use crate::uot::{UotV1ServerStream, UotV2Stream};
 
 use tokio::io::AsyncReadExt;
 
@@ -112,7 +115,7 @@ mod fallback_tests {
 
     #[tokio::test]
     async fn large_get_is_chunked_and_head_has_no_body() {
-        let dir = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let file = std::fs::File::create(dir.path().join("large.bin")).unwrap();
         file.set_len(64 * 1024 * 1024).unwrap();
         let root = Some(dir.path().to_path_buf());
@@ -146,7 +149,7 @@ mod fallback_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn fallback_rejects_symlink_escape() {
-        let dir = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("public");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(dir.path().join("secret"), b"private").unwrap();
@@ -180,18 +183,7 @@ impl tokio::io::AsyncWrite for HyperUpgradedStream {
     }
 }
 
-impl crate::async_stream::AsyncPing for HyperUpgradedStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<bool>> {
-        std::task::Poll::Ready(Ok(false))
-    }
-}
+impl crate::async_stream::AsyncPing for HyperUpgradedStream {}
 
 impl AsyncStream for HyperUpgradedStream {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
@@ -474,21 +466,25 @@ async fn naive_service(
             .unwrap());
     };
 
-    let prepared = match destination.address().hostname() {
-        Some(UOT_V1_MAGIC_ADDRESS | UOT_V2_MAGIC_ADDRESS) => None,
-        _ => match crate::tcp::ingress::PreparedTcp::new(
-            &config.proxy_selector,
-            destination.clone(),
-            Vec::new(),
-        ) {
-            Ok(prepared) => Some(prepared.with_source(config.peer)),
-            Err(_) => {
-                return Ok(Response::builder()
-                    .status(StatusCode::BAD_GATEWAY)
-                    .body(empty_body())
-                    .unwrap());
+    // Naive has no multiplexing to offer, so a mux name is an ordinary destination.
+    let tunnel = match special_destination_action(SpecialDestinationProtocol::Naive, &destination) {
+        Action::UotV1 => Tunnel::UotV1,
+        Action::UotV2 => Tunnel::UotV2,
+        Action::Forward | Action::H2Mux | Action::RejectH2Mux => {
+            match crate::tcp::ingress::PreparedTcp::new(
+                &config.proxy_selector,
+                destination.clone(),
+                Vec::new(),
+            ) {
+                Ok(prepared) => Tunnel::Tcp(prepared.with_source(config.peer)),
+                Err(_) => {
+                    return Ok(Response::builder()
+                        .status(StatusCode::BAD_GATEWAY)
+                        .body(empty_body())
+                        .unwrap());
+                }
             }
-        },
+        }
     };
 
     // Get upgrade future before moving the request
@@ -513,7 +509,7 @@ async fn naive_service(
                     if let Err(e) = handle_naive_stream(
                         stream,
                         destination,
-                        prepared,
+                        tunnel,
                         resolver,
                         proxy_selector,
                         udp_enabled,
@@ -526,7 +522,7 @@ async fn naive_service(
                 } else if let Err(e) = handle_naive_stream(
                     io,
                     destination,
-                    prepared,
+                    tunnel,
                     resolver,
                     proxy_selector,
                     udp_enabled,
@@ -668,7 +664,31 @@ async fn serve_fallback(
 #[cfg(test)]
 mod sniff_tests {
     use super::*;
+    use crate::uot::UOT_V2_MAGIC_ADDRESS;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn udp_resolver_denial_is_not_a_policy_block() {
+        use crate::routing::ingress::tests::{DeniedResolver, ip_rule_selector};
+        let (mut peer, stream) = tokio::io::duplex(1024);
+        let target = NetLocation::from_str("target.test:443", None).unwrap();
+        let mut header = vec![1];
+        header.extend(crate::socks_handler::write_location_to_vec(&target).unwrap());
+        peer.write_all(&header).await.unwrap();
+        peer.shutdown().await.unwrap();
+        let error = handle_naive_stream(
+            stream,
+            NetLocation::from_str(UOT_V2_MAGIC_ADDRESS, Some(0)).unwrap(),
+            Tunnel::UotV2,
+            Arc::new(DeniedResolver),
+            ip_rule_selector(),
+            true,
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
 
     #[tokio::test]
     async fn fake_dns_udp_modes() {
@@ -684,14 +704,7 @@ mod sniff_tests {
                         PacketMode::Uot
                     };
                     let streams = Arc::new(Mutex::new(JoinSet::new()));
-                    let config = Arc::new(NaiveServiceConfig {
-                        peer: None,
-                        users: Arc::new(UserLookup::new(vec![("test".into(), "user".into(), "pass".into())])),
-                        fallback_path: None, resolver: fixture.resolver.clone(), proxy_selector: fixture.selector.clone(),
-                        udp_enabled: true, padding_enabled: true,
-                        executor: ConnectionExecutor(Arc::downgrade(&streams)),
-                        slots: Arc::new(crate::resources::Budget::new(None)),
-                    });
+                    let config = test_config(fixture.selector.clone(), fixture.resolver.clone(), true, true, &streams);
                     let (server, mut peer) = tokio::io::duplex(32);
                     let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
                         let service = hyper::service::service_fn(move |req| naive_service(req, config.clone()));
@@ -725,14 +738,7 @@ mod sniff_tests {
                     let mut upstreams = JoinSet::new();
                     let (selector, resolver, target, payload) = case.fixture(&mut upstreams).await;
                     let tasks = Arc::new(Mutex::new(JoinSet::new()));
-                    let config = Arc::new(NaiveServiceConfig {
-                        peer: None,
-                        users: Arc::new(UserLookup::new(vec![("test".into(), "user".into(), "pass".into())])),
-                        fallback_path: None, resolver, proxy_selector: selector,
-                        udp_enabled: true, padding_enabled: padded,
-                        executor: ConnectionExecutor(Arc::downgrade(&tasks)),
-                        slots: Arc::new(crate::resources::Budget::new(None)),
-                    });
+                    let config = test_config(selector, resolver, true, padded, &tasks);
                     let (server, mut peer) = tokio::io::duplex(8192);
                     let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
                         let service = hyper::service::service_fn(move |req| naive_service(req, config.clone()));
@@ -777,19 +783,7 @@ mod sniff_tests {
                 ("198.18.0.1:53".into(), "200"),
             ] {
                 let tasks = Arc::new(Mutex::new(JoinSet::new()));
-                let config = Arc::new(NaiveServiceConfig {
-                    peer: None,
-                    users: Arc::new(UserLookup::new(vec![(
-                        "test".into(), "user".into(), "pass".into(),
-                    )])),
-                    fallback_path: None,
-                    resolver: resolver.clone(),
-                    proxy_selector: selector.clone(),
-                    udp_enabled: false,
-                    padding_enabled: false,
-                    executor: ConnectionExecutor(Arc::downgrade(&tasks)),
-                    slots: Arc::new(crate::resources::Budget::new(None)),
-                });
+                let config = test_config(selector.clone(), resolver.clone(), false, false, &tasks);
                 let (server, mut peer) = tokio::io::duplex(8192);
                 let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
                     let service = hyper::service::service_fn(move |req| {
@@ -837,7 +831,7 @@ mod sniff_tests {
                 handle_naive_stream(
                     server,
                     target,
-                    Some(prepared),
+                    Tunnel::Tcp(prepared),
                     resolver,
                     selector,
                     false,
@@ -860,45 +854,76 @@ mod sniff_tests {
     }
 }
 
-/// Handle a single NaiveProxy stream after setup
-///
-/// This handles both TCP and UDP-over-TCP (UoT) connections.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keeps the common TCP path free of a separate allocation"
+)]
+enum Tunnel {
+    Tcp(crate::tcp::ingress::PreparedTcp),
+    UotV1,
+    UotV2,
+}
+
 async fn handle_naive_stream<S: AsyncStream + 'static>(
     mut stream: S,
     remote_location: NetLocation,
-    prepared: Option<crate::tcp::ingress::PreparedTcp>,
+    tunnel: Tunnel,
     resolver: Arc<dyn Resolver>,
     proxy_selector: Arc<ClientProxySelector>,
     udp_enabled: bool,
     user_name: &str,
 ) -> io::Result<()> {
-    if let Address::Hostname(host) = remote_location.address() {
-        if host == UOT_V1_MAGIC_ADDRESS {
-            if !udp_enabled {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "UDP-over-TCP not enabled",
-                ));
-            }
+    match tunnel {
+        Tunnel::Tcp(prepared) => {
+            debug!(
+                "NaiveProxy stream (user: {}): TCP -> {}",
+                user_name, remote_location
+            );
 
-            debug!("NaiveProxy stream (user: {}): UoT V1 mode", user_name);
-            let uot_stream = UotV1ServerStream::new_uot(stream);
-
-            return run_udp_routing(
-                ServerStream::Targeted(Box::new(uot_stream)),
-                proxy_selector,
-                resolver,
-                false,
+            let route = crate::util::timeout_stream_setup(prepared.route(
+                &mut stream,
+                &proxy_selector,
+                &resolver,
+            ))
+            .await?;
+            let routed = crate::util::timeout_stream_setup(route.connect(&resolver)).await?;
+            drop(proxy_selector);
+            drop(resolver);
+            let Some(result) = routed.setup else {
+                debug!("NaiveProxy: connection blocked by rules");
+                return Ok(());
+            };
+            let mut client_stream = result.client_stream;
+            exchange_separately(
+                &mut stream,
+                &mut client_stream,
+                result.early_data,
+                &routed.prefix,
             )
-            .await;
-        } else if host == UOT_V2_MAGIC_ADDRESS {
-            if !udp_enabled {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "UDP-over-TCP not enabled",
-                ));
-            }
-
+            .await?;
+            drop(routed.prefix);
+            return match relay_buffered(&mut stream, &mut client_stream).await {
+                Ok(()) => {
+                    debug!("NaiveProxy stream (user: {}): done", user_name);
+                    Ok(())
+                }
+                Err(e) => {
+                    debug!("NaiveProxy stream (user: {}): error: {}", user_name, e);
+                    Err(e)
+                }
+            };
+        }
+        // The V2 header is not read when UDP is off, so both versions are refused alike.
+        Tunnel::UotV1 | Tunnel::UotV2 if !udp_enabled => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "UDP-over-TCP not enabled",
+            ));
+        }
+        Tunnel::UotV1 => {
+            debug!("NaiveProxy stream (user: {}): UoT V1 mode", user_name);
+        }
+        Tunnel::UotV2 => {
             // UoT V2 header: destination uses SOCKS5 address format
             let (is_connect, destination) = crate::util::timeout_stream_setup(async {
                 let is_connect = stream.read_u8().await?;
@@ -926,7 +951,7 @@ async fn handle_naive_stream<S: AsyncStream + 'static>(
                 ))
                 .await
                 .map_err(|error| {
-                    if error.kind() == io::ErrorKind::PermissionDenied {
+                    if crate::routing::ingress::is_policy_block(&error) {
                         io::Error::new(io::ErrorKind::ConnectionRefused, "UDP blocked by rules")
                     } else {
                         error
@@ -936,84 +961,62 @@ async fn handle_naive_stream<S: AsyncStream + 'static>(
                     crate::util::timeout_stream_setup(route.with_source(peer).connect(&resolver))
                         .await?;
                 return run_udp_copy(uot_v2_stream, setup.stream, false, false).await;
-            } else {
-                // V2 non-connect mode (same as V1)
-                let uot_stream = UotV1ServerStream::new_uot(stream);
-
-                return run_udp_routing(
-                    ServerStream::Targeted(Box::new(uot_stream)),
-                    proxy_selector,
-                    resolver,
-                    false,
-                )
-                .await;
             }
         }
     }
-
-    debug!(
-        "NaiveProxy stream (user: {}): TCP -> {}",
-        user_name, remote_location
-    );
-
-    let prepared = prepared.expect("TCP destination must be prepared before upgrade");
-    let route =
-        crate::util::timeout_stream_setup(prepared.route(&mut stream, &proxy_selector, &resolver))
-            .await?;
-    let routed = crate::util::timeout_stream_setup(route.connect(&resolver)).await?;
-    drop(proxy_selector);
-    drop(resolver);
-    let mut client_stream: Box<dyn AsyncStream> = match routed.setup {
-        Some(result) => {
-            let flow = result.client_stream.flow().cloned();
-            if let Some(data) = result.early_data {
-                crate::control::tracked_stream::during_flow(
-                    flow.as_deref(),
-                    crate::util::timeout_stream_setup(async {
-                        tokio::io::AsyncWriteExt::write_all(&mut stream, &data).await?;
-                        tokio::io::AsyncWriteExt::flush(&mut stream).await
-                    }),
-                )
-                .await?;
-            }
-            result.client_stream
-        }
-        None => {
-            debug!("NaiveProxy: connection blocked by rules");
-            return Ok(());
-        }
-    };
-    if !routed.prefix.is_empty() {
-        crate::util::timeout_stream_setup(async {
-            tokio::io::AsyncWriteExt::write_all(&mut client_stream, &routed.prefix).await?;
-            tokio::io::AsyncWriteExt::flush(&mut client_stream).await
-        })
-        .await?;
-    }
-
-    drop(routed.prefix);
-    // Use larger buffers for better throughput (default 8KB is too small)
-    const COPY_BUF_SIZE: usize = 32 * 1024;
-    let result = copy_bidirectional_with_sizes(
-        &mut stream,
-        &mut client_stream,
+    run_udp_routing(
+        ServerStream::Targeted(Box::new(UotV1ServerStream::new_uot(stream))),
+        proxy_selector,
+        resolver,
         false,
-        false,
-        COPY_BUF_SIZE,
-        COPY_BUF_SIZE,
     )
-    .await;
+    .await
+}
 
-    crate::util::shutdown_stream_pair(&mut stream, &mut client_stream).await;
+#[cfg(test)]
+include!("naive_hyper_service_contract.rs");
 
-    match result {
-        Ok(()) => {
-            debug!("NaiveProxy stream (user: {}): done", user_name);
-            Ok(())
-        }
-        Err(e) => {
-            debug!("NaiveProxy stream (user: {}): error: {}", user_name, e);
-            Err(e)
-        }
+#[cfg(test)]
+fn test_config(
+    proxy_selector: Arc<ClientProxySelector>,
+    resolver: Arc<dyn Resolver>,
+    udp_enabled: bool,
+    padding_enabled: bool,
+    tasks: &Arc<Mutex<JoinSet<()>>>,
+) -> Arc<NaiveServiceConfig> {
+    Arc::new(NaiveServiceConfig {
+        peer: None,
+        users: Arc::new(UserLookup::new(vec![(
+            "test".into(),
+            "user".into(),
+            "pass".into(),
+        )])),
+        fallback_path: None,
+        resolver,
+        proxy_selector,
+        udp_enabled,
+        padding_enabled,
+        executor: ConnectionExecutor(Arc::downgrade(tasks)),
+        slots: Arc::new(crate::resources::Budget::new(None)),
+    })
+}
+
+#[cfg(test)]
+pub(crate) async fn contract_server(
+    server: tokio::io::DuplexStream,
+    proxy_selector: Arc<ClientProxySelector>,
+    resolver: Arc<dyn Resolver>,
+) {
+    let tasks = Arc::new(Mutex::new(JoinSet::new()));
+    let config = test_config(proxy_selector, resolver, false, false, &tasks);
+    let service = hyper::service::service_fn(move |req| naive_service(req, config.clone()));
+    hyper::server::conn::http1::Builder::new()
+        .serve_connection(TokioIo::new(server), service)
+        .with_upgrades()
+        .await
+        .unwrap();
+    let mut pending = std::mem::take(&mut *tasks.lock());
+    while let Some(result) = pending.join_next().await {
+        result.unwrap();
     }
 }

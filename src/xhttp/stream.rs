@@ -956,14 +956,7 @@ impl AsyncWrite for Stream {
         Pin::new(&mut self.write).poll_shutdown(cx)
     }
 }
-impl AsyncPing for Stream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for Stream {}
 impl AsyncStream for Stream {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         self.peer
@@ -1142,3 +1135,31 @@ impl HttpBody for Body {
         }
     }
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(stream_contract, async {
+    let make = || pipe(Memory::new(Arc::new(Budget::new(Some(128))), Some(128)));
+    let (a, b) = make();
+    let (c, d) = make();
+    let stream = |read, write| Stream {
+        read,
+        write,
+        _tasks: Arc::new(Tasks::new()),
+        peer: None,
+    };
+    crate::stream_contract::bounded(async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut tx, mut rx) = (stream(d, a), stream(b, c));
+        tx.write_all(&[42; 128]).await?;
+        let blocked = crate::stream_contract::cancel(tx.write(b"cancelled"));
+        let mut full = [0; 128];
+        rx.read_exact(&mut full).await?;
+        assert_eq!(full, [42; 128]);
+        blocked.wait().await;
+        tx.write_all(b"x").await?;
+        assert_eq!(rx.read_u8().await?, b'x');
+        crate::stream_contract::channel(tx, rx).await;
+        Ok(())
+    })
+    .await
+});

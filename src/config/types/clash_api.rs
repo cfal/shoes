@@ -37,6 +37,7 @@ impl<'de> Deserialize<'de> for ClashApiConfig {
         struct Fields {
             clash_api_address: Option<OneOrSome<NetLocationPortRange>>,
             clash_api_path: Option<PathBuf>,
+            #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
             secret: String,
             #[serde(default)]
             cors_origins: Vec<String>,
@@ -58,9 +59,7 @@ impl<'de> Deserialize<'de> for ClashApiConfig {
                 "specify exactly one of clash_api_address and clash_api_path",
             ));
         }
-        // Serde's value errors can contain the supplied secret.
-        let fields: Fields =
-            serde_yaml::from_value(value).map_err(|_| Error::custom("invalid Clash API fields"))?;
+        let fields: Fields = serde_yaml::from_value(value).map_err(Error::custom)?;
         if fields.secret.is_empty() {
             return Err(Error::custom("Clash API secret must be nonempty"));
         }

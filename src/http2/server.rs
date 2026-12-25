@@ -1,9 +1,11 @@
 use std::{io, sync::Arc, time::Duration};
 
+use crate::copy_bidirectional::copy_spliceable;
+use crate::tcp::relay::{Interrupted, exchange_initial};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
 use subtle::ConstantTimeEq;
-use tokio::{io::AsyncWriteExt, task::JoinSet};
+use tokio::task::JoinSet;
 
 use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
@@ -242,24 +244,16 @@ async fn relay(
         biased;
         _ = reset => Ok(()),
         result = async {
-            crate::control::tracked_stream::during_flow(flow.as_deref(), crate::util::timeout_stream_setup(async {
-                if let Some(data) = upstream.early_data.take() {
-                    stream.write_all(&data).await?;
-                    stream.flush().await?;
-                }
-                if !prefix.is_empty() {
-                    upstream.client_stream.write_all(&prefix).await?;
-                    upstream.client_stream.flush().await?;
-                }
-                Ok(())
-            })).await?;
+            crate::control::tracked_stream::during_flow(
+                flow.as_deref(),
+                crate::util::timeout_stream_setup(exchange_initial(
+                    Interrupted::Retry,
+                    &mut stream, &mut upstream.client_stream, upstream.early_data.take(), &prefix,
+                )),
+            ).await?;
             drop(prefix);
-            let result = crate::copy_bidirectional::copy_bidirectional(
-                &mut stream,
-                &mut upstream.client_stream,
-                false,
-                false,
-            ).await;
+            let result = copy_spliceable(&mut stream, &mut upstream.client_stream, false, Some(crate::util::SHUTDOWN_TIMEOUT)).await;
+            // A failed CONNECT stream must reset instead of sending a clean END_STREAM.
             if result.is_ok() {
                 crate::util::shutdown_stream_pair(&mut stream, &mut upstream.client_stream).await;
             }

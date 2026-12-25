@@ -448,6 +448,104 @@ impl AsyncSourcedMessageStream for SnellUdpClientStream {}
 mod tests {
     use super::*;
 
+    use crate::shadowsocks::{DefaultKey, ShadowsocksStream, ShadowsocksStreamType};
+    use futures::future::poll_fn;
+    use std::sync::Arc;
+    use tokio::time::{Duration, timeout};
+
+    fn encrypted(io: tokio::io::DuplexStream) -> ShadowsocksStream {
+        ShadowsocksStream::new(
+            Box::new(io),
+            ShadowsocksStreamType::Aead,
+            &aws_lc_rs::aead::AES_128_GCM,
+            16,
+            Arc::new(Box::new(DefaultKey::new("test", 16))),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn ssmsg_requests_resume_after_backpressure() {
+        let (left, right) = tokio::io::duplex(256);
+        let mut writer = SnellUdpClientStream::new(Box::new(encrypted(left)), 16383);
+        let mut reader = SnellUdpStream::new(Box::new(encrypted(right)), 16383);
+        let peer = NetLocation::from_str("127.0.0.1:53", None).unwrap();
+        let send = async {
+            for id in 1..=4 {
+                let payload = vec![id; 12000];
+                poll_fn(|cx| {
+                    Pin::new(&mut writer).poll_write_targeted_message(cx, &payload, &peer)
+                })
+                .await
+                .unwrap();
+            }
+            poll_fn(|cx| Pin::new(&mut writer).poll_shutdown_message(cx))
+                .await
+                .unwrap();
+        };
+        let receive = async {
+            let mut data = vec![0; 16383];
+            for id in 1..=5 {
+                let mut buf = ReadBuf::new(&mut data);
+                let from =
+                    poll_fn(|cx| Pin::new(&mut reader).poll_read_targeted_message(cx, &mut buf))
+                        .await
+                        .unwrap();
+                if id == 5 {
+                    assert!(buf.filled().is_empty());
+                } else {
+                    assert_eq!(from, peer);
+                    assert_eq!(buf.filled(), vec![id; 12000]);
+                }
+            }
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::join!(send, receive);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ssmsg_responses_resume_after_backpressure() {
+        let (left, right) = tokio::io::duplex(256);
+        let mut writer = SnellUdpStream::new(Box::new(encrypted(left)), 16383);
+        let mut reader = SnellUdpClientStream::new(Box::new(encrypted(right)), 16383);
+        let peer = NetLocation::from_str("127.0.0.1:53", None).unwrap();
+        let send = async {
+            for id in 1..=4 {
+                let payload = vec![id; 12000];
+                poll_fn(|cx| Pin::new(&mut writer).poll_write_sourced_message(cx, &payload, &peer))
+                    .await
+                    .unwrap();
+            }
+            poll_fn(|cx| Pin::new(&mut writer).poll_shutdown_message(cx))
+                .await
+                .unwrap();
+        };
+        let receive = async {
+            let mut data = vec![0; 16383];
+            for id in 1..=5 {
+                let mut buf = ReadBuf::new(&mut data);
+                let from =
+                    poll_fn(|cx| Pin::new(&mut reader).poll_read_sourced_message(cx, &mut buf))
+                        .await
+                        .unwrap();
+                if id == 5 {
+                    assert!(buf.filled().is_empty());
+                } else {
+                    assert_eq!(from, peer.to_socket_addr_nonblocking().unwrap());
+                    assert_eq!(buf.filled(), vec![id; 12000]);
+                }
+            }
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::join!(send, receive);
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn oversized_datagrams_are_dropped_without_poisoning_the_relay() {
         let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -505,3 +603,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod wire_vectors;

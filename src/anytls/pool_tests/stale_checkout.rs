@@ -163,7 +163,7 @@ async fn stale_checkout_falls_back_to_wrapped_transport_once_for_tcp_and_udp() {
                 assert_eq!(received, request);
             } else {
                 let mut stream = handler
-                    .connect_client_tcp(transport, target())
+                    .connect_client_tcp(transport.into(), target())
                     .await
                     .unwrap();
                 stream.client_stream.flush().await.unwrap();
@@ -202,7 +202,10 @@ async fn stale_checkout_propagates_fresh_dial_failure_without_retrying_again() {
             let error = if udp {
                 handler.connect_client_udp(transport, target()).await.err()
             } else {
-                handler.connect_client_tcp(transport, target()).await.err()
+                handler
+                    .connect_client_tcp(transport.into(), target())
+                    .await
+                    .err()
             }
             .unwrap();
             assert!(reusable_at_take.load(Ordering::SeqCst));
@@ -344,7 +347,7 @@ async fn check_failed_recovery(cancel: bool) {
                             .map(|_| ())
                     } else {
                         handler
-                            .connect_client_tcp(transport, target())
+                            .connect_client_tcp(transport.into(), target())
                             .await
                             .map(|_| ())
                     }
@@ -401,7 +404,7 @@ async fn check_failed_recovery(cancel: bool) {
                         .await;
                 } else {
                     let mut stream = handler
-                        .connect_client_tcp(transport, target())
+                        .connect_client_tcp(transport.into(), target())
                         .await
                         .unwrap();
                     stream.client_stream.flush().await.unwrap();
@@ -482,7 +485,7 @@ async fn pooled_open_error_after_syn_admission_never_dials_fresh() {
                         .map(|_| ())
                 } else {
                     handler
-                        .connect_client_tcp(transport, target())
+                        .connect_client_tcp(transport.into(), target())
                         .await
                         .map(|_| ())
                 }

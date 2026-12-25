@@ -1,4 +1,5 @@
-use std::fs::{File, OpenOptions};
+use crate::private_file as private;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -393,24 +394,18 @@ struct State {
 }
 
 fn open_private(path: &Path, new: bool) -> io::Result<File> {
-    let mut options = OpenOptions::new();
+    let mut options = private::options(false);
     options.read(true).write(true);
     if new {
         options.create_new(true);
     } else {
         options.create(true);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
     let file = options.open(path)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+        if private::check_access(&file.metadata()?, Some(private::effective_uid()), 0o077).is_err()
+        {
             return Err(invalid(
                 "ACME state files must be owner-only and owned by the current user",
             ));
@@ -430,9 +425,13 @@ pub(super) fn lock_state(config: &AcmeConfig) -> io::Result<File> {
     builder.create(&config.state_dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(&config.state_dir)?;
-        if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+        if private::check_access(
+            &std::fs::metadata(&config.state_dir)?,
+            Some(private::effective_uid()),
+            0o077,
+        )
+        .is_err()
+        {
             return Err(invalid(
                 "ACME state_dir must be owner-only and owned by the current user",
             ));
@@ -451,13 +450,8 @@ fn load(config: &AcmeConfig) -> io::Result<Option<State>> {
 
 #[cfg_attr(not(unix), allow(unused_variables))]
 fn load_state(config: &AcmeConfig, check_owner: bool) -> io::Result<Option<State>> {
-    let mut options = OpenOptions::new();
+    let mut options = private::options(false);
     options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
     let file = match options.open(config.state_dir.join("state.json")) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -465,9 +459,13 @@ fn load_state(config: &AcmeConfig, check_owner: bool) -> io::Result<Option<State
     };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        if meta.mode() & 0o077 != 0 || (check_owner && meta.uid() != unsafe { libc::geteuid() }) {
+        if private::check_access(
+            &file.metadata()?,
+            check_owner.then(private::effective_uid),
+            0o077,
+        )
+        .is_err()
+        {
             return Err(invalid(
                 "ACME state must be owner-only and owned by the current user",
             ));
@@ -1113,7 +1111,7 @@ impl Scheduler {
             Self::defer_hint(config, state, response)?;
             let kind = match config.challenge {
                 ChallengeConfig::Http01 { .. } => ChallengeType::Http01,
-                ChallengeConfig::TlsAlpn01 => ChallengeType::TlsAlpn01,
+                ChallengeConfig::TlsAlpn01 {} => ChallengeType::TlsAlpn01,
             };
             let mut challenge =
                 authorization

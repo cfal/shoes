@@ -1232,7 +1232,7 @@ async fn shoes_reality_client_and_udp_through_a_tcp_prefix()
         let inner = json!({"type":"vless","user_id":UUID,"udp_enabled":true});
         let xhttp = json!({"type":"xhttp","path":"/reality","mode":mode,"protocol":inner});
         let config = json!([
-            {"address":format!("0.0.0.0:{destination}"),"protocol":{"type":"tls","default_target":{
+            {"address":format!("0.0.0.0:{destination}"),"protocol":{"type":"tls","default_tls_target":{
                 "cert":certificate.pem(),"key":key.serialize_pem(),
                 "key_exchange_groups":["X25519MLKEM768"],
                 "alpn_protocols":["h2","http/1.1"],"protocol":{"type":"http"}
@@ -1368,7 +1368,7 @@ async fn xhttp_tls_and_quic_enforce_key_exchange_allowlists()
                 } else {
                     let mut server_tls = server_tls;
                     server_tls["protocol"] = xhttp.clone();
-                    server["protocol"] = json!({"type":"tls", "default_target":server_tls});
+                    server["protocol"] = json!({"type":"tls", "default_tls_target":server_tls});
                     client["protocol"] = client_tls;
                     client["protocol"]["type"] = json!("tls");
                     client["protocol"]["protocol"] = xhttp;
