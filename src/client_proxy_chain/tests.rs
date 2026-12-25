@@ -69,9 +69,10 @@ impl ProxyConnector for ReusableProxy {
     fn supports_udp(&self) -> bool {
         false
     }
-    async fn connect_tcp_with_dialer(
+    async fn connect_tcp_with_prefix(
         &self,
-        _: Arc<dyn CarrierDialer>,
+        _: &(dyn for<'k> Fn(&'k [usize]) -> bool + Sync),
+        _: &(dyn Fn() -> Arc<dyn CarrierDialer> + Sync),
         target: &ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
         self.calls.fetch_add(1, Ordering::Relaxed);

@@ -478,7 +478,9 @@ impl SelectedPath {
         target: ResolvedLocation,
         resolver: &Arc<dyn Resolver>,
     ) -> std::io::Result<TcpClientSetupResult> {
-        if self.needs_carrier_dialer() {
+        let single_proxy = self.subsequent.is_empty()
+            && matches!(self.initial.as_ref(), InitialHopEntry::Proxy { .. });
+        if single_proxy || self.needs_carrier_dialer() {
             return self.selected_route(resolver).connect(target).await;
         }
         let mut hops = self.linear_hops(resolver).await?;
@@ -502,20 +504,6 @@ impl SelectedPath {
             }
             InitialHopEntry::Proxy { socket, proxy } => {
                 let first_target = proxy.prepare_target(first_target, resolver).await?;
-                if self.subsequent.is_empty() {
-                    let key = [Arc::as_ptr(socket) as *const () as usize];
-                    let dial = || {
-                        self.selected_route(resolver)
-                            .prefix(proxy.proxy_location().into())
-                    };
-                    return proxy
-                        .connect_tcp_with_prefix(
-                            &|candidate| candidate == key,
-                            &dial,
-                            &first_target,
-                        )
-                        .await;
-                }
                 debug!(
                     "Initial hop: Proxy {} -> {}",
                     proxy.proxy_location(),

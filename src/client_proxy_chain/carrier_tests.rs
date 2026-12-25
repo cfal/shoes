@@ -410,7 +410,13 @@ impl ProxyConnector for Proxy {
     ) -> std::io::Result<TcpClientSetupResult> {
         private_targets::assert_public(target);
         if !self.reusable {
-            return self.connect_tcp_with_dialer(dial(), target).await;
+            let dialer = dial();
+            if self.lazy {
+                drop(dialer.open_stream().await?);
+            }
+            return self
+                .setup_tcp_stream(dialer.open_stream().await?, target)
+                .await;
         }
         self.calls
             .lock()
@@ -435,18 +441,6 @@ impl ProxyConnector for Proxy {
             client_stream: stream,
             early_data: self.early_data.clone(),
         })
-    }
-    async fn connect_tcp_with_dialer(
-        &self,
-        dialer: Arc<dyn CarrierDialer>,
-        target: &ResolvedLocation,
-    ) -> std::io::Result<TcpClientSetupResult> {
-        private_targets::assert_public(target);
-        if self.lazy {
-            drop(dialer.open_stream().await?);
-        }
-        self.setup_tcp_stream(dialer.open_stream().await?, target)
-            .await
     }
     async fn setup_udp_bidirectional(
         &self,

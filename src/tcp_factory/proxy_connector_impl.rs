@@ -124,16 +124,6 @@ impl ProxyConnector for ProxyConnectorImpl {
             .await
     }
 
-    async fn connect_tcp_with_dialer(
-        &self,
-        dialer: Arc<dyn CarrierDialer>,
-        target: &ResolvedLocation,
-    ) -> std::io::Result<TcpClientSetupResult> {
-        self.client_handler
-            .connect_client_tcp(self.client_transport(dialer).into(), target.clone())
-            .await
-    }
-
     async fn connect_udp_with_dialer(
         &self,
         dialer: Arc<dyn CarrierDialer>,
@@ -275,13 +265,13 @@ mod tests {
     async fn assert_pool_forwarding(connector: &ProxyConnectorImpl) {
         assert!(connector.client_handler.has_session_pool());
         assert!(connector.needs_carrier_dialer());
-        let dialer = Arc::new(UnopenedDialer(RouteKey(vec![1])));
+        let dialer: Arc<dyn CarrierDialer> = Arc::new(UnopenedDialer(RouteKey(vec![1])));
         let target = NetLocation::from_str("example.com:443", None)
             .unwrap()
             .into();
         assert_eq!(
             connector
-                .connect_tcp_with_dialer(dialer.clone(), &target)
+                .connect_tcp_with_prefix(&|key| key == [1], &|| dialer.clone(), &target)
                 .await
                 .err()
                 .unwrap()
