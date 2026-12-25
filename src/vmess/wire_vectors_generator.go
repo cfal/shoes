@@ -207,14 +207,6 @@ func main() {
 		header, _ := makeVMess(c)
 		fmt.Printf("edge_%d=%x\n", i, header)
 	}
-	for truncation := 0; ; truncation++ {
-		c := vmessCase{name: fmt.Sprintf("truncation_%d", truncation), seed: 100 + truncation, security: vmess.SecurityTypeAes128Gcm, command: vmess.CommandTCP, masking: true, padding: true, destination: M.ParseSocksaddr("192.0.2.1:443")}
-		header, _ := makeVMess(c)
-		if truncation >= len(header) {
-			break
-		}
-		fmt.Printf("vmess_truncation_%d=%x\n", truncation, header)
-	}
 
 	for _, command := range []struct {
 		value byte

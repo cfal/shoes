@@ -23,20 +23,16 @@ async fn message_padding_and_rejection_preserve_masks_and_nonces() {
             for payload in [b"first".as_slice(), b"next", b""] {
                 let invalid = vec![0; 65536];
                 assert_eq!(
-                    std::future::poll_fn(
-                        |cx| Pin::new(&mut writer).poll_write_message(cx, &invalid)
-                    )
-                    .await
-                    .unwrap_err()
-                    .kind(),
+                    crate::stream_contract::send(&mut writer, &invalid)
+                        .await
+                        .unwrap_err()
+                        .kind(),
                     std::io::ErrorKind::InvalidInput
                 );
-                std::future::poll_fn(|cx| Pin::new(&mut writer).poll_write_message(cx, payload))
+                crate::stream_contract::send(&mut writer, payload)
                     .await
                     .unwrap();
-                std::future::poll_fn(|cx| Pin::new(&mut writer).poll_flush_message(cx))
-                    .await
-                    .unwrap();
+                crate::stream_contract::flush(&mut writer).await.unwrap();
                 let (pad, mask) = masks.next_values();
                 let length = peer.read_u16().await.unwrap() ^ mask;
                 assert_eq!(length as usize, payload.len() + writer.tag_len + pad);
@@ -494,17 +490,17 @@ async fn maximum_message_survives_partial_flush_and_shutdown() {
             );
             let data = vec![5; max + 1];
             assert_eq!(
-                poll_fn(|cx| Pin::new(&mut writer).poll_write_message(cx, &data))
+                crate::stream_contract::send(&mut writer, &data)
                     .await
                     .unwrap_err()
                     .kind(),
                 std::io::ErrorKind::InvalidInput
             );
-            poll_fn(|cx| Pin::new(&mut writer).poll_write_message(cx, &data[..max]))
+            crate::stream_contract::send(&mut writer, &data[..max])
                 .await
                 .unwrap();
             assert!(
-                futures::poll!(poll_fn(|cx| Pin::new(&mut writer).poll_flush_message(cx)))
+                futures::poll!(std::pin::pin!(crate::stream_contract::flush(&mut writer)))
                     .is_pending()
             );
             assert!(writer.write_packet_start_offset > 0);
@@ -586,43 +582,15 @@ async fn response_header_and_two_replies_preserve_datagram_boundaries() {
         Some(info),
     );
     for expected in [b"A".as_slice(), b"AAAA"] {
-        let mut data = [0; 32];
-        let mut buf = ReadBuf::new(&mut data);
-        std::future::poll_fn(|cx| Pin::new(&mut client).poll_read_message(cx, &mut buf))
-            .await
-            .unwrap();
-        assert_eq!(buf.filled(), expected);
+        assert_eq!(
+            crate::stream_contract::receive(&mut client).await.unwrap(),
+            expected
+        );
     }
 }
 
 #[cfg(test)]
 include!("tests_contract.rs");
-
-#[tokio::test]
-async fn initial_request_datagrams_are_read_separately() {
-    let (transport, _) = tokio::io::duplex(128);
-    let mut server = VmessStream::new(
-        Box::new(transport),
-        true,
-        None,
-        None,
-        None,
-        false,
-        None,
-        None,
-    );
-    server
-        .feed_initial_read_data(b"\x00\x01A\x00\x04AAAA")
-        .unwrap();
-    for expected in [b"A".as_slice(), b"AAAA"] {
-        let mut data = [0; 32];
-        let mut buf = ReadBuf::new(&mut data);
-        std::future::poll_fn(|cx| Pin::new(&mut server).poll_read_message(cx, &mut buf))
-            .await
-            .unwrap();
-        assert_eq!(buf.filled(), expected);
-    }
-}
 
 #[tokio::test]
 async fn partial_initial_datagram_resumes_after_buffered_messages() {

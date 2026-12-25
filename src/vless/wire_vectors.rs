@@ -9,6 +9,7 @@ use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::resolver::NativeResolver;
 use crate::tcp::tcp_handler::{TcpClientHandler, TcpServerHandler, TcpServerSetupResult};
+use crate::wire_vectors::hex;
 
 const USER_ID: &str = "00112233-4455-4677-8899-aabbccddeeff";
 
@@ -71,23 +72,6 @@ const DOMAIN_255: &str = "0000112233445546778899aabbccddeeff0001003502ff6e6e6e6e
 const NON_UTF8: &str = "0000112233445546778899aabbccddeeff000100350201ff";
 const UNKNOWN_ADDRESS: &str = "0000112233445546778899aabbccddeeff0001003509";
 const RESPONSES: &[&str] = &["0000", "00020a00"];
-
-fn hex(value: &str) -> Vec<u8> {
-    value
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            let digit = |byte: u8| match byte {
-                b'0'..=b'9' => byte - b'0',
-                b'a'..=b'f' => byte - b'a' + 10,
-                _ => panic!("invalid vector hex"),
-            };
-            digit(pair[0]) << 4 | digit(pair[1])
-        })
-        .collect()
-}
 
 fn client() -> VlessTcpClientHandler {
     VlessTcpClientHandler::new(USER_ID, true, None, false).unwrap()
@@ -188,14 +172,10 @@ async fn reference_requests_match_client_encoder_and_server_decoder() {
             let TcpServerSetupResult::BidirectionalUdp { mut stream, .. } = result.unwrap() else {
                 panic!("expected UDP")
             };
-            let mut data = [0; 8];
-            let mut buf = tokio::io::ReadBuf::new(&mut data);
-            std::future::poll_fn(|cx| {
-                std::pin::Pin::new(&mut *stream).poll_read_message(cx, &mut buf)
-            })
-            .await
-            .unwrap();
-            assert_eq!(buf.filled(), b"abc");
+            assert_eq!(
+                crate::stream_contract::receive(&mut stream).await.unwrap(),
+                b"abc"
+            );
             continue;
         }
         trailing.push(0xa5);
