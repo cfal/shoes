@@ -2,7 +2,7 @@
 // Wraps any AsyncStream and provides XUDP frame encoding/decoding with session management
 // Used by both VLESS and VMess protocols
 
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{BufMut, BytesMut};
 use futures::ready;
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
@@ -256,11 +256,11 @@ impl AsyncFlushMessage for XudpMessageStream {
     fn poll_flush_message(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
 
-        let mut pos = 0;
-        let result =
-            crate::drain::poll_drain(&mut *this.inner_stream, cx, &this.write_buffer, &mut pos);
-        this.write_buffer.advance(pos);
-        ready!(result)?;
+        ready!(crate::drain::poll_drain_bytes(
+            &mut this.inner_stream,
+            cx,
+            &mut this.write_buffer,
+        ))?;
         Pin::new(&mut this.inner_stream).poll_flush(cx)
     }
 }

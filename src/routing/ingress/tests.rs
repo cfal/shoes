@@ -82,7 +82,9 @@ impl PacketMode {
             Self::Socks => crate::socks_handler::write_location_to_vec(target).unwrap(),
             Self::Uot => {
                 let mut bytes = vec![0; 260];
-                let len = crate::uot::uot_common::write_uot_address(&mut bytes, target).unwrap();
+                let len = crate::uot::PacketAddress::UOT
+                    .write(&mut bytes, target)
+                    .unwrap();
                 bytes.truncate(len);
                 bytes
             }

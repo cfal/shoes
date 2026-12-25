@@ -1,5 +1,6 @@
 #[cfg(test)]
 use crate::async_stream::{AsyncPing, AsyncStream};
+use bytes::{Buf, BytesMut};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -27,6 +28,19 @@ pub(crate) fn poll_drain<W: AsyncWrite + Unpin + ?Sized>(
 ) -> Poll<io::Result<()>> {
     while *pos < buf.len() {
         *pos += ready!(poll_progress(writer, cx, &buf[*pos..]))?;
+    }
+    Poll::Ready(Ok(()))
+}
+
+/// Writes all of `buf` and removes what was written, also when the write stays pending or fails.
+pub(crate) fn poll_drain_bytes<W: AsyncWrite + Unpin + ?Sized>(
+    writer: &mut W,
+    cx: &mut Context<'_>,
+    buf: &mut BytesMut,
+) -> Poll<io::Result<()>> {
+    while !buf.is_empty() {
+        let written = ready!(poll_progress(writer, cx, buf))?;
+        buf.advance(written);
     }
     Poll::Ready(Ok(()))
 }

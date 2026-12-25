@@ -198,36 +198,22 @@ fn xudp_fields(metadata: &FrameMetadata) -> impl PartialEq + std::fmt::Debug + '
 
 /// Covers both packet address formats: sing's UoT serializer and the SOCKS one of `packet_addr`.
 pub fn uot(data: &[u8]) {
-    packet_address(
-        data,
-        uot::uot_common::parse_uot_address,
-        uot::uot_common::write_uot_address,
-    );
-    packet_address(
-        data,
-        uot::socks_addr::parse_socks_packet_address,
-        uot::socks_addr::write_socks_packet_address,
-    );
+    packet_address(data, uot::PacketAddress::UOT);
+    packet_address(data, uot::PacketAddress::SOCKS);
 }
 
-type ParseAddress = fn(&[u8]) -> io::Result<Option<(NetLocation, usize)>>;
-
-fn packet_address(
-    data: &[u8],
-    parse: ParseAddress,
-    write: fn(&mut [u8], &NetLocation) -> io::Result<usize>,
-) {
-    let Ok(Some((location, len))) = parse(data) else {
+fn packet_address(data: &[u8], format: uot::PacketAddress) {
+    let Ok(Some((location, len))) = format.parse(data) else {
         return;
     };
-    assert_eq!(parse(&data[..len - 1]).unwrap(), None);
+    assert_eq!(format.parse(&data[..len - 1]).unwrap(), None);
     assert_eq!(
-        parse(&data[..len]).unwrap(),
+        format.parse(&data[..len]).unwrap(),
         Some((location.clone(), len)),
         "the address must not depend on the bytes after it"
     );
     let mut encoded = [0; 1 + 1 + 255 + 2];
-    let written = write(&mut encoded, &location);
+    let written = format.write(&mut encoded, &location);
     if location.address().hostname() == Some("") {
         assert!(written.is_err());
     } else {
