@@ -3,7 +3,7 @@ use std::io;
 use std::sync::Arc;
 
 use shoes::config::{
-    Config, ExpandedDnsGroup, ResolvedConfig, ResolvedTunConfig, ValidatedConfigs, compile_configs,
+    Config, DnsGroups, ResolvedConfig, ResolvedTunConfig, ValidatedConfigs, compile_configs,
     load_configs,
 };
 use shoes::dns::{DnsRegistry, build_dns_registry};
@@ -18,7 +18,7 @@ async fn main() -> io::Result<()> {
     let configs: Vec<Config> = load_configs(&paths).await?;
     let validated: ValidatedConfigs = compile_configs(configs).await?;
 
-    let dns_groups: Vec<ExpandedDnsGroup> = validated.dns_groups;
+    let dns_groups: DnsGroups = validated.dns_groups;
     let mut dns_registry: DnsRegistry = build_dns_registry(dns_groups).await?;
 
     let mut tun_config: Option<ResolvedTunConfig> = None;
