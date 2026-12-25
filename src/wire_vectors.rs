@@ -144,3 +144,21 @@ pub async fn server_datagrams<F>(
     .await
     .unwrap();
 }
+
+pub(crate) fn hex(value: &str) -> Vec<u8> {
+    assert_eq!(value.len() % 2, 0);
+    value
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let digit = |byte: u8| match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                _ => panic!("invalid vector hex"),
+            };
+            digit(pair[0]) << 4 | digit(pair[1])
+        })
+        .collect()
+}
