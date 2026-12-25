@@ -542,17 +542,11 @@ mod tests {
                     .location(),
                 target.location()
             );
-            assert_eq!(
-                handler
-                    .connect_client_tcp(
-                        crate::http_handler::h2_tests::transport(1, None).into(),
-                        target.clone()
-                    )
+            assert!(
+                crate::http_handler::h2_tests::probe(handler.as_ref(), &target, 1)
                     .await
-                    .err()
                     .unwrap()
-                    .to_string(),
-                "cold dial"
+                    .is_none()
             );
         }
     }

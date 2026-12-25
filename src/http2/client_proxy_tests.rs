@@ -56,7 +56,7 @@ async fn warm_reuse_miss_never_waits_for_cold_handshake() {
             .is_err()
     );
     assert!(
-        tokio::time::timeout(Duration::from_secs(1), probe(&handler, &target))
+        tokio::time::timeout(Duration::from_secs(1), probe(&handler, &target, 1))
             .await
             .unwrap()
             .unwrap()
@@ -99,11 +99,11 @@ async fn warm_tunnels_share_a_carrier_and_rejection_does_not_replay_or_truncate(
         });
         let handler = HttpTcpClientHandler::new(Some(("user".into(), "pass".into())), None, HttpVersion::H2);
         let target: ResolvedLocation = NetLocation::from_str("example.com:443", None).unwrap().into();
-        assert!(probe(&handler,&target).await.unwrap().is_none());
+        assert!(probe(&handler, &target, 1).await.unwrap().is_none());
         let mut first = handler.connect_client_tcp(transport(1,Some(client)).into(), target.clone()).await.unwrap().client_stream;
-        let mut second = probe(&handler,&target).await.unwrap().unwrap().client_stream;
+        let mut second = probe(&handler, &target, 1).await.unwrap().unwrap().client_stream;
         let rejected = NetLocation::from_str("reject.test:443", None).unwrap().into();
-        assert!(probe(&handler,&rejected).await.err().unwrap().to_string().contains("403"));
+        assert!(probe(&handler, &rejected, 1).await.err().unwrap().to_string().contains("403"));
         drop(handler);
         for stream in [&mut first, &mut second] {
             stream.write_all(b"tail").await.unwrap();
@@ -244,13 +244,13 @@ async fn every_success_status_establishes_cold_and_warm_connect_tunnels() {
         let target: ResolvedLocation = NetLocation::from_str(&format!("{host}:443"), None)
             .unwrap()
             .into();
-        assert!(probe(&handler, &target).await.unwrap().is_none());
+        assert!(probe(&handler, &target, 1).await.unwrap().is_none());
         let mut cold = handler
             .connect_client_tcp(transport(1, Some(client)).into(), target.clone())
             .await
             .unwrap()
             .client_stream;
-        let mut warm = probe(&handler, &target)
+        let mut warm = probe(&handler, &target, 1)
             .await
             .unwrap()
             .unwrap()
@@ -272,7 +272,7 @@ async fn refused_stream_does_not_retire_or_replay_the_carrier() {
     let target: ResolvedLocation = NetLocation::from_str("example.com:443", None)
         .unwrap()
         .into();
-    assert!(probe(&handler, &target).await.unwrap().is_none());
+    assert!(probe(&handler, &target, 1).await.unwrap().is_none());
     let first = handler
         .connect_client_tcp(transport(1, Some(client)).into(), target.clone())
         .await
@@ -281,13 +281,13 @@ async fn refused_stream_does_not_retire_or_replay_the_carrier() {
     let rejected = NetLocation::from_str("reset.test:443", None)
         .unwrap()
         .into();
-    assert!(probe(&handler, &rejected).await.is_err());
+    assert!(probe(&handler, &rejected, 1).await.is_err());
     assert!(
         handler.sessions.lock()[0]
             .session
             .same_generation(&generation)
     );
-    let mut second = probe(&handler, &target)
+    let mut second = probe(&handler, &target, 1)
         .await
         .unwrap()
         .unwrap()
@@ -305,7 +305,7 @@ async fn a_carrier_failure_before_submission_is_a_warm_miss() {
     let target: ResolvedLocation = NetLocation::from_str("example.com:443", None)
         .unwrap()
         .into();
-    assert!(probe(&handler, &target).await.unwrap().is_none());
+    assert!(probe(&handler, &target, 1).await.unwrap().is_none());
     let first = handler
         .connect_client_tcp(transport(1, Some(client)).into(), target.clone())
         .await
@@ -340,7 +340,7 @@ async fn full_and_draining_carriers_are_warm_misses_without_breaking_existing_tu
         let target: ResolvedLocation = NetLocation::from_str("example.com:443", None)
             .unwrap()
             .into();
-        assert!(probe(&handler, &target).await.unwrap().is_none());
+        assert!(probe(&handler, &target, 1).await.unwrap().is_none());
         let mut first = handler
             .connect_client_tcp(transport(1, Some(client)).into(), target.clone())
             .await
@@ -356,7 +356,7 @@ async fn full_and_draining_carriers_are_warm_misses_without_breaking_existing_tu
             .unwrap();
         }
         assert!(
-            tokio::time::timeout(Duration::from_secs(1), probe(&handler, &target))
+            tokio::time::timeout(Duration::from_secs(1), probe(&handler, &target, 1))
                 .await
                 .unwrap()
                 .unwrap()
@@ -427,12 +427,13 @@ async fn selected_routes_reuse_only_their_own_carrier() {
     }
 }
 
-async fn probe(
+pub(crate) async fn probe(
     handler: &dyn TcpClientHandler,
     target: &ResolvedLocation,
+    route: usize,
 ) -> std::io::Result<Option<TcpClientSetupResult>> {
     match handler
-        .connect_client_tcp(transport(1, None).into(), target.clone())
+        .connect_client_tcp(transport(route, None).into(), target.clone())
         .await
     {
         Err(e) if e.to_string() == "cold dial" => Ok(None),

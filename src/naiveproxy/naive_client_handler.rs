@@ -402,17 +402,11 @@ mod tests {
             let (c, _peer_c) = tokio::io::duplex(8192);
             let third = handler.session_for(transport(3, Some(c))).await.unwrap();
             assert!(!first.same_generation(&third));
-            assert_eq!(
-                handler
-                    .connect_client_tcp(
-                        crate::http_handler::h2_tests::transport(99, None).into(),
-                        target()
-                    )
+            assert!(
+                crate::http_handler::h2_tests::probe(&handler, &target(), 99)
                     .await
-                    .err()
                     .unwrap()
-                    .to_string(),
-                "cold dial"
+                    .is_none()
             );
         })
         .await
@@ -571,20 +565,11 @@ mod tests {
         })
         .await
         .unwrap();
-        let target = crate::address::NetLocation::from_str("example.com:443", None)
-            .unwrap()
-            .into();
-        assert_eq!(
-            handler
-                .connect_client_tcp(
-                    crate::http_handler::h2_tests::transport(99, None).into(),
-                    target
-                )
+        assert!(
+            crate::http_handler::h2_tests::probe(&handler, &target(), 99)
                 .await
-                .err()
                 .unwrap()
-                .to_string(),
-            "cold dial"
+                .is_none()
         );
         let (client, _peer) = tokio::io::duplex(8192);
         let second = handler
@@ -691,17 +676,11 @@ mod tests {
             } else {
                 None
             };
-            assert_eq!(
-                handler
-                    .connect_client_tcp(
-                        crate::http_handler::h2_tests::transport(99, None).into(),
-                        target()
-                    )
+            assert!(
+                crate::http_handler::h2_tests::probe(&handler, &target(), 99)
                     .await
-                    .err()
                     .unwrap()
-                    .to_string(),
-                "cold dial"
+                    .is_none()
             );
             let (b, peer_b) = tokio::io::duplex(8192);
             let peer = tokio::spawn(async move {

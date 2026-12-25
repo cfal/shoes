@@ -827,18 +827,16 @@ mod request_tests {
     async fn rejected_credentials_are_not_logged() {
         let capture = crate::logging::test_capture::Capture::new();
         for request in ["CONNECT example.com:443", "GET http://example.com/"] {
-            let (mut client, server) = tokio::io::duplex(1024);
-            client.write_all(format!("{request} HTTP/1.1\r\nProxy-Authorization: Basic rejected-secret-token\r\n\r\n").as_bytes()).await.unwrap();
-            let handler = HttpTcpServerHandler::new(
-                Some(("user".into(), "password".into())),
-                Arc::new(ClientProxySelector::new(vec![])),
-                Arc::new(crate::resolver::NativeResolver::new()),
-            );
-            let error = handler
-                .setup_server_stream(Box::new(server))
-                .await
-                .err()
-                .unwrap();
+            let error = server_request(
+                format!(
+                    "{request} HTTP/1.1\r\nProxy-Authorization: Basic rejected-secret-token\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .0
+            .err()
+            .unwrap();
             assert!(!error.to_string().contains("rejected-secret-token"));
         }
         let logs = capture.finish();
@@ -848,20 +846,17 @@ mod request_tests {
 
     #[tokio::test]
     async fn non_ascii_auth_header_does_not_panic_at_prefix_boundary() {
-        let (mut client, server) = tokio::io::duplex(1024);
         let header = format!(
             "{}\u{e9}invalid",
             "x".repeat(PROXY_AUTH_HEADER_PREFIX.len() - 1)
         );
-        client
-            .write_all(format!("CONNECT example.com:443 HTTP/1.1\r\n{header}\r\n\r\n").as_bytes())
+        assert!(
+            server_request(
+                format!("CONNECT example.com:443 HTTP/1.1\r\n{header}\r\n\r\n").as_bytes()
+            )
             .await
-            .unwrap();
-        let handler = HttpTcpServerHandler::new(
-            Some(("user".into(), "password".into())),
-            Arc::new(ClientProxySelector::new(vec![])),
-            Arc::new(crate::resolver::NativeResolver::new()),
+            .0
+            .is_err()
         );
-        assert!(handler.setup_server_stream(Box::new(server)).await.is_err());
     }
 }
