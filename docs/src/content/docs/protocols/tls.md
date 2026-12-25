@@ -97,3 +97,5 @@ protocol:
   key_exchange_groups: [X25519MLKEM768] # Optional; see TLS key exchange
   protocol: ClientProxyConfig
 ```
+
+When `verify: false` is configured (with or without `server_fingerprints`), legacy X.509 v1 and v2 server certificates remain eligible for handshake signature verification under strict DER and no-extension checks; see [Certificate Sources](/security/certificates/).

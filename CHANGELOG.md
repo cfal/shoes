@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Supported TLS 1.2 and TLS 1.3 handshake signature verification for legacy X.509 v1 and v2 server certificates when `verify: false` is configured (with or without `server_fingerprints`), using strict canonical DER `SubjectPublicKeyInfo` extraction while keeping `verify: true` v3-only and rejecting extensions on v1/v2. See [Certificate Sources](https://shoes-rs.github.io/security/certificates/).
 - Added Xray's XHTTP client request layout settings: query, header and cookie placement of session IDs and sequence numbers, session ID tables, obfuscated padding placement and the `tokenish` padding method, the upload method, and packets in headers or cookies. Clients can reach Xray servers that require these settings; default requests and Shoes servers are unchanged. See [XHTTP request layout](https://shoes-rs.github.io/protocols/xhttp/#request-layout).
 - Updated AWS-LC to fix undefined behavior in AES key setup and improve key cleanup. On builds using jemalloc, [version 5.4](https://github.com/tikv/jemallocator/releases/tag/0.8.0) now adjusts thread caches automatically and ignores seven retired cache settings.
 - Updated HTTP header validation and ACME dependencies. Configured UTF-8 header values, outbound Hysteria2 password bytes, and the P-256 keys used for ACME accounts, certificates and challenges are unchanged.

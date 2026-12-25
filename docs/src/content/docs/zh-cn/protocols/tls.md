@@ -95,3 +95,5 @@ protocol:
   key_exchange_groups: [X25519MLKEM768] # Optional; see TLS key exchange
   protocol: ClientProxyConfig
 ```
+
+配置 `verify: false`（无论是否配合 `server_fingerprints`）时，遗留 X.509 v1 与 v2 服务端证书在通过严格 DER 与无扩展校验后仍可完成握手签名校验；参见[证书来源](/zh-cn/security/certificates/)。

@@ -14,6 +14,16 @@ verification. The bundled public roots no longer include DigiCert Trusted Root
 G4, QuoVadis Root CA 1 G3/3 G3, Buypass Class 2/3 Root CA, or Certigna Root CA.
 Servers relying solely on those anchors need an unaffected certificate chain.
 
+When a client disables WebPKI chain verification (`verify: false`, with or
+without `server_fingerprints`), legacy X.509 v1 and v2 server certificates are
+accepted for TLS 1.2 and TLS 1.3 handshake signature verification via strict
+canonical DER `SubjectPublicKeyInfo` extraction. Handshake signatures remain
+cryptographically verified, `tbsCertificate.signature` must match outer
+`signatureAlgorithm`, SPKI `BIT STRING` unused bits must be zero, v1 forbids
+unique IDs, and `[3]` extensions remain forbidden on both v1 and v2 (preserving
+the malformed/duplicate SCT rejection rule). `verify: true` remains strictly
+X.509 v3 via WebPKI.
+
 ```yaml
 - certificate_source: public
   type: files
