@@ -179,7 +179,7 @@ impl Registry {
             *source = worker.source.clone();
             registry.workers.push(worker);
         }
-        visit_resolved(&mut validated.configs, &mut |binding, _, _, _, _| {
+        visit_resolved(&mut validated.configs, &mut |binding| {
             if let Some(source) = binding {
                 *source = registry
                     .workers
@@ -189,8 +189,7 @@ impl Registry {
                     .source
                     .clone();
             }
-            Ok(())
-        })?;
+        });
         Ok(registry)
     }
 

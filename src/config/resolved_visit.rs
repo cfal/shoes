@@ -25,15 +25,8 @@ pub(crate) fn rules(configs: &[Config]) -> impl Iterator<Item = &RuleConfig> {
 }
 
 fn protocol_rules(protocol: &ServerProxyConfig) -> Box<dyn Iterator<Item = &RuleConfig> + '_> {
-    use super::layers::Layer;
     Box::new(protocol.layers().into_iter().flat_map(|layer| {
-        let (rules, inner) = match layer {
-            Layer::Tls(_, t) => (Some(&t.override_rules), &t.protocol),
-            Layer::Shadow(_, t) => (Some(&t.override_rules), &t.protocol),
-            Layer::Reality(_, t) => (Some(&t.override_rules), &t.protocol),
-            Layer::Websocket(_, t) => (Some(&t.override_rules), &t.protocol),
-            Layer::Wrapper(_, p) => (None, p),
-        };
+        let (rules, inner) = layer.split();
         rules
             .into_iter()
             .flat_map(|rules| rules.iter())
@@ -93,18 +86,8 @@ fn visit_protocol(protocol: &mut ServerProxyConfig, visitor: &mut Visitor<'_>) -
         visit_chain(chain, visitor)?;
     }
     use crate::config::layers::Layer;
-    let mut layers = protocol.layers_mut();
-    layers.sort_unstable_by_key(Layer::order);
-    for layer in layers {
+    for layer in protocol.layers_mut() {
         match layer {
-            Layer::Tls(_, t) => {
-                visit_rules(&mut t.override_rules, visitor)?;
-                visit_protocol(&mut t.protocol, visitor)?;
-            }
-            Layer::Websocket(_, t) => {
-                visit_rules(&mut t.override_rules, visitor)?;
-                visit_protocol(&mut t.protocol, visitor)?;
-            }
             Layer::Shadow(_, t) => {
                 visit_rules(&mut t.override_rules, visitor)?;
                 visit_protocol(&mut t.protocol, visitor)?;
@@ -121,7 +104,13 @@ fn visit_protocol(protocol: &mut ServerProxyConfig, visitor: &mut Visitor<'_>) -
                     visit_hop(hop, visitor)?;
                 }
             }
-            Layer::Wrapper(_, p) => visit_protocol(p, visitor)?,
+            other => {
+                let (rules, inner) = other.split();
+                if let Some(rules) = rules {
+                    visit_rules(rules, visitor)?;
+                }
+                visit_protocol(inner, visitor)?;
+            }
         }
     }
     Ok(())

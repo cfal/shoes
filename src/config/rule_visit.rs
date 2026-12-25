@@ -23,29 +23,12 @@ fn protocol(
     visitor: &mut dyn FnMut(&mut RuleConfig) -> io::Result<()>,
     group: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> io::Result<()> {
-    use crate::config::layers::Layer;
-    let mut layers = protocol.layers_mut();
-    layers.sort_unstable_by_key(Layer::order);
-    for layer in layers {
-        match layer {
-            Layer::Tls(_, t) => {
-                rules(&mut t.override_rules, visitor, group)?;
-                self::protocol(&mut t.protocol, visitor, group)?;
-            }
-            Layer::Websocket(_, t) => {
-                rules(&mut t.override_rules, visitor, group)?;
-                self::protocol(&mut t.protocol, visitor, group)?;
-            }
-            Layer::Shadow(_, t) => {
-                rules(&mut t.override_rules, visitor, group)?;
-                self::protocol(&mut t.protocol, visitor, group)?;
-            }
-            Layer::Reality(_, t) => {
-                rules(&mut t.override_rules, visitor, group)?;
-                self::protocol(&mut t.protocol, visitor, group)?;
-            }
-            Layer::Wrapper(_, p) => self::protocol(p, visitor, group)?,
+    for layer in protocol.layers_mut() {
+        let (overrides, inner) = layer.split();
+        if let Some(overrides) = overrides {
+            rules(overrides, visitor, group)?;
         }
+        self::protocol(inner, visitor, group)?;
     }
     Ok(())
 }

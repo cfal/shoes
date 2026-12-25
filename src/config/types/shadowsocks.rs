@@ -69,6 +69,7 @@ impl PartialEq for ShadowsocksConfig {
         shadowsocks_key(self) == shadowsocks_key(other)
     }
 }
+
 #[derive(Clone)]
 pub enum ShadowsocksConfig {
     Legacy {

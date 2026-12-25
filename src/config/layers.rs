@@ -10,12 +10,30 @@ pub(crate) enum Layer<'a, T, S, R, W, P> {
 
 // Keeps the entire target available to walkers that need certificates or side chains.
 macro_rules! server_layers {
-    ($proxy:ty,$tls:ty,$shadow:ty,$reality:ty,$ws:ty) => {
+    ($proxy:ty,$rule:ty,$tls:ty,$shadow:ty,$reality:ty,$ws:ty) => {
+        layer_parts!($proxy, $rule, $tls, $shadow, $reality, $ws,);
+        layer_parts!($proxy, $rule, $tls, $shadow, $reality, $ws, mut);
         impl $proxy {
             server_view!($tls, $shadow, $reality, $ws, layers, iter, as_ref,);
             server_view!(
                 $tls, $shadow, $reality, $ws, layers_mut, iter_mut, as_mut, mut
             );
+        }
+    };
+}
+
+macro_rules! layer_parts {
+    ($proxy:ty,$rule:ty,$tls:ty,$shadow:ty,$reality:ty,$ws:ty,$($m:tt)?) => {
+        impl<'a> Layer<'a, &'a $($m)? $tls, &'a $($m)? $shadow, &'a $($m)? $reality, &'a $($m)? $ws, &'a $($m)? $proxy> {
+            pub(crate) fn split(self) -> (Option<&'a $($m)? crate::option_util::NoneOrSome<$rule>>, &'a $($m)? $proxy) {
+                match self {
+                    Self::Tls(_, t) => (Some(&$($m)? t.override_rules), &$($m)? t.protocol),
+                    Self::Shadow(_, t) => (Some(&$($m)? t.override_rules), &$($m)? t.protocol),
+                    Self::Reality(_, t) => (Some(&$($m)? t.override_rules), &$($m)? t.protocol),
+                    Self::Websocket(_, t) => (Some(&$($m)? t.override_rules), &$($m)? t.protocol),
+                    Self::Wrapper(_, p) => (None, p),
+                }
+            }
         }
     };
 }
@@ -49,12 +67,14 @@ macro_rules! server_view {
                 | Self::Mixed{..}
                 | Self::Naiveproxy{..} => {}
             }
+            layers.sort_unstable_by_key(Layer::order);
             layers
         }
     };
 }
 server_layers!(
     ServerProxyConfig,
+    ConfigSelection<RuleConfig>,
     TlsServerConfig,
     ShadowTlsServerConfig,
     RealityServerConfig,
@@ -62,6 +82,7 @@ server_layers!(
 );
 server_layers!(
     ResolvedServerProxyConfig,
+    ResolvedRuleConfig,
     ResolvedTlsServerConfig,
     ResolvedShadowTlsServerConfig,
     ResolvedRealityServerConfig,
@@ -70,7 +91,7 @@ server_layers!(
 
 impl<'a, T, S, R, W, P> Layer<'a, T, S, R, W, P> {
     // Generated client identities and projected rule order depend on lexical target order.
-    pub(crate) fn order(&self) -> (u8, &'a str, usize) {
+    fn order(&self) -> (u8, &'a str, usize) {
         match self {
             Self::Tls(Some(name), _) => (0, name, 0),
             Self::Tls(None, _) => (1, "", 0),
@@ -82,36 +103,29 @@ impl<'a, T, S, R, W, P> Layer<'a, T, S, R, W, P> {
     }
 }
 
-pub(crate) struct ClientLayer<P, C> {
-    pub inner: P,
-    pub certificates: Option<(C, C)>,
-    pub label: &'static str,
-}
-
 macro_rules! client_view {
     ($method:ident,$borrow:ident,$($m:tt)?) => {
-        pub(crate) fn $method(&$($m)? self) -> Option<ClientLayer<&$($m)? Self, &$($m)? Option<String>>> {
-            let (label,inner,certificates) = match self {
-                Self::Tls(c) => ("tls", c.protocol.$borrow(), Some((&$($m)? c.cert, &$($m)? c.key))),
-                Self::SudokuMask(c) => ("sudoku_mask", c.protocol.$borrow(), None),
-                Self::Reality { protocol, .. } => ("reality", protocol.$borrow(), None),
-                Self::ShadowTls { protocol, .. } => ("shadowtls", protocol.$borrow(), None),
-                Self::Websocket(c) => ("websocket", c.protocol.$borrow(), None),
-                Self::Xhttp(c) => ("xhttp", c.protocol.$borrow(), None),
+        pub(crate) fn $method(&$($m)? self) -> Option<&$($m)? Self> {
+            match self {
+                Self::Tls(c) => Some(c.protocol.$borrow()),
+                Self::SudokuMask(c) => Some(c.protocol.$borrow()),
+                Self::Reality { protocol, .. } => Some(protocol.$borrow()),
+                Self::ShadowTls { protocol, .. } => Some(protocol.$borrow()),
+                Self::Websocket(c) => Some(c.protocol.$borrow()),
+                Self::Xhttp(c) => Some(c.protocol.$borrow()),
                 Self::Direct { .. } | Self::Wireguard(_) | Self::Hysteria2(_) | Self::Tuic(_)
                 | Self::Http { .. } | Self::Socks { .. } | Self::Shadowsocks { .. }
                 | Self::Snell { .. } | Self::Vless { .. } | Self::Trojan { .. }
                 | Self::Vmess { .. } | Self::PortForward { .. } | Self::Anytls { .. }
-                | Self::Naiveproxy { .. } => return None,
-            };
-            Some(ClientLayer { inner, certificates, label })
+                | Self::Naiveproxy { .. } => None,
+            }
         }
     }
 }
 impl ClientProxyConfig {
-    client_view!(layers, as_ref,);
-    client_view!(layers_mut, as_mut, mut);
+    client_view!(inner, as_ref,);
+    client_view!(inner_mut, as_mut, mut);
 }
 impl ResolvedClientProxyConfig {
-    client_view!(layers, as_ref,);
+    client_view!(inner, as_ref,);
 }

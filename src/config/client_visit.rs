@@ -144,18 +144,8 @@ fn visit_protocol(protocol: &mut ServerProxyConfig, visitor: &mut Visitor<'_>) -
         visit_chain(chain, visitor)?;
     }
     use crate::config::layers::Layer;
-    let mut layers = protocol.layers_mut();
-    layers.sort_unstable_by_key(Layer::order);
-    for layer in layers {
+    for layer in protocol.layers_mut() {
         match layer {
-            Layer::Tls(_, t) => {
-                visit_rules(&mut t.override_rules, visitor)?;
-                visit_protocol(&mut t.protocol, visitor)?;
-            }
-            Layer::Websocket(_, t) => {
-                visit_rules(&mut t.override_rules, visitor)?;
-                visit_protocol(&mut t.protocol, visitor)?;
-            }
             Layer::Shadow(_, t) => {
                 visit_rules(&mut t.override_rules, visitor)?;
                 visit_protocol(&mut t.protocol, visitor)?;
@@ -172,7 +162,13 @@ fn visit_protocol(protocol: &mut ServerProxyConfig, visitor: &mut Visitor<'_>) -
                     visit_source_hop(hop, visitor)?;
                 }
             }
-            Layer::Wrapper(_, p) => visit_protocol(p, visitor)?,
+            other => {
+                let (rules, inner) = other.split();
+                if let Some(rules) = rules {
+                    visit_rules(rules, visitor)?;
+                }
+                visit_protocol(inner, visitor)?;
+            }
         }
     }
     Ok(())

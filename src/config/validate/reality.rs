@@ -112,6 +112,7 @@ pub(crate) fn validate_client_vision_protocol(
         protocol.protocol_name(),
     )
 }
+
 pub(crate) fn validate_resolved_client_vision_protocol(
     vision_enabled: bool,
     protocol: &ResolvedClientProxyConfig,
@@ -128,6 +129,7 @@ pub(crate) fn validate_resolved_client_vision_protocol(
         protocol.protocol_name(),
     )
 }
+
 fn check_client_vision(
     vision_enabled: bool,
     native: Option<bool>,
@@ -166,6 +168,7 @@ pub(crate) fn validate_server_vision(
     };
     check_server_vision(vision, native)
 }
+
 pub(crate) fn validate_resolved_server_vision(
     vision: bool,
     protocol: &ResolvedServerProxyConfig,
@@ -176,6 +179,7 @@ pub(crate) fn validate_resolved_server_vision(
     };
     check_server_vision(vision, native)
 }
+
 fn check_server_vision(vision: bool, native: Option<bool>) -> std::io::Result<()> {
     if vision && native == Some(true) {
         return Err(std::io::Error::new(

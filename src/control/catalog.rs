@@ -585,15 +585,12 @@ impl Catalog {
 }
 
 pub fn protocol_type(protocol: &ResolvedClientProxyConfig) -> &str {
-    if let Some(inner) = protocol.layers() {
-        return protocol_type(inner.inner);
-    }
-    if matches!(protocol, ResolvedClientProxyConfig::Socks { .. }) {
-        "Socks5"
-    } else if matches!(protocol, ResolvedClientProxyConfig::Vmess { .. }) {
-        "Vmess"
-    } else {
-        protocol.protocol_name()
+    match protocol {
+        ResolvedClientProxyConfig::Socks { .. } => "Socks5",
+        ResolvedClientProxyConfig::Vmess { .. } => "Vmess",
+        _ => protocol
+            .inner()
+            .map_or_else(|| protocol.protocol_name(), protocol_type),
     }
 }
 

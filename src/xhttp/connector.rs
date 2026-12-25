@@ -72,7 +72,7 @@ impl Security {
 
 pub fn contains(config: &ResolvedClientProxyConfig) -> bool {
     matches!(config, crate::config::ResolvedClientProxyConfig::Xhttp(_))
-        || config.layers().is_some_and(|layer| contains(layer.inner))
+        || config.inner().is_some_and(contains)
 }
 
 type ClientTransport = (Arc<Client>, Box<dyn TcpClientHandler>);

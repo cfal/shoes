@@ -497,10 +497,7 @@ fn visit_proxy(protocol: &mut ServerProxyConfig, visitor: &mut Visitor<'_>) -> i
                 )?;
                 &mut t.protocol
             }
-            Layer::Shadow(_, t) => &mut t.protocol,
-            Layer::Reality(_, t) => &mut t.protocol,
-            Layer::Websocket(_, t) => &mut t.protocol,
-            Layer::Wrapper(_, p) => p,
+            other => other.split().1,
         };
         visit_proxy(inner, visitor)?;
     }
@@ -525,52 +522,29 @@ fn visit(configs: &mut [Config], visitor: &mut Visitor<'_>) -> io::Result<()> {
     Ok(())
 }
 
-fn visit_resolved_proxy(
-    protocol: &mut crate::config::ResolvedServerProxyConfig,
-    visitor: &mut Visitor<'_>,
-) -> io::Result<()> {
-    use crate::config::layers::Layer;
-    for layer in protocol.layers_mut() {
-        let inner = match layer {
-            Layer::Tls(sni, t) => {
-                visitor(
-                    &mut t.certificate_binding,
-                    t.certificate_source.as_deref(),
-                    &t.cert,
-                    &t.key,
-                    sni,
-                )?;
-                &mut t.protocol
-            }
-            Layer::Shadow(_, t) => &mut t.protocol,
-            Layer::Reality(_, t) => &mut t.protocol,
-            Layer::Websocket(_, t) => &mut t.protocol,
-            Layer::Wrapper(_, p) => p,
-        };
-        visit_resolved_proxy(inner, visitor)?;
-    }
-    Ok(())
-}
-
 fn visit_resolved(
     configs: &mut [crate::config::ResolvedConfig],
-    visitor: &mut Visitor<'_>,
-) -> io::Result<()> {
+    visitor: &mut impl FnMut(&mut Option<Arc<Source>>),
+) {
+    fn visit_proxy(
+        protocol: &mut crate::config::ResolvedServerProxyConfig,
+        visitor: &mut impl FnMut(&mut Option<Arc<Source>>),
+    ) {
+        for mut layer in protocol.layers_mut() {
+            if let crate::config::layers::Layer::Tls(_, t) = &mut layer {
+                visitor(&mut t.certificate_binding);
+            }
+            visit_proxy(layer.split().1, visitor);
+        }
+    }
     for config in configs {
         if let crate::config::ResolvedConfig::Server(server) = config {
             if let Some(quic) = &mut server.quic_settings {
-                visitor(
-                    &mut quic.certificate_binding,
-                    quic.certificate_source.as_deref(),
-                    &quic.cert,
-                    &quic.key,
-                    None,
-                )?;
+                visitor(&mut quic.certificate_binding);
             }
-            visit_resolved_proxy(&mut server.protocol, visitor)?;
+            visit_proxy(&mut server.protocol, visitor);
         }
     }
-    Ok(())
 }
 
 /// Attach resolvers before legacy PEM expansion erases file identity. Also called by

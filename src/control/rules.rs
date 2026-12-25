@@ -91,9 +91,7 @@ impl Builder {
         inherited: &NoneOrSome<ResolvedRuleConfig>,
     ) {
         use crate::config::layers::Layer;
-        let mut layers = protocol.layers_mut();
-        layers.sort_unstable_by_key(Layer::order);
-        for layer in layers {
+        for layer in protocol.layers_mut() {
             match layer {
                 Layer::Tls(name, t) => self.project_target(
                     &mut t.override_rules,

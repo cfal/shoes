@@ -977,27 +977,19 @@ impl ResolvedXhttpServerConfig {
 pub(crate) fn contains_resolved_server(
     protocol: &crate::config::ResolvedServerProxyConfig,
 ) -> bool {
-    use crate::config::layers::Layer;
     matches!(protocol, crate::config::ResolvedServerProxyConfig::Xhttp(_))
-        || protocol.layers().into_iter().any(|layer| match layer {
-            Layer::Tls(_, t) => contains_resolved_server(&t.protocol),
-            Layer::Shadow(_, t) => contains_resolved_server(&t.protocol),
-            Layer::Reality(_, t) => contains_resolved_server(&t.protocol),
-            Layer::Websocket(_, t) => contains_resolved_server(&t.protocol),
-            Layer::Wrapper(_, p) => contains_resolved_server(p),
-        })
+        || protocol
+            .layers()
+            .into_iter()
+            .any(|layer| contains_resolved_server(layer.split().1))
 }
 
 pub(crate) fn contains_server(protocol: &ServerProxyConfig) -> bool {
-    use crate::config::layers::Layer;
     matches!(protocol, crate::config::ServerProxyConfig::Xhttp(_))
-        || protocol.layers().into_iter().any(|layer| match layer {
-            Layer::Tls(_, t) => contains_server(&t.protocol),
-            Layer::Shadow(_, t) => contains_server(&t.protocol),
-            Layer::Reality(_, t) => contains_server(&t.protocol),
-            Layer::Websocket(_, t) => contains_server(&t.protocol),
-            Layer::Wrapper(_, p) => contains_server(p),
-        })
+        || protocol
+            .layers()
+            .into_iter()
+            .any(|layer| contains_server(layer.split().1))
 }
 
 pub(crate) fn validate_server_transport(

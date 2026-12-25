@@ -36,11 +36,7 @@ pub(super) fn client_protocol(
     if let Some(pems) = pems {
         super::validate::validate_client_layer(&mut source, pems, default_sni)?;
     }
-    let inherited = source
-        .layers()
-        .filter(|l| l.label == "sudoku_mask")
-        .and(default_sni);
-    let inner = |protocol| client_protocol(protocol, None, pems, inherited);
+    let inner = |protocol| client_protocol(protocol, None, pems, None);
     Ok(match source {
         ClientProxyConfig::SudokuMask(config) => {
             ResolvedClientProxyConfig::SudokuMask(crate::sudoku_mask::SudokuMaskConfig {
@@ -50,7 +46,7 @@ pub(super) fn client_protocol(
                 custom_tables: config.custom_tables,
                 padding_min: config.padding_min,
                 padding_max: config.padding_max,
-                protocol: Box::new(inner(*config.protocol)?),
+                protocol: Box::new(client_protocol(*config.protocol, None, pems, default_sni)?),
             })
         }
         ClientProxyConfig::Direct {} => ResolvedClientProxyConfig::Direct,

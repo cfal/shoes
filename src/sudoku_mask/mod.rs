@@ -47,21 +47,15 @@ pub(crate) fn validate_server(
 
 fn contains_client(protocol: &ClientProxyConfig) -> bool {
     matches!(protocol, crate::config::ClientProxyConfig::SudokuMask(_))
-        || protocol
-            .layers()
-            .is_some_and(|layer| contains_client(layer.inner))
+        || protocol.inner().is_some_and(contains_client)
 }
 
 fn contains_server(protocol: &ServerProxyConfig) -> bool {
-    use crate::config::layers::Layer;
     matches!(protocol, crate::config::ServerProxyConfig::SudokuMask(_))
-        || protocol.layers().into_iter().any(|layer| match layer {
-            Layer::Tls(_, t) => contains_server(&t.protocol),
-            Layer::Shadow(_, t) => contains_server(&t.protocol),
-            Layer::Reality(_, t) => contains_server(&t.protocol),
-            Layer::Websocket(_, t) => contains_server(&t.protocol),
-            Layer::Wrapper(_, p) => contains_server(p),
-        })
+        || protocol
+            .layers()
+            .into_iter()
+            .any(|layer| contains_server(layer.split().1))
 }
 
 pub(crate) fn validate_resolved_client(
@@ -82,9 +76,7 @@ fn contains_resolved_client(protocol: &crate::config::ResolvedClientProxyConfig)
     matches!(
         protocol,
         crate::config::ResolvedClientProxyConfig::SudokuMask(_)
-    ) || protocol
-        .layers()
-        .is_some_and(|layer| contains_resolved_client(layer.inner))
+    ) || protocol.inner().is_some_and(contains_resolved_client)
 }
 
 fn check_transport(present: bool, transport: &Transport) -> io::Result<()> {

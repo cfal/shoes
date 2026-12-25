@@ -2,9 +2,7 @@ use super::*;
 
 pub(in crate::config) fn source_contains_xhttp(protocol: &ClientProxyConfig) -> bool {
     matches!(protocol, crate::config::ClientProxyConfig::Xhttp(_))
-        || protocol
-            .layers()
-            .is_some_and(|layer| source_contains_xhttp(layer.inner))
+        || protocol.inner().is_some_and(source_contains_xhttp)
 }
 
 /// Recursive validation of client proxy config structure (Vision rules, etc.)
@@ -22,8 +20,7 @@ pub(super) fn validate_client_proxy_structure(config: &ClientProxyConfig) -> std
     if let ClientProxyConfig::Xhttp(t) = config {
         t.validate()?;
     }
-    if let Some(layer) = config.layers() {
-        let inner = layer.inner;
+    if let Some(inner) = config.inner() {
         if inner.is_direct() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
