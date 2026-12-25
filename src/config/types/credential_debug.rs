@@ -177,7 +177,7 @@ fn derived_keys() {
     use aws_lc_rs::digest::{SHA224, SHA256, digest};
     use md5::{Digest, Md5};
     let key = Md5::digest(PASSWORD.as_bytes());
-    let cipher = ShadowsocksCipher::try_from("aes-128-gcm").unwrap();
+    let cipher = "aes-128-gcm".parse::<ShadowsocksCipher>().unwrap();
     let hash = digest(&SHA256, PASSWORD.as_bytes());
     let trojan = digest(&SHA224, PASSWORD.as_bytes())
         .as_ref()

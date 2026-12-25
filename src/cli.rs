@@ -308,7 +308,7 @@ fn run() -> i32 {
                             return 1;
                         }
                     };
-                    match ShadowsocksCipher::try_from(base_cipher) {
+                    match base_cipher.parse::<ShadowsocksCipher>() {
                         Ok(cipher) => {
                             let rng = SystemRandom::new();
                             let mut key_bytes = vec![0u8; cipher.key_len()];

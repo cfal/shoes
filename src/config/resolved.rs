@@ -153,7 +153,7 @@ pub struct VmessCipher(pub(crate) Compiled<crate::vmess::DataCipher>);
 impl TryFrom<String> for VmessCipher {
     type Error = std::io::Error;
     fn try_from(text: String) -> Result<Self, Self::Error> {
-        let value = crate::vmess::DataCipher::try_from(text.as_str())?;
+        let value = text.parse::<crate::vmess::DataCipher>()?;
         Ok(Self(Compiled::new(text, value)))
     }
 }

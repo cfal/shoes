@@ -676,7 +676,7 @@ fn server_secrets_must_be_nonempty() {
     }
     let protocol = ServerProxyConfig::Shadowsocks {
         config: ShadowsocksConfig::Aead2022 {
-            cipher: "aes-128-gcm".try_into().unwrap(),
+            cipher: "aes-128-gcm".parse().unwrap(),
             key_bytes: vec![0; 1].into_boxed_slice(),
             identity_keys: Vec::new(),
         },
@@ -688,7 +688,7 @@ fn server_secrets_must_be_nonempty() {
 #[test]
 fn shadowsocks_identity_keys_validate_programmatic_clients_and_reject_servers() {
     for cipher in ["aes-128-gcm", "aes-256-gcm", "chacha20-poly1305"] {
-        let cipher: crate::shadowsocks::ShadowsocksCipher = cipher.try_into().unwrap();
+        let cipher: crate::shadowsocks::ShadowsocksCipher = cipher.parse().unwrap();
         let required = cipher.key_len();
         for (user_len, identity_len) in [
             (required, 0),

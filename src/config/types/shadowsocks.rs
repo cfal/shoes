@@ -81,7 +81,7 @@ impl ShadowsocksConfig {
     pub fn from_fields(cipher: &str, password: &str) -> std::io::Result<Self> {
         match cipher.strip_prefix("2022-blake3-") {
             Some(stripped) => {
-                let cipher: ShadowsocksCipher = stripped.try_into()?;
+                let cipher: ShadowsocksCipher = stripped.parse()?;
                 let key_bytes = BASE64.decode(password).map_err(|e| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -100,7 +100,7 @@ impl ShadowsocksConfig {
                 Ok(config)
             }
             None => {
-                let cipher: ShadowsocksCipher = cipher.try_into()?;
+                let cipher: ShadowsocksCipher = cipher.parse()?;
                 Ok(ShadowsocksConfig::Legacy {
                     cipher,
                     password: password.to_string(),

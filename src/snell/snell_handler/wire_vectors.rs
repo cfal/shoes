@@ -18,12 +18,12 @@ fn peer(io: tokio::io::DuplexStream, client: &SnellClientHandler) -> Shadowsocks
 #[tokio::test]
 async fn tcp_headers() {
     let client = SnellClientHandler::new(
-        ShadowsocksCipher::try_from("aes-128-gcm").unwrap(),
+        "aes-128-gcm".parse::<ShadowsocksCipher>().unwrap(),
         "test",
         true,
     );
     let server = SnellServerHandler::new(
-        ShadowsocksCipher::try_from("aes-128-gcm").unwrap(),
+        "aes-128-gcm".parse::<ShadowsocksCipher>().unwrap(),
         "test",
         true,
         Arc::new(ClientProxySelector::new(vec![])),
@@ -90,7 +90,7 @@ async fn tcp_headers() {
 
 #[tokio::test]
 async fn mux_destination_starts_session_after_tunnel_reply() {
-    let cipher = || ShadowsocksCipher::try_from("aes-128-gcm").unwrap();
+    let cipher = || "aes-128-gcm".parse::<ShadowsocksCipher>().unwrap();
     let client = SnellClientHandler::new(cipher(), "test", true);
     let server = SnellServerHandler::new(
         cipher(),
@@ -148,7 +148,7 @@ async fn decode(
 }
 
 async fn rejected_command(command: u8, expected: &str) -> ShadowsocksStream {
-    let cipher = || ShadowsocksCipher::try_from("aes-128-gcm").unwrap();
+    let cipher = || "aes-128-gcm".parse::<ShadowsocksCipher>().unwrap();
     let client = SnellClientHandler::new(cipher(), "test", true);
     let server = SnellServerHandler::new(
         cipher(),

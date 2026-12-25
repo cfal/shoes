@@ -67,10 +67,10 @@ pub(crate) enum DataCipher {
     None,
 }
 
-impl TryFrom<&str> for DataCipher {
-    type Error = std::io::Error;
+impl std::str::FromStr for DataCipher {
+    type Err = std::io::Error;
 
-    fn try_from(name: &str) -> Result<Self, Self::Error> {
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
         Ok(match name {
             "" | "any" => DataCipher::Any,
             "aes-128-gcm" => DataCipher::Aes128Gcm,
@@ -115,7 +115,7 @@ impl VmessTcpServerHandler {
     ) -> std::io::Result<Self> {
         let bytes = parse_uuid(user_id)?;
         Ok(Self::from_uuid(
-            DataCipher::try_from(cipher_name)?,
+            cipher_name.parse()?,
             bytes,
             udp_enabled,
             proxy_selector,
@@ -725,11 +725,7 @@ impl VmessTcpClientHandler {
     #[cfg(test)]
     pub fn new(cipher_name: &str, user_id: &str, udp_enabled: bool) -> std::io::Result<Self> {
         let bytes = parse_uuid(user_id)?;
-        Ok(Self::from_uuid(
-            DataCipher::try_from(cipher_name)?,
-            bytes,
-            udp_enabled,
-        ))
+        Ok(Self::from_uuid(cipher_name.parse()?, bytes, udp_enabled))
     }
     pub(crate) fn from_uuid(
         data_cipher: DataCipher,
@@ -1147,7 +1143,7 @@ mod header_tests {
             ("chacha20-poly1305", DataCipher::ChaCha20Poly1305),
             ("chacha20-ietf-poly1305", DataCipher::ChaCha20Poly1305),
         ] {
-            assert_eq!(DataCipher::try_from(name).unwrap(), cipher);
+            assert_eq!(name.parse::<DataCipher>().unwrap(), cipher);
         }
         let uuid = crate::uuid_util::generate_uuid();
         for name in ["auto", "AES-128-GCM", "unsupported"] {
@@ -1161,7 +1157,7 @@ mod header_tests {
             );
             let client = VmessTcpClientHandler::new(name, &uuid, false);
             for error in [
-                DataCipher::try_from(name).unwrap_err(),
+                name.parse::<DataCipher>().unwrap_err(),
                 server.unwrap_err(),
                 client.unwrap_err(),
             ] {

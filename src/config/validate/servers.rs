@@ -648,7 +648,7 @@ pub(super) fn resolve_server_proxy_config(
             password,
             udp_enabled,
         } => ResolvedServerProxyConfig::Snell {
-            cipher: Compiled::new(cipher.clone(), cipher.as_str().try_into()?),
+            cipher: Compiled::new(cipher.clone(), cipher.parse()?),
             password,
             udp_enabled,
         },

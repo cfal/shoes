@@ -92,7 +92,7 @@ fn create_test_server_config_shadowsocks() -> ServerConfig {
         bind_location: BindLocation::Path(PathBuf::from("/tmp/ss.sock")),
         protocol: ServerProxyConfig::Shadowsocks {
             config: ShadowsocksConfig::Legacy {
-                cipher: "aes-256-gcm".try_into().unwrap(),
+                cipher: "aes-256-gcm".parse().unwrap(),
                 password: "secret123".to_string(),
             },
             udp_enabled: true,
@@ -152,7 +152,7 @@ fn create_test_server_config_trojan() -> ServerConfig {
         protocol: ServerProxyConfig::Trojan {
             password: "trojan_password".to_string(),
             shadowsocks: Some(ShadowsocksConfig::Legacy {
-                cipher: "chacha20-poly1305".try_into().unwrap(),
+                cipher: "chacha20-poly1305".parse().unwrap(),
                 password: "ss_password".to_string(),
             }),
         },

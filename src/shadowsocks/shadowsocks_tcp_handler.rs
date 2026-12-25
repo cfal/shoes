@@ -407,11 +407,8 @@ mod replay_tests {
 
     #[tokio::test]
     async fn classic_client_rejects_authenticated_response_replays() {
-        let handler = ShadowsocksTcpClientHandler::new_client(
-            ShadowsocksCipher::try_from("aes-128-gcm").unwrap(),
-            "test",
-            false,
-        );
+        let handler =
+            ShadowsocksTcpClientHandler::new_client("aes-128-gcm".parse().unwrap(), "test", false);
         let (transport, mut wire_reader) = tokio::io::duplex(4096);
         let mut response = ShadowsocksStream::new(
             Box::new(transport),
