@@ -313,10 +313,13 @@ mod tests {
             (
                 "reality",
                 Box::new(crate::reality::RealityClientHandler::new(
-                    public_key,
-                    [0; 8],
-                    "localhost".try_into().unwrap(),
-                    vec![],
+                    crate::reality::RealityClientConfig {
+                        public_key,
+                        short_id: [0; 8],
+                        server_name: "localhost".try_into().unwrap(),
+                        cipher_suites: vec![],
+                        mldsa65_verify: None,
+                    },
                     inner(),
                 )),
             ),

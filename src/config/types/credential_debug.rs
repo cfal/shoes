@@ -249,7 +249,6 @@ fn vision_and_reality() {
     use crate::{
         client_proxy_chain::*,
         reality::{RealityClientHandler, RealityServerTarget},
-        tls_client_handler::TlsInnerClientHandler,
         tls_server_handler::*,
         vless::{
             vless_client_handler::VlessTcpClientHandler,
@@ -282,7 +281,8 @@ fn vision_and_reality() {
         secrets,
     );
     check(
-        &TlsInnerClientHandler::VisionVless {
+        &crate::tls_client_handler::VisionVlessClientHandler {
+            tls: (),
             uuid: Box::new([0xab; 16]),
             udp_enabled: false,
         },
@@ -290,10 +290,13 @@ fn vision_and_reality() {
     );
     check(
         &RealityClientHandler::new_vision_vless(
-            [1; 32],
-            [0xcd; 8],
-            "example.org".try_into().unwrap(),
-            vec![],
+            crate::reality::RealityClientConfig {
+                public_key: [1; 32],
+                short_id: [0xcd; 8],
+                server_name: "example.org".try_into().unwrap(),
+                cipher_suites: vec![],
+                mldsa65_verify: None,
+            },
             Box::new([0xab; 16]),
             false,
         ),

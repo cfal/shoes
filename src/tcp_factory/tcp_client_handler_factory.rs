@@ -429,8 +429,13 @@ fn create_reality_handler(
         ));
     };
     let server_name = crate::reality::parse_server_name(&sni_hostname)?;
-    let cipher_suites = cipher_suites.into_vec();
-
+    let config = crate::reality::RealityClientConfig {
+        public_key: public_key_bytes,
+        short_id: short_id_bytes,
+        mldsa65_verify,
+        server_name,
+        cipher_suites: cipher_suites.into_vec(),
+    };
     if vision {
         let ResolvedClientProxyConfig::Vless {
             user_id,
@@ -441,30 +446,15 @@ fn create_reality_handler(
             unreachable!("Vision requires VLESS (should be validated during config load)")
         };
         let user_id_bytes = Box::new(user_id.value);
-        Ok(Box::new(
-            RealityClientHandler::new_vision_vless(
-                public_key_bytes,
-                short_id_bytes,
-                server_name,
-                cipher_suites,
-                user_id_bytes,
-                *udp_enabled,
-            )
-            .with_mldsa65_verify(mldsa65_verify),
-        ))
+        Ok(Box::new(RealityClientHandler::new_vision_vless(
+            config,
+            user_id_bytes,
+            *udp_enabled,
+        )))
     } else {
         let inner_handler =
             create_with_hop_context(*protocol, context.hop_location, None, context.resolver)?;
-        Ok(Box::new(
-            RealityClientHandler::new(
-                public_key_bytes,
-                short_id_bytes,
-                server_name,
-                cipher_suites,
-                inner_handler,
-            )
-            .with_mldsa65_verify(mldsa65_verify),
-        ))
+        Ok(Box::new(RealityClientHandler::new(config, inner_handler)))
     }
 }
 

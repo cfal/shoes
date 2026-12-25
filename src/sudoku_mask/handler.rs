@@ -29,9 +29,6 @@ impl Layered for ClientHandler {
             Role::Client,
         )))
     }
-    fn validate_outer_alpn(&self, alpn: Option<&[u8]>) -> io::Result<()> {
-        self.inner.validate_alpn(alpn)
-    }
 }
 
 #[derive(Debug)]

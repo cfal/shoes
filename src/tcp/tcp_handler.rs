@@ -291,10 +291,6 @@ pub(crate) trait Layered: Debug + Send + Sync {
             open: Box::pin(async move { self.wrap_stream(transport.open.await?).await }),
         }
     }
-
-    fn validate_outer_alpn(&self, _alpn: Option<&[u8]>) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 #[async_trait]
@@ -331,10 +327,6 @@ impl<L: Layered> TcpClientHandler for L {
         resolver: &Arc<dyn crate::resolver::Resolver>,
     ) -> std::io::Result<ResolvedLocation> {
         self.inner().prepare_target(target, resolver).await
-    }
-
-    fn validate_alpn(&self, alpn: Option<&[u8]>) -> std::io::Result<()> {
-        self.validate_outer_alpn(alpn)
     }
 
     async fn setup_client_tcp_stream(
