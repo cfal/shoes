@@ -48,6 +48,7 @@ compiler: rustc 1.99.1 (58cf8f9c3 2026-10-13)
 运行时 libc 的具体版本。编译器字段显示实际使用的编译器，而不是最低支持的 Rust 版本。
 构建元数据的输入方式见[安装](/zh-cn/start/installation/)。
 
+<a id="tendns-txt-generation"></a>
 ### Tendns TXT 生成
 
 [Tendns](https://github.com/cfal/tendns) 是一个 Rust 库和 DNS 转发器，可通过普通 DNS TXT 记录发布加密的 A、AAAA 和 CNAME 条目。支持 tendns 的解析器使用共享的发现密钥解密这些记录，并解析发布的名称。
@@ -79,7 +80,9 @@ unset TENDNS_KEY
 
 该值代表完整的发布内容，而不是对现有内容的增量更新。更新时应替换或删除旧的 `td1.` 值；
 仅在旧值旁添加新值会使两者同时生效。即使同一域名下存在另一个有效值，无效或过期的值
-仍会导致查询失败。生成发布内容不会启用 Shoes 的 tendns 解析；目前尚未提供运行时启用功能。
+仍会导致查询失败。仅生成值不会在 Shoes 中启用解析。在 `global_settings.tendns` 中设置相同的域和密钥即可解析已发布的名称。
+
+参见[私有名称（tendns）](/zh-cn/dns/tendns/)。
 
 ### 配置诊断
 

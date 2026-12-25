@@ -34,6 +34,14 @@ Static [`hosts`](/dns/configuration/#static-hosts) entries return real addresses
 before Fake DNS synthesis. Clients connecting to those addresses do not get
 hostname restoration; hostname-based routing requires a hostname from sniffing.
 
+With `global_settings.tendns` configured, Fake DNS behavior is unchanged and a
+`hosts` entry still overrides a publication. Groups with only `fake_ip` still
+apply tendns to names Fake DNS does not answer, and a publication cannot supply
+addresses inside fake-IP ranges. If `state_file` is set, private names appear in
+that file.
+
+See [private names (tendns)](/dns/tendns/).
+
 `false` disables the feature. An options object enables it with these defaults:
 
 ```yaml

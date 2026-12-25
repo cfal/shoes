@@ -92,8 +92,11 @@ spaces to the data or creating separate records for the fragments.
 The value represents a whole publication, not an update to an existing one.
 Replace or remove the old `td1.` value when updating; merely adding the new value
 alongside it leaves both active. An invalid or expired value makes the lookup
-fail even when another value at the same owner is valid. Generation does not
-enable tendns resolution in Shoes; runtime activation is not available yet.
+fail even when another value at the same owner is valid. Generating a value does
+not turn on resolution in Shoes. Set the same domain and key in
+`global_settings.tendns` to resolve published names.
+
+See [private names (tendns)](/dns/tendns/).
 
 ### Configuration Diagnostics
 

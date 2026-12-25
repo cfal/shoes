@@ -1,0 +1,28 @@
+# Private names (tendns): resolve names from encrypted TXT publications without
+# querying public A/AAAA records. Ordinary records inside a discovery domain stop
+# resolving through Shoes, so use a dedicated subdomain such as home.example.com.
+# See https://shoes-rs.github.io/dns/tendns/ for publishing and limitations.
+- global_settings:
+    # Ordinary upstream DNS that returns TXT records. Android and iOS require
+    # explicit DNS servers. TLS and HTTPS upstreams avoid UDP reply size limits.
+    default_dns:
+      servers: tls://1.1.1.1
+    tendns:
+      discovery:
+        - domain: home.example.com
+          # Replace home.example.com with a subdomain of a zone you control, here, in
+          # tendns.toml and in "tendns txt --name", and publish your own addresses
+          # instead of 192.0.2.x. Replacing only the key does not work. Create the
+          # key with "tendns keygen" and publish the TXT record with the same key.
+          key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      # Optional IPv4 hex suffix: c0000207.hex.example.com gives 192.0.2.7 locally
+      # with no DNS query. Hex labels are not encrypted. Omit when unused.
+      hex_zones:
+        - hex.example.com
+
+# Inherits default_dns and the global tendns policy. Listener addresses,
+# clash_api_address and global_settings.ntp.server must not be private names.
+- address: "127.0.0.1:1080"
+  protocol:
+    type: socks
+    udp_enabled: true

@@ -95,3 +95,18 @@ Candidate QUIC buffer sizes are used during DNS preparation, but `global_setting
 On macOS, edit the configured file path or use SIGHUP when writing through a hard-link alias in another directory. Automatic detection of such alias writes is backend-dependent. System-volume directory symlinks are resolved without watching their immutable links.
 
 SIGINT/SIGTERM (or Ctrl-C on Windows) stop listeners and exit with status 0. Process shutdown does not wait for the TCP reload grace period.
+
+## Private Names
+
+A successful reload applies new `global_settings.tendns` keys and domains with
+fresh caches, and a rejected reload leaves the running policy unchanged.
+Connections draining after a reload keep the old policy for up to
+`reload_grace_secs`, 300 seconds by default, including new destinations on
+multiplexed connections opened before the reload. Setting `reload_grace_secs: 0`
+in the same edit does not shorten that window. Restart Shoes when a change must
+apply to every connection at once. A candidate also applies its own private-name
+settings while being prepared. If it drops a domain but still uses a name from it,
+such as a WireGuard peer, that name can be looked up in ordinary DNS even if the
+reload is then rejected.
+
+See [private names (tendns)](/dns/tendns/).

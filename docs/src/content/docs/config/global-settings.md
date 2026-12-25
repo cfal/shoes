@@ -57,6 +57,14 @@ Independent DNS bootstrap, NTP, rule downloads, ACME, WireGuard peer preparation
 and controller probes do not inherit this setting. See
 [DNS configuration](/dns/configuration/) for upstream options and bootstrap requirements.
 
+## Private Names
+
+`global_settings.tendns` sets `discovery` domain/key pairs and `hex_zones` for
+private names. It sits beside `default_dns` and applies to every resolver, even
+on listeners with explicit `dns`. Omit it or set `null` to turn it off.
+
+See [private names (tendns)](/dns/tendns/) and [tendns.yaml](/examples/tendns/).
+
 ## NTP
 
 Optional application-local clock correction, useful when shoes cannot change the
