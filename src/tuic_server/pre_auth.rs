@@ -91,7 +91,7 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 // Only the length prefix is inspected here; semantic packet validation stays in the dispatcher.
-fn command_len(prefix: &[u8]) -> io::Result<Option<usize>> {
+pub(super) fn command_len(prefix: &[u8]) -> io::Result<Option<usize>> {
     if prefix.len() < 2 {
         return Ok(None);
     }

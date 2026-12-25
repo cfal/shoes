@@ -16,7 +16,7 @@ categories = ["command-line-utilities", "network-programming"]
 
 [workspace]
 members = ["tests/support"]
-exclude = ["tests/embedding"]
+exclude = ["tests/embedding", "fuzz"]
 resolver = "3"
 
 [patch.crates-io]
@@ -51,6 +51,7 @@ path = "src/main.rs"
 [features]
 default = []
 ffi = []  # Enable FFI module for non-Android builds
+fuzzing = []  # Expose parser checks to the targets in fuzz/
 integration-tests = []
 optional-peer-tests = ["integration-tests"]
 external-network-tests = ["integration-tests"]

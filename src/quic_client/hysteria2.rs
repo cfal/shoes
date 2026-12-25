@@ -147,7 +147,7 @@ async fn read_varint(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<usize>
     take_varint(&mut &bytes[..size])
 }
 
-async fn response(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
+pub(super) async fn response(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
     let status = stream.read_u8().await?;
     let length = read_varint(stream).await?;
     if length > 2048 {

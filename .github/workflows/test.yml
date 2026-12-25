@@ -262,6 +262,49 @@ jobs:
         python3 ../../scripts/check-embedding-patches.py --lock
         cargo build --locked
 
+  fuzz-replay:
+    name: Fuzz target replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Check patch table consistency
+      run: python3 scripts/check-embedding-patches.py --embedding fuzz/Cargo.toml
+
+    - name: Cache cargo registry
+      uses: actions/cache@v6
+      with:
+        path: ~/.cargo/registry
+        key: ${{ runner.os }}-fuzz-cargo-registry-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.toml') }}
+
+    - name: Cache cargo index
+      uses: actions/cache@v6
+      with:
+        path: ~/.cargo/git
+        key: ${{ runner.os }}-fuzz-cargo-index-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.toml') }}
+
+    - name: Cache cargo build
+      uses: actions/cache@v6
+      with:
+        path: fuzz/target
+        key: ${{ runner.os }}-fuzz-cargo-build-target-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.toml', 'fuzz/.cargo/config.toml') }}
+
+    - name: Build fuzz targets
+      working-directory: fuzz
+      run: |
+        cp ../Cargo.lock Cargo.lock
+        # Cargo must add libfuzzer-sys to the copied root lockfile before --locked applies.
+        cargo metadata --format-version 1 > /dev/null
+        cargo build --locked
+
+    - name: Replay seeds
+      timeout-minutes: 10
+      run: fuzz/replay.sh
+
   tun-macos:
     name: Rootless TUN (macOS)
     runs-on: macos-latest

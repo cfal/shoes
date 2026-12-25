@@ -24,6 +24,8 @@ use crate::tcp::relay::{Interrupted, copy_buffered, exchange_initial};
 use crate::udp_fragments::UdpFragments;
 use crate::util::write_all;
 
+#[cfg(feature = "fuzzing")]
+pub(crate) mod fuzzing;
 mod pre_auth;
 
 const COMMAND_TYPE_AUTHENTICATE: u8 = 0x00;

@@ -123,6 +123,10 @@ pub mod cli;
 /// Configuration types.
 pub mod config;
 
+/// Invariant checks for the fuzz targets.
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
+
 /// Multi-output logging infrastructure.
 pub mod logging;
 

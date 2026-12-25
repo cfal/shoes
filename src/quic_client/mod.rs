@@ -1,3 +1,5 @@
+#[cfg(feature = "fuzzing")]
+pub(crate) mod fuzzing;
 pub(crate) mod hop;
 mod hysteria2;
 #[cfg(all(test, feature = "optional-peer-tests"))]

@@ -1,6 +1,8 @@
 mod binary;
 #[cfg(test)]
 mod config_tests;
+#[cfg(feature = "fuzzing")]
+pub(crate) mod fuzzing;
 mod geodata;
 mod json;
 mod mihomo;
