@@ -265,6 +265,7 @@ async fn tunnel_dns_timeout_tcp_retry_cache_and_no_leak() {
         session: tokio::sync::Mutex::new(super::Session {
             stack: Some(Arc::new(stack)),
             l4: None,
+            proxy: None,
             retry_after: None,
             created: None,
         }),
@@ -731,5 +732,343 @@ async fn standard_h3_assigns_addresses_and_falls_back_to_data_frames() {
         })
         .await
         .unwrap();
+    }
+}
+
+mod proxy {
+    use super::*;
+    use crate::{
+        async_stream::AsyncFlushMessage,
+        config::MasqueNetwork::*,
+        masque::{Connector, tcp_proxy_tests, transport},
+        tcp::socket_connector::SocketConnector,
+    };
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn client(endpoint: SocketAddr, settings: serde_json::Value) -> Connector {
+        Connector {
+            endpoint: NetLocation::from_ip_addr(endpoint.ip(), endpoint.port()),
+            bind_interface: None,
+            carrier: None,
+            limits: Default::default(),
+            outer: Arc::new(NoDns),
+            session: Default::default(),
+            cache: Default::default(),
+            config: config(settings),
+        }
+    }
+
+    #[test]
+    fn udp_support_by_network() {
+        let mut client = client("127.0.0.1:443".parse().unwrap(), json!({}));
+        for (network, expected) in [
+            (H3, true),
+            (H2, true),
+            (H3L4Proxy, false),
+            (ConnectUdp, true),
+            (H2ConnectUdp, true),
+            (ConnectTcp, false),
+            (H2ConnectTcp, false),
+            (H3Proxy, true),
+            (H2Proxy, true),
+        ] {
+            client.config.network = network;
+            assert_eq!(client.supports_udp(), expected, "{network:?}");
+        }
+    }
+
+    #[test]
+    fn dual_proxy_derives_sibling_templates_from_either_protocol_or_origin() {
+        use crate::masque::{proxy_modes, tcp_proxy::TcpProxyMode};
+        let tcp = "https://proxy.test:8443/.well-known/masque/tcp/{target_host}/{target_port}/";
+        let udp = "https://proxy.test:8443/.well-known/masque/udp/{target_host}/{target_port}/";
+        for uri in [tcp, udp, "https://proxy.test:8443"] {
+            let settings = config(json!({"network":"h3-proxy","uri":uri}));
+            let (mode, template) = proxy_modes(&settings).unwrap();
+            let TcpProxyMode::ConnectTcp { uri_template } = mode else {
+                panic!()
+            };
+            assert_eq!(uri_template, tcp);
+            assert_eq!(template, udp);
+        }
+    }
+
+    async fn exchange(client: &Connector) {
+        let target: ResolvedLocation = NetLocation::from_str("example.test:443", None)
+            .unwrap()
+            .into();
+        let tcp = async {
+            let result = client.connect(&client.outer, &target).await;
+            if matches!(client.config.network, ConnectUdp | H2ConnectUdp) {
+                assert_eq!(
+                    result.err().unwrap().kind(),
+                    std::io::ErrorKind::Unsupported
+                );
+                return;
+            }
+            let mut stream = result.unwrap();
+            stream.write_all(b"tcp").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut data = [0; 3];
+            stream.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"tcp");
+        };
+        let udp = async {
+            let result = client
+                .connect_udp_bidirectional(&client.outer, target.clone())
+                .await;
+            if !client.supports_udp() {
+                assert_eq!(
+                    result.err().unwrap().kind(),
+                    std::io::ErrorKind::Unsupported
+                );
+                return;
+            }
+            let mut stream = result.unwrap();
+            poll_fn(|cx| Pin::new(&mut stream).poll_write_message(cx, b"udp"))
+                .await
+                .unwrap();
+            poll_fn(|cx| Pin::new(&mut stream).poll_flush_message(cx))
+                .await
+                .unwrap();
+            let mut data = [0; 8];
+            let mut buf = ReadBuf::new(&mut data);
+            poll_fn(|cx| Pin::new(&mut stream).poll_read_message(cx, &mut buf))
+                .await
+                .unwrap();
+            assert_eq!(buf.filled(), b"udp");
+        };
+        tokio::join!(tcp, udp);
+    }
+
+    fn check_request(
+        network: crate::config::MasqueNetwork,
+        protocol: Option<&str>,
+        authority: &str,
+        path: Option<&str>,
+    ) {
+        if matches!(network, ConnectTcp | H2ConnectTcp) {
+            assert_eq!(protocol, Some("connect-tcp"));
+        } else if network.is_dual_proxy() {
+            assert_ne!(protocol, Some("connect-tcp"));
+        }
+        match protocol {
+            Some("connect-udp") => {
+                assert_eq!(authority, "proxy.test");
+                assert_eq!(path, Some("/.well-known/masque/udp/example.test/443/"));
+            }
+            Some("connect-tcp") => {
+                assert_eq!(authority, "proxy.test");
+                assert_eq!(path, Some("/t/example.test?port=443"));
+            }
+            None => {
+                assert_eq!(authority, "example.test:443");
+                assert_eq!(path, None);
+            }
+            other => panic!("unexpected protocol {other:?}"),
+        }
+    }
+
+    async fn accept_h3(server: &quinn::Endpoint) -> (quinn::Connection, quinn::SendStream) {
+        let peer = server.accept().await.unwrap().await.unwrap();
+        let mut control = peer.open_uni().await.unwrap();
+        control.write_all(&[0, 4, 4, 8, 1, 0x33, 1]).await.unwrap();
+        (peer, control)
+    }
+
+    #[tokio::test]
+    async fn cached_proxy_retries_a_disconnect_and_rotates_for_new_flows() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let (server, key) = transport::tests::server();
+            let client = client(
+                server.local_addr().unwrap(),
+                json!({
+                    "network":"connect-tcp", "sni":"proxy.test", "peer_public_key":key,
+                    "connection_rotation_secs":60
+                }),
+            );
+            let target = NetLocation::from_str("example.test:443", None)
+                .unwrap()
+                .into();
+            let (first, (peer, _control)) = tokio::join!(client.proxy_client(), accept_h3(&server));
+            assert!(!first.unwrap().1);
+            let (result, (_peer, _control, mut send, _recv)) =
+                tokio::join!(client.connect(&client.outer, &target), async {
+                    let _stream = peer.accept_bi().await.unwrap();
+                    peer.close(0u32.into(), b"retired");
+                    let (peer, control) = accept_h3(&server).await;
+                    let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+                    assert_eq!(h3::frame(&mut recv).await.unwrap().0, 1);
+                    tcp_proxy_tests::respond(&mut send, "200").await;
+                    (peer, control, send, recv)
+                });
+            let mut stream = result.unwrap();
+            client.session.lock().await.created =
+                Some(tokio::time::Instant::now() - Duration::from_secs(61));
+            let (next, _peer) = tokio::join!(client.proxy_client(), accept_h3(&server));
+            assert!(!next.unwrap().1);
+            h3::write_data(&mut send, b"alive").await.unwrap();
+            let mut data = [0; 5];
+            stream.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"alive");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn h3_proxy_flows_share_one_control_stream_and_connection() {
+        for network in [ConnectUdp, ConnectTcp, H3Proxy] {
+            let (server, key) = transport::tests::server();
+            let client = client(
+                server.local_addr().unwrap(),
+                json!({
+                    "network":network, "sni":"proxy.test", "peer_public_key":key,
+                    "bearer_token":"test", "headers":{"x-tunnel":"custom"},
+                    "uri":(network == ConnectTcp).then_some("https://proxy.test/t/{target_host}?port={target_port}")
+                }),
+            );
+            let serve = async {
+                let (peer, _control) = accept_h3(&server).await;
+                let mut remote = peer.accept_uni().await.unwrap();
+                let mut settings = [0; 7];
+                remote.read_exact(&mut settings).await.unwrap();
+                assert_eq!(settings, [0, 4, 4, 8, 1, 0x33, 1]);
+                let mut streams = Vec::new();
+                // Hold responses until both requests arrive on this connection.
+                for _ in 0..if network == H3Proxy { 2 } else { 1 } {
+                    let (send, mut recv) = peer.accept_bi().await.unwrap();
+                    let (kind, data) = h3::frame(&mut recv).await.unwrap();
+                    assert_eq!(kind, 1);
+                    let fields: tcp_proxy_tests::Fields =
+                        ::h3::qpack::decode_stateless(&mut data.as_slice(), 8192)
+                            .unwrap()
+                            .fields
+                            .into_iter()
+                            .map(|f| {
+                                (
+                                    String::from_utf8(f.name.into_owned()).unwrap(),
+                                    String::from_utf8(f.value.into_owned()).unwrap(),
+                                )
+                            })
+                            .collect();
+                    assert_eq!(fields[":method"], "CONNECT");
+                    assert_eq!(fields["proxy-authorization"], "Bearer test");
+                    assert_eq!(fields["x-tunnel"], "custom");
+                    let protocol = fields.get(":protocol").map(String::as_str);
+                    check_request(
+                        network,
+                        protocol,
+                        &fields[":authority"],
+                        fields.get(":path").map(String::as_str),
+                    );
+                    streams.push((protocol == Some("connect-udp"), send, recv));
+                }
+                for (udp, send, recv) in &mut streams {
+                    tcp_proxy_tests::respond(send, "200").await;
+                    if *udp {
+                        let packet = peer.read_datagram().await.unwrap();
+                        assert_eq!(packet[0] as u64, send.id().index());
+                        assert_eq!(&packet[1..], b"\0udp");
+                        peer.send_datagram(packet).unwrap();
+                    } else {
+                        let (kind, data) = h3::frame(recv).await.unwrap();
+                        assert_eq!((kind, &data[..]), (0, b"tcp".as_slice()));
+                        h3::write_data(send, &data).await.unwrap();
+                    }
+                }
+                tokio::select! {
+                    _ = peer.accept_uni() => panic!("duplicate control stream"),
+                    _ = server.accept() => panic!("extra QUIC connection"),
+                }
+            };
+            tokio::select! {
+                _ = exchange(&client) => (),
+                _ = serve => unreachable!(),
+                _ = tokio::time::sleep(Duration::from_secs(8)) => panic!("{network:?} timed out"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn h2_proxy_flows_share_one_tls_connection() {
+        for network in [H2ConnectUdp, H2ConnectTcp, H2Proxy] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cert = rcgen::generate_simple_self_signed(vec!["proxy.test".into()]).unwrap();
+            let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
+            tls.alpn_protocols = vec![b"h2".to_vec()];
+            let client = client(
+                listener.local_addr().unwrap(),
+                json!({
+                    "network":network, "sni":"proxy.test", "ca_certs":[cert.cert.pem()],
+                    "username":"user", "password":"pass", "headers":{"x-tunnel":"custom"},
+                    "uri":(network == H2ConnectTcp).then_some("https://proxy.test/t/{target_host}?port={target_port}")
+                }),
+            );
+            let serve = async {
+                let socket = listener.accept().await.unwrap().0;
+                let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
+                    .accept(socket)
+                    .await
+                    .unwrap();
+                let mut connection = h2::server::Builder::new()
+                    .enable_connect_protocol()
+                    .handshake(tls)
+                    .await
+                    .unwrap();
+                let mut requests = Vec::new();
+                for _ in 0..if network == H2Proxy { 2 } else { 1 } {
+                    let (req, respond) = connection.accept().await.unwrap().unwrap();
+                    assert_eq!(req.method(), "CONNECT");
+                    assert_eq!(req.headers()["proxy-authorization"], "Basic dXNlcjpwYXNz");
+                    assert_eq!(req.headers()["x-tunnel"], "custom");
+                    let protocol = req
+                        .extensions()
+                        .get::<h2::ext::Protocol>()
+                        .map(|p| p.as_str());
+                    check_request(
+                        network,
+                        protocol,
+                        req.uri().authority().unwrap().as_str(),
+                        req.uri().path_and_query().map(|p| p.as_str()),
+                    );
+                    requests.push((protocol == Some("connect-udp"), (req, respond)));
+                }
+                let echo = async {
+                    for (udp, request) in requests {
+                        let mut stream = tcp_proxy_tests::h2_ok(request);
+                        let expected: &[u8] = if udp { b"\0\x04\0udp" } else { b"tcp" };
+                        let mut data = vec![0; expected.len()];
+                        stream.read_exact(&mut data).await.unwrap();
+                        assert_eq!(data, expected);
+                        stream.write_all(&data).await.unwrap();
+                        stream.shutdown().await.unwrap();
+                    }
+                    std::future::pending::<()>().await
+                };
+                tokio::select! {
+                    _ = echo => unreachable!(),
+                    _ = connection.accept() => panic!("unexpected H2 stream or disconnect"),
+                    _ = listener.accept() => panic!("extra TLS connection"),
+                }
+            };
+            tokio::select! {
+                _ = exchange(&client) => (),
+                _ = serve => unreachable!(),
+                _ = tokio::time::sleep(Duration::from_secs(8)) => panic!("{network:?} timed out"),
+            }
+        }
     }
 }

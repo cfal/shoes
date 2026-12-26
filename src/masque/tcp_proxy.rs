@@ -1,5 +1,4 @@
 //! CONNECT clients and the request/transport layer shared with CONNECT-UDP.
-#![cfg_attr(not(test), allow(dead_code))] // Used once Connector selects general MASQUE sessions.
 
 use std::{
     io,
@@ -83,6 +82,22 @@ fn validate(target: &NetLocation) -> io::Result<()> {
         {
             return Err(input("invalid CONNECT target hostname"));
         }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_template(template: &str) -> io::Result<()> {
+    // Exercise the same expansion used by each stream before opening any sockets.
+    let target = NetLocation::new(crate::address::Address::UNSPECIFIED, 443);
+    let uri = expand(template, &target)?;
+    crate::config::client::parse_masque_uri(&uri.to_string())?;
+    if template.split('%').skip(1).any(|suffix| {
+        !suffix
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+    }) {
+        return Err(input("invalid MASQUE URI escape"));
     }
     Ok(())
 }
@@ -234,11 +249,19 @@ impl ConnectTcpH2Client {
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let session = H2Session::new(io, !matches!(mode, TcpProxyMode::ClassicConnect)).await?;
-        Ok(Self {
+        Ok(Self::from_session(session, mode, headers))
+    }
+
+    pub(super) fn from_session(
+        session: H2Session,
+        mode: TcpProxyMode,
+        headers: ExtraHeaders,
+    ) -> Self {
+        Self {
             session,
             mode,
             headers,
-        })
+        }
     }
 
     pub(super) fn closed(&self) -> bool {
@@ -586,11 +609,19 @@ impl ConnectTcpH3Client {
         headers: ExtraHeaders,
     ) -> io::Result<Self> {
         let session = H3Session::new(conn, !matches!(mode, TcpProxyMode::ClassicConnect)).await?;
-        Ok(Self {
+        Ok(Self::from_session(session, mode, headers))
+    }
+
+    pub(super) fn from_session(
+        session: Arc<H3Session>,
+        mode: TcpProxyMode,
+        headers: ExtraHeaders,
+    ) -> Self {
+        Self {
             session,
             mode,
             headers,
-        })
+        }
     }
 
     pub(super) fn closed(&self) -> bool {

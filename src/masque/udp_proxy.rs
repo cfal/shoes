@@ -1,5 +1,4 @@
 //! RFC 9298 CONNECT-UDP over HTTP Datagrams and DATAGRAM capsules.
-#![cfg_attr(not(test), allow(dead_code))] // Used once Connector selects general MASQUE sessions.
 
 use std::{
     collections::HashMap,
@@ -20,7 +19,10 @@ use tokio::{
 };
 use tokio_util::task::AbortOnDropHandle;
 
-use super::tcp_proxy::{ExtraHeaders, H2Session, H3Session, next_number, number, request, skip};
+use super::tcp_proxy::{
+    ConnectTcpH2Client, ConnectTcpH3Client, ExtraHeaders, H2Session, H3Session, TcpProxyMode,
+    next_number, number, request, skip,
+};
 use crate::{
     address::NetLocation,
     async_stream::{
@@ -61,6 +63,10 @@ impl ConnectUdpH2Client {
             headers,
             disable_capsule_context_id,
         })
+    }
+
+    pub(super) fn tcp_client(&self, mode: TcpProxyMode) -> ConnectTcpH2Client {
+        ConnectTcpH2Client::from_session(self.session.clone(), mode, self.headers.clone())
     }
 
     pub(super) fn closed(&self) -> bool {
@@ -191,6 +197,10 @@ impl ConnectUdpH3Client {
             uri_template,
             headers,
         })
+    }
+
+    pub(super) fn tcp_client(&self, mode: TcpProxyMode) -> ConnectTcpH3Client {
+        ConnectTcpH3Client::from_session(self.session.clone(), mode, self.headers.clone())
     }
 
     pub(super) fn closed(&self) -> bool {
