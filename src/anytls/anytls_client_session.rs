@@ -927,6 +927,7 @@ pub(super) fn validate_destination(destination: &NetLocation) -> io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use std::future::Future;
     use std::pin::Pin;
     use std::task::{Context, Poll};
@@ -1215,7 +1216,7 @@ mod tests {
     #[tokio::test]
     async fn authentication_padding_length_matches_its_clamped_body() {
         use tokio::io::AsyncReadExt;
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let (transport, mut peer) = tokio::io::duplex(31);
             let task = tokio::spawn(async move {
                 let mut transport: Box<dyn AsyncStream> = Box::new(transport);
@@ -1360,7 +1361,7 @@ mod tests {
 
     #[tokio::test]
     async fn authentication_padding_is_clamped_to_its_wire_length() {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let (io, mut peer) = tokio::io::duplex(4096);
             let mut transport: Box<dyn AsyncStream> = Box::new(io);
             let padding = PaddingFactory::new(b"stop=2\n0=1048576-1048576").unwrap();
@@ -1477,7 +1478,7 @@ mod tests {
     async fn padding_transition_preserves_data_under_transport_backpressure() {
         use tokio::io::AsyncReadExt;
 
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let (state, rx) = writer_state();
             *state.padding.write() =
                 Arc::new(PaddingFactory::new(b"stop=3\n0=0-0\n1=128-128\n2=128-128").unwrap());
@@ -1574,7 +1575,7 @@ mod tests {
         let (session, mut stream, mut peer) = open().await;
         peer.shutdown().await.unwrap();
         let mut byte = [0];
-        let result = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut byte))
+        let result = tokio::time::timeout(HANG_LIMIT, stream.read(&mut byte))
             .await
             .unwrap();
         assert_eq!(result.unwrap(), 0);
@@ -1590,7 +1591,7 @@ mod tests {
         let tasks = session.tasks.clone();
         drop(session);
         drop(stream);
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while tasks.iter().any(|task| !task.is_finished()) {
                 tokio::task::yield_now().await;
             }
@@ -1602,7 +1603,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_completion_removes_registration_without_closing_the_session() {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let (session, mut stream, mut peer) = open().await;
             let exercise = async {
                 assert_eq!(session.state.streams.lock().len(), 1);
@@ -1696,7 +1697,7 @@ mod tests {
         stream.shutdown().await.unwrap();
         drop(stream);
         drop(session);
-        tokio::time::timeout(Duration::from_secs(1), reader)
+        tokio::time::timeout(HANG_LIMIT, reader)
             .await
             .unwrap()
             .unwrap();

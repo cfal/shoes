@@ -1,7 +1,8 @@
+use shoes_test_support as common;
 /// Integration tests for portforward protocol with TLS client connections
 ///
 /// This specifically tests the TLS client handler's ability to handle both TLS 1.2 and 1.3
-use shoes_test_support as common;
+use shoes_test_support::HANG_LIMIT;
 
 use common::test_fixture::start_shoes_server;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -46,8 +47,7 @@ async fn test_portforward_through_tls12_httpbin() -> Result<(), Box<dyn std::err
 
     // Read response - if the TLS handshake hung, this will timeout
     let mut buf = vec![0u8; 4096];
-    let n =
-        tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut buf)).await??;
+    let n = tokio::time::timeout(HANG_LIMIT, stream.read(&mut buf)).await??;
 
     eprintln!("[TEST] Received {} bytes", n);
 
@@ -106,8 +106,7 @@ async fn test_portforward_through_plain_tcp_google() -> Result<(), Box<dyn std::
 
     // Read response
     let mut buf = vec![0u8; 1024];
-    let n =
-        tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut buf)).await??;
+    let n = tokio::time::timeout(HANG_LIMIT, stream.read(&mut buf)).await??;
 
     // We should get some response
     assert!(n > 0, "Expected response from google.com through plain TCP");
@@ -163,8 +162,7 @@ async fn test_portforward_through_tls13_cloudflare() -> Result<(), Box<dyn std::
 
     // Read response
     let mut buf = vec![0u8; 4096];
-    let n =
-        tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut buf)).await??;
+    let n = tokio::time::timeout(HANG_LIMIT, stream.read(&mut buf)).await??;
 
     eprintln!("[TEST] Received {} bytes", n);
 

@@ -10,6 +10,7 @@ use hickory_resolver::proto::{
     op::{Message, Query, ResponseCode},
     rr::{Name, RData, Record, RecordType, rdata::A},
 };
+use shoes_test_support::HANG_LIMIT;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::hickory_resolver::{HickoryResolver, HickoryResolverOptions};
@@ -472,7 +473,7 @@ async fn doh_lookup_retirement_reaches_the_driver_after_goaway() {
             .resolve_location(&NetLocation::from_str("drain.example:80", None).unwrap())
             .await
     });
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while fixture.requests.load(Ordering::SeqCst) < 2 {
             tokio::task::yield_now().await;
         }
@@ -521,7 +522,7 @@ async fn doh_concurrent_failures_rebuild_only_for_subsequent_queries() {
             }
         });
     }
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while let Some(result) = queries.join_next().await {
             assert!(result.unwrap().is_err());
         }
@@ -536,7 +537,7 @@ async fn doh_concurrent_failures_rebuild_only_for_subsequent_queries() {
         let resolver = resolver.clone();
         queries.spawn(async move { resolver.exchange(query(index)).await });
     }
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while let Some(result) = queries.join_next().await {
             result.unwrap().unwrap();
         }
@@ -577,7 +578,7 @@ async fn doh_explicit_retirement_cancels_a_shared_tls_handshake() {
 
 #[tokio::test]
 async fn doh_stalled_body_retires_active_socket_and_recovers_without_network_change() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let fixture = DohFixture::start().await;
         let resolver = fixture.resolver();
         resolver.exchange(query(0)).await.unwrap();
@@ -646,7 +647,7 @@ async fn doh_raw_goaway_eviction_does_not_abort_an_accepted_response() {
         .store(Reply::GoAwaySlow as u8, Ordering::SeqCst);
     let active = resolver.clone();
     let draining = tokio::spawn(async move { active.exchange(query(1)).await });
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while fixture.requests.load(Ordering::SeqCst) != 2 {
             tokio::task::yield_now().await;
         }
@@ -742,7 +743,7 @@ async fn doh_lookup_and_deadline_exchange_recover_after_repeated_stalls() {
                 assert_eq!(fixture.builds.load(Ordering::SeqCst), builds);
                 if crate::resolver::dns_caller_deadline(&error) {
                     // A caller clip does not retire a healthy transport generation.
-                    tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::time::timeout(HANG_LIMIT, async {
                         while fixture.live.load(Ordering::SeqCst) > 1 {
                             tokio::task::yield_now().await;
                         }
@@ -769,7 +770,7 @@ async fn doh_lookup_and_deadline_exchange_recover_after_repeated_stalls() {
 
 #[tokio::test]
 async fn doh_caller_deadline_and_cancellation_preserve_healthy_shared_connection() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let fixture = DohFixture::start().await;
         let resolver = fixture.refreshing().await;
         resolver.exchange(query(0)).await.unwrap();
@@ -795,7 +796,7 @@ async fn doh_caller_deadline_and_cancellation_preserve_healthy_shared_connection
 
 #[tokio::test]
 async fn doh_negative_answers_http_failures_and_stream_resets_do_not_evict_transport() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let fixture = DohFixture::start().await;
         let resolver = fixture.refreshing().await;
         resolver.exchange(query(0)).await.unwrap();
@@ -838,7 +839,7 @@ async fn doh_negative_answers_http_failures_and_stream_resets_do_not_evict_trans
 
 #[tokio::test]
 async fn doh_close_and_goaway_allow_new_connections() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for mode in [Reply::Close, Reply::GoAway] {
             let fixture = DohFixture::start().await;
             let resolver = fixture.resolver();
@@ -868,7 +869,7 @@ async fn doh_close_and_goaway_allow_new_connections() {
 
 #[tokio::test]
 async fn doh_untrusted_certificate_preserves_cause_without_hidden_retries() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let fixture = DohFixture::start().await;
         let bootstrap: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
         let chain = Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
@@ -921,7 +922,7 @@ async fn retiring_one_doh_resolver_does_not_stop_another() {
     retired.exchange(query(0)).await.unwrap();
     healthy.exchange(query(1)).await.unwrap();
     retired.retire();
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while fixture.live.load(Ordering::SeqCst) != 1 {
             tokio::task::yield_now().await;
         }

@@ -200,11 +200,12 @@ impl NaiveClientSession {
 mod transport_tests {
     use super::*;
     use crate::http2::transport::tests::{cases, peer};
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::AsyncReadExt;
 
     #[tokio::test]
     async fn established_stream_preserves_transport_causes() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for (make_error, local) in cases() {
                 let (client, fault, mut sends, driver) = peer(make_error);
                 let mut session = NaiveClientSession::new(Box::new(client)).await.unwrap();
@@ -240,6 +241,7 @@ mod transport_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[tokio::test(start_paused = true)]
     async fn last_owner_drain_is_bounded_when_peer_stalls() {
@@ -295,13 +297,10 @@ mod tests {
         assert!(weak.upgrade().is_some());
         stream.write_all(b"test").await.unwrap();
         let mut data = [0; 4];
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            stream.read_exact(&mut data),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::time::timeout(HANG_LIMIT, stream.read_exact(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&data, b"test");
         drop(stream);
         assert!(weak.upgrade().is_none());

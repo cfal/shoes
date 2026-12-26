@@ -80,6 +80,7 @@ pub(crate) fn poll_write(
 #[cfg(test)]
 pub(crate) mod tests {
     use bytes::Bytes;
+    use shoes_test_support::HANG_LIMIT;
     use std::{io, pin::Pin, task::Poll};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -121,9 +122,9 @@ pub(crate) mod tests {
     ) {
         use tokio::sync::{mpsc, oneshot};
         use tokio::task::JoinSet;
-        use tokio::time::{Duration, timeout};
+        use tokio::time::timeout;
 
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let (client, server) = tokio::io::duplex(8192);
             let (accepted_tx, mut accepted_rx) = mpsc::channel(3);
             let (release_tx, release_rx) = oneshot::channel();

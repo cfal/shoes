@@ -113,12 +113,13 @@ impl<S: AsyncStream> AsyncStream for PrependStream<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::time::{Duration, timeout};
+    use tokio::time::timeout;
 
     #[tokio::test]
     async fn fragmented_prefix_reads_preserve_bytes_across_pending_and_eof() {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             for chunk_size in [1, 2, 7] {
                 let (inner, mut peer) = tokio::io::duplex(8);
                 let mut stream = PrependStream::new(inner, Some(Box::from(&b"prefix"[..])));
@@ -153,7 +154,7 @@ mod tests {
 
     #[tokio::test]
     async fn absent_and_empty_prefixes_delegate_without_false_eof() {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             for prefix in [None, Some(Box::from(&b""[..]))] {
                 let (inner, mut peer) = tokio::io::duplex(8);
                 let mut stream = PrependStream::new(inner, prefix);
@@ -181,7 +182,7 @@ mod tests {
 
     #[tokio::test]
     async fn write_half_close_keeps_unread_prefix_and_reverse_traffic() {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let (inner, mut peer) = tokio::io::duplex(8);
             let mut stream = PrependStream::new(inner, Some(Box::from(&b"prefix"[..])));
             stream.write_all(b"upload").await.unwrap();

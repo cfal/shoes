@@ -91,6 +91,7 @@ const METADATA_SIZE: usize = 2 + (2 * TAG_LEN);
 mod tests {
     use super::super::blake3_key::Blake3Key;
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn assert_message_capacity(
@@ -170,7 +171,7 @@ mod tests {
 
     #[tokio::test]
     async fn client_identity_headers_survive_backpressure_and_preserve_responses() {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for algorithm in [&aws_lc_rs::aead::AES_128_GCM, &aws_lc_rs::aead::AES_256_GCM] {
                 for count in [0, 1, 2] {
                     for capacity in [7, 1024] {

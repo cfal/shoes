@@ -1,10 +1,11 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 
 // mihomo 94b13aed TUIC v5 Authenticate carries a UUID and 32 exporter bytes.
 // Stream parsing is independent of the connection-specific exporter check.
 #[tokio::test]
 async fn uni_commands() {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (server, client) = crate::quic_endpoint::test_endpoints();
         let (sender, receiver) = crate::quic_client::test_connection_pair(&server, &client).await;
         let mut auth = vec![5, 0];

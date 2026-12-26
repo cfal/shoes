@@ -454,6 +454,7 @@ pub async fn curl_post_https_tls12_via_proxy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HANG_LIMIT;
 
     #[cfg(target_os = "linux")]
     fn run_fake_curl_child(name: &str, marker: &str, script_contents: &str) {
@@ -480,7 +481,7 @@ mod tests {
             .unwrap();
         let payload: Vec<_> = (0..131071).map(|index| (index * 37) as u8).collect();
         let output = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            HANG_LIMIT,
             run_curl(
                 &format!("http://127.0.0.1:{}/echo", server.local_addr().port()),
                 CurlOptions::new()
@@ -531,7 +532,7 @@ mod tests {
             };
             let mut request = Box::pin(run_curl("http://127.0.0.1/", options));
             let pid: libc::pid_t = runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::time::timeout(HANG_LIMIT, async {
                     tokio::select! {
                         result = &mut request => panic!("curl exited before cancellation: {result:?}"),
                         pid = async {
@@ -557,7 +558,7 @@ mod tests {
             let pending = runtime.block_on(async { futures::poll!(&mut request).is_pending() });
             drop(request);
             let exited = runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::time::timeout(HANG_LIMIT, async {
                     loop {
                         let mut information = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
                         let result = unsafe {

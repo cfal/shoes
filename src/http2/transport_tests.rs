@@ -10,6 +10,7 @@ use std::{
 
 use bytes::Bytes;
 use futures::task::AtomicWaker;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 use super::TransportErrors;
@@ -242,7 +243,7 @@ async fn forced_failure_preserves_kind_source_and_first_terminal_event() {
 
 #[tokio::test]
 async fn forced_failure_does_not_replace_a_remote_stream_reset() {
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (client, peer) = tokio::io::duplex(8192);
         let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             let mut connection = h2::server::handshake(peer).await.unwrap();
@@ -453,7 +454,7 @@ pub(crate) fn cases() -> Vec<(fn() -> io::Error, bool)> {
 
 #[tokio::test]
 async fn established_streams_share_transport_cause_but_not_remote_resets() {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for (make_error, local) in cases() {
             let (client, fault, mut sends, driver) = peer(make_error);
             let mut session = crate::http2::client::H2ClientSession::new(Box::new(client))

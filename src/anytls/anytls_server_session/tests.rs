@@ -1,10 +1,11 @@
 use super::*;
 use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS};
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::time::{Duration, timeout};
 
 async fn read_frame(stream: &mut tokio::io::DuplexStream) -> Frame {
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         let mut header = [0; FRAME_HEADER_SIZE];
         stream.read_exact(&mut header).await.unwrap();
         let length = u16::from_be_bytes([header[5], header[6]]) as usize;
@@ -53,7 +54,7 @@ async fn server_flushes_each_frame_without_applying_client_padding() {
         }
     }
 
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         for case in crate::anytls::anytls_padding::padding_write_cases() {
             let sizes = case.sizes;
             let payload_len = case.payload.len();
@@ -81,7 +82,7 @@ async fn server_flushes_each_frame_without_applying_client_padding() {
 #[tokio::test]
 async fn fake_dns_udp_modes() {
     use crate::routing::ingress::tests::{PacketMode, UdpCase, UdpFixture};
-    timeout(Duration::from_secs(10), async {
+    timeout(HANG_LIMIT, async {
         for fixed in [false, true] {
             for case in UdpCase::ALL {
                 let mut tasks = tokio::task::JoinSet::new();
@@ -184,7 +185,7 @@ async fn fake_dns_udp_modes() {
 #[tokio::test]
 async fn fake_dns_adapter_contract() {
     use crate::tcp::ingress::tests::FakeTcpCase;
-    timeout(Duration::from_secs(10), async {
+    timeout(HANG_LIMIT, async {
         for version in [1, 2] {
             for case in [
                 FakeTcpCase::Dns,
@@ -270,7 +271,7 @@ async fn fake_dns_adapter_contract() {
 #[tokio::test]
 async fn unknown_fake_destinations_send_error_synack_then_fin() {
     for udp in [false, true] {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
             let context = Arc::new(
                 crate::dns::DnsContext::new(Default::default(), resolver.clone()).unwrap(),
@@ -355,7 +356,7 @@ async fn unknown_fake_destinations_send_error_synack_then_fin() {
 async fn sniff_failures_send_one_synack_then_fin() {
     for sniff in [false, true] {
         for blocked in [false, true] {
-            timeout(Duration::from_secs(5), async {
+            timeout(HANG_LIMIT, async {
                 let (server, mut peer) = duplex(8192);
                 let session = AnyTlsSession::new_server_with_initial_data(
                     server,
@@ -625,7 +626,7 @@ async fn udp_optimistic_failures_wait_for_fin_or_close_the_session() {
 #[tokio::test]
 async fn sniff_v2_synack_precedes_payload_and_preserves_early_data() {
     for version in [1, 2] {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let mut tasks = tokio::task::JoinSet::new();
             let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
             let (selector, resolver) =
@@ -1076,7 +1077,7 @@ async fn cancelling_run_closes_and_releases_child_tasks() {
     peer.write_all(&Frame::control(Command::Syn, 1).encode())
         .await
         .unwrap();
-    timeout(Duration::from_secs(1), async {
+    timeout(HANG_LIMIT, async {
         while session.stream_tasks.lock().is_empty() {
             tokio::task::yield_now().await;
         }
@@ -1312,7 +1313,7 @@ async fn test_session_rejects_syn_without_settings() {
     assert_eq!(frame.cmd, Command::Alert);
     assert_eq!(frame.stream_id, 0);
     assert_eq!(frame.data.as_ref(), b"client did not send its settings");
-    let error = timeout(Duration::from_secs(5), run_task)
+    let error = timeout(HANG_LIMIT, run_task)
         .await
         .unwrap()
         .unwrap()
@@ -1360,7 +1361,7 @@ async fn test_heartbeat_response() {
     assert!(response.data.is_empty());
 
     session.close().await;
-    timeout(Duration::from_secs(5), run_task)
+    timeout(HANG_LIMIT, run_task)
         .await
         .unwrap()
         .unwrap()
@@ -1597,7 +1598,7 @@ async fn test_session_update_padding_scheme() {
     assert_eq!(read_frame(&mut server).await.cmd, Command::ServerSettings);
 
     session.close().await;
-    timeout(Duration::from_secs(5), run_task)
+    timeout(HANG_LIMIT, run_task)
         .await
         .unwrap()
         .unwrap()

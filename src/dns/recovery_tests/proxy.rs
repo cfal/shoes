@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Relay {
@@ -277,7 +278,7 @@ async fn doh_over_xhttp_stream_reset_reconnects_without_retiring_the_carrier() {
         perform(0).await.unwrap();
         fixture.stall.store(true, Ordering::SeqCst);
         let active = tokio::spawn(perform(1));
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while fixture.requests.load(Ordering::SeqCst) != 2 {
                 tokio::task::yield_now().await;
             }
@@ -398,7 +399,7 @@ async fn doh_pool_fails_over_after_proxy_setup_other_error() {
 
 #[tokio::test]
 async fn rejected_proxy_pin_is_not_retried_or_bypassed() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let fixture = DohFixture::start().await;
         let mut proxy = Proxy::start(false).await;
         proxy.client["protocol"]["server_fingerprints"] = json!(["00".repeat(32)]);

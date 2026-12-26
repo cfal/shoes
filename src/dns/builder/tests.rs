@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::ExpandedDnsSpec;
 use crate::dns::parsed::IpStrategy;
+use shoes_test_support::HANG_LIMIT;
 
 async fn test_registry(
     groups: DnsGroups,
@@ -80,7 +81,7 @@ async fn dns_client_chain_resolves_proxy_through_configured_bootstrap() {
         result = provider.connect_tcp("192.0.2.53:53".parse().unwrap(), None, None) => {
             panic!("connection finished before using configured bootstrap: {:?}", result.err());
         }
-        call = tokio::time::timeout(Duration::from_secs(5), calls.recv()) => {
+        call = tokio::time::timeout(HANG_LIMIT, calls.recv()) => {
             assert_eq!(call.unwrap().unwrap(), "private-proxy.invalid:80");
         }
     }
@@ -146,7 +147,7 @@ async fn dns_whole_path_choices_pin_connections_and_reselect_on_reconnect() {
         );
     }
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let trap = TcpListener::bind("0.0.0.0:0").await.unwrap();
         let short = TcpListener::bind("0.0.0.0:0").await.unwrap();
         let long = TcpListener::bind("0.0.0.0:0").await.unwrap();
@@ -900,7 +901,7 @@ async fn prepared_dns_chains_use_candidate_quic_windows() {
             let mut packet = [0; 1500];
             tokio::select! {
                 result = &mut lookup => panic!("lookup completed before QUIC packet: {result:?}"),
-                result = tokio::time::timeout(std::time::Duration::from_secs(2), blackhole.recv(&mut packet)) => { result.unwrap().unwrap(); }
+                result = tokio::time::timeout(HANG_LIMIT, blackhole.recv(&mut packet)) => { result.unwrap().unwrap(); }
             }
             assert_eq!(
                 crate::resources::snapshot().quic_buffer_bytes.active,
@@ -908,7 +909,7 @@ async fn prepared_dns_chains_use_candidate_quic_windows() {
             );
         }
         drop((resolver, registry));
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while crate::resources::snapshot().quic_buffer_bytes.active != 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }

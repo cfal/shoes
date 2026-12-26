@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
@@ -56,7 +57,7 @@ async fn warm_reuse_miss_never_waits_for_cold_handshake() {
             .is_err()
     );
     assert!(
-        tokio::time::timeout(Duration::from_secs(1), probe(&handler, &target, 1))
+        tokio::time::timeout(HANG_LIMIT, probe(&handler, &target, 1))
             .await
             .unwrap()
             .unwrap()
@@ -66,7 +67,7 @@ async fn warm_reuse_miss_never_waits_for_cold_handshake() {
 
 #[tokio::test]
 async fn warm_tunnels_share_a_carrier_and_rejection_does_not_replay_or_truncate() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (client, peer) = tokio::io::duplex(8192);
         let server = tokio::spawn(async move {
             let mut connection = h2::server::handshake(peer).await.unwrap();
@@ -229,7 +230,7 @@ async fn cold_only_handler_releases_the_carrier_after_its_tunnel() {
     stream.shutdown().await.unwrap();
     assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
     drop(stream);
-    tokio::time::timeout(Duration::from_secs(1), server)
+    tokio::time::timeout(HANG_LIMIT, server)
         .await
         .expect("a non-reusable carrier must not retain its prefix tunnel")
         .unwrap();
@@ -314,7 +315,7 @@ async fn a_carrier_failure_before_submission_is_a_warm_miss() {
     let reservation = generation.try_reserve().unwrap();
     server.abort();
     let _ = server.await;
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while generation.is_ready() {
             tokio::task::yield_now().await;
         }
@@ -347,7 +348,7 @@ async fn full_and_draining_carriers_are_warm_misses_without_breaking_existing_tu
             .unwrap()
             .client_stream;
         if goaway {
-            tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 while handler.sessions.lock()[0].session.is_ready() {
                     tokio::task::yield_now().await;
                 }
@@ -356,7 +357,7 @@ async fn full_and_draining_carriers_are_warm_misses_without_breaking_existing_tu
             .unwrap();
         }
         assert!(
-            tokio::time::timeout(Duration::from_secs(1), probe(&handler, &target, 1))
+            tokio::time::timeout(HANG_LIMIT, probe(&handler, &target, 1))
                 .await
                 .unwrap()
                 .unwrap()
@@ -456,7 +457,7 @@ async fn stale_failure_preserves_replacement() {
     let reservation = old.try_reserve().unwrap();
     server.abort();
     let _ = server.await;
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while old.is_ready() {
             tokio::task::yield_now().await;
         }

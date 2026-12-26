@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 
 #[test]
 fn tun_routes_tcp_and_udp_through_wireguard_to_a_kernel_peer() -> io::Result<()> {
@@ -22,7 +23,7 @@ fn tun_routes_tcp_and_udp_through_wireguard_to_a_kernel_peer() -> io::Result<()>
                 let (_process, _config) = start_shoes_server(
                     &serde_yaml::to_string(&json!([config::client(kernel.port()?), tun,])).unwrap(),
                 )?;
-                timeout(Duration::from_secs(10), async {
+                timeout(HANG_LIMIT, async {
                     loop {
                         if let Ok(addresses) =
                             run("ip", &["-j", "-4", "address", "show", "dev", name])
@@ -140,7 +141,7 @@ fn native_ipv6_outer_transport_interoperates_with_kernel_in_both_roles() -> io::
                     if shoes_server {
                         let target: IpAddr =
                             if ipv6 { "fd88::1" } else { "10.88.0.1" }.parse().unwrap();
-                        timeout(Duration::from_secs(20), async {
+                        timeout(HANG_LIMIT, async {
                             bulk_echo(
                                 TcpStream::connect(SocketAddr::new(target, echo.tcp().port()))
                                     .await?,

@@ -828,6 +828,7 @@ mod tests {
     use crate::crypto::CryptoTlsStream;
     use crate::crypto::tls_deframer::TlsDeframer;
     use futures::task::noop_waker_ref;
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -863,7 +864,7 @@ mod tests {
             let binary_len = pack_frame(0x02, masked, payload, &mut frames[ping_len..]);
             let frames = &frames[..ping_len + binary_len];
             for split in (0..=ping_len).chain(std::iter::once(frames.len())) {
-                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::time::timeout(HANG_LIMIT, async {
                     let (io, mut peer) = tokio::io::duplex(1024);
                     let mut stream = WebsocketStream::new(
                         Box::new(io),
@@ -977,13 +978,10 @@ mod tests {
         let mut stream =
             WebsocketStream::new(Box::new(io), false, WebsocketPingType::PingFrame, &[]);
         let mut received = Vec::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            stream.read_to_end(&mut received),
-        )
-        .await
-        .expect("WebSocket reads must finish at EOF or on a protocol error")
-        .map(|_| received)
+        tokio::time::timeout(HANG_LIMIT, stream.read_to_end(&mut received))
+            .await
+            .expect("WebSocket reads must finish at EOF or on a protocol error")
+            .map(|_| received)
     }
 
     #[tokio::test]
@@ -1048,13 +1046,10 @@ mod tests {
                 writer.shutdown().await.unwrap();
             });
             let mut received = Vec::new();
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                reader.read_to_end(&mut received),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            tokio::time::timeout(HANG_LIMIT, reader.read_to_end(&mut received))
+                .await
+                .unwrap()
+                .unwrap();
             write.await.unwrap();
             assert_eq!(received, payload, "writer_is_client={writer_is_client}");
         }
@@ -1062,7 +1057,7 @@ mod tests {
 
     #[tokio::test]
     async fn control_frames_at_the_size_limit_are_accepted() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for masked in [false, true] {
                 let ping = [0x5a; MAX_CONTROL_PAYLOAD_LEN];
                 let mut frames = frame(0x89, masked, &ping);
@@ -1144,7 +1139,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_sends_buffered_frames_and_keeps_reading() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let (io, mut peer) = tokio::io::duplex(64);
             let mut stream =
                 WebsocketStream::new(Box::new(io), false, WebsocketPingType::PingFrame, &[]);

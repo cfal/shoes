@@ -1,6 +1,7 @@
 use super::super::test_gate::{GateControl, TestGate};
 use super::*;
 use crate::ip_stack::tcp_conn::TcpSocketState;
+use shoes_test_support::HANG_LIMIT;
 use smoltcp::socket::tcp::SocketBuffer as TcpSocketBuffer;
 use std::os::unix::io::IntoRawFd;
 use std::os::unix::net::{UnixDatagram, UnixStream};
@@ -184,7 +185,7 @@ async fn hard_tcp_write_errors_fail_startup_and_running_workers() {
             peer.send(&syn).unwrap();
         }
         let mut stack = TcpStackDirect::new(tun.into(), 1500);
-        let error = tokio::time::timeout(Duration::from_secs(5), async {
+        let error = tokio::time::timeout(HANG_LIMIT, async {
             if startup {
                 stack.ready().await.unwrap_err()
             } else {
@@ -293,7 +294,7 @@ async fn queued_syn_survives_delayed_handler_setup() {
             peer.send(&packet(Some((tcp.seq_number() + 1).0 as u32)))
                 .unwrap();
             let mut rx = stack.take_tcp_rx().unwrap();
-            tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 let mut flow = rx.recv().await.unwrap();
                 assert_eq!(flow.remote_addr, target);
                 let mut bytes = Vec::new();
@@ -314,7 +315,7 @@ async fn queued_syn_survives_delayed_handler_setup() {
 async fn reset_half_open_releases_admission_before_the_next_packet() {
     use tokio::io::AsyncReadExt;
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (peer, tun) = UnixDatagram::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         for (port, sequence, reset) in
@@ -420,7 +421,7 @@ async fn malformed_syns_never_publish_connections() {
         .unwrap();
     peer.send(&ack).unwrap();
     let mut rx = stack.take_tcp_rx().unwrap();
-    let _flow = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+    let _flow = tokio::time::timeout(HANG_LIMIT, rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -829,7 +830,7 @@ async fn default_admission_preserves_bursts_beyond_old_queue_and_socket_caps() {
             .unwrap();
         peer.send(&ack).unwrap();
     }
-    let connections = tokio::time::timeout(Duration::from_secs(5), async {
+    let connections = tokio::time::timeout(HANG_LIMIT, async {
         let mut connections = Vec::new();
         for _ in 0..300 {
             connections.push(rx.recv().await.unwrap());
@@ -876,7 +877,7 @@ async fn stack_retirement_resets_established_connections() {
             (syn_ack.seq_number().0 as u32).wrapping_add(1),
         )))
         .unwrap();
-        let incoming = tokio::time::timeout(Duration::from_secs(1), accepted.recv())
+        let incoming = tokio::time::timeout(HANG_LIMIT, accepted.recv())
             .await
             .unwrap()
             .unwrap();
@@ -922,13 +923,10 @@ async fn abandoned_connection_sends_reset_before_releasing_socket() {
     let acknowledgment = (syn_ack.seq_number().0 as u32).wrapping_add(1);
     peer.send(&packet(102, Some(acknowledgment), b"x")).unwrap();
     let mut incoming = rx.recv().await.unwrap();
-    tokio::time::timeout(
-        Duration::from_secs(1),
-        incoming.connection.read_exact(&mut [0]),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    tokio::time::timeout(HANG_LIMIT, incoming.connection.read_exact(&mut [0]))
+        .await
+        .unwrap()
+        .unwrap();
     drop(incoming);
 
     loop {
@@ -1413,7 +1411,7 @@ fn idle_stack_drop_does_not_require_incoming_io() {
         let _ = tx.send(());
     });
     drop(gate);
-    let result = rx.recv_timeout(Duration::from_secs(5));
+    let result = rx.recv_timeout(HANG_LIMIT);
     drop(peer);
     dropper.join().unwrap();
     assert!(result.is_ok());

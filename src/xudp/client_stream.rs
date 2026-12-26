@@ -184,12 +184,13 @@ impl AsyncMessageStream for XudpClientStream {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use std::future::poll_fn;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn new_keep_end_survive_backpressure_without_duplicate_messages() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let (inner, mut peer) = tokio::io::duplex(3);
             let target = NetLocation::from_str("127.0.0.1:443", None).unwrap();
             let mut stream = XudpClientStream::new(Box::new(inner), target);
@@ -237,7 +238,7 @@ mod tests {
 
     #[tokio::test]
     async fn fragmented_responses_keep_small_buffer_data_and_skip_controls() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let (inner, mut peer) = tokio::io::duplex(1);
             let mut stream = XudpClientStream::new(Box::new(inner), NetLocation::UNSPECIFIED);
             let writer = tokio::spawn(async move {

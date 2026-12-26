@@ -309,8 +309,9 @@ impl<S: AsyncStream> AsyncStream for H2MuxPaddingStream<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-    use tokio::time::{Duration, timeout};
+    use tokio::time::timeout;
 
     #[derive(Clone, Copy, Debug)]
     enum ResumeWrite {
@@ -321,7 +322,7 @@ mod tests {
     }
 
     async fn read_transition_preserves_outbound_frame(resume: ResumeWrite) {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let (mut inbound, reader) = duplex(16 * 1024);
             let (mut writer, mut outbound) = duplex(8);
             let initially_pending = matches!(resume, ResumeWrite::Pending);

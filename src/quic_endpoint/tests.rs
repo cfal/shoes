@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::resources::Budget;
 use bytes::Bytes;
+use shoes_test_support::HANG_LIMIT;
 use tokio::time::timeout;
 
 #[tokio::test(start_paused = true)]
@@ -61,7 +62,7 @@ async fn listener_runtime_reaps_a_completed_driver_and_its_watcher() {
 
 #[tokio::test]
 async fn network_reset_retires_external_quinn_runtime_through_dns_socket() {
-    timeout(Duration::from_secs(3), async {
+    timeout(HANG_LIMIT, async {
         let network = crate::network_tasks::NetworkLifetime::default();
         let (client_config, server_config) = configs();
         let server =
@@ -158,9 +159,7 @@ async fn endpoint_cancellation_wakes_retained_handles_before_releasing_memory() 
     server_recv.read_exact(&mut [0]).await.unwrap();
     // No close() here: channel termination must wake handles on its own.
     drop(server);
-    timeout(Duration::from_secs(3), server_conn.closed())
-        .await
-        .unwrap();
+    timeout(HANG_LIMIT, server_conn.closed()).await.unwrap();
     assert!(server_send.write_all(b"x").await.is_err());
     assert!(server_recv.read(&mut [0]).await.is_err());
     assert_eq!(
@@ -289,7 +288,7 @@ async fn pending_handshake_backlog_does_not_limit_active_connections() {
     client.set_default_client_config(client_config);
     let address = SocketAddr::from(([127, 0, 0, 1], server.local_addr().unwrap().port()));
     let mut pending = Vec::new();
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         for _ in 0..128 {
             let connecting = client.connect(address, "localhost").unwrap();
             let incoming = server.accept().await.unwrap();
@@ -327,7 +326,7 @@ async fn pending_handshake_backlog_does_not_limit_active_connections() {
             .send_datagram(Bytes::from_static(b"active"))
             .unwrap();
         assert_eq!(
-            timeout(Duration::from_secs(5), accepted.read_datagram())
+            timeout(HANG_LIMIT, accepted.read_datagram())
                 .await
                 .unwrap()
                 .unwrap(),
@@ -387,7 +386,7 @@ async fn endpoint_reservations_survive_window_reload() {
         io::ErrorKind::ConnectionRefused,
     );
     let connecting = small_client.connect(large_address, "localhost").unwrap();
-    let incoming = timeout(Duration::from_secs(5), large_server.accept())
+    let incoming = timeout(HANG_LIMIT, large_server.accept())
         .await
         .unwrap()
         .unwrap();
@@ -401,9 +400,7 @@ async fn endpoint_reservations_survive_window_reload() {
             .unwrap()
             .is_err()
     );
-    timeout(Duration::from_secs(5), small_client.wait_idle())
-        .await
-        .unwrap();
+    timeout(HANG_LIMIT, small_client.wait_idle()).await.unwrap();
     assert_eq!(crate::resources::snapshot().quic_buffer_bytes.active, 0);
 
     let small_reservation = 2 * 65536 + (512 << 10);
@@ -412,7 +409,7 @@ async fn endpoint_reservations_survive_window_reload() {
         ..Default::default()
     })
     .unwrap();
-    let (client, server) = timeout(Duration::from_secs(5), async {
+    let (client, server) = timeout(HANG_LIMIT, async {
         tokio::join!(
             async {
                 small_client
@@ -441,7 +438,7 @@ async fn endpoint_reservations_survive_window_reload() {
     );
     client.close(0u32.into(), b"done");
     drop((client, server));
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         tokio::join!(small_client.wait_idle(), small_server.wait_idle());
     })
     .await
@@ -456,7 +453,7 @@ async fn connect(
     server_budget: &Arc<Budget>,
 ) -> (quinn::Connection, quinn::Connection) {
     let address = SocketAddr::from(([127, 0, 0, 1], server.local_addr().unwrap().port()));
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         tokio::join!(
             async {
                 client
@@ -535,10 +532,10 @@ async fn churn_reservations_cover_draining_without_waiting_for_other_connections
         assert!(client_budget.acquire(1).is_none());
         assert!(server_budget.acquire(1).is_none());
 
-        let client_slot = timeout(Duration::from_secs(5), wait_for_slot(&client_budget))
+        let client_slot = timeout(HANG_LIMIT, wait_for_slot(&client_budget))
             .await
             .unwrap();
-        let server_slot = timeout(Duration::from_secs(5), wait_for_slot(&server_budget))
+        let server_slot = timeout(HANG_LIMIT, wait_for_slot(&server_budget))
             .await
             .unwrap();
         assert_eq!(live.load(Ordering::SeqCst), 0);
@@ -547,7 +544,7 @@ async fn churn_reservations_cover_draining_without_waiting_for_other_connections
             .send_datagram(Bytes::from_static(b"still active"))
             .unwrap();
         assert_eq!(
-            timeout(Duration::from_secs(1), keeper_peer.read_datagram())
+            timeout(HANG_LIMIT, keeper_peer.read_datagram())
                 .await
                 .unwrap()
                 .unwrap(),
@@ -555,12 +552,8 @@ async fn churn_reservations_cover_draining_without_waiting_for_other_connections
         );
     }
     drop((keeper, keeper_peer));
-    timeout(Duration::from_secs(5), client.wait_idle())
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(5), server.wait_idle())
-        .await
-        .unwrap();
+    timeout(HANG_LIMIT, client.wait_idle()).await.unwrap();
+    timeout(HANG_LIMIT, server.wait_idle()).await.unwrap();
     assert_eq!(client_budget.available_permits(), 2);
     assert_eq!(server_budget.available_permits(), 2);
 }
@@ -577,12 +570,8 @@ async fn reservations_survive_driver_completion_until_last_stream_handle_drops()
         .await
         .unwrap();
     connection.close(0u32.into(), b"closed with handles alive");
-    timeout(Duration::from_secs(5), client.wait_idle())
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(5), server.wait_idle())
-        .await
-        .unwrap();
+    timeout(HANG_LIMIT, client.wait_idle()).await.unwrap();
+    timeout(HANG_LIMIT, server.wait_idle()).await.unwrap();
     assert_eq!(client_budget.available_permits(), 0);
     assert_eq!(server_budget.available_permits(), 0);
     assert_eq!(live.load(Ordering::SeqCst), 1);
@@ -620,7 +609,7 @@ async fn socket_reservation_survives_draining_and_retained_streams() {
     .unwrap();
     let server_budget = Arc::new(Budget::new(Some(1)));
     let address = SocketAddr::from(([127, 0, 0, 1], server.local_addr().unwrap().port()));
-    let (connection, peer) = timeout(Duration::from_secs(5), async {
+    let (connection, peer) = timeout(HANG_LIMIT, async {
         tokio::join!(
             async { client.connect(address, "localhost").unwrap().await.unwrap() },
             async {
@@ -643,21 +632,15 @@ async fn socket_reservation_survives_draining_and_retained_streams() {
     connection.close(0u32.into(), b"closed with handles alive");
     assert_eq!(budget.available_permits(), 0);
     assert_eq!(live.load(Ordering::SeqCst), 1);
-    timeout(Duration::from_secs(5), client.wait_idle())
-        .await
-        .unwrap();
+    timeout(HANG_LIMIT, client.wait_idle()).await.unwrap();
     drop((client, connection, send));
     assert_eq!(budget.available_permits(), 0);
     assert_eq!(live.load(Ordering::SeqCst), 1);
     drop(recv);
-    let _returned = timeout(Duration::from_secs(5), wait_for_slot(&budget))
-        .await
-        .unwrap();
+    let _returned = timeout(HANG_LIMIT, wait_for_slot(&budget)).await.unwrap();
     assert_eq!(live.load(Ordering::SeqCst), 0);
     drop(peer);
-    timeout(Duration::from_secs(5), server.wait_idle())
-        .await
-        .unwrap();
+    timeout(HANG_LIMIT, server.wait_idle()).await.unwrap();
     assert_eq!(server_budget.available_permits(), 1);
 }
 
@@ -682,8 +665,6 @@ async fn failed_and_cancelled_handshakes_return_reservations() {
         .unwrap();
     drop(connecting);
     assert_eq!(budget.available_permits(), 0);
-    timeout(Duration::from_secs(5), client.wait_idle())
-        .await
-        .unwrap();
+    timeout(HANG_LIMIT, client.wait_idle()).await.unwrap();
     assert_eq!(budget.available_permits(), 1);
 }

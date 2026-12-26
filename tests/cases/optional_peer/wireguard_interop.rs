@@ -2,7 +2,7 @@ use crate::wireguard_support as config;
 use gotatun::packet::{Packet, WgKind};
 use serde_json::{Value, json};
 use shoes_test_support::{
-    port_helper::PortHelper, process::start_singbox_server_with_binary,
+    HANG_LIMIT, port_helper::PortHelper, process::start_singbox_server_with_binary,
     test_fixture::start_shoes_server, wireguard::EchoTargets,
 };
 use std::{io, path::PathBuf, time::Duration};
@@ -182,7 +182,7 @@ async fn wireguard_same_key_handoff_to_wireguard_go_preserves_timestamp_order() 
     let destination = Some("198.18.0.1".parse().unwrap());
     // The same responder retains replay state across both initiators. A +37 epoch
     // would reject wireguard-go's +10 timestamp for 27 seconds after the first handshake.
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let shoes = start_shoes_server(
             &serde_yaml::to_string(&json!([config::client(port), config::socks(shoes_entry),]))
                 .unwrap(),
@@ -236,7 +236,7 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
     };
 
     async fn wait_for_lazy_probe(probes: &mut mpsc::UnboundedReceiver<bool>) -> io::Result<()> {
-        timeout(Duration::from_secs(10), async {
+        timeout(HANG_LIMIT, async {
             while !probes.recv().await.expect("probe observer stopped") {}
         })
         .await
@@ -250,7 +250,7 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
         }
         for _ in 0..5 {
             assert_eq!(
-                timeout(Duration::from_secs(5), probes.recv())
+                timeout(HANG_LIMIT, probes.recv())
                     .await
                     .map_err(|_| io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -271,7 +271,7 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
         reset
             .send(reply)
             .map_err(|_| io::Error::other("carrier reset channel closed"))?;
-        let previous = timeout(Duration::from_secs(5), acknowledged)
+        let previous = timeout(HANG_LIMIT, acknowledged)
             .await
             .map_err(|_| {
                 io::Error::new(
@@ -280,18 +280,10 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
                 )
             })?
             .map_err(|_| io::Error::other("carrier reset acknowledgement dropped"))?;
-        timeout(
-            Duration::from_secs(5),
-            accepted.wait_for(|count| *count > previous),
-        )
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "carrier did not reconnect within 5s",
-            )
-        })?
-        .map_err(io::Error::other)?;
+        timeout(HANG_LIMIT, accepted.wait_for(|count| *count > previous))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "carrier did not reconnect"))?
+            .map_err(io::Error::other)?;
         Ok(())
     }
 
@@ -408,16 +400,16 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
                 }).await?;
                 let target = |port| std::net::SocketAddr::new("198.18.0.1".parse().unwrap(), port);
                 let mut tcp = if udp { None } else {
-                    Some(timeout(Duration::from_secs(10), shoes_test_support::wireguard::connect(
+                    Some(timeout(HANG_LIMIT, shoes_test_support::wireguard::connect(
                         entry, target(tcp_echo.local_addr().port()),
                     )).await??)
                 };
                 let association = if udp {
-                    Some(timeout(Duration::from_secs(10), Socks5UdpAssociation::connect("127.0.0.1", entry)).await??)
+                    Some(timeout(HANG_LIMIT, Socks5UdpAssociation::connect("127.0.0.1", entry)).await??)
                 } else { None };
                 let mut udp_source = None;
                 for payload in [b"before reconnect".as_slice(), b"after reconnect".as_slice()] {
-                    timeout(Duration::from_secs(10), async {
+                    timeout(HANG_LIMIT, async {
                         if let Some(stream) = &mut tcp {
                             stream.write_all(payload).await?;
                             let mut received = vec![0; payload.len()];
@@ -453,7 +445,7 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
                             io::Error::new(error.kind(), format!("{} demand: {error}", if udp { "UDP" } else { "TCP" }))
                         })?;
                         // Setup can touch demand on either side of a scheduler tick.
-                        timeout(Duration::from_secs(20), async {
+                        timeout(HANG_LIMIT, async {
                             let mut quiet = 0;
                             while quiet < 5 {
                                 if probes.recv().await.expect("probe observer stopped") {
@@ -578,7 +570,7 @@ async fn run_rekey(detour: bool) -> io::Result<()> {
             tick.tick().await;
             let rekeyed = sessions.lock().unwrap().len() > 1;
             let payload = sequence.to_be_bytes();
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 stream.write_all(&payload).await?;
                 let mut received = [0; 8];
                 stream.read_exact(&mut received).await?;

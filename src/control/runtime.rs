@@ -352,6 +352,7 @@ async fn run_owner(
 mod tests {
     use super::*;
     use crate::control::selection::SelectorDefinition;
+    use shoes_test_support::HANG_LIMIT;
 
     #[tokio::test]
     async fn connection_notes_budget_survives_reload_without_retaining_generation() {
@@ -470,7 +471,7 @@ mod tests {
 
     #[tokio::test]
     async fn activation_reconciles_latest_selection_and_saturation_cannot_block_publication() {
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let mut service = ControlService::new(ControlConfig::default()).unwrap();
             let runtime = service.runtime.clone();
             let first = generation(1);

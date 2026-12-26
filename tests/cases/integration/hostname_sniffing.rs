@@ -1,8 +1,8 @@
 use hickory_resolver::proto::op::{Edns, Message, Query, ResponseCode};
 use hickory_resolver::proto::rr::rdata::opt::EdnsOption;
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
-use shoes_test_support::port_helper::PortHelper;
 use shoes_test_support::test_fixture::start_shoes_server;
+use shoes_test_support::{HANG_LIMIT, port_helper::PortHelper};
 use std::{io, net::SocketAddrV4, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -72,7 +72,7 @@ fn dns_query(id: u16, max_frame: bool) -> Vec<u8> {
 #[tokio::test]
 async fn nested_tls_connect_inherits_fake_dns_and_sniff_but_uses_child_rules() -> io::Result<()> {
     use serde_json::json;
-    timeout(Duration::from_secs(20), async {
+    timeout(HANG_LIMIT, async {
         let cert = rcgen::generate_simple_self_signed(vec!["outer.example".into(), "sniff.invalid".into()]).map_err(io::Error::other)?;
         let files = tempfile::tempdir()?;
         let cert_path = files.path().join("cert.pem");
@@ -206,7 +206,7 @@ async fn fake_dns_sniff_routes_without_rewriting_restored_targets() -> io::Resul
             let case = format!("{protocol}/{kind}/sniff={sniff}/pipelined={pipelined}");
             eprintln!("running {case}");
             timeout(
-                Duration::from_secs(10),
+                HANG_LIMIT,
                 fake_dns_sniff_case(protocol, sniff, kind, pipelined),
             )
             .await
@@ -426,7 +426,7 @@ async fn listener_config_enables_route_only_sniffing_for_gated_and_pipelined_cli
             let case = format!("{protocol}/{kind}/sniff={sniff:?}/pipelined={pipelined}");
             eprintln!("running {case}");
             timeout(
-                Duration::from_secs(10),
+                HANG_LIMIT,
                 listener_config_case(protocol, &bytes, sniff, pipelined),
             )
             .await

@@ -1,8 +1,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde_json::{Value, json};
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -199,7 +199,7 @@ async fn echo(stream: &mut Box<dyn AsyncStream>) {
 
 #[tokio::test]
 async fn flat_round_robin_keeps_naive_prefixes_isolated() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for tls in [false, true] {
             let a = prefix(b'A', tls).await;
             let b = prefix(b'B', tls).await;
@@ -241,7 +241,7 @@ async fn flat_round_robin_keeps_naive_prefixes_isolated() {
 
 #[tokio::test]
 async fn composed_naive_prefix_selection_preserves_live_tunnels() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for kind in ["round-robin", "selector"] {
             let a = prefix(b'A', true).await;
             let b = prefix(b'B', true).await;

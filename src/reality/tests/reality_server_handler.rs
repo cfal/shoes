@@ -1,5 +1,6 @@
 use super::*;
 use crate::crypto::TlsConnection;
+use shoes_test_support::HANG_LIMIT;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -610,7 +611,7 @@ async fn authenticated_vless_handoff_flushes_buffered_response() {
         stream.read_exact(&mut response).await.unwrap();
         assert_eq!(response, [0, 0]);
     };
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         tokio::join!(server, decoy, peer);
     })
     .await
@@ -631,7 +632,7 @@ async fn fallback_preread_backpressure_does_not_block_server_response() {
     ) else {
         panic!("expected fallback session");
     };
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         tokio::join!(session, async {
             let mut response = [0; 6];
             client_peer.read_exact(&mut response).await.unwrap();
@@ -660,7 +661,7 @@ async fn fallback_preserves_preread_client_bytes() {
     ) else {
         panic!("expected fallback session");
     };
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         tokio::join!(session, async {
             client_peer.write_all(b"-live").await.unwrap();
             client_peer.shutdown().await.unwrap();

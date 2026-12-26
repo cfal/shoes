@@ -4,11 +4,12 @@ use crate::{
     tuic::client as tuic,
     wire_vectors::DATAGRAMS,
 };
+use shoes_test_support::HANG_LIMIT;
 
 // mihomo 94b13aed transport/tuic/v5/protocol.go writes the UUID and exporter consecutively.
 #[tokio::test]
 async fn tuic_commands() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (server, dialer) = endpoints();
         let pool = Pool::default();
         let protocol = protocol();

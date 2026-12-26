@@ -4,7 +4,7 @@ use hickory_resolver::proto::{
     rr::{Name, RData, RecordType},
 };
 use serde_json::json;
-use shoes_test_support::socks5::Socks5UdpAssociation;
+use shoes_test_support::{HANG_LIMIT, socks5::Socks5UdpAssociation};
 use std::{net::Ipv4Addr, os::unix::fs::PermissionsExt, process::Command, time::Duration};
 
 async fn query(port: u16, name: &str) -> Ipv4Addr {
@@ -159,7 +159,7 @@ async fn shutdown_during_reload_checkpoints_both_fake_ip_states() {
         std::fs::write(&path, config.to_string()).unwrap();
         process.signal(libc::SIGHUP);
         let mut request = [0; 48];
-        let size = tokio::time::timeout(Duration::from_secs(5), ntp.recv(&mut request))
+        let size = tokio::time::timeout(HANG_LIMIT, ntp.recv(&mut request))
             .await
             .expect("candidate did not start NTP synchronization")
             .unwrap();

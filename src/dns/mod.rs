@@ -59,7 +59,8 @@ pub(crate) fn canonical_hostname(name: &str) -> Option<String> {
 pub(crate) use guard::{SyntheticDnsAnswer, real_only};
 
 /// Binds a TCP listener and a UDP socket on one loopback port, as DNS servers listen. A
-/// free TCP port does not imply a free UDP port, so retry with new ports.
+/// free TCP port does not imply a free UDP port, so retry with new ports. Windows reserves port
+/// ranges per protocol and reports such a port as a permission error.
 #[cfg(test)]
 pub(crate) async fn bind_tcp_and_udp() -> (tokio::net::TcpListener, tokio::net::UdpSocket) {
     let ip = std::net::Ipv4Addr::LOCALHOST;
@@ -68,7 +69,11 @@ pub(crate) async fn bind_tcp_and_udp() -> (tokio::net::TcpListener, tokio::net::
         let port = tcp.local_addr().unwrap().port();
         match tokio::net::UdpSocket::bind((ip, port)).await {
             Ok(udp) => return (tcp, udp),
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                ) => {}
             Err(error) => panic!("binding UDP port {port}: {error}"),
         }
     }

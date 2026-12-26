@@ -453,7 +453,7 @@ async fn config_pipe_writer(path: &Path) -> std::fs::File {
     use std::os::unix::fs::OpenOptionsExt;
     use std::time::Duration;
 
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(shoes_test_support::HANG_LIMIT, async {
         loop {
             match std::fs::OpenOptions::new()
                 .write(true)

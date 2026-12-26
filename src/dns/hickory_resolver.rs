@@ -249,6 +249,7 @@ impl Drop for HickoryResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     async fn dot_response_after_unsolicited_burst(raw: bool) {
         use hickory_resolver::proto::{
@@ -355,22 +356,16 @@ mod tests {
 
     #[tokio::test]
     async fn dot_hostname_lookup_drains_unsolicited_burst() {
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            dot_response_after_unsolicited_burst(false),
-        )
-        .await
-        .unwrap();
+        tokio::time::timeout(HANG_LIMIT, dot_response_after_unsolicited_burst(false))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
     async fn dot_raw_exchange_drains_unsolicited_burst() {
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            dot_response_after_unsolicited_burst(true),
-        )
-        .await
-        .unwrap();
+        tokio::time::timeout(HANG_LIMIT, dot_response_after_unsolicited_burst(true))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -470,10 +465,9 @@ mod tests {
             )
             .await
             .unwrap();
-            let result =
-                tokio::time::timeout(Duration::from_secs(3), resolver.resolve_location(&location))
-                    .await
-                    .unwrap();
+            let result = tokio::time::timeout(HANG_LIMIT, resolver.resolve_location(&location))
+                .await
+                .unwrap();
             match failure {
                 Failure::NxDomain => {
                     let error = result.unwrap_err();

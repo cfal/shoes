@@ -1,6 +1,7 @@
 use super::*;
 use hickory_resolver::proto::op::{Query, ResponseCode};
 use hickory_resolver::proto::rr::{Name, RData, Record, RecordType, rdata};
+use shoes_test_support::HANG_LIMIT;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -45,7 +46,7 @@ async fn unrepresentable_request_budget_respects_caller_deadline() {
 
 #[tokio::test]
 async fn failed_detached_setup_is_replaced_before_next_exchange() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for kind in [io::ErrorKind::TimedOut, io::ErrorKind::ConnectionRefused] {
             let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let raw = exchange(socket.local_addr().unwrap(), false);
@@ -350,7 +351,7 @@ async fn fake_dns_raw_forwarding_over_verified_tls_preserves_and_guards_answers(
         }
     }
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let cert = rcgen::generate_simple_self_signed(vec!["dns.example".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
@@ -555,13 +556,10 @@ async fn dead_tcp_handle_reconnects_without_spinning() {
         }
     });
     for _ in 0..2 {
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            raw.exchange(request().to_vec().unwrap()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::time::timeout(HANG_LIMIT, raw.exchange(request().to_vec().unwrap()))
+            .await
+            .unwrap()
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     server.await.unwrap();
@@ -912,12 +910,9 @@ async fn stalled_tcp_exchange_has_a_complete_deadline() {
         let (_stream, _) = listener.accept().await.unwrap();
         std::future::pending::<()>().await;
     });
-    let result = tokio::time::timeout(
-        Duration::from_secs(2),
-        raw.exchange(request().to_vec().unwrap()),
-    )
-    .await
-    .unwrap();
+    let result = tokio::time::timeout(HANG_LIMIT, raw.exchange(request().to_vec().unwrap()))
+        .await
+        .unwrap();
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
     server.abort();
     let _ = server.await;

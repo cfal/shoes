@@ -1,15 +1,14 @@
 use super::*;
 use crate::copy_bidirectional::{copy_buffered, copy_spliceable};
+use shoes_test_support::HANG_LIMIT;
 use std::future::Future;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
 
-const DEADLINE: Duration = Duration::from_secs(20);
 const APPLICATION_DATA: &[u8] = b"\x17\x03\x03\x00\x04data";
 type Vision = VisionStream<CryptoTlsStream<Box<dyn AsyncStream>>>;
 
@@ -275,7 +274,7 @@ impl AsyncStream for GatedTcp {
 
 #[tokio::test]
 async fn two_vision_endpoints_drain_bidirectional_backpressure_before_handoff() {
-    timeout(DEADLINE, async {
+    timeout(HANG_LIMIT, async {
         for backend in BACKENDS {
             let (client_io, inbound_io) = tcp_pair().await;
             let (outbound_io, server_io) = tcp_pair().await;
@@ -461,7 +460,7 @@ async fn direct_relay(backend: Backend, is_server: bool, mode: RelayMode) {
 
 #[tokio::test]
 async fn direct_download_hands_off_client_and_server_without_more_upload() {
-    timeout(DEADLINE, async {
+    timeout(HANG_LIMIT, async {
         for backend in BACKENDS {
             for is_server in [false, true] {
                 direct_relay(backend, is_server, RelayMode::Adaptive).await;
@@ -474,7 +473,7 @@ async fn direct_download_hands_off_client_and_server_without_more_upload() {
 
 #[tokio::test]
 async fn explicit_buffered_and_hidden_tcp_paths_never_handoff() {
-    timeout(DEADLINE, async {
+    timeout(HANG_LIMIT, async {
         direct_relay(Backend::Tls13, true, RelayMode::Buffered).await;
         direct_relay(Backend::Tls13, false, RelayMode::Wrapped).await;
     })
@@ -484,7 +483,7 @@ async fn explicit_buffered_and_hidden_tcp_paths_never_handoff() {
 
 #[tokio::test]
 async fn capability_waits_for_pending_plaintext_and_transition_flush() {
-    timeout(DEADLINE, async {
+    timeout(HANG_LIMIT, async {
         for backend in BACKENDS {
             let (mut client, mut server) = vision_pair(backend, false).await;
             transfer(&mut client, &mut server, &inner_client_hello()).await;
@@ -514,7 +513,7 @@ async fn capability_waits_for_pending_plaintext_and_transition_flush() {
 
 #[tokio::test]
 async fn empty_direct_read_hands_off_even_when_read_returns_pending() {
-    timeout(DEADLINE, async {
+    timeout(HANG_LIMIT, async {
         let (mut client, mut server) = vision_pair(Backend::Tls13, false).await;
         let flight = [inner_server_hello().as_ref(), APPLICATION_DATA].concat();
         transfer(&mut server, &mut client, &flight).await;
@@ -548,7 +547,7 @@ async fn empty_direct_read_hands_off_even_when_read_returns_pending() {
 
 #[tokio::test]
 async fn half_close_before_second_direct_transition_stays_buffered() {
-    timeout(DEADLINE, async {
+    timeout(HANG_LIMIT, async {
         let (mut client, server) = vision_pair(Backend::Tls13, false).await;
         let (mut remote, mut destination) = tcp_pair().await;
         let mut witness = HandoffWitness::new(server);
@@ -581,7 +580,7 @@ async fn half_close_before_second_direct_transition_stays_buffered() {
 
 #[tokio::test]
 async fn end_and_inner_tls12_never_expose_tcp() {
-    timeout(DEADLINE, async {
+    timeout(HANG_LIMIT, async {
         for tls12 in [false, true] {
             let (mut client, mut server) = vision_pair(Backend::Tls13, false).await;
             transfer(&mut client, &mut server, &inner_client_hello()).await;

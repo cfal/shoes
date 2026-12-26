@@ -1,5 +1,6 @@
 use super::*;
 use rustls::{ClientConnection, HandshakeKind, NamedGroup, ServerConnection};
+use shoes_test_support::HANG_LIMIT;
 use std::io::{Read, Write};
 
 fn configured_groups(names: &str) -> TlsKeyExchangeGroups {
@@ -341,7 +342,7 @@ fn default_and_mixed_lists_preserve_tls12_compatibility() {
 async fn crypto_stream_handles_fragmented_hybrid_handshakes() {
     use crate::crypto::{CryptoTlsStream, TlsConnection, TlsReadMode};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for name in ["X25519MLKEM768", "SecP256r1MLKEM768"] {
             let (client, mut server) = configs(name, name);
             // Keep this tiny duplex focused on handshake fragmentation, not post-handshake tickets.
@@ -374,7 +375,7 @@ async fn crypto_stream_handles_fragmented_hybrid_handshakes() {
 
 #[tokio::test]
 async fn quic_hybrid_data_and_disjoint_group_rejection() {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for (client_name, server_name, success) in [
             ("X25519MLKEM768", "X25519MLKEM768", true),
             ("SecP256r1MLKEM768", "SecP256r1MLKEM768", true),

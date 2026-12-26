@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use shoes_test_support as common;
+use shoes_test_support::HANG_LIMIT;
 use tempfile::NamedTempFile;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
@@ -103,7 +104,7 @@ async fn expect_data(
 
 async fn receive_udp(socket: &UdpSocket, expected: &[u8]) -> TestResult<SocketAddr> {
     let mut buffer = [0; 65_536];
-    let (length, peer) = timeout(Duration::from_secs(5), socket.recv_from(&mut buffer)).await??;
+    let (length, peer) = timeout(HANG_LIMIT, socket.recv_from(&mut buffer)).await??;
     assert_eq!(&buffer[..length], expected);
     Ok(peer)
 }

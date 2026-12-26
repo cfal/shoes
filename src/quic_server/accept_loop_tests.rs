@@ -7,10 +7,10 @@ use crate::resolver::NativeResolver;
 use crate::resources::snapshot;
 use std::time::Duration;
 
+use shoes_test_support::HANG_LIMIT;
 use tokio::time::timeout;
 
 pub(super) const CHILD: &str = "SHOES_QUIC_ACCEPT_LOOP_CHILD";
-pub(super) const LIMIT: Duration = Duration::from_secs(5);
 const LOCALHOST: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 const START_ATTEMPTS: usize = 16;
 
@@ -268,7 +268,7 @@ async fn admitted(
     address: SocketAddr,
 ) -> (quinn::Endpoint, quinn::Connection) {
     let (endpoint, connecting) = dial(config, address);
-    let connection = timeout(LIMIT, connecting)
+    let connection = timeout(HANG_LIMIT, connecting)
         .await
         .expect("handshake did not complete")
         .expect("connection was refused");
@@ -277,7 +277,7 @@ async fn admitted(
 
 async fn dial_error(config: &quinn::ClientConfig, address: SocketAddr) -> quinn::ConnectionError {
     let (_endpoint, connecting) = dial(config, address);
-    timeout(LIMIT, connecting)
+    timeout(HANG_LIMIT, connecting)
         .await
         .expect("handshake did not end")
         .expect_err("handshake succeeded")
@@ -304,13 +304,13 @@ fn closed_by_server(error: &quinn::ConnectionError) -> bool {
 }
 
 async fn ended(connection: &quinn::Connection) -> quinn::ConnectionError {
-    timeout(LIMIT, connection.closed())
+    timeout(HANG_LIMIT, connection.closed())
         .await
         .expect("connection outlived its listener")
 }
 
 async fn settles(reached: impl Fn() -> bool) {
-    timeout(LIMIT, async {
+    timeout(HANG_LIMIT, async {
         while !reached() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
@@ -333,7 +333,7 @@ impl Server {
     /// Cancels the remaining drivers and waits for the tasks tracked by the network lifetime.
     async fn retire(self) {
         self.lifetime.cancel();
-        timeout(LIMIT, self.lifetime.wait())
+        timeout(HANG_LIMIT, self.lifetime.wait())
             .await
             .expect("a task outlived its listener");
     }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::wire_vectors::DATAGRAMS;
+use shoes_test_support::HANG_LIMIT;
 // sing-quic accepts the empty address marker independently of the fragment index.
 #[tokio::test]
 async fn address_boundaries() {
@@ -48,7 +49,7 @@ async fn server_fragment_bytes() {
 async fn connect_commands() {
     use crate::client_proxy_selector::{ConnectAction, ConnectRule};
     use tokio::io::AsyncReadExt;
-    timeout(Duration::from_secs(10), async {
+    timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target =
             NetLocation::from_str(&listener.local_addr().unwrap().to_string(), None).unwrap();
@@ -108,7 +109,7 @@ async fn connect_commands() {
 #[tokio::test]
 async fn heartbeat_datagrams() {
     use bytes::Bytes;
-    timeout(Duration::from_secs(10), async {
+    timeout(HANG_LIMIT, async {
         let (server, client) = crate::quic_endpoint::test_endpoints();
         let (sender, receiver) = crate::quic_client::test_connection_pair(&server, &client).await;
         let heartbeat = &[5, 4][..];

@@ -177,6 +177,7 @@ impl UdpPoller for HoppingPoller {
 mod tests {
     use super::*;
     use quinn::Runtime;
+    use shoes_test_support::HANG_LIMIT;
 
     #[tokio::test]
     async fn idle_poller_does_not_retain_old_sockets_and_failed_hops_keep_current() {
@@ -232,7 +233,7 @@ mod tests {
 
     #[tokio::test]
     async fn hops_refresh_poller_and_drain_previous_socket() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let peer = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
             let address = SocketAddr::from(([127, 0, 0, 1], peer.local_addr().unwrap().port()));
             let factory: SocketFactory = Arc::new(|| {

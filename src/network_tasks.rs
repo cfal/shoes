@@ -186,6 +186,7 @@ pub(crate) fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[tokio::test]
     async fn unmanaged_work_does_not_register_a_network_lifetime() {
@@ -250,7 +251,7 @@ mod tests {
 
     #[tokio::test]
     async fn completion_drivers_survive_cancellation_and_are_awaited() {
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let network = NetworkTasks::default();
             let (started, ready) = tokio::sync::oneshot::channel();
             let (release, released) = tokio::sync::oneshot::channel();
@@ -278,7 +279,7 @@ mod tests {
 
     #[tokio::test]
     async fn inherited_cleanup_survives_owner_drop_while_descendants_are_cancelled() {
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let network = NetworkLifetime::default();
             let context = network.0.clone();
             let (started, ready) = tokio::sync::oneshot::channel();

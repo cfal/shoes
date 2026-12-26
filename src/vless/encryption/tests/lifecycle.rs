@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufStream, DuplexStream, ReadBuf,
 };
@@ -130,7 +131,7 @@ async fn concurrent_cold_and_warm_connections_transfer_full_duplex_and_half_clos
                     tokio::join!(client, server);
                 });
             }
-            tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 while let Some(result) = tasks.join_next().await {
                     result.unwrap();
                 }

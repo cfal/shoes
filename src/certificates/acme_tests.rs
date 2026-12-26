@@ -5,6 +5,7 @@ use super::*;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde_json::{Value, json};
+use shoes_test_support::HANG_LIMIT;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -981,7 +982,7 @@ async fn issuance_roundtrip(tls_alpn: bool) {
     let worker_source = source.clone();
     let worker_config = config.clone();
     renewal.spawn(async move { run(worker_source, &worker_config, Default::default()).await });
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             if load(&config)
                 .unwrap()
@@ -1020,7 +1021,7 @@ async fn tls_alpn01_issuance_renewal_restart_and_outage() {
 
 #[tokio::test]
 async fn ari_window_and_retry_after_survive_restart() {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut fixture = Fixture::new(listener.local_addr().unwrap(), false).await;
@@ -1087,7 +1088,7 @@ async fn ari_window_and_retry_after_survive_restart() {
 
 #[tokio::test]
 async fn malformed_directory_nonce_url_backs_off_and_recovers() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut fixture = Fixture::new(listener.local_addr().unwrap(), false).await;
@@ -1312,7 +1313,7 @@ async fn optional_ari_setup_timeout_and_unsupported_leave_mandatory_policy_untou
 
 #[tokio::test]
 async fn order_metadata_is_operation_local_and_nonce_404_does_not_delete_order() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut fixture = Fixture::new(listener.local_addr().unwrap(), false).await;
@@ -1370,7 +1371,7 @@ async fn order_metadata_is_operation_local_and_nonce_404_does_not_delete_order()
 
 #[tokio::test]
 async fn pending_authorization_and_challenge_hints_survive_restart() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for (processing, authorization_hint, challenge_hint) in [
             (true, Some(900), None),
             (false, Some(900), None),
@@ -1434,7 +1435,7 @@ async fn authorization_hint_is_durable_before_challenge_submission_completes() {
     let source = Source::new("fixture".into(), super::super::Spec::Acme(config.clone())).unwrap();
     let mut scheduler = Scheduler::new();
     let mut turn = Box::pin(scheduler.turn(&source, &config));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             tokio::select! {
                 result = &mut turn => panic!("stalled submission completed: {result:?}"),
@@ -1462,7 +1463,7 @@ async fn authorization_hint_is_durable_before_challenge_submission_completes() {
 
 #[tokio::test]
 async fn order_hints_survive_persistence_and_challenge_preparation_failures() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for mode in [
             "create",
             "missing",
@@ -1555,7 +1556,7 @@ async fn order_hints_survive_persistence_and_challenge_preparation_failures() {
 
 #[tokio::test]
 async fn retry_after_overflow_does_not_stop_issuance_or_ari() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut fixture = Fixture::new(listener.local_addr().unwrap(), false).await;
@@ -1601,7 +1602,7 @@ async fn retry_after_overflow_does_not_stop_issuance_or_ari() {
 
 #[tokio::test]
 async fn successful_order_retry_after_is_persisted_and_respected_on_restart() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut fixture = Fixture::new(listener.local_addr().unwrap(), false).await;
@@ -1619,7 +1620,7 @@ async fn successful_order_retry_after_is_persisted_and_respected_on_restart() {
         let worker_config = config.clone();
         let worker_source = source.clone();
         workers.spawn(async move { run(worker_source, &worker_config, Default::default()).await });
-        let retry_at = tokio::time::timeout(Duration::from_secs(8), async {
+        let retry_at = tokio::time::timeout(HANG_LIMIT, async {
             loop {
                 if let Some(state) = load(&config).unwrap()
                     && state.retry_at >= now() + 890
@@ -1665,7 +1666,7 @@ async fn successful_order_retry_after_is_persisted_and_respected_on_restart() {
 
 #[tokio::test]
 async fn finalize_and_restored_order_retry_after_prevent_early_polls() {
-    tokio::time::timeout(Duration::from_secs(12), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut fixture = Fixture::new(listener.local_addr().unwrap(), false).await;
@@ -1728,7 +1729,7 @@ async fn finalize_and_restored_order_retry_after_prevent_early_polls() {
 
 #[tokio::test]
 async fn pending_order_deferral_keeps_challenges_until_cancelled() {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for tls_alpn in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1866,7 +1867,7 @@ async fn missing_orders_and_invalid_authorizations_recover_without_an_extra_fail
 
 #[tokio::test]
 async fn resumed_processing_challenges_are_served_without_resubmission() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut fixture = Fixture::new(listener.local_addr().unwrap(), false).await;
@@ -1914,7 +1915,7 @@ async fn resumed_processing_challenges_are_served_without_resubmission() {
 
 #[tokio::test]
 async fn untrusted_ca_and_unaccepted_terms_never_register() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let mut fixture = Fixture::new("127.0.0.1:9".parse().unwrap(), false).await;
         let config = fixture.config(directory.path(), false);
@@ -2006,7 +2007,7 @@ async fn deferred_retries_do_not_reset_failure_backoff() {
 
 #[tokio::test]
 async fn tls_challenge_selection_never_dispatches_or_changes_normal_certificate() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let config = AcmeConfig {

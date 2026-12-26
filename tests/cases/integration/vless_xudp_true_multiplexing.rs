@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use shoes_test_support as common;
+use shoes_test_support::HANG_LIMIT;
 use tokio::time::{Instant, timeout_at};
 
 use common::certs::generate_test_cert_files;
@@ -105,7 +106,7 @@ async fn one_socks_association_reaches_multiple_xudp_destinations() -> TestResul
             .await?;
     }
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANG_LIMIT;
     let mut responses = HashSet::new();
     for _ in cases {
         let mut buffer = [0; 65_536];

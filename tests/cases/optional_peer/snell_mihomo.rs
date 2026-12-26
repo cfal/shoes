@@ -1,7 +1,7 @@
 use std::error::Error;
-use std::time::Duration;
 
 use shoes_test_support as common;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
@@ -25,7 +25,7 @@ async fn roundtrip(version: u8, cipher: &str) -> Result<(), Box<dyn Error>> {
     .await?;
     ports.wait_for_all_ports().await?;
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut stream =
             BufReader::new(TcpStream::connect((client_ip.as_str(), client_port)).await?);
         let destination = tcp_echo.local_addr();

@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -27,7 +28,7 @@ impl Flow {
             tokio::net::TcpSocket::new_v4()?
         };
         tcp.bind(bind)?;
-        let tcp = tokio::time::timeout(Duration::from_secs(3), tcp.connect(target))
+        let tcp = tokio::time::timeout(HANG_LIMIT, tcp.connect(target))
             .await
             .map_err(|error| io::Error::other(format!("TCP connect {target}: {error}")))??;
         let udp = UdpSocket::bind(bind).await?;
@@ -41,12 +42,12 @@ impl Flow {
         const PAYLOAD: &[u8] = b"native-route-fallback";
         self.tcp.write_all(PAYLOAD).await?;
         let mut bytes = [0; PAYLOAD.len()];
-        tokio::time::timeout(Duration::from_secs(3), self.tcp.read_exact(&mut bytes))
+        tokio::time::timeout(HANG_LIMIT, self.tcp.read_exact(&mut bytes))
             .await
             .map_err(|error| io::Error::other(format!("TCP payload: {error}")))??;
         assert_eq!(&bytes, PAYLOAD);
         self.udp.send(PAYLOAD).await?;
-        let length = tokio::time::timeout(Duration::from_secs(3), self.udp.recv(&mut bytes))
+        let length = tokio::time::timeout(HANG_LIMIT, self.udp.recv(&mut bytes))
             .await
             .map_err(|error| io::Error::other(format!("UDP payload: {error}")))??;
         assert_eq!(&bytes[..length], PAYLOAD);
@@ -118,7 +119,7 @@ pub(super) async fn proxy_delivery() -> io::Result<()> {
         .kill_on_drop(true)
         .spawn()?;
     let mut output = tokio::io::BufReader::new(proxy.stdout.take().unwrap());
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut line = String::new();
         loop {
             line.clear();
@@ -301,8 +302,7 @@ async fn noncapture() -> io::Result<()> {
     for (client, peer) in &replied {
         peer.send_to(b"native-reply", client.local_addr()?).await?;
         let mut bytes = [0; 32];
-        let length =
-            tokio::time::timeout(Duration::from_secs(3), client.recv(&mut bytes)).await??;
+        let length = tokio::time::timeout(HANG_LIMIT, client.recv(&mut bytes)).await??;
         assert_eq!(&bytes[..length], b"native-reply");
     }
     native.extend(replied);

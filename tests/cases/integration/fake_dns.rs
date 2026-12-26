@@ -6,11 +6,11 @@ use std::time::Duration;
 use hickory_resolver::proto::op::{Message, Query, ResponseCode};
 use hickory_resolver::proto::rr::{Name, RData, Record, RecordType, rdata::A};
 use serde_json::json;
-use shoes_test_support::certs::generate_test_cert_files;
 use shoes_test_support::port_helper::PortHelper;
 use shoes_test_support::socks5::{Socks5UdpAssociation, SocksDestination, encode_udp_datagram};
 use shoes_test_support::test_fixture::{start_shoes_server, start_singbox_server};
 use shoes_test_support::test_servers::start_udp_echo_server_with_suffix;
+use shoes_test_support::{HANG_LIMIT, certs::generate_test_cert_files};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const UUID: &str = "b85798ef-e9dc-46a4-9a87-8da4499d36d0";
@@ -35,11 +35,8 @@ async fn send(
         )
         .await?;
     let mut bytes = [0; 65536];
-    let (len, relay) = tokio::time::timeout(
-        Duration::from_secs(5),
-        association.socket().recv_from(&mut bytes),
-    )
-    .await??;
+    let (len, relay) =
+        tokio::time::timeout(HANG_LIMIT, association.socket().recv_from(&mut bytes)).await??;
     assert_eq!(relay, association.relay_addr());
     let header = encode_udp_datagram(&target, b"")?;
     assert!(
@@ -380,7 +377,7 @@ async fn h2mux_udp_fake_dns() -> Result<()> {
 #[tokio::test]
 async fn port_53_interception_does_not_probe_or_forward_non_dns() -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for (enabled, payload) in [
             (false, vec![0, 3, 1, 2, 3]),
             (true, vec![0, 3, 1, 2, 3]),

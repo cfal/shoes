@@ -1,5 +1,6 @@
 use super::*;
 use async_trait::async_trait;
+use shoes_test_support::HANG_LIMIT;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -88,7 +89,7 @@ async fn tcp_preparation_defers_live_automatic_ports_without_retaining_them() {
 #[tokio::test]
 async fn tcp_preparation_defers_ipv4_mapped_listener_transitions() {
     use tokio::io::AsyncReadExt;
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         for (old_ip, new_ip) in [
             ("127.0.0.1", "::ffff:127.0.0.1"),
             ("::ffff:127.0.0.1", "127.0.0.1"),
@@ -128,7 +129,7 @@ async fn tcp_preparation_defers_ipv4_mapped_listener_transitions() {
 async fn fake_dns_udp_modes() {
     use crate::routing::ingress::tests::{PacketMode, UdpCase, UdpFixture};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    timeout(Duration::from_secs(10), async {
+    timeout(HANG_LIMIT, async {
         for fixed in [false, true] {
             for case in UdpCase::ALL {
                 let mut tasks = tokio::task::JoinSet::new();
@@ -234,7 +235,7 @@ impl TcpServerHandler for BufferedUdpHandler {
 async fn udp_sniff_flushes_buffered_success_before_waiting_for_a_packet() {
     use crate::routing::ingress::tests::{PacketMode, UdpCase, UdpFixture};
     use tokio::io::AsyncReadExt;
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         let mut tasks = tokio::task::JoinSet::new();
         let fixture = UdpFixture::new(UdpCase::Stun, &mut tasks).await;
         let handler = Arc::new(BufferedUdpHandler {
@@ -268,7 +269,7 @@ async fn udp_sniff_flushes_buffered_success_before_waiting_for_a_packet() {
 async fn udp_sniff_failures_close_after_buffered_success_without_another_response() {
     use crate::routing::ingress::tests::{PacketMode, protocol_failure_selector};
     use tokio::io::AsyncReadExt;
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         for (failure, kind, message) in [
             (
                 "block",
@@ -346,7 +347,7 @@ impl TcpServerHandler for FlushOnlyHandler {
 #[tokio::test]
 async fn sniff_flushes_buffered_inbound_without_an_explicit_reply() {
     use tokio::io::AsyncReadExt;
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         let mut tasks = tokio::task::JoinSet::new();
         let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
         let (selector, resolver) =
@@ -506,7 +507,7 @@ async fn cancelled_flow_drops_a_blocked_initial_response() {
 #[tokio::test]
 async fn fixed_tcp_releases_setup_owners_before_relay_and_half_close() {
     use tokio::io::AsyncReadExt;
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         let (inbound, mut peer) = tokio::io::duplex(64);
         let (outbound, mut target) = tokio::io::duplex(64);
         let chain = ClientProxyChain::new(
@@ -652,16 +653,13 @@ async fn protocol_response_precedes_chained_greeting() {
         process_stream(server, handler, resolver).await.unwrap();
     });
     let mut response = [0; 21];
-    timeout(Duration::from_secs(3), peer.read_exact(&mut response))
+    timeout(HANG_LIMIT, peer.read_exact(&mut response))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(&response, b"responsegreetinglater");
     drop(peer);
-    while let Some(result) = timeout(Duration::from_secs(3), tasks.join_next())
-        .await
-        .unwrap()
-    {
+    while let Some(result) = timeout(HANG_LIMIT, tasks.join_next()).await.unwrap() {
         result.unwrap();
     }
 }
@@ -671,7 +669,7 @@ async fn reply_gated_socks_and_connect_sniff_route_and_preserve_proxy_ip() {
     use super::super::ingress::tests::{TARGET, socks_target};
     use tokio::io::AsyncReadExt;
     for socks in [true, false] {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let mut tasks = tokio::task::JoinSet::new();
             let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
             let (selector, resolver) = socks_target(hello.clone(), &mut tasks).await;
@@ -738,7 +736,7 @@ async fn coalesced_connect_dns_pipeline_drains_replies_during_prefix_replay() {
     use hickory_resolver::proto::rr::{Name, RecordType};
     use tokio::io::AsyncReadExt;
 
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         let resolver: Arc<dyn Resolver> = Arc::new(PendingResolver);
         let context =
             Arc::new(crate::dns::DnsContext::new(Default::default(), resolver.clone()).unwrap());
@@ -860,7 +858,7 @@ async fn sniff_failures_close_socks_and_connect_without_a_second_reply() {
     use tokio::io::AsyncReadExt;
     for socks in [true, false] {
         for blocked in [true, false] {
-            timeout(Duration::from_secs(5), async {
+            timeout(HANG_LIMIT, async {
                 let selector = failure_selector(true, blocked);
                 let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
                 let handler: Arc<dyn TcpServerHandler> = if socks {
@@ -926,7 +924,7 @@ async fn sniff_failures_close_socks_and_connect_without_a_second_reply() {
 async fn socks_dial_failures_flush_exact_reply_before_eof() {
     use super::super::ingress::tests::failure_selector_with_error;
     use tokio::io::AsyncReadExt;
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         for (blocked, kind, expected) in [
             (true, io::ErrorKind::Other, 2),
             // A local firewall can deny a dial independently of routing.
@@ -1553,7 +1551,7 @@ async fn unix_listener_permission_changes_require_restart_across_aliases() -> io
     let mut next = TcpListeners::prepare(&same, &previous, &[])?;
     let inherited = next.unix.bind(&alternate, policy)?;
     assert!(Arc::ptr_eq(&original, &inherited));
-    timeout(Duration::from_secs(1), inherited.listener.accept()).await??;
+    timeout(HANG_LIMIT, inherited.listener.accept()).await??;
     let after = path.symlink_metadata()?;
     assert_eq!((after.ino(), after.mode()), (before.ino(), before.mode()));
     Ok(())
@@ -1595,7 +1593,7 @@ async fn unix_listener_rechecks_paths_and_rejects_duplicates() -> io::Result<()>
     let other = tokio::net::UnixListener::bind(&path)?;
     assert!(previous.unix.bind(&path, None).is_err());
     let _peer = tokio::net::UnixStream::connect(&path).await?;
-    timeout(Duration::from_secs(1), other.accept()).await??;
+    timeout(HANG_LIMIT, other.accept()).await??;
 
     std::fs::remove_file(&path)?;
     let file = directory.path().join("file");
@@ -1642,7 +1640,7 @@ async fn unix_listener_inherits_alias_and_rejects_renamed_parent_before_retireme
         assert!(prepare(&original).is_err());
         assert!(prepare(&moved).is_err());
         let _client = tokio::net::UnixStream::connect(&moved).await?;
-        timeout(Duration::from_secs(1), live.listener.accept()).await??;
+        timeout(HANG_LIMIT, live.listener.accept()).await??;
 
         std::fs::create_dir(&parent)?;
         std::fs::write(&original, "unrelated")?;
@@ -1667,7 +1665,7 @@ async fn unix_listener_abstract_names_are_not_normalized_as_paths() -> io::Resul
     let inherited = next.unix.bind(names[0].as_ref(), None)?;
     assert!(Arc::ptr_eq(&first, &inherited));
     drop((first, listeners));
-    timeout(Duration::from_secs(1), inherited.listener.accept()).await??;
+    timeout(HANG_LIMIT, inherited.listener.accept()).await??;
 
     let duplicate = [configs[0].clone(), configs[0].clone()];
     assert_eq!(
