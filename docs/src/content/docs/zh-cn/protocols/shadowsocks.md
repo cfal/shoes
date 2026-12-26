@@ -44,4 +44,4 @@ protocol:
 
 客户端上的 `udp_enabled: true` 使用与 SagerNet UDP-over-TCP 相同的身份握手，并且需要支持 UoT 的上游。它不启用本机 SS2022 UDP。请参阅[示例/shadowsocks-2022-client.yaml](/zh-cn/examples/shadowsocks-2022-client/)。
 
-`h2mux` 适用于所有加密方式，包括 SS2022 身份链。启用 H2MUX 后，UDP 与 sing-box 一样通过其流传输，而不使用 UDP-over-TCP，并且客户端的 `udp_enabled: false` 不会关闭它。请参阅 [H2MUX](/zh-cn/protocols/h2mux/)。
+`h2mux` 也适用于 SS2022 身份链。启用后，UDP 通过 H2MUX 流传输，而不使用 UDP-over-TCP。请参阅 [H2MUX](/zh-cn/protocols/h2mux/)。

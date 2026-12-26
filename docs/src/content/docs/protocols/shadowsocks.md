@@ -53,6 +53,5 @@ identity chains in server configurations.
 UDP-over-TCP and requires a UoT-capable upstream. It does not enable native
 SS2022 UDP. See [examples/shadowsocks-2022-client.yaml](/examples/shadowsocks-2022-client/).
 
-`h2mux` works with every cipher, including SS2022 identity chains. With H2MUX on,
-UDP travels in its streams instead of UDP-over-TCP, as in sing-box, and the
-client's `udp_enabled: false` does not turn it off. See [H2MUX](/protocols/h2mux/).
+`h2mux` also works with SS2022 identity chains. UDP then uses H2MUX streams instead
+of UDP-over-TCP. See [H2MUX](/protocols/h2mux/).

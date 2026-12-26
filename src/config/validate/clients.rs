@@ -146,12 +146,7 @@ pub(in crate::config) fn validate_client_layer(
         ClientProxyConfig::SudokuMask(config) => {
             config.prepare()?;
         }
-        ClientProxyConfig::Shadowsocks { config, h2mux, .. } => {
-            config.validate_keys()?;
-            if let Some(h2mux) = h2mux {
-                h2mux.reuse_limits()?;
-            }
-        }
+        ClientProxyConfig::Shadowsocks { config, .. } => config.validate_keys()?,
         ClientProxyConfig::Snell {
             config: crate::config::types::ShadowsocksConfig::Aead2022 { .. },
             ..
@@ -202,18 +197,6 @@ pub(in crate::config) fn validate_client_layer(
                 .map_err(std::io::Error::other)?;
         }
 
-        ClientProxyConfig::Vless {
-            h2mux: Some(h2mux), ..
-        }
-        | ClientProxyConfig::Vmess {
-            h2mux: Some(h2mux), ..
-        }
-        | ClientProxyConfig::Trojan {
-            h2mux: Some(h2mux), ..
-        } => {
-            h2mux.reuse_limits()?;
-        }
-
         ClientProxyConfig::Xhttp(_)
         | ClientProxyConfig::Reality { .. }
         | ClientProxyConfig::Vless { .. }
@@ -229,6 +212,9 @@ pub(in crate::config) fn validate_client_layer(
         | ClientProxyConfig::PortForward {}
         | ClientProxyConfig::Anytls { .. }
         | ClientProxyConfig::Naiveproxy { .. } => {}
+    }
+    if let Some(h2mux) = client_proxy_config.h2mux() {
+        h2mux.reuse_limits()?;
     }
     Ok(())
 }
