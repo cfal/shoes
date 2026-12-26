@@ -58,6 +58,8 @@ jobs:
     needs: version
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    outputs:
+      archives: ${{ strategy.job-total }}
     strategy:
       fail-fast: false
       matrix:
@@ -84,16 +86,12 @@ jobs:
             os: ubuntu-24.04
             use_cross: false
             build_std: true
-            mips_arch: mips
-            mips_endian: MSB
             openwrt_target: ath79/generic
             openwrt_sha256: 2bf7edd6dcacbd7e2b604892fa41fc20885605bd941104fe6bd720962a21ff9c
           - target: mipsel-unknown-linux-musl
             os: ubuntu-24.04
             use_cross: false
             build_std: true
-            mips_arch: mipsel
-            mips_endian: LSB
             openwrt_target: ramips/mt7621
             openwrt_sha256: dcedd8bae6d73a4ae46530097cb97789a711a1b598473545c2fbb7521301a0e7
           - target: x86_64-pc-windows-msvc
@@ -131,19 +129,19 @@ jobs:
       - name: Install pinned MIPS toolchain and QEMU
         if: matrix.build_std
         env:
-          MIPS_ARCH: ${{ matrix.mips_arch }}
           OPENWRT_TARGET: ${{ matrix.openwrt_target }}
           OPENWRT_SHA256: ${{ matrix.openwrt_sha256 }}
         run: |
           sudo apt-get update
           sudo apt-get install --yes qemu-user-static zstd
+          mips_arch=${TARGET%%-*}
           sdk="openwrt-toolchain-25.12.7-${OPENWRT_TARGET//\//-}_gcc-14.3.0_musl.Linux-x86_64"
           curl --fail --location --retry 3 \
             "https://downloads.openwrt.org/releases/25.12.7/targets/$OPENWRT_TARGET/$sdk.tar.zst" \
             --output "$RUNNER_TEMP/mips-toolchain.tar.zst"
           echo "$OPENWRT_SHA256  $RUNNER_TEMP/mips-toolchain.tar.zst" | sha256sum --check --strict
           tar --zstd -xf "$RUNNER_TEMP/mips-toolchain.tar.zst" -C "$RUNNER_TEMP"
-          staging="$RUNNER_TEMP/$sdk/toolchain-${MIPS_ARCH}_24kc_gcc-14.3.0_musl"
+          staging="$RUNNER_TEMP/$sdk/toolchain-${mips_arch}_24kc_gcc-14.3.0_musl"
           mkdir -p "$RUNNER_TEMP/mips-native"
           # Rust's musl std requests libunwind; this SDK supplies GCC's unwinder.
           printf 'GROUP(-lgcc_eh -lgcc)\n' > "$RUNNER_TEMP/mips-native/libunwind.a"
@@ -152,10 +150,10 @@ jobs:
           cargo_env="CARGO_TARGET_${target_env^^}"
           {
             echo "STAGING_DIR=$staging"
-            echo "CC_${target_env}=${MIPS_ARCH}-openwrt-linux-musl-gcc"
-            echo "CXX_${target_env}=${MIPS_ARCH}-openwrt-linux-musl-g++"
-            echo "AR_${target_env}=${MIPS_ARCH}-openwrt-linux-musl-ar"
-            echo "${cargo_env}_LINKER=${MIPS_ARCH}-openwrt-linux-musl-gcc"
+            echo "CC_${target_env}=${mips_arch}-openwrt-linux-musl-gcc"
+            echo "CXX_${target_env}=${mips_arch}-openwrt-linux-musl-g++"
+            echo "AR_${target_env}=${mips_arch}-openwrt-linux-musl-ar"
+            echo "${cargo_env}_LINKER=${mips_arch}-openwrt-linux-musl-gcc"
             echo "${cargo_env}_RUSTFLAGS=-C target-feature=+crt-static -C link-self-contained=no -L native=$RUNNER_TEMP/mips-native -C link-arg=-lgcc"
           } >> "$GITHUB_ENV"
 
@@ -232,11 +230,13 @@ jobs:
       - name: Verify MIPS ABI and smoke-test packaged binary
         if: matrix.build_std
         timeout-minutes: 5
-        env:
-          MIPS_ARCH: ${{ matrix.mips_arch }}
-          MIPS_ENDIAN: ${{ matrix.mips_endian }}
         run: |
-          file smoke/shoes | grep -F "ELF 32-bit $MIPS_ENDIAN executable, MIPS, MIPS32 rel2"
+          mips_arch=${TARGET%%-*}
+          case "$mips_arch" in
+            mips) endian=MSB ;;
+            mipsel) endian=LSB ;;
+          esac
+          file smoke/shoes | grep -F "ELF 32-bit $endian executable, MIPS, MIPS32 rel2"
           readelf -h smoke/shoes | grep -E 'Flags:.*o32, mips32r2'
           readelf -A smoke/shoes | grep -F 'Tag_GNU_MIPS_ABI_FP: Soft float'
           readelf -l -d smoke/shoes > "$RUNNER_TEMP/mips-elf.txt"
@@ -244,7 +244,7 @@ jobs:
             echo "MIPS executable must be fully static" >&2
             exit 1
           fi
-          python3 scripts/smoke-release.py "$ARCHIVE" "qemu-$MIPS_ARCH-static" -cpu 24Kc
+          python3 scripts/smoke-release.py "$ARCHIVE" "qemu-$mips_arch-static" -cpu 24Kc
 
       - name: Smoke-test packaged binary (cross/QEMU)
         if: matrix.use_cross
@@ -307,7 +307,7 @@ jobs:
       - name: Verify notices and checksum final archives
         run: |
           archives=(release-artifacts/shoes-*.tar.gz release-artifacts/shoes-*.zip)
-          test "${#archives[@]}" -eq 11
+          test "${#archives[@]}" -eq "${{ needs.build.outputs.archives }}"
           for archive in "${archives[@]}"; do
             python3 scripts/check-release-notices.py "$archive"
           done
