@@ -1,6 +1,8 @@
 use std::{
     io,
     net::{IpAddr, SocketAddr},
+    sync::atomic::Ordering,
+    time::Duration,
 };
 use tokio::task::JoinHandle;
 
@@ -11,7 +13,7 @@ use crate::{
     config::tun::TunResourceLimits,
     http2::stream::H2MultiStream,
     ip_stack::{
-        driver::{PacketStack, StackHandle},
+        driver::{FlowCounts, PacketDrops, PacketStack, StackHandle},
         packet::PacketBuffer,
     },
 };
@@ -133,8 +135,22 @@ impl Drop for StackOwner {
     fn drop(&mut self) {
         // PacketStack joins its driver thread, even when forwarding was aborted.
         let stack = self.0.take().unwrap();
-        tokio::task::spawn_blocking(move || drop(stack));
+        tokio::task::spawn_blocking(move || {
+            report(&stack.counts, &stack.drops, "shutdown");
+            drop(stack);
+        });
     }
+}
+
+fn report(counts: &FlowCounts, drops: &PacketDrops, event: &str) {
+    log::info!(
+        "MASQUE {event} tcp_flows={} outbound_udp_flows={} {} tcp_expired={} tcp_limit_rejected={}",
+        counts.tcp.load(Ordering::Relaxed),
+        counts.outbound_udp.load(Ordering::Relaxed),
+        drops,
+        counts.tcp_expired.load(Ordering::Relaxed),
+        counts.tcp_limit_rejected.load(Ordering::Relaxed),
+    );
 }
 
 enum Half<'a, T> {
@@ -185,7 +201,17 @@ async fn forward(
             stack.handle.wake.notify();
         }
     };
+    let stats = async {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            report(&stack.counts, &stack.drops, "periodic");
+        }
+    };
     let result: io::Result<()> = tokio::select! {
+        _ = stats => Ok(()),
         result = outbound => result,
         result = inbound => result,
         _ = &mut stack.done => Ok(()),
@@ -198,7 +224,6 @@ async fn forward(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use crate::masque::http2_tests::setup;
 
     #[tokio::test]
