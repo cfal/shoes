@@ -62,9 +62,6 @@ pub(in crate::config) fn resolve_client_config(
     crate::quic_client::validate(&client_config, true)?;
     if let ClientProxyConfig::Masque(config) = &mut client_config.protocol {
         use crate::config::composition::invalid;
-        if !cfg!(unix) {
-            return Err(invalid("MASQUE requires Unix"));
-        }
         if client_config.transport != config.network.transport()
             || client_config.tcp_settings.is_some()
             || client_config.quic_settings.is_some()
@@ -206,7 +203,6 @@ pub(in crate::config) fn resolve_client_config(
             }
         }
         normalize_fingerprints(&mut config.server_fingerprints, "Server")?;
-        #[cfg(unix)]
         crate::masque::validate_config(config)?;
     }
     let mut resolved_carrier = None;
@@ -420,7 +416,7 @@ fn validate_client_certificates(
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod masque_client_tests {
     use super::*;
     use serde_json::{Value, json};

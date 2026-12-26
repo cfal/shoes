@@ -18,7 +18,7 @@ pub(crate) fn supports_udp_offline(
     let mut supported = false;
     for config in crate::config::composition::final_clients(&chain.hops) {
         if let crate::config::ResolvedClientProxyConfig::Masque(settings) = &config.protocol {
-            supported |= settings.network != crate::config::MasqueNetwork::H3L4Proxy;
+            supported |= settings.network.supports_udp();
             continue;
         }
         supported |= config.protocol.is_direct()
