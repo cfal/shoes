@@ -40,7 +40,7 @@ pub mod xhttp;
 pub use clash_api::{CacheFileConfig, ClashApiConfig, ControlConfig};
 #[allow(unused_imports)]
 pub use client::{
-    ClientConfig, ClientProxyConfig, H2MuxConfig, HttpVersion, TlsClientConfig,
+    ClientConfig, ClientProxyConfig, H2MuxConfig, HttpVersion, MasqueClientConfig, TlsClientConfig,
     WebsocketClientConfig,
 };
 pub use common::DEFAULT_REALITY_SHORT_ID;

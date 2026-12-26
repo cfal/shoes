@@ -41,6 +41,7 @@ pub enum InitialHopEntry {
     /// Connects directly to the next hop's proxy or final destination.
     Direct(Arc<dyn SocketConnector>),
     Wireguard(Arc<dyn SocketConnector>),
+    Masque(Arc<dyn SocketConnector>),
 
     /// Proxy connection - socket + protocol setup paired together.
     /// Socket connects to proxy_location, then protocol wraps the stream.
@@ -54,6 +55,7 @@ impl std::fmt::Debug for InitialHopEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             InitialHopEntry::Direct(socket) => f.debug_tuple("Direct").field(socket).finish(),
+            InitialHopEntry::Masque(socket) => f.debug_tuple("Masque").field(socket).finish(),
             InitialHopEntry::Wireguard(socket) => f.debug_tuple("Wireguard").field(socket).finish(),
             InitialHopEntry::Proxy { socket, proxy } => f
                 .debug_struct("Proxy")
@@ -67,14 +69,19 @@ impl std::fmt::Debug for InitialHopEntry {
 impl InitialHopEntry {
     fn socket(&self) -> &Arc<dyn SocketConnector> {
         match self {
-            Self::Direct(socket) | Self::Wireguard(socket) | Self::Proxy { socket, .. } => socket,
+            Self::Direct(socket)
+            | Self::Masque(socket)
+            | Self::Wireguard(socket)
+            | Self::Proxy { socket, .. } => socket,
         }
     }
 
     /// Returns true if this entry supports UDP.
     pub fn supports_udp(&self) -> bool {
         match self {
-            InitialHopEntry::Direct(_) | InitialHopEntry::Wireguard(_) => true,
+            InitialHopEntry::Direct(_)
+            | InitialHopEntry::Masque(_)
+            | InitialHopEntry::Wireguard(_) => true,
             InitialHopEntry::Proxy { proxy, .. } => proxy.supports_udp(),
         }
     }
@@ -491,7 +498,9 @@ impl SelectedPath {
         );
         let first_target = hops.next().unwrap_or_else(|| target.clone());
         let mut result = match self.initial.as_ref() {
-            InitialHopEntry::Direct(socket) | InitialHopEntry::Wireguard(socket) => {
+            InitialHopEntry::Direct(socket)
+            | InitialHopEntry::Masque(socket)
+            | InitialHopEntry::Wireguard(socket) => {
                 debug!(
                     "Initial hop: {:?} -> {}",
                     self.initial,
@@ -567,7 +576,9 @@ impl SelectedPath {
                 target.location()
             );
             return match self.initial.as_ref() {
-                InitialHopEntry::Direct(socket) | InitialHopEntry::Wireguard(socket) => {
+                InitialHopEntry::Direct(socket)
+                | InitialHopEntry::Masque(socket)
+                | InitialHopEntry::Wireguard(socket) => {
                     debug!("Chain UDP: {:?}", self.initial);
                     socket.connect_udp_bidirectional(resolver, target).await
                 }
@@ -591,7 +602,9 @@ impl SelectedPath {
         let mut hops = self.linear_hops(resolver).await?;
         let first_target = hops.next().expect("a chain with later proxies");
         let mut stream = match self.initial.as_ref() {
-            InitialHopEntry::Direct(socket) | InitialHopEntry::Wireguard(socket) => {
+            InitialHopEntry::Direct(socket)
+            | InitialHopEntry::Masque(socket)
+            | InitialHopEntry::Wireguard(socket) => {
                 debug!("Chain UDP: Direct -> {} (TCP)", first_target.location());
                 socket.connect(resolver, &first_target).await?
             }

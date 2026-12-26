@@ -15,6 +15,26 @@ use super::server::WebsocketPingType;
 use super::shadowsocks::ShadowsocksConfig;
 use super::transport::{ClientQuicConfig, TcpConfig, Transport};
 
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MasqueClientConfig {
+    pub private_key: String,
+    pub peer_public_key: String,
+    #[serde(default = "masque_sni")]
+    pub sni: String,
+    pub addresses: Vec<std::net::IpAddr>,
+    #[serde(default = "masque_mtu")]
+    pub mtu: usize,
+}
+
+fn masque_sni() -> String {
+    "consumer-masque.cloudflareclient.com".into()
+}
+
+fn masque_mtu() -> usize {
+    1280
+}
+
 /// Configuration for h2mux (HTTP/2 multiplexing) on protocols that support it.
 #[derive(PartialEq, Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -123,7 +143,9 @@ impl<'de> Deserialize<'de> for ClientConfig {
         }
         let fields = Fields::deserialize(deserializer)?;
         let transport = fields.transport.unwrap_or_else(|| {
-            if fields.protocol.is_wireguard() {
+            if fields.protocol.is_wireguard()
+                || matches!(fields.protocol, ClientProxyConfig::Masque(_))
+            {
                 Transport::Udp
             } else if fields.protocol.is_native_quic() {
                 Transport::Quic
@@ -205,6 +227,7 @@ pub enum ClientProxyConfig {
     #[serde(rename = "sudoku_mask")]
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ClientProxyConfig>),
     Direct {},
+    Masque(Box<MasqueClientConfig>),
     Wireguard(Box<super::wireguard::WireguardClientConfig>),
     #[serde(alias = "hy2")]
     Hysteria2(super::quic_client::Hysteria2ClientConfig),
@@ -406,6 +429,7 @@ impl ClientProxyConfig {
         match self {
             ClientProxyConfig::SudokuMask(_) => "Sudoku mask",
             ClientProxyConfig::Direct {} => "Direct",
+            ClientProxyConfig::Masque(_) => "MASQUE",
             ClientProxyConfig::Wireguard(_) => "WireGuard",
             ClientProxyConfig::Hysteria2(_) => "Hysteria2",
             ClientProxyConfig::Tuic(_) => "TUIC",
@@ -531,6 +555,7 @@ pub enum ResolvedClientProxyConfig {
     #[serde(rename = "sudoku_mask")]
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ResolvedClientProxyConfig>),
     Direct,
+    Masque(Box<MasqueClientConfig>),
     Wireguard(Box<crate::config::resolved::ResolvedWireguardClientConfig>),
     Hysteria2(super::quic_client::Hysteria2ClientConfig),
     Tuic(super::quic_client::ResolvedTuicClientConfig),
@@ -661,6 +686,7 @@ impl ResolvedClientProxyConfig {
         match self {
             ResolvedClientProxyConfig::SudokuMask(_) => "Sudoku mask",
             ResolvedClientProxyConfig::Direct => "Direct",
+            ResolvedClientProxyConfig::Masque(_) => "MASQUE",
             ResolvedClientProxyConfig::Wireguard(_) => "WireGuard",
             ResolvedClientProxyConfig::Hysteria2(_) => "Hysteria2",
             ResolvedClientProxyConfig::Tuic(_) => "TUIC",

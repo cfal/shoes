@@ -148,6 +148,8 @@ pub mod tun;
 #[cfg(unix)]
 pub(crate) mod ip_stack;
 #[cfg(unix)]
+pub(crate) mod masque;
+#[cfg(unix)]
 pub(crate) mod wireguard;
 
 /// FFI bindings for mobile platforms.

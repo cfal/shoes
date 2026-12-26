@@ -33,6 +33,11 @@ pub(super) fn validate_client_proxy_structure(config: &ClientProxyConfig) -> std
                 "native QUIC cannot be used as an inner proxy protocol",
             ));
         }
+        if matches!(inner, ClientProxyConfig::Masque(_)) {
+            return Err(crate::config::composition::invalid(
+                "MASQUE cannot be used as an inner proxy protocol",
+            ));
+        }
         if inner.is_wireguard() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -55,6 +60,54 @@ pub(in crate::config) fn resolve_client_config(
     crate::sudoku_mask::validate_client(&client_config.protocol, &client_config.transport)?;
     client_config.validate_quic_key_exchange(true)?;
     crate::quic_client::validate(&client_config, true)?;
+    if let ClientProxyConfig::Masque(config) = &client_config.protocol {
+        use crate::config::composition::invalid;
+        if !cfg!(unix) {
+            return Err(invalid("MASQUE requires Unix"));
+        }
+        if client_config.transport != Transport::Udp
+            || client_config.tcp_settings.is_some()
+            || client_config.quic_settings.is_some()
+            || client_config.bind_interface.is_one()
+        {
+            return Err(invalid(
+                "MASQUE requires UDP without TCP/QUIC settings or bind_interface",
+            ));
+        }
+        if !client_config
+            .address
+            .to_socket_addr_nonblocking()
+            .is_some_and(|addr| {
+                addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast()
+            })
+        {
+            return Err(invalid(
+                "MASQUE address requires a unicast IP and nonzero port",
+            ));
+        }
+        if rustls::pki_types::DnsName::try_from(config.sni.as_str()).is_err() {
+            return Err(invalid("MASQUE sni must be a DNS name"));
+        }
+        if config.addresses.is_empty()
+            || config.addresses.iter().enumerate().any(|(i, ip)| {
+                ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.is_loopback()
+                    || config.addresses[..i]
+                        .iter()
+                        .any(|other| other.is_ipv4() == ip.is_ipv4())
+            })
+        {
+            return Err(invalid(
+                "MASQUE requires one assigned IPv4 and/or IPv6 address",
+            ));
+        }
+        if config.mtu != 1280 {
+            return Err(invalid("MASQUE mtu must be 1280"));
+        }
+        #[cfg(unix)]
+        crate::masque::validate_keys(&config.private_key, &config.peer_public_key)?;
+    }
     let mut resolved_carrier = None;
     if let ClientProxyConfig::Wireguard(config) = &mut client_config.protocol {
         if client_config.transport != Transport::Udp
@@ -202,6 +255,7 @@ pub(in crate::config) fn validate_client_layer(
         | ClientProxyConfig::Vless { .. }
         | ClientProxyConfig::Vmess { .. }
         | ClientProxyConfig::Direct {}
+        | ClientProxyConfig::Masque(_)
         | ClientProxyConfig::Wireguard(_)
         | ClientProxyConfig::Hysteria2(_)
         | ClientProxyConfig::Tuic(_)

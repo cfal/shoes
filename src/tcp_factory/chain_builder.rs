@@ -18,6 +18,10 @@ pub(crate) fn supports_udp_offline(
     let mut supported = false;
     for config in crate::config::composition::final_clients(&chain.hops) {
         supported |= config.protocol.is_direct()
+            || matches!(
+                config.protocol,
+                crate::config::ResolvedClientProxyConfig::Masque(_)
+            )
             || config.protocol.is_wireguard()
             || create_proxy_connector(config.clone(), resolver.clone())?
                 .is_some_and(|proxy| proxy.supports_udp());
@@ -88,6 +92,25 @@ pub(crate) fn build_client_proxy_chain_with_limits(
             )
         })?;
         InitialHopEntry::Wireguard(connector)
+    } else if let crate::config::ResolvedClientProxyConfig::Masque(settings) = &config.protocol {
+        #[cfg(unix)]
+        {
+            let endpoint = config.address.to_socket_addr_nonblocking().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "MASQUE requires an IP endpoint",
+                )
+            })?;
+            InitialHopEntry::Masque(crate::masque::connector(endpoint, (**settings).clone())?)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = settings;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "MASQUE requires Unix",
+            ));
+        }
     } else {
         let socket = SocketConnectorImpl::from_config_with_limits(
             config,

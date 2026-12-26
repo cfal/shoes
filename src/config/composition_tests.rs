@@ -536,3 +536,56 @@ fn release_chain_shapes() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn masque_requires_a_valid_first_hop() {
+    use aws_lc_rs::{
+        encoding::{AsDer, EcPrivateKeyRfc5915Der},
+        signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair},
+    };
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+    let der: EcPrivateKeyRfc5915Der<'_> = pair.private_key().as_der().unwrap();
+    let client = json!({
+        "address":"192.0.2.1:443",
+        "protocol":{
+            "type":"masque",
+            "private_key":STANDARD.encode(der.as_ref()),
+            "peer_public_key":rcgen::KeyPair::generate().unwrap().public_key_pem(),
+            "addresses":["10.0.0.1", "fd00::1"]
+        }
+    });
+    let parsed: crate::config::ClientConfig = serde_json::from_value(client.clone()).unwrap();
+    assert_eq!(parsed.transport, crate::config::Transport::Udp);
+    let crate::config::ClientProxyConfig::Masque(settings) = parsed.protocol else {
+        panic!("expected MASQUE");
+    };
+    assert_eq!(settings.sni, "consumer-masque.cloudflareclient.com");
+    assert_eq!(settings.mtu, 1280);
+    validate(json!([server(json!([client]))])).unwrap();
+    validate(json!([server(json!([client, proxy("next")]))])).unwrap();
+    assert!(validate(json!([server(json!([proxy("first"), client]))])).is_err());
+    for (field, value) in [
+        ("/address", json!("example.net:443")),
+        ("/address", json!("192.0.2.1:0")),
+        ("/protocol/addresses", json!([])),
+        ("/protocol/addresses", json!(["10.0.0.1", "10.0.0.2"])),
+        ("/protocol/private_key", json!("invalid")),
+        ("/protocol/peer_public_key", json!("invalid")),
+    ] {
+        let mut bad = client.clone();
+        *bad.pointer_mut(field).unwrap() = value;
+        assert!(
+            validate(json!([server(json!([bad]))])).is_err(),
+            "accepted {field}"
+        );
+    }
+    let mut bad = client.clone();
+    bad["protocol"]["mtu"] = json!(1350);
+    assert!(validate(json!([server(json!([bad]))])).is_err());
+    let mut bad = client;
+    bad["transport"] = json!("tcp");
+    assert!(validate(json!([server(json!([bad]))])).is_err());
+}

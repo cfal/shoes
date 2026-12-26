@@ -244,6 +244,7 @@ fn validate_position(client: &DraftClient, offset: usize) -> io::Result<()> {
             super::composition::validate_position_flags(
                 source.protocol.is_direct(),
                 source.protocol.is_wireguard(),
+                matches!(source.protocol, ClientProxyConfig::Masque(_)),
                 source.transport == super::Transport::Quic
                     && super::validate::source_contains_xhttp(&source.protocol),
                 offset,

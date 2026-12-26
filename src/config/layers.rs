@@ -113,7 +113,7 @@ macro_rules! client_view {
                 Self::ShadowTls { protocol, .. } => Some(protocol.$borrow()),
                 Self::Websocket(c) => Some(c.protocol.$borrow()),
                 Self::Xhttp(c) => Some(c.protocol.$borrow()),
-                Self::Direct { .. } | Self::Wireguard(_) | Self::Hysteria2(_) | Self::Tuic(_)
+                Self::Direct { .. } | Self::Masque(_) | Self::Wireguard(_) | Self::Hysteria2(_) | Self::Tuic(_)
                 | Self::Http { .. } | Self::Socks { .. } | Self::Shadowsocks { .. }
                 | Self::Snell { .. } | Self::Vless { .. } | Self::Trojan { .. }
                 | Self::Vmess { .. } | Self::PortForward { .. } | Self::Anytls { .. }
