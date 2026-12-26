@@ -127,13 +127,13 @@ fn cases(
             udp: true,
         },
         Case {
-            name: "Shadowsocks 2022 with a stream limit",
+            name: "Shadowsocks 2022 with padding and a stream limit",
             hops: vec![(
                 ss_2022,
                 ss(
                     "2022-blake3-aes-128-gcm",
                     SS_2022_KEY,
-                    json!({"max_streams": 8}),
+                    json!({"max_streams": 8, "padding": true}),
                 ),
                 3,
             )],
@@ -337,17 +337,17 @@ async fn shoes_client_shares_connections_to_sing_box() -> Result<(), Box<dyn Err
                 "multiplex": {"enabled": true},
             },
             {
-                "type": "shadowsocks", "listen": "127.0.0.1", "listen_port": ss_legacy,
+                "type": "shadowsocks", "network": "tcp", "listen": "127.0.0.1", "listen_port": ss_legacy,
                 "method": "aes-128-gcm", "password": PASSWORD,
                 "multiplex": {"enabled": true},
             },
             {
-                "type": "shadowsocks", "listen": "127.0.0.1", "listen_port": ss_2022,
+                "type": "shadowsocks", "network": "tcp", "listen": "127.0.0.1", "listen_port": ss_2022,
                 "method": "2022-blake3-aes-128-gcm", "password": SS_2022_KEY,
-                "multiplex": {"enabled": true},
+                "multiplex": {"enabled": true, "padding": true},
             },
             {
-                "type": "shadowsocks", "listen": "127.0.0.1", "listen_port": ss_identity,
+                "type": "shadowsocks", "network": "tcp", "listen": "127.0.0.1", "listen_port": ss_identity,
                 "method": "2022-blake3-aes-128-gcm", "password": SS_2022_SERVER_KEY,
                 "users": [{"name": "identity-user", "password": SS_2022_USER_KEY}],
                 "multiplex": {"enabled": true},
@@ -358,17 +358,16 @@ async fn shoes_client_shares_connections_to_sing_box() -> Result<(), Box<dyn Err
     let (_server, _config) =
         start_singbox_server_with(&config.to_string(), SingBoxCapability::Standard, &[])?;
     let mut cases = cases(vless_tls, vmess_plain, trojan_tls, ss_legacy, ss_2022, true);
+    let mut identity_client = ss(
+        "2022-blake3-aes-128-gcm",
+        &format!("{SS_2022_SERVER_KEY}:{SS_2022_USER_KEY}"),
+        json!({"max_connections": 1}),
+    );
+    // Applies to UDP over TCP only, which H2MUX replaces.
+    identity_client["udp_enabled"] = json!(false);
     cases.push(Case {
         name: "Shadowsocks 2022 with an identity chain",
-        hops: vec![(
-            ss_identity,
-            ss(
-                "2022-blake3-aes-128-gcm",
-                &format!("{SS_2022_SERVER_KEY}:{SS_2022_USER_KEY}"),
-                json!({"max_connections": 1}),
-            ),
-            1,
-        )],
+        hops: vec![(ss_identity, identity_client, 1)],
         streams: 12,
         udp: true,
     });

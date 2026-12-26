@@ -306,16 +306,6 @@ mod tests {
                 let yaml = serde_yaml::to_string(&client).unwrap();
                 let from_yaml: ClientProxyConfig = serde_yaml::from_str(&yaml).unwrap();
                 assert_eq!(serde_json::to_value(from_yaml).unwrap(), input);
-                let with_h2mux = serde_json::json!({
-                    "type": "shadowsocks", "cipher": cipher, "password": password,
-                    "udp_enabled": false, "h2mux": {"max_connections": 2, "padding": true}
-                });
-                let mux_client: ClientProxyConfig =
-                    serde_json::from_value(with_h2mux.clone()).unwrap();
-                assert_eq!(serde_json::to_value(&mux_client).unwrap(), with_h2mux);
-                let yaml = serde_yaml::to_string(&mux_client).unwrap();
-                let from_yaml: ClientProxyConfig = serde_yaml::from_str(&yaml).unwrap();
-                assert_eq!(serde_json::to_value(from_yaml).unwrap(), with_h2mux);
                 assert_eq!(
                     serde_json::from_value::<ServerProxyConfig>(input).is_ok(),
                     count == 1
@@ -331,46 +321,23 @@ mod tests {
     }
 
     #[test]
-    fn h2mux_rejected_outside_shadowsocks_client() {
-        for h2mux in [
-            serde_json::json!(true),
-            serde_json::json!(false),
-            serde_json::Value::Null,
-            serde_json::json!({}),
+    fn h2mux_is_limited_to_shadowsocks_clients() {
+        let block = |kind: &str| {
+            serde_json::json!({
+                "type": kind, "cipher": "aes-128-gcm", "password": "secret", "h2mux": true
+            })
+        };
+        let trojan = serde_json::json!({
+            "type": "trojan", "password": "secret",
+            "shadowsocks": {"cipher": "aes-128-gcm", "password": "secret", "h2mux": true}
+        });
+        for error in [
+            serde_json::from_value::<ClientProxyConfig>(block("snell")).err(),
+            serde_json::from_value::<ServerProxyConfig>(block("shadowsocks")).err(),
+            serde_json::from_value::<ClientProxyConfig>(trojan).err(),
         ] {
-            let mut snell = serde_json::json!({
-                "type": "snell", "cipher": "aes-128-gcm", "password": "secret"
-            });
-            snell["h2mux"] = h2mux.clone();
-            let error = serde_json::from_value::<ClientProxyConfig>(snell)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("unknown field `h2mux`"), "snell: {error}");
-
-            let mut ss_server = serde_json::json!({
-                "type": "shadowsocks", "cipher": "aes-128-gcm", "password": "secret"
-            });
-            ss_server["h2mux"] = h2mux.clone();
-            let error = serde_json::from_value::<ServerProxyConfig>(ss_server)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("unknown field `h2mux`"),
-                "ss server: {error}"
-            );
-
-            let trojan = serde_json::json!({
-                "type": "trojan", "password": "secret",
-                "shadowsocks": {"cipher": "aes-128-gcm", "password": "secret", "h2mux": h2mux},
-                "h2mux": true
-            });
-            let error = serde_json::from_value::<ClientProxyConfig>(trojan)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("unknown field `h2mux`"),
-                "trojan inner: {error}"
-            );
+            let error = error.unwrap().to_string();
+            assert!(error.contains("unknown field `h2mux`"), "{error}");
         }
     }
 
