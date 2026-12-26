@@ -501,10 +501,10 @@ mod early_data_tests {
                 panic!("expected TLS 1.2 fallback session");
             };
             let client = async {
-                let mut received = vec![0; early_data.len()];
-                client_peer.read_exact(&mut received).await.unwrap();
-                assert_eq!(received, early_data);
                 client_peer.shutdown().await.unwrap();
+                let mut received = Vec::new();
+                client_peer.read_to_end(&mut received).await.unwrap();
+                assert_eq!(received, early_data);
             };
             tokio::join!(session, client);
         })
