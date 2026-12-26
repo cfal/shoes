@@ -55,6 +55,7 @@ pub(super) fn client_protocol(
         ClientProxyConfig::Wireguard(config) => {
             ResolvedClientProxyConfig::Wireguard(Box::new(ResolvedWireguardClientConfig {
                 settings: super::types::wireguard::WireguardClientRecord {
+                    reserved: config.reserved,
                     private_key: config.private_key,
                     public_key: config.public_key,
                     pre_shared_key: config.pre_shared_key,

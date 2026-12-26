@@ -910,3 +910,25 @@ fn old_endpoint_forms_and_client_peer_lists_are_rejected() {
         assert!(validate(copies(invalid)).is_err(), "accepted {field}");
     }
 }
+
+#[test]
+fn client_reserved_requires_three_bytes_and_reaches_device() {
+    let mut node = client();
+    for invalid in [
+        json!([]),
+        json!([1, 2]),
+        json!([1, 2, 3, 4]),
+        json!([-1, 0, 0]),
+        json!([256, 0, 0]),
+    ] {
+        node["protocol"]["reserved"] = invalid;
+        assert!(serde_json::from_value::<crate::config::ClientConfig>(node.clone()).is_err());
+    }
+    node["protocol"]["reserved"] = json!([0, 17, 255]);
+    let cfg = validate(
+        json!([{"address":"127.0.0.1:1080","protocol":{"type":"socks"},
+        "rules":[{"masks":"0.0.0.0/0","action":"allow","client_chain":node}]}]),
+    )
+    .unwrap();
+    assert_eq!(cfg.wireguard_endpoints[0].reserved, Some([0, 17, 255]));
+}

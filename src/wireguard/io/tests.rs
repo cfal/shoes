@@ -3,7 +3,7 @@ use shoes_test_support::HANG_LIMIT;
 
 fn direct(factory: Factory) -> (Udp, UdpSender, UdpReceiver) {
     let (sender, receiver) = factory.0.unwrap();
-    let UdpSender::Direct(udp) = &sender else {
+    let Path::Direct(udp) = &sender.path else {
         panic!("expected a direct socket");
     };
     (udp.clone(), sender, receiver)
@@ -411,4 +411,47 @@ fn retry_receive_and_skip_send_classify_transient_and_fatal_errors() {
         }
         assert_eq!(socket.send_errors.load(Ordering::Relaxed), 13);
     }
+}
+
+#[tokio::test]
+async fn warp_reserved_bytes_on_single_and_batched_datagrams() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = peer.local_addr().unwrap();
+        for reserved in [None, Some([17, 0, 255])] {
+            let (factory, _, local, _) =
+                Factory::new(Some("127.0.0.1:0".parse().unwrap()), None, 1 << 20).unwrap();
+            let (_, sender, mut receiver) = direct(factory.with_reserved(reserved));
+            let mut pool = PacketBufPool::new(16);
+            // Initiation, response, cookie, transport data and empty keepalive.
+            for (kind, len) in [(1, 148), (2, 92), (3, 64), (4, 80), (4, 32)] {
+                let mut plain = vec![0x5a; len];
+                plain[..4].copy_from_slice(&[kind, 0, 0, 0]);
+                let mut wire = plain.clone();
+                wire[1..4].copy_from_slice(&reserved.unwrap_or_default());
+                sender.send_to(packet(&plain), target).await.unwrap();
+                sender
+                    .send_many_to(&mut Default::default(), &mut vec![(packet(&plain), target)])
+                    .await
+                    .unwrap();
+                for _ in 0..2 {
+                    let mut buf = [0; 256];
+                    let (n, from) = peer.recv_from(&mut buf).await.unwrap();
+                    assert_eq!(from, local);
+                    assert_eq!(&buf[..n], wire);
+                }
+                wire[1..4].copy_from_slice(&[7, 8, 9]);
+                let expected = if reserved.is_some() { &plain } else { &wire };
+                peer.send_to(&wire, local).await.unwrap();
+                let (received, _) = receiver.recv_from(&mut pool).await.unwrap();
+                assert_eq!(&*received, expected);
+                peer.send_to(&wire, local).await.unwrap();
+                let received =
+                    receive_at_least(&mut receiver, &mut Default::default(), &mut pool, 1).await;
+                assert_eq!(&received[0].0, expected);
+            }
+        }
+    })
+    .await
+    .unwrap();
 }

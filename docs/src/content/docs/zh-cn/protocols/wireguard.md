@@ -36,6 +36,8 @@ WireGuard 默认为 128 MiB TCP 内存预算、128 KiB TCP 缓冲区（iOS 上�
         persistent_keepalive: 25
 ```
 
+对于 Cloudflare WARP 客户端，可以在 `protocol` 中设置 `reserved: [12, 34, 56]`。请使用配置文件中的三个字节（每个值为 0 到 255）。Shoes 在发送前写入这些字节，并在处理接收的数据包前将其清零。普通 WireGuard 连接请省略此项。
+
 省略的客户端`allowed_ips`默认为`["0.0.0.0/0", "::/0"]`；明确的空列表拒绝。 `addresses` 仍然是必需的。没有本地隧道地址的地址族的路由无法关闭。这些设置不会安装主机路由。对于多个上游，配置单独的客户端或组池。
 
 服务器有一个非空的 `protocol.peers` 列表。每个对等点都需要 `public_key` 和显式非空 `allowed_ips`。可选字段为 `pre_shared_key`、`endpoint: "host:port"` 和 `persistent_keepalive`（以秒为单位）（零将禁用它）。对于向直接侦听服务器发起的对等点，省略 `endpoint`：
@@ -107,7 +109,7 @@ peer_client_chain:
 
 DNS 保持独立配置。仅定义 WireGuard 客户端不会对应用程序的默认本机 DNS 进行隧道传输。显式 TCP DNS、DoT 和 DoH 客户端链可以使用 WireGuard 和文字上游 IP。在需要时使用 `server_name` 进行 TLS 身份验证。 UDP DNS、HTTP/3 DNS、WireGuard 链上的主机名上游以及 WireGuard 路由的 DNS 组上的引导依赖项被拒绝。端点引导使用上文的解析器，而不是通过尚未激活的隧道的 DNS。
 
-这是 TCP/UDP 代理，而不是任意 IP 路由。远程目标看到网关的传出代理连接，而不是原始客户端的源地址。非 shoes 网关必须为其后面的目的地提供所需的路由和转发或 NAT。未实现 ICMP 转发、IP 片段重组、点对点 IP 转发、WARP 保留字节和 wg-quick 导入。
+这是 TCP/UDP 代理，而不是任意 IP 路由。远程目标看到网关的传出代理连接，而不是原始客户端的源地址。非 shoes 网关必须为其后面的目的地提供所需的路由和转发或 NAT。未实现 ICMP 转发、IP 片段重组、点对点 IP 转发和 wg-quick 导入。
 
 在传输解析之前，会丢弃碎片输入和不支持的 IPv6 扩展链。 TCP 通告从 MTU 派生的 MSS，在对端支持时发送 RFC 7323 时间戳，使用 200 毫秒的最小重传超时，并让每个协议栈的临时端口从随机偏移开始。大于 MTU 减去 28 字节 (IPv4) 或 48 字节 (IPv6) 的出站 UDP 写入将被丢弃并计数，而不关闭流；它们永远不会被截断。 UDP 队列预算耗尽也会丢弃单个写入。在 MTU 1408 下，有效负载限制为 1380 和 1360 字节。入站转发中过大的 UDP 响应将被丢弃。大型 DNS 回复应使用基于 TCP 的传输。降低受限底层的 MTU；不提供自动路径 MTU 发现。从高于本地 MTU 的对等方收到的数据包也会被丢弃。配置双方匹配的MTU，包括默认为1420的对等体，而不是shoes'1408； TCP MSS 协商不保护 UDP 流量。
 

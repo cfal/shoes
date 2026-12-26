@@ -47,6 +47,11 @@ A client has one remote peer. Its ordinary `address` identifies that peer;
         persistent_keepalive: 25
 ```
 
+For a Cloudflare WARP client, set `reserved: [12, 34, 56]` under `protocol`
+using the three bytes from your profile (each from 0 to 255). Shoes writes
+them just before sending and clears them before WireGuard processes incoming
+packets. Omit this field for standard WireGuard.
+
 Omitted client `allowed_ips` defaults to `["0.0.0.0/0", "::/0"]`; an explicit
 empty list rejects. `addresses` remains required. Routes for an address family
 without a local tunnel address fail closed. These settings do not install host
@@ -236,7 +241,7 @@ This is TCP/UDP proxying, not arbitrary IP routing. Remote destinations see
 the gateway's outgoing proxy connection, not the original client's source
 address. A non-shoes gateway must provide the required routes and forwarding
 or NAT for destinations behind it. ICMP forwarding, IP fragment reassembly,
-peer-to-peer IP forwarding, WARP reserved bytes, and
+peer-to-peer IP forwarding, and
 wg-quick import are not implemented.
 
 Fragmented input and unsupported IPv6 extension chains are dropped before
