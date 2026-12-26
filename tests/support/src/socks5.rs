@@ -222,7 +222,7 @@ impl Socks5UdpAssociation {
             let (length, source) = result?;
             if source == self.relay {
                 return Err(io::Error::other(format!(
-                    "unexpected {length}-byte reply from SOCKS5 relay {source} for {target}                      (sent {payload:?}): {:?}",
+                    "unexpected {length}-byte reply from SOCKS5 relay {source} for {target} (sent {payload:?}): {:?}",
                     &response[..length]
                 )));
             }
