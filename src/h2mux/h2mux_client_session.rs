@@ -43,19 +43,7 @@ pub(super) const INITIAL_MAX_STREAMS: usize = 100;
 pub struct H2MuxClientSession {
     pub(super) errors: TransportErrors,
     send_request: h2::client::SendRequest<Bytes>,
-    _driver_handle: Arc<DriverHandle>,
-}
-
-impl std::fmt::Debug for H2MuxClientSession {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("H2MuxClientSession").finish_non_exhaustive()
-    }
-}
-
-struct DriverHandle {
-    _drain: oneshot::Sender<()>,
-    #[cfg(test)]
-    driver: tokio::task::AbortHandle,
+    _driver_handle: Arc<oneshot::Sender<()>>,
 }
 
 impl H2MuxClientSession {
@@ -98,7 +86,7 @@ impl H2MuxClientSession {
         let ping = connection.ping_pong().unwrap();
         let (drain_tx, drain_rx) = oneshot::channel();
 
-        let _driver = crate::network_tasks::spawn(async move {
+        crate::network_tasks::spawn(async move {
             // Dropping the last owner must still flush queued DATA and END_STREAM.
             let result = tokio::select! {
                 result = &mut connection => Some(result),
@@ -118,11 +106,7 @@ impl H2MuxClientSession {
         Ok(Self {
             errors,
             send_request,
-            _driver_handle: Arc::new(DriverHandle {
-                _drain: drain_tx,
-                #[cfg(test)]
-                driver: _driver.abort_handle(),
-            }),
+            _driver_handle: Arc::new(drain_tx),
         })
     }
 
@@ -263,7 +247,6 @@ mod tests {
                 .await
                 .unwrap();
             let owner = Arc::downgrade(&session._driver_handle);
-            let driver = session._driver_handle.driver.clone();
             let destination = NetLocation::from_str("example.com:443", None).unwrap();
             let mut stream = session.open_tcp(&destination).await.unwrap();
             drop(session);
@@ -278,15 +261,10 @@ mod tests {
             .unwrap();
             drop(stream);
             assert!(owner.upgrade().is_none());
-            tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                while !driver.is_finished() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            peer.abort();
-            let _ = peer.await;
+            tokio::time::timeout(std::time::Duration::from_secs(1), peer)
+                .await
+                .unwrap()
+                .unwrap();
         }
     }
 
@@ -370,39 +348,35 @@ mod tests {
         const PAUSED: usize = 8;
         tokio::time::timeout(std::time::Duration::from_secs(60), async {
             let (client, peer) = tokio::io::duplex(65536);
-            let (filled, all_filled) = oneshot::channel();
-            let server = tokio::spawn(async move {
-                let mut session = super::super::H2MuxServerSession::new(peer).await.unwrap();
-                let mut paused = Vec::new();
-                for _ in 0..PAUSED {
-                    let mut stream = session.accept().await.unwrap().stream;
-                    // The status byte takes the rest of the stream's window.
-                    let download = vec![0; STREAM_WINDOW_SIZE as usize - 1];
-                    stream.write_all(&download).await.unwrap();
-                    paused.push(stream);
-                }
-                filled.send(()).unwrap();
-                let mut stream = session.accept().await.unwrap().stream;
-                stream.write_all(b"reply").await.unwrap();
-                while session.accept().await.is_some() {}
-            });
-            let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
-                .await
-                .unwrap();
+            let options = H2MuxOptions::default();
+            let (client, server) = tokio::join!(
+                H2MuxClientSession::new(client, &options),
+                super::super::H2MuxServerSession::new(peer),
+            );
+            let mut client = client.unwrap();
+            let mut server = server.unwrap();
             let destination = NetLocation::from_str("example.com:443", None).unwrap();
             let mut paused = Vec::new();
             for _ in 0..PAUSED {
-                let mut stream = session.open_tcp(&destination).await.unwrap();
+                let mut stream = client.open_tcp(&destination).await.unwrap();
                 stream.write_all(b"request").await.unwrap();
                 paused.push(stream);
             }
-            all_filled.await.unwrap();
-            let mut stream = session.open_tcp(&destination).await.unwrap();
+            let download = vec![0; STREAM_WINDOW_SIZE as usize - 1];
+            let mut server_paused = Vec::new();
+            for _ in 0..PAUSED {
+                let mut stream = server.accept().await.unwrap().stream;
+                // The status byte takes the rest of the stream's window.
+                stream.write_all(&download).await.unwrap();
+                server_paused.push(stream);
+            }
+            let mut stream = client.open_tcp(&destination).await.unwrap();
             stream.write_all(b"request").await.unwrap();
+            let mut inbound = server.accept().await.unwrap().stream;
+            inbound.write_all(b"reply").await.unwrap();
             let mut reply = [0; 5];
             stream.read_exact(&mut reply).await.unwrap();
             assert_eq!(&reply, b"reply");
-            server.abort();
         })
         .await
         .unwrap();
@@ -410,19 +384,18 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn last_owner_drain_is_bounded_when_peer_stalls() {
-        let (client, _peer) = tokio::io::duplex(64);
+        let (client, mut peer) = tokio::io::duplex(64);
         let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
             .await
             .unwrap();
-        let driver = session._driver_handle.driver.clone();
         let destination = NetLocation::from_str("example.com:443", None).unwrap();
         let stream = session.open_tcp(&destination).await.unwrap();
-        drop(session);
-        drop(stream);
-        tokio::task::yield_now().await;
-        assert!(!driver.is_finished());
-        tokio::time::sleep(SHUTDOWN_DRAIN_TIMEOUT + std::time::Duration::from_millis(1)).await;
-        assert!(driver.is_finished());
+        drop((session, stream));
+        tokio::time::sleep(SHUTDOWN_DRAIN_TIMEOUT - std::time::Duration::from_millis(1)).await;
+        peer.write_u8(0).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let error = peer.write_u8(0).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]

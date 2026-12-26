@@ -86,13 +86,16 @@ impl H2MuxClientHandler {
                     self.create_session(open.await?).await
                 })
                 .await?;
-            match session.open_stream(target, is_tcp) {
-                // A request that did not dial was not sent if its reused session already ended.
-                Err(_) if unused.is_some() && !session.is_ready() => {
-                    transport = unused.take().unwrap();
+            // A request that joined a dial did not know the server's stream limit yet.
+            if unused.is_none() || !lease.is_over_limit(session.max_streams()) {
+                match session.open_stream(target, is_tcp) {
+                    Ok(stream) => return Ok(stream.with_lease(lease)),
+                    Err(error) if unused.is_none() || session.is_ready() => return Err(error),
+                    // The connection ended before it took the request, so another one can.
+                    Err(_) => {}
                 }
-                result => return result.map(|stream| stream.with_lease(lease)),
             }
+            transport = unused.take().unwrap();
         }
     }
 }

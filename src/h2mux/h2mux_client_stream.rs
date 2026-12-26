@@ -33,7 +33,8 @@ pub struct H2MuxClientStream {
     send: h2::SendStream<Bytes>,
     /// Resolved RecvStream (set after first read resolves recv_pending)
     recv: Option<h2::RecvStream>,
-    /// Pending receiver for lazy response resolution
+    /// Pending receiver for lazy response resolution. It has no deadline: sing-mux servers can send
+    /// the response with the target's first data, so a slow target looks like a missing response.
     recv_pending: Option<ResponseFuture>,
     /// Buffered received data
     recv_buf: Bytes,
@@ -435,6 +436,32 @@ mod tests {
         peer.abort();
         let _ = peer.await;
         result.expect("response parsing stalled")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_response_that_waits_for_the_target_is_not_a_timeout() {
+        let (client, mut peer) = tokio::io::duplex(65536);
+        tokio::spawn(async move {
+            SessionRequest::decode(&mut peer).await.unwrap();
+            let mut connection = h2::server::handshake(peer).await.unwrap();
+            let (_request, mut respond) = connection.accept().await.unwrap().unwrap();
+            tokio::select! {
+                _ = connection.accept() => panic!("the client gave up"),
+                () = tokio::time::sleep(std::time::Duration::from_secs(600)) => {}
+            }
+            let mut send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            send.send_data(Bytes::from_static(&[STATUS_SUCCESS, b'k']), true)
+                .unwrap();
+            while connection.accept().await.is_some() {}
+        });
+        let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
+            .await
+            .unwrap();
+        let destination = NetLocation::from_str("example.com:443", None).unwrap();
+        let mut stream = session.open_stream(&destination, true).unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'k');
     }
 
     #[tokio::test]

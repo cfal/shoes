@@ -201,6 +201,33 @@ async fn a_burst_waits_for_connections_that_are_being_dialed() {
 }
 
 #[tokio::test]
+async fn a_waiter_reselects_when_the_server_limit_is_lower() {
+    timeout(HANG_GUARD, async {
+        let server = Server {
+            max_streams: 1,
+            ..Server::gated()
+        };
+        let client = client(ONE_CONNECTION);
+        let mut first = Box::pin(open(&client, server.transport(1)));
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut second = Box::pin(open(&client, server.transport(1)));
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(server.dials(), 1);
+        server.gate.add_permits(1);
+
+        let mut first_stream = first.await.unwrap();
+        echo(&mut first_stream).await;
+        server.gate.add_permits(1);
+        let mut second_stream = second.await.unwrap();
+        assert_eq!(server.dials(), 2);
+        assert_eq!(streams(&client), [1, 1]);
+        echo(&mut second_stream).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_failed_dial_fails_its_waiters_and_leaves_the_pool_usable() {
     timeout(HANG_GUARD, async {
         let server = Server::new();
@@ -253,6 +280,35 @@ async fn a_waiter_takes_over_a_cancelled_dial() {
         echo(&mut second.await.unwrap()).await;
         assert_eq!(server.dials(), 1);
         assert_eq!(streams(&client), [0]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_cancelled_dial_leaves_no_empty_slot() {
+    timeout(HANG_GUARD, async {
+        let server = Server::new();
+        let client = client(ReuseLimits::Connections {
+            max: 2,
+            min_streams: 1,
+        });
+        let mut stalled = server.transport(1);
+        stalled.open = Box::pin(std::future::pending());
+        let mut first = Box::pin(open(&client, stalled));
+        assert!(futures::poll!(&mut first).is_pending());
+
+        let mut second = open(&client, server.transport(1)).await.unwrap();
+        echo(&mut second).await;
+        drop(second);
+        assert_eq!(server.dials(), 1);
+        assert_eq!(streams(&client), [1, 0]);
+        drop(first);
+
+        let mut third = open(&client, server.transport(1)).await.unwrap();
+        assert_eq!(server.dials(), 1);
+        assert_eq!(client.pool.slots.lock().len(), 1);
+        echo(&mut third).await;
     })
     .await
     .unwrap();

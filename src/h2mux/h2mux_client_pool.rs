@@ -68,6 +68,10 @@ impl Lease {
         slot.usage.lock().streams += 1;
         Self(slot)
     }
+
+    pub(super) fn is_over_limit(&self, max_streams: usize) -> bool {
+        self.0.usage.lock().streams > max_streams
+    }
 }
 
 impl Drop for Lease {
@@ -111,7 +115,10 @@ impl SessionPool {
                 return false;
             };
             let usage = slot.usage.lock();
-            if usage.streams == 0 && usage.idle_since + IDLE_TIMEOUT <= now {
+            // An empty slot without streams is left over from a cancelled dial, not an idle connection.
+            if usage.streams == 0
+                && (slot.session.get().is_none() || usage.idle_since + IDLE_TIMEOUT <= now)
+            {
                 return false;
             }
             if transport.matches(&slot.route.route_key().0) {
@@ -199,12 +206,9 @@ async fn expire(slots: Weak<Mutex<Vec<Arc<Slot>>>>, slot: Weak<Slot>) {
         };
         // New streams take this lock as well, so none can start on an expired connection.
         let mut slots = slots.lock();
-        let Some(index) = slots.iter().position(|other| Arc::ptr_eq(other, &slot)) else {
-            return;
-        };
         deadline = slot.idle_deadline();
         if slot.capacity().is_none() || deadline <= Instant::now() {
-            slots.remove(index);
+            slots.retain(|other| !Arc::ptr_eq(other, &slot));
             return;
         }
     }
