@@ -163,6 +163,16 @@ fn client_config(
     Ok((config, memory))
 }
 
+fn outer_mtu<C>(settings: &MasqueClientConfig<C>) -> u16 {
+    // Short header with a 20-byte CID, packet number, AEAD tag, Quinn's
+    // DATAGRAM size bound and two zero IDs.
+    if settings.network == crate::config::MasqueNetwork::H3L4Proxy {
+        1200
+    } else {
+        (settings.mtu() as u16 + 52).max(1200)
+    }
+}
+
 pub(super) async fn connect(
     endpoint: SocketAddr,
     settings: &MasqueClientConfig<impl Sync>,
@@ -170,13 +180,7 @@ pub(super) async fn connect(
     limits: crate::config::GlobalLimits,
     carrier: Option<Box<dyn crate::async_stream::AsyncMessageStream>>,
 ) -> io::Result<quinn::Connection> {
-    // Short header with a 20-byte CID, packet number, AEAD tag, Quinn's
-    // DATAGRAM size bound and two zero IDs. Keep the original 1350 floor.
-    let outer = if settings.network == crate::config::MasqueNetwork::H3L4Proxy {
-        1200
-    } else {
-        (settings.mtu() as u16 + 52).max(1350)
-    };
+    let outer = outer_mtu(settings);
     let (config, memory) = client_config(settings, limits, outer, carrier.is_some())?;
     let bind = if endpoint.is_ipv4() {
         SocketAddr::from(([0; 4], 0))
@@ -272,6 +276,18 @@ pub(super) mod tests {
         (server, pair.public_key_pem())
     }
 
+    #[test]
+    fn outer_packet_size_tracks_tunnel_mtu() {
+        for (mtu, expected) in [(1280, 1332), (1400, 1452)] {
+            let settings: MasqueClientConfig = serde_json::from_value(serde_json::json!({
+                "private_key": usque_key(), "peer_public_key": "unused",
+                "addresses": ["192.0.2.1"], "mtu": mtu
+            }))
+            .unwrap();
+            assert_eq!(outer_mtu(&settings), expected);
+        }
+    }
+
     #[tokio::test]
     async fn negotiated_congestion_controller() {
         use quinn::congestion::{Bbr, Cubic, NewReno};
@@ -305,7 +321,7 @@ pub(super) mod tests {
             let _remote = remote.unwrap();
             let controller = client.unwrap().congestion_state();
             if cc.is_some() {
-                assert_eq!(controller.initial_window(), 17 * 1350);
+                assert_eq!(controller.initial_window(), 17 * 1332);
             }
             assert_eq!(controller.into_any().as_ref().type_id(), expected);
         }
