@@ -436,8 +436,19 @@ pub(crate) mod tests {
             .local_addr()
             .unwrap();
         socket.send_to(b"probe", closed).await.unwrap();
-        // Allows the loopback ICMP response to arrive before the valid packet.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        #[cfg(windows)]
+        wait_for_port_unreachable(closed).await;
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn wait_for_port_unreachable(closed: std::net::SocketAddr) {
+        let control = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        control.send_to(b"control", closed).await.unwrap();
+        let error = tokio::time::timeout(HANG_LIMIT, control.recv_from(&mut [0; 8]))
+            .await
+            .expect("default UDP socket received no ICMP port unreachable")
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
     }
 
     #[tokio::test]
