@@ -1715,17 +1715,33 @@ async fn resolver_descriptions_omit_credentials_and_paths() {
     let mut bootstraps: FxHashMap<Option<String>, Arc<dyn Resolver>> = FxHashMap::default();
     bootstraps.insert(None, Arc::new(Bootstrap));
     let mut plans = Vec::new();
-    for host in ["192.0.2.3", "multi.example.org"] {
-        let spec = make_spec(&format!(
-            "https://sentinel-user:sentinel-pass@{host}/sentinel-path"
+    for (scheme, host, override_name, expected) in [
+        ("https", "192.0.2.3", None, "https://192.0.2.3"),
+        (
+            "https",
+            "multi.example.org",
+            None,
+            "https://multi.example.org",
+        ),
+        ("udp", "dns.example.org:53", None, "udp://dns.example.org"),
+        (
+            "tls",
+            "dns.example.org:8853",
+            Some("secure.example.org"),
+            "tls://dns.example.org:8853#secure.example.org",
+        ),
+    ] {
+        let mut spec = make_spec(&format!(
+            "{scheme}://sentinel-user:sentinel-pass@{host}/sentinel-path?sentinel-query"
         ));
+        spec.server_name = override_name.map(str::to_owned);
         let (_, plan) = build_entry_and_plan(&spec, &DnsRegistry::new(), &mut bootstraps)
             .await
             .unwrap();
         let plan = plan.unwrap();
         let debug = format!("{:?}", plan.build().await.unwrap());
         assert!(!debug.contains("sentinel"));
-        assert_eq!(plan.description, format!("https://{host}"));
+        assert_eq!(plan.description, expected);
         assert!(debug.contains(&plan.description));
         plans.push(plan);
     }
@@ -1737,5 +1753,5 @@ async fn resolver_descriptions_omit_credentials_and_paths() {
             .unwrap()
     );
     assert!(!debug.contains("sentinel"));
-    assert!(debug.contains("pool[https://192.0.2.3, https://multi.example.org]"));
+    assert!(debug.contains("pool[https://192.0.2.3, https://multi.example.org, udp://dns.example.org, tls://dns.example.org:8853#secure.example.org]"));
 }

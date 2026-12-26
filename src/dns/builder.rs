@@ -1040,13 +1040,13 @@ async fn build_entry_and_plan(
     let plan = if !matches!(parsed_url, ParsedDnsUrl::System) {
         Some(HickoryResolverPlan {
             cache: Arc::default(),
+            description: HickoryResolver::server_description(&server, parsed_url.hostname()),
             parsed_url,
             chain_group: chain_group.clone(),
             bootstrap_resolver: bootstrap_resolver.clone(),
             chain_key: crate::config::DnsChainKey::new(&spec.client_chains),
             bootstrap_key: spec.bootstrap_url.clone(),
             options,
-            description: HickoryResolver::server_description(&server),
         })
     } else {
         None

@@ -94,17 +94,41 @@ impl Debug for HickoryResolver {
 }
 
 impl HickoryResolver {
-    pub(super) fn server_description(server: &ParsedDnsServer) -> String {
-        match server {
+    pub(super) fn server_description(server: &ParsedDnsServer, hostname: Option<&str>) -> String {
+        let (scheme, addr, default_port, tls_name) = match server {
             ParsedDnsServer::System => {
                 unreachable!("system resolver should not use hickory build path")
             }
-            ParsedDnsServer::Udp { addr } => format!("udp://{addr}"),
-            ParsedDnsServer::Tcp { addr } => format!("tcp://{addr}"),
-            ParsedDnsServer::Tls { addr, server_name } => format!("tls://{addr}#{server_name}"),
-            ParsedDnsServer::Https { server_name, .. } => format!("https://{server_name}"),
-            ParsedDnsServer::H3 { server_name, .. } => format!("h3://{server_name}"),
+            ParsedDnsServer::Udp { addr } => ("udp", addr, 53, None),
+            ParsedDnsServer::Tcp { addr } => ("tcp", addr, 53, None),
+            ParsedDnsServer::Tls { addr, server_name } => ("tls", addr, 853, Some(server_name)),
+            ParsedDnsServer::Https {
+                addr, server_name, ..
+            } => ("https", addr, 443, Some(server_name)),
+            ParsedDnsServer::H3 {
+                addr, server_name, ..
+            } => ("h3", addr, 443, Some(server_name)),
+        };
+        let mut description = match (hostname, tls_name) {
+            (Some(host), _) if addr.port() == default_port => format!("{scheme}://{host}"),
+            (Some(host), _) => format!("{scheme}://{host}:{}", addr.port()),
+            (None, Some(name))
+                if matches!(
+                    server,
+                    ParsedDnsServer::Https { .. } | ParsedDnsServer::H3 { .. }
+                ) =>
+            {
+                return format!("{scheme}://{name}");
+            }
+            (None, _) => format!("{scheme}://{addr}"),
+        };
+        if let Some(name) = tls_name
+            && Some(name.as_ref()) != hostname
+        {
+            description.push('#');
+            description.push_str(name);
         }
+        description
     }
 
     pub(super) fn from_server(
@@ -113,7 +137,7 @@ impl HickoryResolver {
         bootstrap: Arc<dyn ShoesResolver>,
         options: HickoryResolverOptions,
     ) -> std::io::Result<Self> {
-        let description = Self::server_description(&server);
+        let description = Self::server_description(&server, None);
         let pair = super::builder::server_to_ns_config(&server).expect("non-system DNS server");
         Self::build_pooled(
             vec![pair],
