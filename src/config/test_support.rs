@@ -36,13 +36,11 @@ fn rules(value: NoneOrSome<ConfigSelection<RuleConfig>>) -> NoneOrSome<ResolvedR
 impl Inline for ResolvedClientConfig {
     type Source = ClientConfig;
     fn inline(source: ClientConfig) -> Self {
-        let carrier = match &source.protocol {
-            ClientProxyConfig::Wireguard(config) => config
-                .peer_client_chain
-                .clone()
-                .map(ResolvedClientChain::inline),
-            _ => None,
-        };
+        let carrier = source
+            .protocol
+            .peer_chain()
+            .cloned()
+            .map(ResolvedClientChain::inline);
         super::lower::client(source, carrier, None).unwrap()
     }
 }

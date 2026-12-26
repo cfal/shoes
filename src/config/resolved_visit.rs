@@ -3,9 +3,9 @@ use std::io;
 use super::ValidatedConfigs;
 use super::resolved::{
     ResolvedClientChain as ClientChain, ResolvedClientConfig as ClientConfig,
-    ResolvedClientHop as ClientChainHop, ResolvedClientProxyConfig as ClientProxyConfig,
-    ResolvedConfig as Config, ResolvedRuleActionConfig as RuleActionConfig,
-    ResolvedRuleConfig as RuleConfig, ResolvedServerProxyConfig as ServerProxyConfig,
+    ResolvedClientHop as ClientChainHop, ResolvedConfig as Config,
+    ResolvedRuleActionConfig as RuleActionConfig, ResolvedRuleConfig as RuleConfig,
+    ResolvedServerProxyConfig as ServerProxyConfig,
     ResolvedShadowTlsServerHandshakeConfig as ShadowTlsServerHandshakeConfig,
 };
 use crate::option_util::NoneOrSome;
@@ -46,25 +46,19 @@ pub(crate) fn visit_hop(hop: &mut ClientChainHop, visitor: &mut Visitor<'_>) -> 
 }
 
 pub(crate) fn visit_client(client: &mut ClientConfig, visitor: &mut Visitor<'_>) -> io::Result<()> {
-    if let ClientProxyConfig::Wireguard(config) = &mut client.protocol
-        && let Some(chain) = &mut config.peer_client_chain
-    {
+    if let Some(chain) = client.protocol.peer_chain_mut() {
         visit_chain(chain, visitor)?;
     }
     visitor(client)
 }
 
 pub(crate) fn client_tree(client: &ClientConfig) -> Box<dyn Iterator<Item = &ClientConfig> + '_> {
-    let carrier: Box<dyn Iterator<Item = &ClientConfig>> = match &client.protocol {
-        ClientProxyConfig::Wireguard(config) => Box::new(
-            config
-                .peer_client_chain
-                .iter()
-                .flat_map(|chain| chain.hops.iter().flat_map(super::composition::clients))
-                .flat_map(client_tree),
-        ),
-        _ => Box::new(std::iter::empty()),
-    };
+    let carrier = client
+        .protocol
+        .peer_chain()
+        .into_iter()
+        .flat_map(|chain| chain.hops.iter().flat_map(super::composition::clients))
+        .flat_map(client_tree);
     Box::new(carrier.chain(std::iter::once(client)))
 }
 

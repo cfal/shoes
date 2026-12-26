@@ -346,6 +346,11 @@ impl AsyncStream for Recorder {
 }
 
 impl AsyncMessageStream for Recorder {
+    fn max_message_size(&self) -> Option<usize> {
+        self.note("max_message_size");
+        Some(1472)
+    }
+
     fn flow(&self) -> Option<&Arc<FlowEntry>> {
         self.note("flow");
         Some(&self.flow)
@@ -446,6 +451,7 @@ async fn forwards_every_method_through_box_and_reference() {
         ready(pinned(stream).poll_shutdown_message(&mut cx()));
     });
     forwarded!(&mut remaining, &tcp, AsyncMessageStream, |stream| {
+        assert_eq!(stream.max_message_size(), Some(1472));
         assert!(stream.flow().is_some());
     });
 

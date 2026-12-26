@@ -33,6 +33,11 @@ pub(super) fn validate_client_proxy_structure(config: &ClientProxyConfig) -> std
                 "native QUIC cannot be used as an inner proxy protocol",
             ));
         }
+        if matches!(inner, ClientProxyConfig::Masque(_)) {
+            return Err(crate::config::composition::invalid(
+                "MASQUE cannot be used as an inner proxy protocol",
+            ));
+        }
         if inner.is_wireguard() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -55,6 +60,112 @@ pub(in crate::config) fn resolve_client_config(
     crate::sudoku_mask::validate_client(&client_config.protocol, &client_config.transport)?;
     client_config.validate_quic_key_exchange(true)?;
     crate::quic_client::validate(&client_config, true)?;
+    if let ClientProxyConfig::Masque(config) = &client_config.protocol {
+        use crate::config::composition::invalid;
+        if !cfg!(unix) {
+            return Err(invalid("MASQUE requires Unix"));
+        }
+        if client_config.transport != config.network.transport()
+            || client_config.tcp_settings.is_some()
+            || client_config.quic_settings.is_some()
+        {
+            return Err(invalid(
+                "MASQUE requires UDP for h3 or h3-l4proxy, or TCP for h2 without TCP/QUIC settings",
+            ));
+        }
+        if let crate::option_util::NoneOrOne::One(name) = &client_config.bind_interface
+            && (name.is_empty() || name.contains('\0'))
+        {
+            return Err(invalid("invalid MASQUE bind_interface"));
+        }
+        if config.peer_client_chain.is_some() && client_config.bind_interface.is_one() {
+            return Err(invalid(
+                "set bind_interface on the MASQUE peer_client_chain instead",
+            ));
+        }
+        let endpoint = &client_config.address;
+        if endpoint.port() == 0
+            || match endpoint.address().hostname() {
+                Some(host) => crate::dns::canonical_hostname(host).is_none(),
+                None => endpoint
+                    .to_socket_addr_nonblocking()
+                    .is_none_or(|a| a.ip().is_unspecified() || a.ip().is_multicast()),
+            }
+        {
+            return Err(invalid(
+                "MASQUE address requires a hostname or unicast IP and nonzero port",
+            ));
+        }
+        if rustls::pki_types::DnsName::try_from(config.sni()).is_err() {
+            return Err(invalid("MASQUE sni must be a DNS name"));
+        }
+        if config.network == crate::config::MasqueNetwork::H2
+            && (config.congestion_controller.is_some() || config.cwnd.is_some())
+        {
+            return Err(invalid(
+                "MASQUE congestion_controller and cwnd require HTTP/3",
+            ));
+        }
+        if config.uri.is_some() {
+            if config.network == crate::config::MasqueNetwork::H3L4Proxy {
+                return Err(invalid("h3-l4proxy does not use uri"));
+            }
+            config.connect_uri()?;
+        }
+        if config.handshake_timeout_secs == 0 {
+            return Err(invalid("MASQUE handshake_timeout_secs must be positive"));
+        }
+        if config.cwnd.is_some_and(|n| !(2..=1024).contains(&n)) {
+            return Err(invalid("MASQUE cwnd must be between 2 and 1024 packets"));
+        }
+        if config.network == crate::config::MasqueNetwork::H3L4Proxy {
+            if config.addresses.is_some() || config.dns.is_some() || config.mtu.is_some() {
+                return Err(invalid(
+                    "MASQUE h3-l4proxy does not use addresses, dns or mtu",
+                ));
+            }
+        } else {
+            let addresses = config.addresses();
+            if let Some(servers) = &config.dns
+                && (servers
+                    .iter()
+                    .any(|ip| ip.is_unspecified() || ip.is_multicast())
+                    || !servers
+                        .iter()
+                        .any(|ip| addresses.iter().any(|a| a.is_ipv4() == ip.is_ipv4())))
+            {
+                return Err(invalid(
+                    "MASQUE dns requires unicast IPs including at least one reachable address family",
+                ));
+            }
+            if addresses.is_empty()
+                || addresses.iter().enumerate().any(|(i, ip)| {
+                    ip.is_unspecified()
+                        || ip.is_multicast()
+                        || ip.is_loopback()
+                        || addresses[..i]
+                            .iter()
+                            .any(|other| other.is_ipv4() == ip.is_ipv4())
+                })
+            {
+                return Err(invalid(
+                    "MASQUE requires one assigned IPv4 and/or IPv6 address",
+                ));
+            }
+            let max_mtu = if config.network == crate::config::MasqueNetwork::H2 {
+                1500
+            } else {
+                1400
+            };
+            if !(1280..=max_mtu).contains(&config.mtu()) {
+                return Err(invalid(format!(
+                    "MASQUE mtu must be between 1280 and {max_mtu}"
+                )));
+            }
+        }
+        #[cfg(unix)]
+        crate::masque::validate_keys(&config.private_key, &config.peer_public_key)?;
+    }
     let mut resolved_carrier = None;
     if let ClientProxyConfig::Wireguard(config) = &mut client_config.protocol {
         if client_config.transport != Transport::Udp
@@ -73,15 +184,22 @@ pub(in crate::config) fn resolve_client_config(
                 .into_option()
                 .as_deref(),
         )?;
-        if let Some(chain) = carrier {
-            let chain = compiler::lower_chain(chain, named_pems, global_limits)?;
-            if !crate::tcp_factory::chain_builder::supports_udp_offline(&chain)? {
-                return Err(crate::config::types::wireguard::invalid(
-                    "WireGuard peer_client_chain does not support UDP",
-                ));
-            }
-            resolved_carrier = Some(chain);
+    }
+    if let Some(chain) = carrier {
+        let chain = compiler::lower_chain(chain, named_pems, global_limits)?;
+        if client_config.transport == Transport::Udp
+            && !crate::tcp_factory::chain_builder::supports_udp_offline(&chain)?
+        {
+            let protocol = if client_config.protocol.is_wireguard() {
+                "WireGuard"
+            } else {
+                "MASQUE"
+            };
+            return Err(crate::config::composition::invalid(format!(
+                "{protocol} peer_client_chain does not support UDP"
+            )));
         }
+        resolved_carrier = Some(chain);
     }
     if client_config.transport != Transport::Tcp && client_config.tcp_settings.is_some() {
         return Err(std::io::Error::new(
@@ -214,6 +332,7 @@ pub(in crate::config) fn validate_client_layer(
         | ClientProxyConfig::Vless { .. }
         | ClientProxyConfig::Vmess { .. }
         | ClientProxyConfig::Direct {}
+        | ClientProxyConfig::Masque(_)
         | ClientProxyConfig::Wireguard(_)
         | ClientProxyConfig::Hysteria2(_)
         | ClientProxyConfig::Tuic(_)

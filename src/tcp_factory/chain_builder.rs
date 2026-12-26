@@ -17,6 +17,10 @@ pub(crate) fn supports_udp_offline(
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     let mut supported = false;
     for config in crate::config::composition::final_clients(&chain.hops) {
+        if let crate::config::ResolvedClientProxyConfig::Masque(settings) = &config.protocol {
+            supported |= settings.network != crate::config::MasqueNetwork::H3L4Proxy;
+            continue;
+        }
         supported |= config.protocol.is_direct()
             || config.protocol.is_wireguard()
             || create_proxy_connector(config.clone(), resolver.clone())?
@@ -88,6 +92,25 @@ pub(crate) fn build_client_proxy_chain_with_limits(
             )
         })?;
         InitialHopEntry::Wireguard(connector)
+    } else if let crate::config::ResolvedClientProxyConfig::Masque(settings) = &config.protocol {
+        #[cfg(unix)]
+        {
+            InitialHopEntry::Masque(crate::masque::connector(
+                config.address.clone(),
+                config.bind_interface.clone().into_option(),
+                limits,
+                resolver.clone(),
+                (**settings).clone(),
+            )?)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = settings;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "MASQUE requires Unix",
+            ));
+        }
     } else {
         let socket = SocketConnectorImpl::from_config_with_limits(
             config,

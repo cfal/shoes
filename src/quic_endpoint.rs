@@ -94,7 +94,7 @@ pub(crate) struct QuicEndpoint {
 }
 
 impl QuicEndpoint {
-    #[cfg(test)]
+    #[cfg(any(unix, test))]
     pub fn new(
         config: Option<quinn::ServerConfig>,
         socket: std::net::UdpSocket,
@@ -133,6 +133,22 @@ impl QuicEndpoint {
         memory_bytes: usize,
         release: Option<oneshot::Sender<()>>,
     ) -> io::Result<Self> {
+        Self::with_endpoint_config(
+            quinn::EndpointConfig::default(),
+            config,
+            socket,
+            memory_bytes,
+            release,
+        )
+    }
+
+    pub(crate) fn with_endpoint_config(
+        endpoint_config: quinn::EndpointConfig,
+        config: Option<quinn::ServerConfig>,
+        socket: Arc<dyn AsyncUdpSocket>,
+        memory_bytes: usize,
+        release: Option<oneshot::Sender<()>>,
+    ) -> io::Result<Self> {
         let retired = release.is_some().then(CancellationToken::new);
         let runtime = Arc::new(ListenerRuntime {
             endpoint_started: AtomicBool::new(false),
@@ -147,7 +163,7 @@ impl QuicEndpoint {
             _release: release,
         };
         quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
+            endpoint_config,
             config,
             Arc::new(socket),
             runtime,

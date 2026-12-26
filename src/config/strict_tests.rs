@@ -98,6 +98,7 @@ fn release_unknown_fields() {
         ClientProxyConfig,
         SudokuMask,
         Direct,
+        Masque,
         Wireguard,
         Hysteria2,
         Tuic,
@@ -191,6 +192,7 @@ fn release_unknown_fields() {
   protocol: {type: sudoku_mask, protocol: {type: socks}}
 - client_group: variants
   client_chains:
+    - chain: [{address: "192.0.2.1:443", protocol: {type: masque, private_key: key, peer_public_key: peer, addresses: ["10.0.0.1"]}}]
     - chain: [{protocol: {type: sudoku_mask, protocol: {type: socks}}}]
     - chain: [{protocol: {type: snell, cipher: aes-128-gcm, password: pass}}]
     - chain: [{protocol: {type: shadowtls, password: pass, protocol: {type: socks}}}]

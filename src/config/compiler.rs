@@ -65,14 +65,11 @@ fn draft_client(
     budget: &mut NodeBudget,
 ) -> io::Result<DraftClient> {
     budget.charge(1)?;
-    let carrier = match &source.protocol {
-        ClientProxyConfig::Wireguard(config) => config
-            .peer_client_chain
-            .as_ref()
-            .map(|chain| expand(chain.hops.clone(), groups, budget).map(Box::new))
-            .transpose()?,
-        _ => None,
-    };
+    let carrier = source
+        .protocol
+        .peer_chain()
+        .map(|chain| expand(chain.hops.clone(), groups, budget).map(Box::new))
+        .transpose()?;
     Ok(DraftClient::Pending { source, carrier })
 }
 
@@ -244,6 +241,7 @@ fn validate_position(client: &DraftClient, offset: usize) -> io::Result<()> {
             super::composition::validate_position_flags(
                 source.protocol.is_direct(),
                 source.protocol.is_wireguard(),
+                matches!(source.protocol, ClientProxyConfig::Masque(_)),
                 source.transport == super::Transport::Quic
                     && super::validate::source_contains_xhttp(&source.protocol),
                 offset,

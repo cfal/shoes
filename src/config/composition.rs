@@ -31,9 +31,7 @@ pub(crate) fn measure(hop: &ClientChainHop, depth: usize) -> io::Result<(usize, 
 
 pub(crate) fn client_nodes(client: &ClientConfig, depth: usize) -> io::Result<usize> {
     let mut nodes = 1usize;
-    if let ClientProxyConfig::Wireguard(config) = &client.protocol
-        && let Some(chain) = &config.peer_client_chain
-    {
+    if let Some(chain) = client.protocol.peer_chain() {
         for hop in chain.hops.iter() {
             nodes = nodes.saturating_add(measure(hop, depth + 1)?.0);
         }
@@ -54,6 +52,7 @@ pub(super) fn validate_position(client: &ClientConfig, offset: usize) -> io::Res
     validate_position_flags(
         client.protocol.is_direct(),
         client.protocol.is_wireguard(),
+        matches!(client.protocol, ClientProxyConfig::Masque(_)),
         client.transport == super::Transport::Quic
             && crate::xhttp::connector::contains(&client.protocol),
         offset,
@@ -63,6 +62,7 @@ pub(super) fn validate_position(client: &ClientConfig, offset: usize) -> io::Res
 pub(super) fn validate_position_flags(
     direct: bool,
     wireguard: bool,
+    masque: bool,
     xhttp_h3: bool,
     offset: usize,
 ) -> io::Result<()> {
@@ -71,6 +71,9 @@ pub(super) fn validate_position_flags(
             return Err(invalid(format!(
                 "Direct connectors can only be used at hop 0, not hop {offset}"
             )));
+        }
+        if masque {
+            return Err(invalid("MASQUE is only supported at hop 0"));
         }
         if wireguard {
             return Err(invalid(

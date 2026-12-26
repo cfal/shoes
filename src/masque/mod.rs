@@ -1,0 +1,363 @@
+mod carrier;
+#[cfg(test)]
+mod carrier_tests;
+mod dns;
+#[cfg(test)]
+mod framing_tests;
+mod h3;
+mod http2;
+mod l4;
+#[cfg(test)]
+mod l4_tests;
+mod stack;
+#[cfg(test)]
+mod tests;
+mod transport;
+
+use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use tokio::{
+    sync::Mutex,
+    time::{Instant, timeout},
+};
+
+use crate::{
+    address::{NetLocation, ResolvedLocation},
+    async_stream::{AsyncMessageStream, AsyncStream},
+    client_proxy_chain::ClientProxyChain,
+    config::GlobalLimits,
+    resolver::{Resolver, resolve_addresses},
+    tcp::socket_connector::SocketConnector,
+};
+
+type MasqueClientConfig = crate::config::MasqueClientConfig<crate::config::ResolvedClientChain>;
+
+struct Connector {
+    carrier: Option<ClientProxyChain>,
+    endpoint: NetLocation,
+    bind_interface: Option<String>,
+    limits: GlobalLimits,
+    outer: Arc<dyn Resolver>,
+    config: MasqueClientConfig,
+    session: Mutex<Session>,
+    cache: dns::Cache,
+}
+
+#[derive(Default)]
+struct Session {
+    stack: Option<Arc<stack::Stack>>,
+    l4: Option<l4::Client>,
+    retry_after: Option<Instant>,
+}
+
+impl fmt::Debug for Connector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Masque")
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn validate_keys(private_key: &str, peer_public_key: &str) -> io::Result<()> {
+    transport::tls_config(private_key, peer_public_key, b"h3").map(drop)
+}
+
+// The HTTP/3 driver can retain a connection after the caller cancels a dial.
+struct PendingTunnel(Option<quinn::Connection>);
+
+impl Drop for PendingTunnel {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            conn.close(0u32.into(), b"MASQUE setup cancelled");
+        }
+    }
+}
+
+pub(crate) fn connector(
+    endpoint: NetLocation,
+    bind_interface: Option<String>,
+    limits: GlobalLimits,
+    outer: Arc<dyn Resolver>,
+    mut config: MasqueClientConfig,
+) -> io::Result<Arc<dyn SocketConnector>> {
+    let carrier = config
+        .peer_client_chain
+        .take()
+        .map(|chain| {
+            crate::tcp_factory::chain_builder::build_client_proxy_chain_with_limits(
+                chain.hops,
+                outer.clone(),
+                limits,
+            )
+        })
+        .transpose()?;
+    Ok(Arc::new(Connector {
+        carrier,
+        endpoint,
+        bind_interface,
+        limits,
+        outer,
+        cache: Default::default(),
+        config,
+        session: Mutex::default(),
+    }))
+}
+
+async fn open_endpoint<T, F: Future<Output = io::Result<T>>>(
+    outer: &Arc<dyn Resolver>,
+    endpoint: &NetLocation,
+    setup_timeout: Duration,
+    dial: impl Fn(SocketAddr) -> F,
+) -> io::Result<T> {
+    let deadline = Instant::now() + setup_timeout;
+    // A configured DNS chain can itself use MASQUE. Pick up the current direct
+    // bootstrap on every reconnect, keeping private names with their local resolver.
+    let bootstrap = crate::socket_policy::bootstrap();
+    let resolver = match (bootstrap.as_ref(), endpoint.address().hostname()) {
+        (Some(direct), Some(host)) if !outer.is_private_name(host)? => direct,
+        _ => outer,
+    };
+    let addresses = timeout(
+        Duration::from_secs(5),
+        resolve_addresses(resolver, endpoint),
+    )
+    .await
+    .map_err(io::Error::from)
+    .and_then(|r| r)
+    .map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("MASQUE endpoint lookup for {endpoint} failed: {e}"),
+        )
+    })?;
+    let mut addresses = addresses.into_iter();
+    let mut last = io::Error::other("no MASQUE endpoint");
+    while let Some(addr) = addresses.next() {
+        if let Err(error) = crate::socket_policy::check_outbound_address(addr.ip()) {
+            last = error;
+            continue;
+        }
+        // Divide the remaining budget so a black hole cannot starve later answers.
+        let budget =
+            deadline.saturating_duration_since(Instant::now()) / (addresses.len() as u32 + 1);
+        match timeout(budget, dial(addr))
+            .await
+            .map_err(io::Error::from)
+            .and_then(|r| r)
+        {
+            Ok(stack) => return Ok(stack),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+impl Connector {
+    fn setup_timeout(&self) -> Duration {
+        Duration::from_secs(self.config.handshake_timeout_secs.into())
+    }
+
+    async fn quic(&self, endpoint: SocketAddr) -> io::Result<quinn::Connection> {
+        let socket = if let Some(chain) = &self.carrier {
+            let target = NetLocation::from_ip_addr(endpoint.ip(), endpoint.port()).into();
+            Some(chain.connect_udp_bidirectional(&self.outer, target).await?)
+        } else {
+            None
+        };
+        transport::connect(
+            endpoint,
+            &self.config,
+            self.bind_interface.clone(),
+            self.limits,
+            socket,
+        )
+        .await
+    }
+
+    async fn open(&self, endpoint: SocketAddr) -> io::Result<stack::Stack> {
+        let c = &self.config;
+        if c.network == crate::config::MasqueNetwork::H2 {
+            let socket = if let Some(chain) = &self.carrier {
+                let target = NetLocation::from_ip_addr(endpoint.ip(), endpoint.port()).into();
+                let result = chain.connect_tcp(target, &self.outer).await?;
+                Some(crate::client_proxy_chain::into_next_hop_stream(result))
+            } else {
+                None
+            };
+            let tunnel = http2::connect(endpoint, c, self.bind_interface.clone(), socket).await?;
+            return stack::start(tunnel, c.addresses(), c.mtu());
+        }
+        let conn = self.quic(endpoint).await?;
+        let mut pending = PendingTunnel(Some(conn.clone()));
+        h3::handshake(&conn, &c.connect_uri()?).await?;
+        let stack = stack::start(stack::Tunnel::H3(conn), c.addresses(), c.mtu())?;
+        pending.0 = None;
+        Ok(stack)
+    }
+
+    async fn l4_client(&self) -> io::Result<l4::Client> {
+        let mut session = self.session.lock().await;
+        if let Some(client) = &session.l4
+            && !client.closed()
+        {
+            return Ok(client.clone());
+        }
+        session.l4 = None;
+        let client = open_endpoint(
+            &self.outer,
+            &self.endpoint,
+            self.setup_timeout(),
+            |addr| async move { l4::Client::new(self.quic(addr).await?).await },
+        )
+        .await?;
+        session.l4 = Some(client.clone());
+        Ok(client)
+    }
+
+    async fn stack(&self) -> io::Result<Arc<stack::Stack>> {
+        // Serialize only tunnel establishment. Each flow dials outside the lock.
+        let mut session = self.session.lock().await;
+        if let Some(stack) = &session.stack
+            && !stack.is_closed()
+        {
+            return Ok(stack.clone());
+        }
+        session.stack = None;
+        if session.retry_after.is_some_and(|t| t > Instant::now()) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "MASQUE tunnel reconnect delayed after failure",
+            ));
+        }
+        match timeout(
+            self.setup_timeout(),
+            open_endpoint(&self.outer, &self.endpoint, self.setup_timeout(), |addr| {
+                self.open(addr)
+            }),
+        )
+        .await
+        .map_err(io::Error::from)
+        .and_then(|r| r)
+        {
+            Ok(stack) => {
+                let stack = Arc::new(stack);
+                session.stack = Some(stack.clone());
+                session.retry_after = None;
+                Ok(stack)
+            }
+            Err(err) => {
+                session.retry_after = Some(Instant::now() + Duration::from_secs(1));
+                Err(err)
+            }
+        }
+    }
+
+    async fn destinations(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        target: &ResolvedLocation,
+    ) -> io::Result<Vec<SocketAddr>> {
+        let mut addresses =
+            if let (Some(servers), Some(host)) = (&self.config.dns, target.address().hostname()) {
+                // A routing rule may have attached an IP. The tunnel resolver owns this dial.
+                if resolver.is_private_name(host)? {
+                    return Err(io::Error::other(
+                        "MASQUE tunnel DNS cannot forward a private tendns name",
+                    ));
+                }
+                let stack = self.stack().await?;
+                self.cache
+                    .lookup(&stack, servers, self.config.addresses(), host)
+                    .await?
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, target.location().port()))
+                    .collect()
+            } else if let Some(addr) = target.resolved_addr() {
+                vec![addr]
+            } else {
+                resolve_addresses(resolver, target.location()).await?
+            };
+        addresses.retain_mut(|addr| {
+            addr.set_ip(addr.ip().to_canonical());
+            self.config
+                .addresses()
+                .iter()
+                .any(|ip| ip.is_ipv4() == addr.is_ipv4())
+        });
+        if addresses.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "MASQUE has no assigned address for the destination family",
+            ));
+        }
+        Ok(addresses)
+    }
+}
+
+#[async_trait]
+impl SocketConnector for Connector {
+    fn supports_udp(&self) -> bool {
+        self.config.network != crate::config::MasqueNetwork::H3L4Proxy
+    }
+
+    async fn connect(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        target: &ResolvedLocation,
+    ) -> io::Result<Box<dyn AsyncStream>> {
+        if self.config.network == crate::config::MasqueNetwork::H3L4Proxy {
+            // Cloudflare answers 403 to CONNECT requests that name a host.
+            let addresses = match target.resolved_addr() {
+                Some(addr) => vec![addr],
+                None => resolve_addresses(resolver, target.location()).await?,
+            };
+            // Release the session lock before opening a stream. A slow CONNECT
+            // must not delay other destinations on this connection.
+            return timeout(self.setup_timeout(), async {
+                let client = self.l4_client().await?;
+                let mut last = io::Error::other("no MASQUE destination");
+                for addr in addresses {
+                    match client.clone().connect(addr.to_string()).await {
+                        Ok(stream) => return Ok(stream),
+                        Err(err) => last = err,
+                    }
+                }
+                Err(last)
+            })
+            .await?;
+        }
+        let addresses = self.destinations(resolver, target).await?;
+        let stack = self.stack().await?;
+        let mut last = None;
+        for address in addresses {
+            match stack.connect_tcp(address).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last = Some(err),
+            }
+        }
+        Err(last.unwrap_or_else(|| io::Error::other("no MASQUE destination")))
+    }
+
+    async fn connect_udp_bidirectional(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        target: ResolvedLocation,
+    ) -> io::Result<Box<dyn AsyncMessageStream>> {
+        if !self.supports_udp() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "h3-l4proxy supports TCP only",
+            ));
+        }
+        let address = self.destinations(resolver, &target).await?[0];
+        self.stack().await?.connect_udp(address).await
+    }
+
+    fn bind_interface(&self) -> Option<&str> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod http2_tests;

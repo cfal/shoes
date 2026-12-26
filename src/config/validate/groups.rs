@@ -253,9 +253,7 @@ pub(super) fn collect_client_dependencies(
     match selection {
         ConfigSelection::GroupName(name) => dependencies.push(name.clone()),
         ConfigSelection::Config(client) => {
-            if let ClientProxyConfig::Wireguard(config) = &client.protocol
-                && let Some(chain) = &config.peer_client_chain
-            {
+            if let Some(chain) = client.protocol.peer_chain() {
                 for hop in chain.hops.iter() {
                     collect_hop_dependencies(hop, dependencies);
                 }

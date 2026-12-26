@@ -1,0 +1,167 @@
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+};
+use tokio::task::JoinHandle;
+
+use super::{h3, http2};
+
+use crate::{
+    async_stream::{AsyncMessageStream, AsyncStream},
+    http2::stream::H2MultiStream,
+    ip_stack::{
+        driver::{PacketStack, StackHandle},
+        packet::PacketBuffer,
+    },
+};
+
+pub(super) enum Tunnel {
+    H3(quinn::Connection),
+    H2(
+        H2MultiStream,
+        std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
+    ),
+}
+
+pub(super) struct Stack {
+    handle: StackHandle,
+    conn: Option<quinn::Connection>,
+    task: JoinHandle<()>,
+}
+
+impl Stack {
+    pub(super) fn is_closed(&self) -> bool {
+        self.conn
+            .as_ref()
+            .is_some_and(|c| c.close_reason().is_some())
+            || self.task.is_finished()
+    }
+
+    pub(super) async fn connect_tcp(
+        &self,
+        address: SocketAddr,
+    ) -> io::Result<Box<dyn AsyncStream>> {
+        Ok(Box::new(self.handle.connect(address).await?))
+    }
+
+    pub(super) async fn connect_udp(
+        &self,
+        address: SocketAddr,
+    ) -> io::Result<Box<dyn AsyncMessageStream>> {
+        Ok(Box::new(self.handle.open_udp(address).await?))
+    }
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        if let Some(conn) = &self.conn {
+            conn.close(0u32.into(), b"MASQUE endpoint stopped");
+        }
+        self.task.abort();
+    }
+}
+
+fn check_capacity(conn: &quinn::Connection, mtu: u16) -> io::Result<()> {
+    let available = conn.max_datagram_size().unwrap_or_default();
+    let required = usize::from(mtu) + 2;
+    if available < required {
+        return Err(io::Error::other(format!(
+            "MASQUE MTU {mtu} requires {required}-byte QUIC datagrams, path supports {available}"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn start(tunnel: Tunnel, addresses: &[IpAddr], mtu: usize) -> io::Result<Stack> {
+    let mtu = u16::try_from(mtu).map_err(|_| io::Error::other("invalid MASQUE MTU"))?;
+    // Stream zero and context zero each add one byte to every IP packet.
+    match &tunnel {
+        Tunnel::H3(conn) => check_capacity(conn, mtu)?,
+        Tunnel::H2(..) if usize::from(mtu) > http2::MAX_CAPSULE => {
+            return Err(io::Error::other(
+                "MASQUE MTU exceeds the HTTP/2 capsule limit",
+            ));
+        }
+        _ => {}
+    }
+    let stack = PacketStack::new(addresses.to_vec(), mtu, false, Default::default())?;
+    let handle = stack.handle.clone();
+    let conn = match &tunnel {
+        Tunnel::H3(conn) => Some(conn.clone()),
+        Tunnel::H2(..) => None,
+    };
+    let task = tokio::spawn(crate::network_tasks::inherit(async move {
+        match tunnel {
+            Tunnel::H3(conn) => {
+                forward(stack, Half::H3(&conn), Half::H3(&conn), mtu).await;
+                conn.close(0u32.into(), b"MASQUE packet forwarding ended");
+            }
+            Tunnel::H2(stream, driver) => {
+                let (reader, writer) = tokio::io::split(stream);
+                tokio::select! {
+                    _ = driver => (),
+                    _ = forward(stack, Half::H2(reader), Half::H2(writer), mtu) => (),
+                }
+            }
+        }
+    }));
+    Ok(Stack { handle, conn, task })
+}
+
+enum Half<'a, T> {
+    H3(&'a quinn::Connection),
+    H2(T),
+}
+
+async fn forward(
+    mut stack: PacketStack,
+    mut reader: Half<'_, tokio::io::ReadHalf<H2MultiStream>>,
+    mut writer: Half<'_, tokio::io::WriteHalf<H2MultiStream>>,
+    mtu: u16,
+) {
+    let mut output = stack.output.take().unwrap();
+    let outbound = async {
+        let mut batch = Vec::with_capacity(32);
+        while output.recv_batch(&mut batch, 32).await != 0 {
+            for packet in batch.drain(..) {
+                match &mut writer {
+                    Half::H3(conn) => {
+                        if let Err(err) = conn.send_datagram_wait(h3::encode(&packet)).await {
+                            // Path MTU discovery may have reduced capacity since setup.
+                            check_capacity(conn, mtu)?;
+                            return Err(io::Error::other(err));
+                        }
+                    }
+                    Half::H2(stream) => http2::send(stream, &packet).await?,
+                }
+            }
+        }
+        Ok(())
+    };
+    let inbound = async {
+        loop {
+            let packet = match &mut reader {
+                Half::H3(conn) => {
+                    let data = conn.read_datagram().await.map_err(io::Error::other)?;
+                    let Some(packet) = h3::decode(&data) else {
+                        continue;
+                    };
+                    PacketBuffer::copy_from_slice(packet)
+                }
+                Half::H2(stream) => http2::receive(stream, mtu.into()).await?,
+            };
+            if stack.input.send(packet).await.is_err() {
+                return Ok(());
+            }
+            stack.handle.wake.notify();
+        }
+    };
+    let result: io::Result<()> = tokio::select! {
+        result = outbound => result,
+        result = inbound => result,
+        _ = &mut stack.done => Ok(()),
+    };
+    if let Err(error) = result {
+        log::debug!("MASQUE packet forwarding ended: {error}");
+    }
+}

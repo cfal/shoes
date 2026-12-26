@@ -536,3 +536,199 @@ fn release_chain_shapes() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn masque_requires_a_valid_first_hop() {
+    use aws_lc_rs::{
+        encoding::{AsDer, EcPrivateKeyRfc5915Der},
+        signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair},
+    };
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+    let der: EcPrivateKeyRfc5915Der<'_> = pair.private_key().as_der().unwrap();
+    let client = json!({
+        "address":"192.0.2.1:443",
+        "protocol":{
+            "type":"masque",
+            "private_key":STANDARD.encode(der.as_ref()),
+            "peer_public_key":rcgen::KeyPair::generate().unwrap().public_key_pem(),
+            "addresses":["10.0.0.1", "fd00::1"]
+        }
+    });
+    let parsed: crate::config::ClientConfig = serde_json::from_value(client.clone()).unwrap();
+    assert_eq!(parsed.transport, crate::config::Transport::Udp);
+    let crate::config::ClientProxyConfig::Masque(settings) = parsed.protocol else {
+        panic!("expected MASQUE");
+    };
+    assert_eq!(settings.sni(), "consumer-masque.cloudflareclient.com");
+    assert_eq!(settings.mtu(), 1280);
+    assert_eq!(settings.handshake_timeout_secs, 15);
+    for (network, uri, accepted) in [
+        ("h3", "https://connect.example:8443/tunnel?q=1", true),
+        ("h2", "https://connect.example:8443", true),
+        ("h2", "https://connect.example/path", false),
+        ("h2", "https://connect.example/?query", false),
+        ("h3", "/relative", false),
+        ("h3", "http://connect.example", false),
+        ("h3", "https://connect.example:0", false),
+        ("h3", "https://connect.example:bad", false),
+        ("h3", "https://user@connect.example", false),
+        ("h3", "https://connect.example/#fragment", false),
+        ("h3", "https://connect.example/{var}", false),
+    ] {
+        let mut custom = client.clone();
+        custom["protocol"]["network"] = json!(network);
+        custom["protocol"]["uri"] = json!(uri);
+        assert_eq!(
+            validate(json!([server(json!([custom]))])).is_ok(),
+            accepted,
+            "{uri}"
+        );
+    }
+    let mut timed = client.clone();
+    timed["protocol"]["handshake_timeout_secs"] = json!(30);
+    validate(json!([server(json!([timed]))])).unwrap();
+    timed["protocol"]["handshake_timeout_secs"] = json!(0);
+    assert!(validate(json!([server(json!([timed]))])).is_err());
+    assert_eq!(settings.network, crate::config::MasqueNetwork::H3);
+    let mut l4 = client.clone();
+    l4["protocol"]["network"] = json!("h3-l4proxy");
+    assert!(validate(json!([server(json!([l4]))])).is_err());
+    l4["protocol"].as_object_mut().unwrap().remove("addresses");
+    validate(json!([server(json!([l4]))])).unwrap();
+    let chain: crate::config::ResolvedClientChain =
+        crate::config::test_support::from_json(json!([l4])).unwrap();
+    assert!(!crate::tcp_factory::chain_builder::supports_udp_offline(&chain).unwrap());
+    let runtime = crate::tcp_factory::chain_builder::build_client_proxy_chain(
+        chain.hops,
+        std::sync::Arc::new(crate::resolver::NativeResolver),
+    );
+    assert!(!runtime.supports_udp());
+    for (field, value) in [
+        ("mtu", json!(1280)),
+        ("dns", json!(["1.1.1.1"])),
+        ("addresses", json!([])),
+        ("uri", json!("https://example.net")),
+    ] {
+        let mut bad = l4.clone();
+        bad["protocol"][field] = value;
+        assert!(validate(json!([server(json!([bad]))])).is_err());
+    }
+    let mut bad = client.clone();
+    bad["protocol"]["peer_client_chain"] = json!([l4]);
+    assert!(validate(json!([server(json!([bad]))])).is_err());
+    let mut h2 = client.clone();
+    h2["protocol"]["network"] = json!("h2");
+    let parsed: crate::config::ClientConfig = serde_json::from_value(h2.clone()).unwrap();
+    assert_eq!(parsed.transport, crate::config::Transport::Tcp);
+    validate(json!([server(json!([h2]))])).unwrap();
+    for mut bound in [client.clone(), h2.clone()] {
+        bound["bind_interface"] = json!("eth0");
+        assert_eq!(
+            validate(json!([server(json!([bound]))])).is_ok(),
+            cfg!(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "fuchsia"
+            ))
+        );
+        for invalid in ["", "eth\0other"] {
+            bound["bind_interface"] = json!(invalid);
+            assert!(validate(json!([server(json!([bound]))])).is_err());
+        }
+    }
+    h2["transport"] = json!("udp");
+    assert!(validate(json!([server(json!([h2]))])).is_err());
+    h2["protocol"]["network"] = json!("http2");
+    assert!(serde_json::from_value::<crate::config::ClientConfig>(h2).is_err());
+    validate(json!([server(json!([client]))])).unwrap();
+    validate(json!([server(json!([client, proxy("next")]))])).unwrap();
+    assert!(validate(json!([server(json!([proxy("first"), client]))])).is_err());
+    let mut named = client.clone();
+    named["address"] = json!("example.net:443");
+    named["protocol"]["addresses"] = json!(["10.0.0.1"]);
+    named["protocol"]["dns"] = json!(["1.1.1.1", "2606:4700:4700::1111"]);
+    validate(json!([server(json!([named]))])).unwrap();
+    named["protocol"]["dns"] = json!(["bad"]);
+    assert!(serde_json::from_value::<crate::config::ClientConfig>(named.clone()).is_err());
+    for dns in [json!([]), json!(["0.0.0.0"]), json!(["::1"])] {
+        named["protocol"]["dns"] = dns;
+        assert!(validate(json!([server(json!([named]))])).is_err());
+    }
+    for (field, value) in [
+        ("/address", json!("bad..name:443")),
+        ("/address", json!("192.0.2.1:0")),
+        ("/protocol/addresses", json!([])),
+        ("/protocol/addresses", json!(["10.0.0.1", "10.0.0.2"])),
+        ("/protocol/private_key", json!("invalid")),
+        ("/protocol/peer_public_key", json!("invalid")),
+    ] {
+        let mut bad = client.clone();
+        *bad.pointer_mut(field).unwrap() = value;
+        assert!(
+            validate(json!([server(json!([bad]))])).is_err(),
+            "accepted {field}"
+        );
+    }
+    for (field, value) in [
+        ("congestion_controller", json!("cubic")),
+        ("congestion_controller", json!("new_reno")),
+        ("congestion_controller", json!("bbr")),
+        ("cwnd", json!(32)),
+    ] {
+        let mut custom = client.clone();
+        custom["protocol"][field] = value;
+        validate(json!([server(json!([custom]))])).unwrap();
+        custom["protocol"]["network"] = json!("h2");
+        assert!(validate(json!([server(json!([custom]))])).is_err());
+    }
+    for (field, value) in [
+        ("congestion_controller", json!("bbr_meta_v2")),
+        ("bbr_profile", json!("foo")),
+    ] {
+        let mut custom = client.clone();
+        custom["protocol"][field] = value;
+        assert!(serde_json::from_value::<crate::config::ClientConfig>(custom).is_err());
+    }
+    for cwnd in [0, 1, 1025] {
+        let mut custom = client.clone();
+        custom["protocol"]["cwnd"] = json!(cwnd);
+        assert!(validate(json!([server(json!([custom]))])).is_err());
+    }
+    for (network, max) in [("h3", 1400), ("h2", 1500)] {
+        for mtu in [1279, 1280, 1350, max, max + 1, 65536] {
+            let mut custom = client.clone();
+            custom["protocol"]["network"] = json!(network);
+            custom["protocol"]["mtu"] = json!(mtu);
+            assert_eq!(
+                validate(json!([server(json!([custom]))])).is_ok(),
+                (1280..=max).contains(&mtu)
+            );
+        }
+    }
+    let mut chained = client.clone();
+    chained["protocol"]["peer_client_chain"] = json!("carrier");
+    let group = |member: Value| json!({"client_group":"carrier", "client_chains":[member]});
+    let via = json!({"address":"127.0.0.1:1234", "protocol":{"type":"vless", "user_id":"b85798ef-e9dc-46a4-9a87-8da4499d36d0"}});
+    validate(json!([group(via.clone()), server(json!([chained]))])).unwrap();
+    assert!(validate(json!([group(chained.clone()), server(json!([chained]))])).is_err());
+    let mut bound = chained.clone();
+    bound["bind_interface"] = json!("lo");
+    assert!(validate(json!([group(via), server(json!([bound]))])).is_err());
+    let tcp = group(proxy("tcp-only"));
+    let error = validate(json!([tcp, server(json!([chained]))]))
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("does not support UDP"),
+        "{error}"
+    );
+    chained["protocol"]["network"] = json!("h2");
+    validate(json!([tcp, server(json!([chained]))])).unwrap();
+
+    let mut bad = client;
+    bad["transport"] = json!("tcp");
+    assert!(validate(json!([server(json!([bad]))])).is_err());
+}
