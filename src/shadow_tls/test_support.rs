@@ -58,14 +58,13 @@ pub(crate) fn http_client_chain(
     )
 }
 
-pub(crate) async fn serve_http_reply_with_early_data(
-    mut peer: tokio::io::DuplexStream,
+pub(crate) async fn send_http_reply_with_early_data(
+    peer: &mut tokio::io::DuplexStream,
     early_data: &[u8],
-    expected_upload: &[u8],
 ) {
     let mut reader = StreamReader::new();
     loop {
-        if reader.read_line(&mut peer).await.unwrap().is_empty() {
+        if reader.read_line(peer).await.unwrap().is_empty() {
             break;
         }
     }
@@ -73,6 +72,14 @@ pub(crate) async fn serve_http_reply_with_early_data(
     response.extend_from_slice(early_data);
     peer.write_all(&response).await.unwrap();
     peer.flush().await.unwrap();
+}
+
+pub(crate) async fn serve_http_reply_with_early_data(
+    mut peer: tokio::io::DuplexStream,
+    early_data: &[u8],
+    expected_upload: &[u8],
+) {
+    send_http_reply_with_early_data(&mut peer, early_data).await;
     let mut forwarded = vec![0; expected_upload.len()];
     peer.read_exact(&mut forwarded).await.unwrap();
     assert_eq!(forwarded, expected_upload);

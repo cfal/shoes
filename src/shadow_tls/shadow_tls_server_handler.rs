@@ -16,7 +16,6 @@ use super::shadow_tls_stream::ShadowTlsStream;
 use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_chain::ClientProxyChain;
-use crate::prepend_stream::PrependStream;
 use crate::resolver::Resolver;
 use crate::rustls_connection_util::feed_rustls_server_connection;
 use crate::stream_reader::StreamReader;
@@ -276,13 +275,8 @@ async fn setup_remote_handshake(
     client_chain: &ClientProxyChain,
     resolver: &Arc<dyn Resolver>,
 ) -> std::io::Result<ShadowTlsStream> {
-    use crate::tcp::tcp_handler::TcpClientSetupResult;
-
     // The TLS handshake server is called client_stream (we are a client to it).
-    let TcpClientSetupResult {
-        client_stream,
-        early_data,
-    } = client_chain
+    let mut client_stream = client_chain
         .connect_tcp(remote_addr.into(), resolver)
         .await
         .map_err(|e| {
@@ -290,15 +284,8 @@ async fn setup_remote_handshake(
                 std::io::ErrorKind::ConnectionRefused,
                 format!("failed to connect to remote handshake server: {e}"),
             )
-        })?;
-    // Replays bytes read with a proxy reply as the start of the handshake server's response.
-    let mut client_stream = match early_data {
-        Some(data) if !data.is_empty() => Box::new(PrependStream::new(
-            client_stream,
-            Some(data.into_boxed_slice()),
-        )) as Box<dyn AsyncStream>,
-        _ => client_stream,
-    };
+        })?
+        .into_stream();
 
     write_all(&mut client_stream, &client_hello_frame)
         .await

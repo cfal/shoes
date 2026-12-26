@@ -44,20 +44,7 @@ async fn remote_handshake_replays_http_reply_early_data() {
             )),
         );
 
-        let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
-        let mut client = rustls::ClientConnection::new(
-            Arc::new(client_config),
-            "handshake.test".try_into().unwrap(),
-        )
-        .unwrap();
-        let mut client_hello = Vec::new();
-        client.write_tls(&mut client_hello).unwrap();
+        let mut client_hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
         assert_eq!(client_hello[43], 32);
         let mut hmac = target.initial_hmac.clone();
         hmac.update(&client_hello[TLS_HEADER_LEN..72]);

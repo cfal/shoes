@@ -6,7 +6,7 @@ use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_chain::ClientProxyChain;
 use crate::resolver::{Resolver, resolve_addresses};
-use crate::tcp::tcp_handler::{TcpClientSetupResult, TcpServerSetupResult};
+use crate::tcp::tcp_handler::TcpServerSetupResult;
 use crate::tcp_factory::socket_connector_impl::connect_tcp_candidates;
 use crate::util::{shutdown_stream, write_all};
 
@@ -36,10 +36,7 @@ pub(crate) async fn relay<S: AsyncStream + 'static>(
             (protocol, Box::new(stream))
         }
         Route::ShadowTls(chain) => {
-            let TcpClientSetupResult {
-                client_stream,
-                early_data,
-            } = chain
+            let dest = chain
                 .connect_tcp(location.clone().into(), resolver)
                 .await
                 .map_err(|e| {
@@ -47,13 +44,9 @@ pub(crate) async fn relay<S: AsyncStream + 'static>(
                         io::ErrorKind::ConnectionRefused,
                         format!("SHADOWTLS FALLBACK: Failed to connect to handshake server: {e}"),
                     )
-                })?;
-            // The handshake server waits for a ClientHello.
-            debug_assert!(
-                early_data.is_none(),
-                "unexpected early_data from handshake server connection"
-            );
-            ("SHADOWTLS", client_stream)
+                })?
+                .into_stream();
+            ("SHADOWTLS", dest)
         }
     };
 

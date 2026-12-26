@@ -13,7 +13,7 @@ use crate::crypto::tls_deframer::TlsDeframer;
 use crate::crypto::{CryptoTlsStream, TlsReadMode};
 use crate::prepend_stream::PrependStream;
 use crate::resolver::Resolver;
-use crate::tcp::tcp_handler::{TcpClientSetupResult, TcpServerSetupResult};
+use crate::tcp::tcp_handler::TcpServerSetupResult;
 use crate::tls::wire::{ParsedClientHello, parse_server_hello};
 use crate::tls_server_handler::InnerProtocol;
 use crate::util::{allocate_vec, write_all};
@@ -82,10 +82,7 @@ pub async fn setup_reality_server_stream(
     );
 
     // Connect to dest before auth processing to minimize timing differences
-    let TcpClientSetupResult {
-        client_stream,
-        early_data,
-    } = target
+    let mut dest_stream = target
         .dest_client_chain
         .connect_tcp(target.dest.clone().into(), resolver)
         .await
@@ -94,15 +91,8 @@ pub async fn setup_reality_server_stream(
                 std::io::ErrorKind::ConnectionRefused,
                 format!("REALITY: Failed to connect to dest {}: {}", target.dest, e),
             )
-        })?;
-    // Replays bytes read with a proxy reply as the start of the destination's response.
-    let mut dest_stream = match early_data {
-        Some(data) if !data.is_empty() => Box::new(PrependStream::new(
-            client_stream,
-            Some(data.into_boxed_slice()),
-        )) as Box<dyn AsyncStream>,
-        _ => client_stream,
-    };
+        })?
+        .into_stream();
 
     log::debug!(
         "REALITY: Connected to dest {}, forwarding ClientHello ({} bytes)",
@@ -476,20 +466,7 @@ mod early_data_tests {
         tokio::time::timeout(HANG_LIMIT, async {
             let early_data = b"early target bytes";
             let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-            let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_protocol_versions(&[&rustls::version::TLS12])
-            .unwrap()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
-            let mut client = rustls::ClientConnection::new(
-                Arc::new(client_config),
-                "cover.test".try_into().unwrap(),
-            )
-            .unwrap();
-            let mut hello = Vec::new();
-            client.write_tls(&mut hello).unwrap();
+            let hello = crate::sniff::tests::hello(&rustls::version::TLS12, true);
 
             let (_, server_config) = configs(CipherSuite::AES_128_GCM_SHA256);
             let selector = Arc::new(ClientProxySelector::new(Vec::new()));
