@@ -368,7 +368,7 @@ async fn local_target(
 }
 
 /// Replays bytes read ahead with a hop's reply so the next hop reads them before the stream.
-fn into_next_hop_stream(result: TcpClientSetupResult) -> Box<dyn AsyncStream> {
+pub(crate) fn into_next_hop_stream(result: TcpClientSetupResult) -> Box<dyn AsyncStream> {
     match result.early_data {
         Some(data) if !data.is_empty() => Box::new(PrependStream::new(
             result.client_stream,

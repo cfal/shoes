@@ -58,6 +58,15 @@ Shoes uses its configured resolver by default. With managed Linux TUN, it uses
 `bootstrap_dns` for public endpoint names and keeps private names with the
 local resolver. Existing flows must reconnect.
 
+To reach WARP through another proxy, keep MASQUE first in the main chain
+and put the preceding hops in `protocol.peer_client_chain`. For example,
+`peer_client_chain: "relay"` selects the client group named `relay`. Inline
+chains and pools work too. HTTP/3 needs UDP support and HTTP/2 needs TCP.
+For h3, the carrier must pass UDP payloads of at least 1350 bytes or the
+tunnel MTU plus 52 bytes, whichever is larger.
+Shoes rejects cycles and never retries a failed carrier directly. Set
+`bind_interface` on the carrier's first hop when using this option.
+
 On Linux, Android and Fuchsia, set `bind_interface` alongside `address` to
 bind the outer UDP (h3) or TCP (h2) socket to a network interface. Choose an
 interface other than the managed TUN device.

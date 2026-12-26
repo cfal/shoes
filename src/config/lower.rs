@@ -52,7 +52,20 @@ pub(super) fn client_protocol(
         ClientProxyConfig::Direct {} => ResolvedClientProxyConfig::Direct,
         ClientProxyConfig::Hysteria2(config) => ResolvedClientProxyConfig::Hysteria2(config),
         ClientProxyConfig::Tuic(config) => ResolvedClientProxyConfig::Tuic(config.resolve()?),
-        ClientProxyConfig::Masque(config) => ResolvedClientProxyConfig::Masque(config),
+        ClientProxyConfig::Masque(config) => {
+            ResolvedClientProxyConfig::Masque(Box::new(super::MasqueClientConfig {
+                private_key: config.private_key,
+                peer_public_key: config.peer_public_key,
+                network: config.network,
+                addresses: config.addresses,
+                dns: config.dns,
+                sni: config.sni,
+                mtu: config.mtu,
+                congestion_controller: config.congestion_controller,
+                cwnd: config.cwnd,
+                peer_client_chain: carrier,
+            }))
+        }
         ClientProxyConfig::Wireguard(config) => {
             ResolvedClientProxyConfig::Wireguard(Box::new(ResolvedWireguardClientConfig {
                 settings: super::types::wireguard::WireguardClientRecord {

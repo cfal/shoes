@@ -10,16 +10,16 @@ use tokio_rustls::TlsAcceptor;
 use super::{Connector, transport::tests::usque_key};
 use crate::{
     async_stream::{AsyncReadMessage, AsyncWriteMessage},
-    config::{MasqueClientConfig, MasqueNetwork},
+    config::MasqueNetwork,
     http2::stream::H2MultiStream,
 };
 
-struct Peer {
-    listener: TcpListener,
+pub(super) struct Peer {
+    pub(super) listener: TcpListener,
     tls: TlsAcceptor,
 }
 
-async fn setup(alpn: bool) -> (Connector, Peer) {
+pub(super) async fn setup(alpn: bool) -> (Connector, Peer) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pair = rcgen::KeyPair::generate().unwrap();
     let cert = rcgen::CertificateParams::new(vec!["server.test".into()])
@@ -49,8 +49,9 @@ async fn setup(alpn: bool) -> (Connector, Peer) {
         )
         .unwrap(),
         outer: Arc::new(crate::resolver::NativeResolver),
+        carrier: None,
         cache: Default::default(),
-        config: MasqueClientConfig {
+        config: super::MasqueClientConfig {
             network: MasqueNetwork::H2,
             private_key: usque_key(),
             peer_public_key: pair.public_key_pem(),
@@ -59,6 +60,7 @@ async fn setup(alpn: bool) -> (Connector, Peer) {
             mtu: 1280,
             congestion_controller: None,
             cwnd: None,
+            peer_client_chain: None,
             dns: None,
         },
         session: Default::default(),
@@ -79,7 +81,7 @@ impl Peer {
         self.tls.accept(self.listener.accept().await?.0).await
     }
 
-    async fn serve(&self, status: u16, exchange: impl AsyncFnOnce(H2MultiStream)) {
+    pub(super) async fn serve(&self, status: u16, exchange: impl AsyncFnOnce(H2MultiStream)) {
         let socket = self.accept().await.unwrap();
         assert_eq!(socket.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
         let mut connection = crate::http2::server_builder()

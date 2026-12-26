@@ -245,6 +245,7 @@ async fn tunnel_dns_timeout_tcp_retry_cache_and_no_leak() {
             stack: Some(Arc::new(stack)),
             retry_after: None,
         }),
+        carrier: None,
         cache: Default::default(),
         config: super::MasqueClientConfig {
             network: Default::default(),
@@ -252,6 +253,7 @@ async fn tunnel_dns_timeout_tcp_retry_cache_and_no_leak() {
             mtu: 1280,
             congestion_controller: None,
             cwnd: None,
+            peer_client_chain: None,
             private_key: String::new(),
             peer_public_key: String::new(),
             sni: String::new(),

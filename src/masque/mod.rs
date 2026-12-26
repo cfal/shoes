@@ -1,3 +1,6 @@
+mod carrier;
+#[cfg(test)]
+mod carrier_tests;
 mod dns;
 #[cfg(test)]
 mod framing_tests;
@@ -19,12 +22,16 @@ use tokio::{
 use crate::{
     address::{NetLocation, ResolvedLocation},
     async_stream::{AsyncMessageStream, AsyncStream},
-    config::{GlobalLimits, MasqueClientConfig},
+    client_proxy_chain::ClientProxyChain,
+    config::GlobalLimits,
     resolver::{Resolver, resolve_addresses},
     tcp::socket_connector::SocketConnector,
 };
 
+type MasqueClientConfig = crate::config::MasqueClientConfig<crate::config::ResolvedClientChain>;
+
 struct Connector {
+    carrier: Option<ClientProxyChain>,
     endpoint: NetLocation,
     bind_interface: Option<String>,
     limits: GlobalLimits,
@@ -68,9 +75,21 @@ pub(crate) fn connector(
     bind_interface: Option<String>,
     limits: GlobalLimits,
     outer: Arc<dyn Resolver>,
-    config: MasqueClientConfig,
+    mut config: MasqueClientConfig,
 ) -> io::Result<Arc<dyn SocketConnector>> {
+    let carrier = config
+        .peer_client_chain
+        .take()
+        .map(|chain| {
+            crate::tcp_factory::chain_builder::build_client_proxy_chain_with_limits(
+                chain.hops,
+                outer.clone(),
+                limits,
+            )
+        })
+        .transpose()?;
     Ok(Arc::new(Connector {
+        carrier,
         endpoint,
         bind_interface,
         limits,
@@ -130,14 +149,37 @@ async fn open_endpoint<T, F: Future<Output = io::Result<T>>>(
 }
 
 impl Connector {
+    async fn quic(&self, endpoint: SocketAddr) -> io::Result<quinn::Connection> {
+        let socket = if let Some(chain) = &self.carrier {
+            let target = NetLocation::from_ip_addr(endpoint.ip(), endpoint.port()).into();
+            Some(chain.connect_udp_bidirectional(&self.outer, target).await?)
+        } else {
+            None
+        };
+        transport::connect(
+            endpoint,
+            &self.config,
+            self.bind_interface.clone(),
+            self.limits,
+            socket,
+        )
+        .await
+    }
+
     async fn open(&self, endpoint: SocketAddr) -> io::Result<stack::Stack> {
         let c = &self.config;
         if c.network == crate::config::MasqueNetwork::H2 {
-            let tunnel = http2::connect(endpoint, c, self.bind_interface.clone()).await?;
+            let socket = if let Some(chain) = &self.carrier {
+                let target = NetLocation::from_ip_addr(endpoint.ip(), endpoint.port()).into();
+                let result = chain.connect_tcp(target, &self.outer).await?;
+                Some(crate::client_proxy_chain::into_next_hop_stream(result))
+            } else {
+                None
+            };
+            let tunnel = http2::connect(endpoint, c, self.bind_interface.clone(), socket).await?;
             return stack::start(tunnel, &c.addresses, c.mtu);
         }
-        let conn =
-            transport::connect(endpoint, c, self.bind_interface.clone(), self.limits).await?;
+        let conn = self.quic(endpoint).await?;
         let mut pending = PendingTunnel(Some(conn.clone()));
         h3::handshake(&conn).await?;
         let stack = stack::start(stack::Tunnel::H3(conn), &c.addresses, c.mtu)?;

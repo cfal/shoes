@@ -31,9 +31,7 @@ pub(crate) fn measure(hop: &ClientChainHop, depth: usize) -> io::Result<(usize, 
 
 pub(crate) fn client_nodes(client: &ClientConfig, depth: usize) -> io::Result<usize> {
     let mut nodes = 1usize;
-    if let ClientProxyConfig::Wireguard(config) = &client.protocol
-        && let Some(chain) = &config.peer_client_chain
-    {
+    if let Some(chain) = client.protocol.peer_chain() {
         for hop in chain.hops.iter() {
             nodes = nodes.saturating_add(measure(hop, depth + 1)?.0);
         }

@@ -110,8 +110,10 @@ pub(super) fn tls_config(
 }
 
 fn client_config(
-    settings: &MasqueClientConfig,
+    settings: &MasqueClientConfig<impl Sync>,
     limits: crate::config::GlobalLimits,
+    outer: u16,
+    proxied: bool,
 ) -> io::Result<(quinn::ClientConfig, usize)> {
     let tls = tls_config(&settings.private_key, &settings.peer_public_key, b"h3")?;
     let crypto =
@@ -119,9 +121,10 @@ fn client_config(
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
     let memory = crate::resources::configure_quic_transport_with_limits(&mut transport, limits);
-    // Short header with a 20-byte CID, packet number, AEAD tag, Quinn's
-    // DATAGRAM size bound and two zero IDs. Keep the original 1350 floor.
-    let outer = (settings.mtu as u16 + 52).max(1350);
+    if proxied {
+        // A probe larger than the proxy's message limit can kill the entire stream.
+        transport.mtu_discovery_config(None);
+    }
     transport
         .initial_mtu(outer)
         .keep_alive_interval(Some(Duration::from_secs(15)));
@@ -162,25 +165,46 @@ fn client_config(
 
 pub(super) async fn connect(
     endpoint: SocketAddr,
-    settings: &MasqueClientConfig,
+    settings: &MasqueClientConfig<impl Sync>,
     bind_interface: Option<String>,
     limits: crate::config::GlobalLimits,
+    carrier: Option<Box<dyn crate::async_stream::AsyncMessageStream>>,
 ) -> io::Result<quinn::Connection> {
-    let (config, memory) = client_config(settings, limits)?;
+    // Short header with a 20-byte CID, packet number, AEAD tag, Quinn's
+    // DATAGRAM size bound and two zero IDs. Keep the original 1350 floor.
+    let outer = (settings.mtu as u16 + 52).max(1350);
+    let (config, memory) = client_config(settings, limits, outer, carrier.is_some())?;
     let bind = if endpoint.is_ipv4() {
         SocketAddr::from(([0; 4], 0))
     } else {
         SocketAddr::from(([0; 16], 0))
     };
-    let socket = crate::socket_util::new_outbound_socket2_udp_socket_with_buffers(
-        endpoint.is_ipv6(),
-        bind_interface,
-        Some(bind),
-        Some(crate::socket_util::UdpBufferSizes::symmetric(
-            limits.quic_socket_buffer,
-        )),
-    )?;
-    let mut client = crate::quic_endpoint::QuicEndpoint::new(None, socket.into(), memory)?;
+    use crate::quic_endpoint::QuicEndpoint;
+    let mut client = match carrier {
+        Some(stream) => {
+            // Limit the peer's probes as well as our own on a message stream.
+            let mut cfg = quinn::EndpointConfig::default();
+            cfg.max_udp_payload_size(outer).map_err(io::Error::other)?;
+            QuicEndpoint::with_endpoint_config(
+                cfg,
+                None,
+                Arc::new(super::carrier::Socket::new(endpoint, stream, outer)?),
+                memory,
+                None,
+            )?
+        }
+        None => {
+            let socket = crate::socket_util::new_outbound_socket2_udp_socket_with_buffers(
+                endpoint.is_ipv6(),
+                bind_interface,
+                Some(bind),
+                Some(crate::socket_util::UdpBufferSizes::symmetric(
+                    limits.quic_socket_buffer,
+                )),
+            )?;
+            QuicEndpoint::new(None, socket.into(), memory)?
+        }
+    };
     client.set_default_client_config(config);
     client
         .connect(endpoint, &settings.sni)?
@@ -266,7 +290,8 @@ pub(super) mod tests {
                         server.local_addr().unwrap(),
                         &settings,
                         None,
-                        Default::default()
+                        Default::default(),
+                        None
                     ),
                     async { server.accept().await.unwrap().await }
                 )
@@ -294,7 +319,7 @@ pub(super) mod tests {
                 "addresses":["192.0.2.1"], "mtu":1400
             }))
             .unwrap();
-            let client = connect(addr, &settings, None, Default::default());
+            let client = connect(addr, &settings, None, Default::default(), None);
             let accept = async { server.accept().await.unwrap().await };
             let (result, remote) = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(client, accept)

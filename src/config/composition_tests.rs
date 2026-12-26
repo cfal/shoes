@@ -654,6 +654,26 @@ fn masque_requires_a_valid_first_hop() {
             );
         }
     }
+    let mut chained = client.clone();
+    chained["protocol"]["peer_client_chain"] = json!("carrier");
+    let group = |member: Value| json!({"client_group":"carrier", "client_chains":[member]});
+    let via = json!({"address":"127.0.0.1:1234", "protocol":{"type":"vless", "user_id":"b85798ef-e9dc-46a4-9a87-8da4499d36d0"}});
+    validate(json!([group(via.clone()), server(json!([chained]))])).unwrap();
+    assert!(validate(json!([group(chained.clone()), server(json!([chained]))])).is_err());
+    let mut bound = chained.clone();
+    bound["bind_interface"] = json!("lo");
+    assert!(validate(json!([group(via), server(json!([bound]))])).is_err());
+    let tcp = group(proxy("tcp-only"));
+    let error = validate(json!([tcp, server(json!([chained]))]))
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("does not support UDP"),
+        "{error}"
+    );
+    chained["protocol"]["network"] = json!("h2");
+    validate(json!([tcp, server(json!([chained]))])).unwrap();
+
     let mut bad = client;
     bad["transport"] = json!("tcp");
     assert!(validate(json!([server(json!([bad]))])).is_err());

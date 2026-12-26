@@ -78,6 +78,11 @@ pub(in crate::config) fn resolve_client_config(
         {
             return Err(invalid("invalid MASQUE bind_interface"));
         }
+        if config.peer_client_chain.is_some() && client_config.bind_interface.is_one() {
+            return Err(invalid(
+                "set bind_interface on the MASQUE peer_client_chain instead",
+            ));
+        }
         let endpoint = &client_config.address;
         if endpoint.port() == 0
             || match endpoint.address().hostname() {
@@ -161,15 +166,22 @@ pub(in crate::config) fn resolve_client_config(
                 .into_option()
                 .as_deref(),
         )?;
-        if let Some(chain) = carrier {
-            let chain = compiler::lower_chain(chain, named_pems, global_limits)?;
-            if !crate::tcp_factory::chain_builder::supports_udp_offline(&chain)? {
-                return Err(crate::config::types::wireguard::invalid(
-                    "WireGuard peer_client_chain does not support UDP",
-                ));
-            }
-            resolved_carrier = Some(chain);
+    }
+    if let Some(chain) = carrier {
+        let chain = compiler::lower_chain(chain, named_pems, global_limits)?;
+        if client_config.transport == Transport::Udp
+            && !crate::tcp_factory::chain_builder::supports_udp_offline(&chain)?
+        {
+            let protocol = if client_config.protocol.is_wireguard() {
+                "WireGuard"
+            } else {
+                "MASQUE"
+            };
+            return Err(crate::config::composition::invalid(format!(
+                "{protocol} peer_client_chain does not support UDP"
+            )));
         }
+        resolved_carrier = Some(chain);
     }
     if client_config.transport != Transport::Tcp && client_config.tcp_settings.is_some() {
         return Err(std::io::Error::new(

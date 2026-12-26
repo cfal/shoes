@@ -9,23 +9,30 @@ use tokio::{
 
 use super::{stack::Tunnel, transport};
 use crate::{
-    config::MasqueClientConfig,
     crypto::{CryptoTlsStream, TlsConnection, TlsReadMode},
     http2::stream::H2MultiStream,
     ip_stack::packet::PacketBuffer,
+    masque::MasqueClientConfig,
 };
 
 pub(super) async fn connect(
     endpoint: SocketAddr,
     config: &MasqueClientConfig,
     bind_interface: Option<String>,
+    carrier: Option<Box<dyn crate::async_stream::AsyncStream>>,
 ) -> io::Result<Tunnel> {
     let tls = transport::tls_config(&config.private_key, &config.peer_public_key, b"h2")?;
     let name = config.sni.clone().try_into().map_err(io::Error::other)?;
-    let socket = crate::socket_util::new_tcp_socket(bind_interface, endpoint.is_ipv6())?
-        .connect(endpoint)
-        .await?;
-    socket.set_nodelay(true)?;
+    let socket = match carrier {
+        Some(socket) => socket,
+        None => {
+            let socket = crate::socket_util::new_tcp_socket(bind_interface, endpoint.is_ipv6())?
+                .connect(endpoint)
+                .await?;
+            socket.set_nodelay(true)?;
+            Box::new(socket)
+        }
+    };
     let connection =
         rustls::ClientConnection::new(std::sync::Arc::new(tls), name).map_err(io::Error::other)?;
     let tls = CryptoTlsStream::handshake(

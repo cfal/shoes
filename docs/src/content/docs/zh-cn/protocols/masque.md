@@ -37,6 +37,8 @@ HTTP/3 的 `congestion_controller` 可选 `cubic`（Quinn 默认值）、`new_re
 
 `address` 也可以是域名和端口（例如 `warp.example.net:443`）。每次建立或重建隧道时，Shoes 都会在隧道外解析端点，并在 15 秒内依次尝试返回的地址。默认使用配置的解析器。启用 Linux 托管 TUN 后，Shoes 使用 `bootstrap_dns` 解析端点的公共域名，私有域名仍由本地解析器处理。现有连接需要重连。
 
+如需通过其他代理连接 WARP，请将 MASQUE 放在主链首跳，并通过 `protocol.peer_client_chain` 指定前置代理。例如，`peer_client_chain: "relay"` 选择名为 `relay` 的客户端组。也支持内联链和代理池。HTTP/3 需要 UDP，HTTP/2 需要 TCP。使用 h3 时，前置代理必须支持至少 1350 字节的 UDP 载荷，且载荷上限不能低于隧道 MTU 加 52 字节。Shoes 拒绝循环引用，代理连接失败时不会回退到直连。使用此选项时，请在前置链的首跳设置 `bind_interface`。
+
 在 Linux、Android 和 Fuchsia 上，可以在与 `address` 同级的位置设置 `bind_interface`，将外层 UDP（h3）或 TCP（h2）套接字绑定到指定的网络接口。请勿选择托管的 TUN 接口。
 
 可选的 `protocol.dns` 是非空的 DNS 服务器 IP 列表，至少一个服务器的地址族必须与分配的地址匹配。Shoes 通过隧道向端口 53 发送 A 和/或 AAAA 查询，UDP 响应被截断时改用 TCP，失败时尝试下一台服务器。结果按 TTL 缓存。失败时不会回退到普通解析器。省略 `dns` 时使用 Shoes 配置的解析器。

@@ -169,7 +169,16 @@ impl AsyncShutdownMessage for UdpConnection {
     }
 }
 impl AsyncPing for UdpConnection {}
-impl AsyncMessageStream for UdpConnection {}
+impl AsyncMessageStream for UdpConnection {
+    fn max_message_size(&self) -> Option<usize> {
+        let overhead = if self.control.lock().local.is_ipv4() {
+            28
+        } else {
+            48
+        };
+        Some(self.mtu.saturating_sub(overhead))
+    }
+}
 
 #[cfg(test)]
 include!("udp_contract.rs");

@@ -43,7 +43,7 @@ pub enum MasqueCongestionController {
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct MasqueClientConfig {
+pub struct MasqueClientConfig<C = super::ClientChain> {
     #[serde(default)]
     pub network: MasqueNetwork,
     pub private_key: String,
@@ -59,6 +59,8 @@ pub struct MasqueClientConfig {
     pub congestion_controller: Option<MasqueCongestionController>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwnd: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_client_chain: Option<C>,
 }
 
 fn masque_sni() -> String {
@@ -475,6 +477,22 @@ fn default_anytls_idle_secs() -> u32 {
 }
 
 impl ClientProxyConfig {
+    pub(crate) fn peer_chain(&self) -> Option<&super::ClientChain> {
+        match self {
+            Self::Masque(config) => config.peer_client_chain.as_ref(),
+            Self::Wireguard(config) => config.peer_client_chain.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn peer_chain_mut(&mut self) -> Option<&mut super::ClientChain> {
+        match self {
+            Self::Masque(config) => config.peer_client_chain.as_mut(),
+            Self::Wireguard(config) => config.peer_client_chain.as_mut(),
+            _ => None,
+        }
+    }
+
     pub fn is_native_quic(&self) -> bool {
         matches!(self, Self::Hysteria2(_) | Self::Tuic(_))
     }
@@ -618,7 +636,7 @@ pub enum ResolvedClientProxyConfig {
     #[serde(rename = "sudoku_mask")]
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ResolvedClientProxyConfig>),
     Direct,
-    Masque(Box<MasqueClientConfig>),
+    Masque(Box<MasqueClientConfig<crate::config::ResolvedClientChain>>),
     Wireguard(Box<crate::config::resolved::ResolvedWireguardClientConfig>),
     Hysteria2(super::quic_client::Hysteria2ClientConfig),
     Tuic(super::quic_client::ResolvedTuicClientConfig),
@@ -732,6 +750,22 @@ impl std::fmt::Debug for ResolvedClientProxyConfig {
 }
 
 impl ResolvedClientProxyConfig {
+    pub(crate) fn peer_chain(&self) -> Option<&crate::config::ResolvedClientChain> {
+        match self {
+            Self::Masque(config) => config.peer_client_chain.as_ref(),
+            Self::Wireguard(config) => config.peer_client_chain.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn peer_chain_mut(&mut self) -> Option<&mut crate::config::ResolvedClientChain> {
+        match self {
+            Self::Masque(config) => config.peer_client_chain.as_mut(),
+            Self::Wireguard(config) => config.peer_client_chain.as_mut(),
+            _ => None,
+        }
+    }
+
     pub fn is_native_quic(&self) -> bool {
         matches!(self, Self::Hysteria2(_) | Self::Tuic(_))
     }
