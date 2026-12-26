@@ -2231,3 +2231,66 @@ async fn echo_only_answers_valid_local_unicast_requests() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn oversized_datagrams_report_mtu_and_quote_invoking_packet() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        for (local, remote) in [
+            ("10.77.0.1:53", "10.77.0.2:1234"),
+            ("[fd77::1]:53", "[fd77::2]:1234"),
+        ] {
+            let local: SocketAddr = local.parse().unwrap();
+            let remote: SocketAddr = remote.parse().unwrap();
+            let mut stack =
+                PacketStack::new(vec![local.ip()], 1408, true, TunResourceLimits::default())
+                    .unwrap();
+            let mut output = stack.output.take().unwrap();
+            let mut packet =
+                crate::tun::udp_handler::build_udp_packet(&[42; 1450], remote, local).unwrap();
+            if local.is_ipv4() {
+                let mut ip = Ipv4Packet::new_unchecked(&mut *packet);
+                ip.set_dont_frag(false);
+                ip.fill_checksum();
+                assert!(super::super::icmp::too_big(&packet, 1408).is_none());
+                let mut ip = Ipv4Packet::new_unchecked(&mut *packet);
+                ip.set_dont_frag(true);
+                ip.fill_checksum();
+            }
+            stack
+                .input
+                .send(PacketBuffer::copy_from_slice(&packet))
+                .await
+                .unwrap();
+            stack.handle.wake.notify();
+            let reply = output.recv().await.unwrap();
+            let body = if local.is_ipv4() {
+                let ip = Ipv4Packet::new_checked(&*reply).unwrap();
+                assert!(ip.verify_checksum());
+                assert_eq!(IpAddr::V4(ip.dst_addr()), remote.ip());
+                assert!(
+                    Icmpv4Packet::new_checked(ip.payload())
+                        .unwrap()
+                        .verify_checksum()
+                );
+                assert_eq!(&ip.payload()[..2], &[3, 4]);
+                assert_eq!(&ip.payload()[8..], &packet[..28]);
+                ip.payload()
+            } else {
+                let ip = Ipv6Packet::new_checked(&*reply).unwrap();
+                assert_eq!(IpAddr::V6(ip.dst_addr()), remote.ip());
+                assert!(
+                    Icmpv6Packet::new_checked(ip.payload())
+                        .unwrap()
+                        .verify_checksum(&ip.src_addr(), &ip.dst_addr())
+                );
+                assert_eq!(&ip.payload()[..2], &[2, 0]);
+                assert_eq!(&ip.payload()[8..], &packet[..1232]);
+                ip.payload()
+            };
+            assert_eq!(&body[4..8], &1408u32.to_be_bytes());
+            assert_eq!(stack.drops.mtu_exceeded.load(Ordering::Relaxed), 1);
+        }
+    })
+    .await
+    .unwrap();
+}

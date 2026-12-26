@@ -854,6 +854,9 @@ fn run(
             };
             if packet.len() > device.mtu {
                 device.drops.mtu_exceeded.fetch_add(1, Ordering::Relaxed);
+                if let Some(reply) = super::icmp::too_big(&packet, device.mtu) {
+                    device.emit(reply);
+                }
                 continue;
             }
             packet.retain_range(0..info.length);

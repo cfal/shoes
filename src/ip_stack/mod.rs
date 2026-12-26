@@ -9,6 +9,7 @@ use tcp_conn::{TcpConnectionControl, TcpSocketState};
 
 pub(crate) mod driver;
 pub(crate) mod egress;
+mod icmp;
 pub(crate) mod packet;
 pub(crate) mod tcp_conn;
 #[cfg(test)]
