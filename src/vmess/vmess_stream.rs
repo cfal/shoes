@@ -416,11 +416,6 @@ impl VmessStream {
                     ));
                 }
 
-                if data_len - padding_len == self.tag_len {
-                    // TODO: should we bother to decrypt the eof packet?
-                    return Ok(DecryptState::ReceivedEof);
-                }
-
                 self.unprocessed_start_offset += 2;
 
                 if available_len - 2 < data_len {
@@ -476,6 +471,9 @@ impl VmessStream {
         }
 
         let processed_data_len = data_len - padding_len - self.tag_len;
+        if processed_data_len == 0 {
+            return Ok(DecryptState::ReceivedEof);
+        }
         self.processed_buf.extend_from_slice(
             &self.unprocessed_buf
                 [self.unprocessed_start_offset..self.unprocessed_start_offset + processed_data_len],
@@ -696,6 +694,14 @@ impl VmessStream {
             ready!(Pin::new(&mut self.stream).poll_read(cx, &mut read_buf))?;
             let len = read_buf.filled().len();
             if len == 0 {
+                if self.read_header_state != ReadHeaderState::ReadAeadLength
+                    || self.unprocessed_end_offset != 0
+                {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated VMess response header",
+                    )));
+                }
                 self.is_eof = true;
                 return Poll::Ready(Ok(()));
             }
@@ -719,6 +725,16 @@ impl VmessStream {
         ready!(Pin::new(&mut self.stream).poll_read(cx, &mut buf))?;
         let len = buf.filled().len();
         self.unprocessed_end_offset += len;
+        // Peers may close between chunks without sending an empty chunk.
+        if len == 0
+            && (self.unprocessed_pending_len.is_some()
+                || self.unprocessed_start_offset != self.unprocessed_end_offset)
+        {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated VMess chunk",
+            )));
+        }
         self.is_eof = len == 0;
         Poll::Ready(Ok(!self.is_eof))
     }
@@ -914,7 +930,6 @@ impl AsyncReadMessage for VmessStream {
             this.read_processed(buf);
             return Poll::Ready(Ok(()));
         }
-        // The end marker stays in the input, where a second look would apply the next length mask.
         if this.is_eof {
             return Poll::Ready(Ok(()));
         }

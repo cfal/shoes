@@ -45,7 +45,12 @@ crate::stream_contract::contract!(
             // Known failure: late messages are queued until flush detects shutdown.
             suite::send(&mut tx, b"late").await?;
             assert!(suite::flush(&mut tx).await.is_err());
-            suite::message_faults(make, ErrorKind::UnexpectedEof, None).await?;
+            suite::message_faults(
+                make,
+                ErrorKind::UnexpectedEof,
+                Some(ErrorKind::UnexpectedEof),
+            )
+            .await?;
             // An empty VMess message is the end marker.
             let (a, b) = suite::pair();
             let (mut tx, mut rx) = (make(a), make(b));
@@ -65,6 +70,6 @@ crate::stream_contract::contract!(
                 |io| response_test_stream(Box::new(io), Some(&AES_128_GCM), false, false, None);
             (make(a), make(b))
         },
-        crate::stream_contract::Close::Deferred
+        crate::stream_contract::Close::DeferredTruncatedHeader
     )
 );
