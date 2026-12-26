@@ -6,6 +6,8 @@ use crate::config::types::rules::ClientChain;
 use crate::dns::IpStrategy;
 use crate::option_util::NoneOrSome;
 
+const MAX_CACHE_MIN_TTL_SECS: u32 = 3600;
+
 /// Default timeout for DNS resolution in seconds.
 fn default_timeout_secs() -> u32 {
     5
@@ -309,6 +311,18 @@ pub struct ExpandedDnsSpec {
     pub native_cache_secs: u32,
     /// Minimum lifetime for successful upstream answers in seconds. 0 disables it.
     pub cache_min_ttl_secs: u32,
+}
+
+impl ExpandedDnsSpec {
+    pub(crate) fn validate_cache_min_ttl_secs(seconds: u32) -> std::io::Result<()> {
+        if seconds > MAX_CACHE_MIN_TTL_SECS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("cache_min_ttl_secs must not exceed {MAX_CACHE_MIN_TTL_SECS} seconds"),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A DNS group with all specs expanded.

@@ -72,11 +72,13 @@ through this server and to services that switch addresses for failover; resolve
 such names through a server without this option. System DNS uses
 `native_cache_secs` instead.
 
-Empty and failed answers keep their own cache times. Forwarded client queries
-(`dns_hijack`), [tendns](/dns/tendns/) private-name answers, and Fake-IP mappings
-are not affected. All servers in a group should use the same value: different
-values prevent pooling, so the servers are tried one after another instead of
-in parallel.
+Empty and failed answers keep their own cache times. Raw forwarded client
+queries (`dns_hijack`) keep the answer's TTL, while [tendns](/dns/tendns/)
+publications and Fake-IP mappings keep their own lifetimes. When a tendns name
+aliases a public name, however, the ordinary lookup of that public name uses
+this cache and its minimum. All servers in a group should use the same value:
+different values prevent pooling, so both ordinary lookups and raw forwarding
+try servers one after another instead of in parallel.
 
 The minimum governs entries within the current cache. For DNS groups that
 contain only upstream resolvers, a successful rebuild after more than 60 seconds

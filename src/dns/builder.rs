@@ -959,6 +959,8 @@ async fn build_entry_and_plan(
     registry: &DnsRegistry,
     bootstraps: &mut FxHashMap<Option<String>, Arc<dyn Resolver>>,
 ) -> std::io::Result<(ParsedDnsServerEntry, Option<HickoryResolverPlan>)> {
+    ExpandedDnsSpec::validate_cache_min_ttl_secs(spec.cache_min_ttl_secs)?;
+
     // Parse URL
     let parsed_url = ParsedDnsUrl::parse_with_server_name(&spec.url, spec.server_name.as_deref())
         .map_err(|e| std::io::Error::other(e.to_string()))?;

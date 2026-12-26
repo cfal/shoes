@@ -1274,10 +1274,32 @@ async fn tendns_system_paths_keep_the_policy() {
     }
 }
 
+#[tokio::test]
+async fn expanded_specs_enforce_cache_min_ttl_limit() {
+    for seconds in [3600, 3601, 86401] {
+        let mut groups = fake_groups(false);
+        let mut spec = make_spec("udp://192.0.2.1");
+        spec.cache_min_ttl_secs = seconds;
+        groups[0].specs = vec![spec];
+        let result = build_dns_registry(groups).await;
+        if seconds == 3600 {
+            result.unwrap();
+        } else {
+            let error = result.err().unwrap();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "cache_min_ttl_secs must not exceed 3600 seconds"
+            );
+        }
+    }
+}
+
 async fn cache_test_resolver(
     cache_min_ttl_secs: Option<u32>,
     response_code: hickory_resolver::proto::op::ResponseCode,
     positive: bool,
+    include_system: bool,
 ) -> (
     Arc<dyn Resolver>,
     Arc<std::sync::atomic::AtomicUsize>,
@@ -1294,6 +1316,11 @@ async fn cache_test_resolver(
     let cache_option = cache_min_ttl_secs
         .map(|seconds| format!("      cache_min_ttl_secs: {seconds}\n"))
         .unwrap_or_default();
+    let system_server = if include_system {
+        "    - url: system\n"
+    } else {
+        ""
+    };
     let yaml = format!(
         "- dns_group: test-dns
   dns_servers:
@@ -1301,7 +1328,7 @@ async fn cache_test_resolver(
       ip_strategy: ipv4_only
       timeout_secs: 2
       attempts: 1
-{cache_option}",
+{cache_option}{system_server}",
         socket.local_addr().unwrap()
     );
     let validated =
@@ -1341,11 +1368,17 @@ async fn test_dns_cache_min_ttl_controls_positive_answer_reuse() {
     use crate::address::NetLocation;
     use std::sync::atomic::Ordering;
 
-    for (cache_min_ttl_secs, expected_queries) in [(Some(60), 1), (None, 2)] {
+    for (cache_min_ttl_secs, include_system, expected_queries) in [
+        (Some(60), false, 1),
+        (None, false, 2),
+        (Some(60), true, 1),
+        (None, true, 2),
+    ] {
         let (resolver, queries, _server) = cache_test_resolver(
             cache_min_ttl_secs,
             hickory_resolver::proto::op::ResponseCode::NoError,
             true,
+            include_system,
         )
         .await;
         let location = NetLocation::from_str("cache.test.:443", None).unwrap();
@@ -1358,7 +1391,7 @@ async fn test_dns_cache_min_ttl_controls_positive_answer_reuse() {
         assert_eq!(
             queries.load(Ordering::Relaxed),
             expected_queries,
-            "cache_min_ttl_secs={cache_min_ttl_secs:?}"
+            "cache_min_ttl_secs={cache_min_ttl_secs:?}, include_system={include_system}"
         );
     }
 }
@@ -1371,7 +1404,7 @@ async fn test_dns_cache_min_ttl_does_not_extend_empty_or_failed_answers() {
 
     for response_code in [ResponseCode::NoError, ResponseCode::NXDomain] {
         let (resolver, queries, _server) =
-            cache_test_resolver(Some(60), response_code, false).await;
+            cache_test_resolver(Some(60), response_code, false, false).await;
         let location = NetLocation::from_str("negative-cache.test.:443", None).unwrap();
         for _ in 0..2 {
             assert!(resolver.resolve_location(&location).await.is_err());

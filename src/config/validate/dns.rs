@@ -1,7 +1,5 @@
 use super::*;
 
-const MAX_CACHE_MIN_TTL_SECS: u32 = 3600;
-
 pub(super) fn validate_wireguard_dns(validated: &ValidatedConfigs) -> std::io::Result<()> {
     let tunnel_dns: HashSet<_> = validated
         .dns_groups
@@ -267,11 +265,8 @@ pub(super) fn expand_dns_specs(
         }
 
         let cache_min_ttl_secs = spec.cache_min_ttl_secs();
-        if cache_min_ttl_secs.is_some_and(|seconds| seconds > MAX_CACHE_MIN_TTL_SECS) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("cache_min_ttl_secs must not exceed {MAX_CACHE_MIN_TTL_SECS} seconds"),
-            ));
+        if let Some(seconds) = cache_min_ttl_secs {
+            ExpandedDnsSpec::validate_cache_min_ttl_secs(seconds)?;
         }
         if cache_min_ttl_secs.is_some() && matches!(parsed_url, ParsedDnsUrl::System) {
             return Err(std::io::Error::new(
