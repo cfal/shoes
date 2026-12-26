@@ -9,7 +9,7 @@ description: shoes h2mux configuration.
 
 H2MUX carries many TCP and UDP streams over a few connections to the proxy server, which saves a handshake for each stream. It is compatible with sing-box and available for VMess, VLESS, and Trojan clients.
 
-Use `h2mux: {}` to enable H2MUX with its defaults. Omitting the field or leaving `h2mux:` empty keeps H2MUX disabled.
+Use `h2mux: true` to enable H2MUX with its defaults, or a map to change them; an empty map, `h2mux: {}`, means the same as `true`. Omitting the field, leaving its value blank or setting it to `false` keeps H2MUX disabled.
 
 ```yaml
 h2mux:
