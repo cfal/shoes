@@ -1695,20 +1695,22 @@ mod cache_lifetime {
         let resolver = registry.get_by_name("fake").unwrap();
         resolver.resolve_location(&target()).await.unwrap();
         let initial = builds.load(Ordering::SeqCst);
-        tokio::time::pause();
         let mut request = Message::query();
         request.add_query(Query::query(
             Name::from_ascii("silent.example.org.").unwrap(),
             RecordType::A,
         ));
-        let error = tokio::time::timeout(HANG_LIMIT, resolver.exchange(request.to_vec().unwrap()))
-            .await
-            .unwrap()
-            .unwrap_err();
-        tokio::time::resume();
+        let exchange = tokio::spawn(resolver.exchange(request.to_vec().unwrap()));
         tokio::time::timeout(HANG_LIMIT, silent.notified())
             .await
             .unwrap();
+        tokio::time::pause();
+        let error = tokio::time::timeout(HANG_LIMIT, exchange)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        tokio::time::resume();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         resolver.resolve_location(&target()).await.unwrap();
         assert_eq!(builds.load(Ordering::SeqCst), initial + 1);
@@ -1757,6 +1759,14 @@ mod cache_lifetime {
         (spec, count, silent)
     }
 
+    async fn wait_for_idle() {
+        // A zero idle limit still requires positive elapsed time on coarse clocks.
+        let start = std::time::Instant::now();
+        while start.elapsed().is_zero() {
+            tokio::task::yield_now().await;
+        }
+    }
+
     #[tokio::test]
     async fn idle_rebuild_preserves_original_expiry() {
         let (spec, count) = server(300).await;
@@ -1775,13 +1785,11 @@ mod cache_lifetime {
         ));
         let cache = plan.cache.responses();
         let inserted = std::time::Instant::now() - Duration::from_secs(120);
-        cache.insert(query.clone(), Ok(response), inserted);
-        for _ in 0..2 {
-            assert_eq!(
-                resolver.resolve_location(&target()).await.unwrap(),
-                ["192.0.2.42:443".parse().unwrap()]
-            );
-        }
+        cache.insert(query.clone(), Ok(response.clone()), inserted);
+        let cached = ["192.0.2.42:443".parse::<std::net::SocketAddr>().unwrap()];
+        assert_eq!(resolver.resolve_location(&target()).await.unwrap(), cached);
+        wait_for_idle().await;
+        assert_eq!(resolver.resolve_location(&target()).await.unwrap(), cached);
         assert_eq!(resolver.refresh_status(), (1, false));
         assert_eq!(count.load(Ordering::SeqCst), 0);
         assert!(
@@ -1794,6 +1802,19 @@ mod cache_lifetime {
                 .get(&query, inserted + Duration::from_secs(301))
                 .is_none()
         );
+
+        cache.insert(
+            query,
+            Ok(response),
+            std::time::Instant::now() - Duration::from_secs(301),
+        );
+        wait_for_idle().await;
+        assert_eq!(
+            resolver.resolve_location(&target()).await.unwrap(),
+            ["192.0.2.1:443".parse().unwrap()]
+        );
+        assert_eq!(resolver.refresh_status(), (2, false));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1802,9 +1823,9 @@ mod cache_lifetime {
         spec.cache_min_ttl_secs = 60;
         let plan = test_plans(&[spec]).await.pop().unwrap();
         let resolver = refreshing(plan, Duration::ZERO).await;
-        for _ in 0..2 {
-            resolver.resolve_location(&target()).await.unwrap();
-        }
+        resolver.resolve_location(&target()).await.unwrap();
+        wait_for_idle().await;
+        resolver.resolve_location(&target()).await.unwrap();
         assert_eq!(resolver.refresh_status(), (1, false));
         assert_eq!(count.load(Ordering::SeqCst), 1);
     }
