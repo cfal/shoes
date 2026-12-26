@@ -1,7 +1,7 @@
 use std::{io, sync::Arc, time::Duration};
 
 use crate::copy_bidirectional::copy_spliceable;
-use crate::tcp::relay::{Interrupted, exchange_initial};
+use crate::tcp::relay::exchange_initial;
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
 use subtle::ConstantTimeEq;
@@ -247,7 +247,6 @@ async fn relay(
             crate::control::tracked_stream::during_flow(
                 flow.as_deref(),
                 crate::util::timeout_stream_setup(exchange_initial(
-                    Interrupted::Retry,
                     &mut stream, &mut upstream.client_stream, upstream.early_data.take(), &prefix,
                 )),
             ).await?;

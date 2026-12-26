@@ -310,7 +310,7 @@ async fn relay_connected<T: crate::async_stream::AsyncStream>(
 ) -> std::io::Result<()> {
     use crate::control::tracked_stream::{during_flow, finish_shutdown};
     use crate::copy_bidirectional::copy_spliceable;
-    use crate::tcp::relay::{Interrupted, exchange_initial};
+    use crate::tcp::relay::exchange_initial;
 
     let (routed, deadline) =
         connected.inspect_err(|error| warn!("Failed to connect to {}: {}", target, error))?;
@@ -325,13 +325,7 @@ async fn relay_connected<T: crate::async_stream::AsyncStream>(
         deadline,
         during_flow(
             flow.as_deref(),
-            exchange_initial(
-                Interrupted::Retry,
-                &mut connection,
-                &mut remote,
-                setup.early_data,
-                &prefix,
-            ),
+            exchange_initial(&mut connection, &mut remote, setup.early_data, &prefix),
         ),
     )
     .await

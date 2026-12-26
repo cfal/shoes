@@ -31,7 +31,7 @@ use crate::resolver::Resolver;
 use crate::routing::udp_relay::UdpRelay;
 use crate::stream_reader::StreamReader;
 use crate::tcp::ingress::PreparedTcp;
-use crate::tcp::relay::{Interrupted, exchange_initial, relay_buffered};
+use crate::tcp::relay::{exchange_initial, relay_buffered};
 use crate::udp_fragments::UdpFragments;
 use crate::util::write_all;
 
@@ -386,7 +386,6 @@ pub(crate) async fn relay_tcp_stream(
     crate::control::tracked_stream::during_flow(
         flow.as_deref(),
         crate::util::timeout_stream_setup(exchange_initial(
-            Interrupted::Propagate,
             &mut server_stream,
             &mut client_stream,
             early_data,
