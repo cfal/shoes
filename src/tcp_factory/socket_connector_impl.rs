@@ -729,12 +729,14 @@ mod tests {
                 .await
                 .unwrap();
             let (_, client) = destination.recv_from(&mut [0; 8]).await.unwrap();
+            #[cfg(windows)]
+            let control = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             drop(destination);
             poll_fn(|cx| Pin::new(&mut *stream).poll_write_message(cx, b"probe"))
                 .await
                 .unwrap();
             #[cfg(windows)]
-            crate::socket_util::tests::wait_for_port_unreachable(address).await;
+            crate::socket_util::tests::wait_for_port_unreachable(control, address).await;
 
             peer.send_to(b"reply", client).await.unwrap();
             let mut buf = [0; 8];

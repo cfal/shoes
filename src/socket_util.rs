@@ -431,18 +431,22 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn send_to_closed_port(socket: &tokio::net::UdpSocket) {
+        #[cfg(windows)]
+        let control = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let closed = std::net::UdpSocket::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap();
         socket.send_to(b"probe", closed).await.unwrap();
         #[cfg(windows)]
-        wait_for_port_unreachable(closed).await;
+        wait_for_port_unreachable(control, closed).await;
     }
 
     #[cfg(windows)]
-    pub(crate) async fn wait_for_port_unreachable(closed: std::net::SocketAddr) {
-        let control = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    pub(crate) async fn wait_for_port_unreachable(
+        control: tokio::net::UdpSocket,
+        closed: std::net::SocketAddr,
+    ) {
         control.send_to(b"control", closed).await.unwrap();
         let error = tokio::time::timeout(HANG_LIMIT, control.recv_from(&mut [0; 8]))
             .await
