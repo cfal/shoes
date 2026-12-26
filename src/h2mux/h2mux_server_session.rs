@@ -35,7 +35,9 @@ use crate::prepend_stream::PrependStream;
 
 /// HTTP/2 window and frame size configuration
 const STREAM_WINDOW_SIZE: u32 = 256 * 1024; // 256 KB per stream
-const CONNECTION_WINDOW_SIZE: u32 = 1 << 20; // 1 MB (matches Go's http2 default)
+// Clients share connections. With 1 MiB, four stalled uploads exhaust the shared window and
+// block every other stream.
+const CONNECTION_WINDOW_SIZE: u32 = 8 << 20;
 const MAX_FRAME_SIZE: u32 = 16 * 1024;
 
 /// Channel buffer size for inbound streams
@@ -917,6 +919,42 @@ mod tests {
             result.unwrap();
         }
         writes.assert_graceful_goaway();
+    }
+
+    #[tokio::test]
+    async fn paused_uploads_do_not_stall_other_streams() {
+        const PAUSED: usize = 8;
+        timeout(Duration::from_secs(60), async {
+            let (client, peer) = tokio::io::duplex(65536);
+            let options = H2MuxOptions::default();
+            let (client, server) = tokio::join!(
+                H2MuxClientSession::new(client, &options),
+                H2MuxServerSession::new(peer),
+            );
+            let mut client = client.unwrap();
+            let mut server = server.unwrap();
+            let destination = NetLocation::from_str("example.com:443", None).unwrap();
+            let upload = vec![0; STREAM_WINDOW_SIZE as usize / 2];
+            let mut paused = Vec::new();
+            for _ in 0..PAUSED {
+                let mut stream = client.open_stream(&destination, true).unwrap();
+                stream.write_all(&upload).await.unwrap();
+                paused.push(stream);
+            }
+            let mut server_paused = Vec::new();
+            for _ in 0..PAUSED {
+                server_paused.push(server.accept().await.unwrap().stream);
+            }
+            let mut stream = client.open_stream(&destination, true).unwrap();
+            stream.write_all(b"request").await.unwrap();
+            let mut inbound = server.accept().await.unwrap().stream;
+            inbound.write_all(b"reply").await.unwrap();
+            let mut reply = [0; 5];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"reply");
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
