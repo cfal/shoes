@@ -16,6 +16,8 @@
           cipher: aes-128-gcm
           user_id: b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4
           h2mux:
+            max_connections: 4     # Maximum connections to the server
+            min_streams: 4         # Streams on each connection before opening another
             padding: true          # Enable padding for traffic obfuscation
 
 # DNS uses the same client group as the local SOCKS5 proxy.
@@ -57,7 +59,7 @@
 #     type: vless
 #     user_id: "uuid"
 #     h2mux:
-#       padding: true
+#       max_streams: 8             # Limits streams per connection instead of connections
 #
 # Trojan with h2mux:
 #   protocol:

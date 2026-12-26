@@ -156,7 +156,7 @@ pub(crate) fn create_with_hop_context(
                 encryption,
                 vision,
             )?);
-            Ok(with_h2mux(handler, h2mux))
+            with_h2mux(handler, h2mux)
         }
         ResolvedClientProxyConfig::Trojan {
             password,
@@ -164,7 +164,7 @@ pub(crate) fn create_with_hop_context(
             h2mux,
         } => {
             let handler = Box::new(TrojanTcpClientHandler::new_client(&password, &shadowsocks));
-            Ok(with_h2mux(handler, h2mux))
+            with_h2mux(handler, h2mux)
         }
         ResolvedClientProxyConfig::Tls(config) => create_tls_handler(config, context),
         ResolvedClientProxyConfig::Reality {
@@ -203,7 +203,7 @@ pub(crate) fn create_with_hop_context(
                 user_id.value.to_vec(),
                 udp_enabled,
             ));
-            Ok(with_h2mux(handler, h2mux))
+            with_h2mux(handler, h2mux)
         }
         ResolvedClientProxyConfig::Websocket(config) => create_websocket_handler(config, context),
         ResolvedClientProxyConfig::PortForward => Ok(Box::new(PortForwardClientHandler)),
@@ -319,11 +319,15 @@ fn create_snell_handler(
 fn with_h2mux(
     handler: Box<dyn TcpClientHandler>,
     h2mux: Option<H2MuxConfig>,
-) -> Box<dyn TcpClientHandler> {
-    match h2mux {
-        Some(config) => Box::new(H2MuxClientHandler::new(handler, config.to_options())),
+) -> std::io::Result<Box<dyn TcpClientHandler>> {
+    Ok(match h2mux {
+        Some(config) => Box::new(H2MuxClientHandler::new(
+            handler,
+            config.to_options(),
+            config.reuse_limits()?,
+        )),
         None => handler,
-    }
+    })
 }
 
 fn create_tls_handler(

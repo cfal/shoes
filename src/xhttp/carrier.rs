@@ -16,7 +16,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 use super::stream::{Body, Memory, Reader, Tasks, Upload, UploadSignal, UploadWatch, Writer, pipe};
-use crate::http2::transport::TransportErrors;
+use crate::http2::transport::{TransportErrors, pong_overdue};
 use crate::{
     async_stream::AsyncStream, config::xhttp::XhttpVersion, tcp::carrier_dialer::QuicCarrier,
 };
@@ -199,30 +199,17 @@ impl Carrier {
             let stopped = tasks.cancel.clone();
             let health_failed = failed.clone();
             tasks.spawn(async move {
-                loop {
-                    let deadline = *received.lock() + H2_RECEIVE_IDLE;
-                    tokio::time::sleep_until(deadline).await;
-                    if tokio::time::Instant::now() < *received.lock() + H2_RECEIVE_IDLE {
-                        continue;
-                    }
-                    match tokio::time::timeout(H2_PONG_TIMEOUT, ping.ping(h2::Ping::opaque())).await
-                    {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(_)) => return,
-                        Err(_) => {
-                            health_errors.fail(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "XHTTP H2 PONG deadline exceeded",
-                            ));
-                            log::info!(
-                                "XHTTP H2 carrier {} retired: receive-idle PING unanswered",
-                                health_errors.identity()
-                            );
-                            health_failed.cancel();
-                            stopped.cancel();
-                            return;
-                        }
-                    }
+                if pong_overdue(ping, received, H2_RECEIVE_IDLE, H2_PONG_TIMEOUT).await {
+                    health_errors.fail(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "XHTTP H2 PONG deadline exceeded",
+                    ));
+                    log::info!(
+                        "XHTTP H2 carrier {} retired: receive-idle PING unanswered",
+                        health_errors.identity()
+                    );
+                    health_failed.cancel();
+                    stopped.cancel();
                 }
             });
             Sender::H2 {

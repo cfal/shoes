@@ -14,7 +14,7 @@
 //!
 //! As a client handler wrapper:
 //! ```ignore
-//! let mux_handler = H2MuxClientHandler::new(inner_handler, mux_options);
+//! let mux_handler = H2MuxClientHandler::new(inner_handler, mux_options, reuse_limits);
 //! ```
 //!
 //! As a server handler:
@@ -25,6 +25,7 @@
 mod activity_tracked_stream;
 mod activity_tracker;
 mod h2mux_client_handler;
+mod h2mux_client_pool;
 mod h2mux_client_session;
 mod h2mux_client_stream;
 mod h2mux_padding;
@@ -73,4 +74,13 @@ impl MuxProtocol {
 pub struct H2MuxOptions {
     /// Enable padding
     pub padding: bool,
+}
+
+/// Decides when a new client stream shares a connection and when it opens another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReuseLimits {
+    /// Opens another connection once all have `min_streams` streams, up to `max` connections.
+    Connections { max: usize, min_streams: usize },
+    /// Opens another connection once all have `max` streams.
+    Streams { max: usize },
 }
