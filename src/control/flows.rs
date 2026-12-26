@@ -393,11 +393,17 @@ impl FlowRegistry {
         for (entry, upload, download) in entries {
             upload_total += upload;
             download_total += download;
-            if (upload, download) == (0, 0) || table_full && !closed_scopes.contains_key(&entry.key)
-            {
+            if (upload, download) == (0, 0) {
                 continue;
             }
-            let totals = closed_scopes.entry(entry.key.clone()).or_default();
+            let totals = if table_full {
+                let Some(totals) = closed_scopes.get_mut(&entry.key) else {
+                    continue;
+                };
+                totals
+            } else {
+                closed_scopes.entry(entry.key.clone()).or_default()
+            };
             totals.0 += upload;
             totals.1 += download;
         }
@@ -779,6 +785,72 @@ mod tests {
         let closed = registry.traffic_snapshot();
         assert_eq!(closed.scopes, before.scopes);
         assert_eq!(closed.other, before.other);
+        assert_traffic_sums(&closed);
+    }
+
+    #[test]
+    fn traffic_totals_move_new_open_scope_to_other_once_when_table_fills() {
+        let registry = Arc::new(FlowRegistry::default());
+        for index in 0..MAX_SCOPE_TOTALS - 1 {
+            let guard = scoped(&registry, 1, &format!("inbound-{index:05}"), "root");
+            guard.entry.counters.upload(1);
+        }
+        let first = scoped(&registry, 1, "first-new", "root");
+        first.entry.counters.upload(3);
+        first.entry.counters.download(5);
+        let second = scoped(&registry, 1, "second-new", "root");
+        second.entry.counters.upload(7);
+        second.entry.counters.download(11);
+
+        let before = registry.traffic_snapshot();
+        assert_eq!(before.scopes.len(), MAX_SCOPE_TOTALS + 1);
+        assert_eq!(before.other, TrafficTotals::default());
+        assert!(
+            before
+                .scopes
+                .iter()
+                .any(|totals| totals.inbound == "first-new")
+        );
+        assert!(
+            before
+                .scopes
+                .iter()
+                .any(|totals| totals.inbound == "second-new")
+        );
+        assert_traffic_sums(&before);
+
+        drop(first);
+        let after = registry.traffic_snapshot();
+        assert_eq!(after.scopes.len(), MAX_SCOPE_TOTALS);
+        assert!(
+            after
+                .scopes
+                .iter()
+                .any(|totals| totals.inbound == "first-new")
+        );
+        assert!(
+            !after
+                .scopes
+                .iter()
+                .any(|totals| totals.inbound == "second-new")
+        );
+        assert_eq!(
+            after.other,
+            TrafficTotals {
+                upload: 7,
+                download: 11
+            }
+        );
+        assert_eq!(after.upload_total, before.upload_total);
+        assert_eq!(after.download_total, before.download_total);
+        assert_traffic_sums(&after);
+
+        drop(second);
+        let closed = registry.traffic_snapshot();
+        assert_eq!(closed.scopes, after.scopes);
+        assert_eq!(closed.other, after.other);
+        assert_eq!(closed.upload_total, before.upload_total);
+        assert_eq!(closed.download_total, before.download_total);
         assert_traffic_sums(&closed);
     }
 }
