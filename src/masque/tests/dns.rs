@@ -296,3 +296,25 @@ async fn cancelling_one_lookup_preserves_shared_queries_and_address_order() {
     assert_eq!(result.unwrap(), expected);
     assert_eq!(queries.len(), 2);
 }
+
+#[tokio::test]
+async fn large_udp_answer_is_not_truncated() {
+    let (_client, _server, conn, peer) = pair().await;
+    let assigned = ["192.0.2.1".parse().unwrap()];
+    let stack = Arc::new(stack::start(stack::Tunnel::H3(conn), &assigned, 1350).unwrap());
+    let servers = [IpAddr::from([192, 0, 2, 2])];
+    let ips = serve_until(
+        &peer,
+        Cache::default().lookup(&stack, &servers, &assigned, HOST),
+        |_, msg| {
+            for _ in 0..79 {
+                address(msg);
+            }
+            assert!(msg.to_vec().unwrap().len() > 1280);
+            Some(Duration::ZERO)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ips.len(), 79);
+}

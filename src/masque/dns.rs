@@ -169,7 +169,7 @@ async fn query(
     let bytes = request.to_vec().map_err(io::Error::other)?;
     let mut udp = stack.connect_udp(server).await?;
     poll_fn(|cx| Pin::new(&mut udp).poll_write_message(cx, &bytes)).await?;
-    let mut data = [0; 1280];
+    let mut data = [0; 4096];
     let mut buf = ReadBuf::new(&mut data);
     poll_fn(|cx| Pin::new(&mut udp).poll_read_message(cx, &mut buf)).await?;
     let data = buf.filled();
