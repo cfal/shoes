@@ -218,7 +218,7 @@ fn shutdown_during_wake_acknowledgment_never_parks_the_worker() {
 }
 
 fn queue_udp_reply(stack: &PacketStack, remote: SocketAddr, local: SocketAddr, data: &[u8]) {
-    let packet = crate::tun::udp_handler::build_udp_packet(data, remote, local).unwrap();
+    let packet = crate::ip_stack::udp::build_udp_packet(data, remote, local).unwrap();
     stack.input.try_send(packet).unwrap();
 }
 
@@ -359,7 +359,7 @@ async fn udp_admission_and_remote_tuple_isolation() {
             stack
                 .input
                 .send(
-                    crate::tun::udp_handler::build_udp_packet(
+                    crate::ip_stack::udp::build_udp_packet(
                         b"spoofed",
                         source.parse().unwrap(),
                         local,
@@ -377,7 +377,7 @@ async fn udp_admission_and_remote_tuple_isolation() {
         );
         stack
             .input
-            .send(crate::tun::udp_handler::build_udp_packet(b"valid", remote, local).unwrap())
+            .send(crate::ip_stack::udp::build_udp_packet(b"valid", remote, local).unwrap())
             .await
             .unwrap();
         stack.handle.wake.notify();

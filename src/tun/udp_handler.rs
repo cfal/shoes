@@ -13,13 +13,13 @@ use std::{
     task::{Context, Poll},
 };
 
-use etherparse::PacketBuilder;
 use futures::{Stream, ready};
 use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet, UdpPacket};
 use tokio::sync::mpsc::{Receiver, Sender};
 
 use super::packet::PacketBuffer;
 use super::wake::Wake;
+pub(crate) use crate::ip_stack::udp::build_udp_packet;
 
 /// UDP message: (payload, local_addr, remote_addr)
 pub type UdpMessage = (PacketBuffer, SocketAddr, SocketAddr);
@@ -185,41 +185,6 @@ fn parse_ipv6_udp(packet: &[u8]) -> Option<(Range<usize>, SocketAddr, SocketAddr
         src_addr,
         dst_addr,
     ))
-}
-
-/// Build a raw IP packet containing UDP data.
-pub fn build_udp_packet(
-    payload: &[u8],
-    src_addr: SocketAddr,
-    dst_addr: SocketAddr,
-) -> io::Result<PacketBuffer> {
-    let builder = match (src_addr, dst_addr) {
-        (SocketAddr::V4(src), SocketAddr::V4(dst)) => {
-            PacketBuilder::ipv4(
-                src.ip().octets(),
-                dst.ip().octets(),
-                64, // TTL matches the TCP stack for traffic routed beyond a tunnel peer.
-            )
-            .udp(src.port(), dst.port())
-        }
-        (SocketAddr::V6(src), SocketAddr::V6(dst)) => {
-            PacketBuilder::ipv6(src.ip().octets(), dst.ip().octets(), 64)
-                .udp(src.port(), dst.port())
-        }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "IP version mismatch between source and destination",
-            ));
-        }
-    };
-    let packet_len = builder.size(payload.len());
-    let mut packet = PacketBuffer::with_capacity(packet_len);
-    packet.resize(packet_len);
-    builder
-        .write(&mut &mut packet[..], payload)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    Ok(packet)
 }
 
 #[cfg(test)]
