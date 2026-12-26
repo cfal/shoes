@@ -620,6 +620,33 @@ consumers after re-resolution.
   [8.1.0](https://github.com/advisories/GHSA-4x64-245j-54h4). Recheck the
   docs audit when SVGO updates. Do not force a cross-major override.
 
+## December 26, 2026 Refresh
+
+- [Tokio 1.55](https://github.com/tokio-rs/tokio/releases/tag/tokio-1.55.0)
+  fixes lost wakeups, permit accounting during semaphore closure and short
+  reads on pipes. Windows now uses generated bindings via windows-link.
+  Leave Tokio's optional parking_lot feature off. It would pull in 0.13 on
+  32-bit Android. Notify 9.0.1 still counts both live FSEvents watch sets
+  against the process limit during reload.
+- [etherparse 0.21.2](https://rustsec.org/advisories/RUSTSEC-2026-0720.html)
+  initializes ARP read buffers and [gaps between IP fragments](https://rustsec.org/advisories/RUSTSEC-2026-0721.html).
+  Shoes uses the packet builder and does not call either affected API.
+  The UUID parser is unchanged in 1.30. The cipher update reaches GotaTun's
+  XChaCha20-Poly1305 cookie handling. Keccak's software backend feeds ML-KEM and SHAKE.
+  All 11 packages from the six protected repositories retain their revisions
+  and consumers. GotaTun still requires x25519-dalek 2 and thus curve25519-dalek 4.
+- cc 1.16 inherits x86 target features on MSVC and clang-cl. OpenWrt 25.12.7
+  keeps GCC 14.3.0 and musl 1.2.5 with a [regcomp overflow fix](https://github.com/openwrt/openwrt/commit/1684a761a3bb99f11bb87eb02f62894563e119c6).
+  [action-gh-release 3.1.1](https://github.com/softprops/action-gh-release/releases/tag/v3.1.1)
+  checks uploaded assets and rejects ambiguous replacements. Keep the release
+  compiler and sysroot notices on 1.100.1 until the official Rust 1.101.0
+  Bookworm image is available for both amd64 and arm64.
+- Astro 7.5.3 and its Vite plugin require rolldown 1.5, while Vite 8.4.6
+  requires 1.6. Starlight 0.43.4 still uses satteri 0.10 alongside Astro's
+  0.11. SVGO still requires css-what 7 and pulls in domutils 3 via css-select.
+  Linkedom also pulls in domutils 3 via htmlparser2. Recheck the npm advisories
+  when these parents support css-what 8.1 and domutils 4.1.
+
 ## Android compatibility
 
 The Android native libraries now require API level 24 for reentrant group name

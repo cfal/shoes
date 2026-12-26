@@ -5442,7 +5442,7 @@ Package: blocking 1.7.0
 Repository: https://github.com/smol-rs/blocking
 Package: bumpalo 3.20.4
 Repository: https://github.com/fitzgen/bumpalo
-Package: cc 1.14.0
+Package: cc 1.16.0
 Repository: https://github.com/rust-lang/cc-rs
 Package: cfg-if 1.0.5
 Repository: https://github.com/rust-lang/cfg-if
@@ -5512,9 +5512,9 @@ Package: ipconfig 0.3.5
 Repository: https://github.com/liranringel/ipconfig
 Package: itertools 0.15.0
 Repository: https://github.com/rust-itertools/itertools
-Package: jobserver 0.1.35
+Package: jobserver 0.1.36
 Repository: https://github.com/rust-lang/jobserver-rs
-Package: js-sys 0.3.107
+Package: js-sys 0.3.108
 Repository: https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys
 Package: lazy_static 1.5.1
 Repository: https://github.com/rust-lang-nursery/lazy-static.rs
@@ -5568,7 +5568,7 @@ Package: signal-hook-registry 1.4.9
 Repository: https://github.com/vorner/signal-hook
 Package: simd_cesu8 1.2.1
 Repository: https://github.com/seancroach/simd_cesu8
-Package: smallvec 1.16.6
+Package: smallvec 1.16.7
 Repository: https://github.com/smallvec/smallvec
 Package: socket2 0.6.7
 Repository: https://github.com/rust-lang/socket2
@@ -5592,19 +5592,19 @@ Package: unicase 2.10.0
 Repository: https://github.com/seanmonstar/unicase
 Package: url 2.5.9
 Repository: https://github.com/servo/rust-url
-Package: uuid 1.29.3
+Package: uuid 1.30.0
 Repository: https://github.com/uuid-rs/uuid
 Package: wasi 0.11.1+wasi-snapshot-preview1
 Repository: https://github.com/bytecodealliance/wasi
 Package: wasip2 1.0.4+wasi-0.2.12
 Repository: https://github.com/bytecodealliance/wasi-rs
-Package: wasm-bindgen-macro-support 0.2.130
+Package: wasm-bindgen-macro-support 0.2.131
 Repository: https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support
-Package: wasm-bindgen-macro 0.2.130
+Package: wasm-bindgen-macro 0.2.131
 Repository: https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro
-Package: wasm-bindgen-shared 0.2.130
+Package: wasm-bindgen-shared 0.2.131
 Repository: https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared
-Package: wasm-bindgen 0.2.130
+Package: wasm-bindgen 0.2.131
 Repository: https://github.com/wasm-bindgen/wasm-bindgen
 Package: wit-bindgen 0.57.1
 Repository: https://github.com/bytecodealliance/wit-bindgen
@@ -6232,13 +6232,13 @@ limitations under the License.
 License: Apache License 2.0 (Apache-2.0)
 Package: blake2 0.11.0
 Repository: https://github.com/RustCrypto/hashes
-Package: block-buffer 0.12.2
+Package: block-buffer 0.12.3
 Repository: https://github.com/RustCrypto/utils
 Package: chacha20 0.10.2
 Repository: https://github.com/RustCrypto/stream-ciphers
 Package: chacha20poly1305 0.11.0
 Repository: https://github.com/RustCrypto/AEADs
-Package: cipher 0.5.2
+Package: cipher 0.5.3
 Repository: https://github.com/RustCrypto/traits
 Package: const-oid 0.10.3
 Repository: https://github.com/RustCrypto/formats
@@ -6256,7 +6256,7 @@ Package: hybrid-array 0.4.16
 Repository: https://github.com/RustCrypto/hybrid-array
 Package: inout 0.2.6
 Repository: https://github.com/RustCrypto/utils
-Package: keccak 0.2.3
+Package: keccak 0.2.4
 Repository: https://github.com/RustCrypto/sponges
 Package: md-5 0.11.0
 Repository: https://github.com/RustCrypto/hashes
@@ -7873,7 +7873,7 @@ Package: constant_time_eq 0.6.2
 Repository: https://codeberg.org/cesarb/constant_time_eq
 Package: dunce 1.0.5
 Repository: https://gitlab.com/kornelski/dunce
-Package: etherparse 0.21.1
+Package: etherparse 0.21.2
 Repository: https://github.com/JulianSchmid/etherparse
 Package: fiat-crypto 0.2.9
 Repository: https://github.com/mit-plv/fiat-crypto
@@ -7889,7 +7889,7 @@ Package: jni 0.22.5
 Repository: https://github.com/jni-rs/jni-rs
 Package: kem 0.3.0
 Repository: https://github.com/RustCrypto/traits
-Package: libc 0.2.191
+Package: libc 0.2.192
 Repository: https://github.com/rust-lang/libc
 Package: miniz_oxide 0.9.1
 Repository: https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
@@ -7907,7 +7907,7 @@ Package: pin-project-lite 0.2.19
 Repository: https://github.com/taiki-e/pin-project-lite
 Package: portable-atomic 1.15.0
 Repository: https://github.com/taiki-e/portable-atomic
-Package: proc-macro2 1.0.107
+Package: proc-macro2 1.0.108
 Repository: https://github.com/dtolnay/proc-macro2
 Package: quote 1.0.47
 Repository: https://github.com/dtolnay/quote
@@ -7953,11 +7953,11 @@ Package: tagptr 0.2.0
 Repository: https://github.com/oliver-giersch/tagptr.git
 Package: thiserror-impl 1.0.69
 Repository: https://github.com/dtolnay/thiserror
-Package: thiserror-impl 2.0.21
+Package: thiserror-impl 2.0.24
 Repository: https://github.com/dtolnay/thiserror
 Package: thiserror 1.0.69
 Repository: https://github.com/dtolnay/thiserror
-Package: thiserror 2.0.21
+Package: thiserror 2.0.24
 Repository: https://github.com/dtolnay/thiserror
 Package: time-core 0.1.9
 Repository: https://github.com/time-rs/time
@@ -10768,7 +10768,7 @@ SOFTWARE.
 License: MIT License (MIT)
 Package: tokio-util 0.7.20
 Repository: https://github.com/tokio-rs/tokio
-Package: tokio 1.54.2
+Package: tokio 1.55.0
 Repository: https://github.com/tokio-rs/tokio
 
 MIT License

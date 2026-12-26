@@ -83,12 +83,12 @@ Source: https://github.com/rust-lang/rust/tree/1.100.1/library.
 
 ## MIPS C Runtime
 
-The static MIPS executable includes musl 1.2.5 from the OpenWrt 25.12.6
+The static MIPS executable includes musl 1.2.5 from the OpenWrt 25.12.7
 ath79 toolchain. `licenses/musl-1.2.5.txt` reproduces its `COPYRIGHT` and
 copyright, permission, and redistribution notice blocks from the upstream
 source files, including third-party math and sorting code. The source is
 available at https://musl.libc.org/releases/musl-1.2.5.tar.gz; OpenWrt's
-patches are at https://github.com/openwrt/openwrt/tree/v25.12.6/toolchain/musl/patches.
+patches are at https://github.com/openwrt/openwrt/tree/v25.12.7/toolchain/musl/patches.
 
 This executable also links GCC 14.3.0 runtime and unwinder code under
 GPL-3.0-or-later WITH GCC-exception-3.1. The GCC Runtime Library Exception
