@@ -979,6 +979,8 @@ protocol:
                 let protocol: serde_yaml::Value =
                     serde_yaml::from_str(&protocol_with_h2mux(protocol, value)).unwrap();
                 let config = serde_yaml::from_value(protocol.clone()).unwrap();
+                let saved = serde_yaml::to_value(&config).unwrap();
+                assert_eq!(saved["h2mux"], protocol["h2mux"], "{value}");
                 let limits = h2mux(&config).as_ref().unwrap().reuse_limits();
                 assert_eq!(
                     limits.map_err(|error| error.to_string()),
