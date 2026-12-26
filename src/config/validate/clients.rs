@@ -70,7 +70,7 @@ pub(in crate::config) fn resolve_client_config(
             || client_config.quic_settings.is_some()
         {
             return Err(invalid(
-                "MASQUE requires UDP for h3 or h3-l4proxy, or TCP for h2 without TCP/QUIC settings",
+                "MASQUE requires UDP for HTTP/3 or TCP for HTTP/2 without TCP/QUIC settings",
             ));
         }
         if let crate::option_util::NoneOrOne::One(name) = &client_config.bind_interface
@@ -119,18 +119,18 @@ pub(in crate::config) fn resolve_client_config(
         if config.connection_rotation_secs == Some(0) {
             return Err(invalid("MASQUE connection_rotation_secs must be positive"));
         }
-        if config.network == crate::config::MasqueNetwork::H2
+        if config.network.transport() == Transport::Tcp
             && (config.congestion_controller.is_some() || config.cwnd.is_some())
         {
             return Err(invalid(
                 "MASQUE congestion_controller and cwnd require HTTP/3",
             ));
         }
-        if config.uri.is_some() || config.network != crate::config::MasqueNetwork::H3L4Proxy {
-            if config.network == crate::config::MasqueNetwork::H3L4Proxy {
-                return Err(invalid("h3-l4proxy does not use uri"));
-            }
+        if config.network.is_ip_tunnel() {
             config.connect_uri()?;
+        } else if config.network == crate::config::MasqueNetwork::H3L4Proxy && config.uri.is_some()
+        {
+            return Err(invalid("h3-l4proxy does not use uri"));
         }
         if config.handshake_timeout_secs == 0 {
             return Err(invalid("MASQUE handshake_timeout_secs must be positive"));
@@ -138,13 +138,14 @@ pub(in crate::config) fn resolve_client_config(
         if config.cwnd.is_some_and(|n| !(2..=1024).contains(&n)) {
             return Err(invalid("MASQUE cwnd must be between 2 and 1024 packets"));
         }
-        if config.network == crate::config::MasqueNetwork::H3L4Proxy {
-            if config.resource_limits.is_some() {
-                return Err(invalid("MASQUE h3-l4proxy does not use resource_limits"));
-            }
-            if config.addresses.is_some() || config.dns.is_some() || config.mtu.is_some() {
+        if !config.network.is_ip_tunnel() {
+            if config.addresses.is_some()
+                || config.dns.is_some()
+                || config.mtu.is_some()
+                || config.resource_limits.is_some()
+            {
                 return Err(invalid(
-                    "MASQUE h3-l4proxy does not use addresses, dns or mtu",
+                    "MASQUE addresses, dns, mtu and resource_limits require an IP tunnel",
                 ));
             }
         } else {
@@ -505,6 +506,61 @@ mod masque_client_tests {
             "bad name",
         ] {
             assert!(compile(json!({"headers":{(name):"bad"}}), &Default::default()).is_err());
+        }
+    }
+
+    #[test]
+    fn proxy_network_transport_and_fields() {
+        for network in [
+            "connect-udp",
+            "h2-connect-udp",
+            "connect-tcp",
+            "h2-connect-tcp",
+            "h3-proxy",
+            "h2-proxy",
+        ] {
+            let compile_proxy = |mut fields: Value| {
+                fields["network"] = json!(network);
+                compile(fields, &Default::default())
+            };
+            let h2 = network.starts_with("h2-");
+            let resolved = compile_proxy(json!({})).unwrap();
+            assert_eq!(
+                resolved.transport,
+                if h2 { Transport::Tcp } else { Transport::Udp }
+            );
+            for fields in [
+                json!({"addresses":["192.0.2.1"]}),
+                json!({"dns":["192.0.2.2"]}),
+                json!({"mtu":1280}),
+                json!({"resource_limits":{}}),
+            ] {
+                assert!(compile_proxy(fields).is_err(), "{network}");
+            }
+            for fields in [json!({"congestion_controller":"cubic"}), json!({"cwnd":10})] {
+                assert_eq!(compile_proxy(fields).is_err(), h2, "{network}");
+            }
+            let template = "https://proxy.test:8443/t/{target_host}?port={target_port}";
+            compile_proxy(json!({"uri":template})).unwrap();
+            assert_eq!(
+                compile_proxy(json!({"uri":"https://proxy.test:8443"})).is_ok(),
+                network.ends_with("-proxy")
+            );
+            for uri in [
+                "http://proxy.test/{target_host}/{target_port}",
+                "https://proxy.test/{target_host}",
+                "https://proxy.test/{target_host}/{target_port}/{unknown}",
+                "https://{target_host}.test/{target_host}/{target_port}",
+                "https://user@proxy.test/{target_host}/{target_port}",
+                "https://proxy.test/{target_host}/{target_port}#frag",
+                "https://proxy.test/%XX/{target_host}/{target_port}",
+                "https://proxy.test/{target_host}/{target_port",
+            ] {
+                assert!(
+                    compile_proxy(json!({"uri":uri})).is_err(),
+                    "{network}: {uri}"
+                );
+            }
         }
     }
 }

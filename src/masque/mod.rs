@@ -33,10 +33,13 @@ use crate::{
     address::{NetLocation, ResolvedLocation},
     async_stream::{AsyncMessageStream, AsyncStream},
     client_proxy_chain::ClientProxyChain,
-    config::GlobalLimits,
+    config::{GlobalLimits, MasqueNetwork, Transport},
     resolver::{Resolver, resolve_addresses},
     tcp::socket_connector::SocketConnector,
 };
+
+use tcp_proxy::{ConnectTcpH2Client, ConnectTcpH3Client, TcpProxyMode};
+use udp_proxy::{ConnectUdpH2Client, ConnectUdpH3Client};
 
 type MasqueClientConfig = crate::config::MasqueClientConfig<crate::config::ResolvedClientChain>;
 
@@ -56,7 +59,79 @@ struct Session {
     created: Option<Instant>,
     stack: Option<Arc<stack::Stack>>,
     l4: Option<l4::Client>,
+    proxy: Option<Arc<ProxyClient>>,
     retry_after: Option<Instant>,
+}
+
+enum ProxyClient {
+    H2Tcp(ConnectTcpH2Client),
+    H3Tcp(ConnectTcpH3Client),
+    H2Udp(ConnectUdpH2Client, Option<ConnectTcpH2Client>),
+    H3Udp(ConnectUdpH3Client, Option<ConnectTcpH3Client>),
+}
+
+impl ProxyClient {
+    fn closed(&self) -> bool {
+        match self {
+            Self::H2Tcp(client) => client.closed(),
+            Self::H3Tcp(client) => client.closed(),
+            Self::H2Udp(client, _) => client.closed(),
+            Self::H3Udp(client, _) => client.closed(),
+        }
+    }
+
+    async fn connect_tcp(&self, target: &NetLocation) -> io::Result<Box<dyn AsyncStream>> {
+        match self {
+            Self::H2Tcp(client) | Self::H2Udp(_, Some(client)) => client.connect_tcp(target).await,
+            Self::H3Tcp(client) | Self::H3Udp(_, Some(client)) => client.connect_tcp(target).await,
+            _ => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+
+    async fn connect_udp(&self, target: &NetLocation) -> io::Result<Box<dyn AsyncMessageStream>> {
+        match self {
+            Self::H2Udp(client, _) => client.connect_udp(target).await,
+            Self::H3Udp(client, _) => client.connect_udp(target).await,
+            _ => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+}
+
+fn proxy_modes<C>(
+    config: &crate::config::MasqueClientConfig<C>,
+) -> io::Result<(TcpProxyMode, String)> {
+    let Some(uri) = &config.uri else {
+        return Ok((
+            TcpProxyMode::ClassicConnect,
+            udp_proxy::default_template(&config.sni_authority()),
+        ));
+    };
+    if config.network.is_dual_proxy() && !uri.contains(['{', '}']) {
+        let origin = crate::config::client::parse_masque_uri(uri)?;
+        if origin.path() != "/" || origin.query().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a MASQUE HTTPS origin or URI template",
+            ));
+        }
+        let authority = origin.authority().unwrap().as_str();
+        return Ok((
+            TcpProxyMode::connect_tcp(authority),
+            udp_proxy::default_template(authority),
+        ));
+    }
+    tcp_proxy::validate_template(uri)?;
+    // A combined proxy can name either well-known endpoint. Custom templates
+    // can serve both protocols, distinguished by the :protocol header.
+    let (tcp, udp) = if config.network.is_dual_proxy() {
+        (
+            uri.replacen("/.well-known/masque/udp/", "/.well-known/masque/tcp/", 1),
+            uri.replacen("/.well-known/masque/tcp/", "/.well-known/masque/udp/", 1),
+        )
+    } else {
+        (uri.clone(), uri.clone())
+    };
+    Ok((TcpProxyMode::ConnectTcp { uri_template: tcp }, udp))
 }
 
 impl fmt::Debug for Connector {
@@ -69,7 +144,10 @@ impl fmt::Debug for Connector {
 
 pub(crate) fn validate_config(config: &crate::config::MasqueClientConfig) -> io::Result<()> {
     transport::headers(config)?;
-    let alpn = if config.network == crate::config::MasqueNetwork::H2 {
+    if !config.network.is_ip_tunnel() && config.network != MasqueNetwork::H3L4Proxy {
+        proxy_modes(config)?;
+    }
+    let alpn = if config.network.transport() == Transport::Tcp {
         "h2"
     } else {
         "h3"
@@ -205,16 +283,20 @@ impl Connector {
         .await
     }
 
+    async fn tcp_carrier(&self) -> io::Result<Option<Box<dyn AsyncStream>>> {
+        let Some(chain) = &self.carrier else {
+            return Ok(None);
+        };
+        let target = self.endpoint.clone().into();
+        Ok(Some(
+            chain.connect_tcp(target, &self.outer).await?.into_stream(),
+        ))
+    }
+
     async fn open(&self, endpoint: SocketAddr) -> io::Result<stack::Stack> {
         let c = &self.config;
-        if c.network == crate::config::MasqueNetwork::H2 {
-            let socket = if let Some(chain) = &self.carrier {
-                let target = self.endpoint.clone().into();
-                let result = chain.connect_tcp(target, &self.outer).await?;
-                Some(result.into_stream())
-            } else {
-                None
-            };
+        if c.network == MasqueNetwork::H2 {
+            let socket = self.tcp_carrier().await?;
             let (tunnel, addresses) =
                 http2::connect(endpoint, c, self.bind_interface.clone(), socket).await?;
             return stack::start_with_limits(
@@ -242,6 +324,79 @@ impl Connector {
             .connection_rotation_secs
             .zip(session.created)
             .is_some_and(|(secs, created)| created.elapsed() >= Duration::from_secs(secs.into()))
+    }
+
+    async fn open_proxy(&self, endpoint: SocketAddr) -> io::Result<ProxyClient> {
+        let config = &self.config;
+        let (tcp, udp) = proxy_modes(config)?;
+        let headers = transport::headers(config)?
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        let network = config.network;
+        // For combined proxies the UDP client negotiates Extended CONNECT
+        // once. TCP reuses its H2 sender or its single H3 control stream.
+        if network.transport() == Transport::Tcp {
+            let tls = http2::dial_tls(
+                endpoint,
+                config,
+                self.bind_interface.clone(),
+                self.tcp_carrier().await?,
+            )
+            .await?;
+            if !network.supports_udp() {
+                return Ok(ProxyClient::H2Tcp(
+                    ConnectTcpH2Client::new(tls, tcp, headers).await?,
+                ));
+            }
+            let udp =
+                ConnectUdpH2Client::new(tls, udp, headers, !config.include_context_id()).await?;
+            let tcp = network.is_dual_proxy().then(|| udp.tcp_client(tcp));
+            Ok(ProxyClient::H2Udp(udp, tcp))
+        } else {
+            let conn = self.quic(endpoint).await?;
+            if !network.supports_udp() {
+                return Ok(ProxyClient::H3Tcp(
+                    ConnectTcpH3Client::new(conn, tcp, headers).await?,
+                ));
+            }
+            let udp = ConnectUdpH3Client::new(conn, udp, headers).await?;
+            let tcp = network.is_dual_proxy().then(|| udp.tcp_client(tcp));
+            Ok(ProxyClient::H3Udp(udp, tcp))
+        }
+    }
+
+    async fn proxy_client(&self) -> io::Result<(Arc<ProxyClient>, bool)> {
+        let mut session = self.session.lock().await;
+        if let Some(client) = &session.proxy
+            && !client.closed()
+            && !self.rotation_due(&session)
+        {
+            return Ok((client.clone(), true));
+        }
+        session.proxy = None;
+        let client = Arc::new(
+            self.establish(&mut session, |addr| self.open_proxy(addr))
+                .await?,
+        );
+        session.created = Some(Instant::now());
+        session.proxy = Some(client.clone());
+        Ok((client, false))
+    }
+
+    async fn proxy_connect<T, F: Future<Output = io::Result<T>>>(
+        &self,
+        dial: impl Fn(Arc<ProxyClient>) -> F,
+    ) -> io::Result<T> {
+        let deadline = Instant::now() + self.setup_timeout();
+        let (client, cached) = self.proxy_client().await?;
+        match tokio::time::timeout_at(deadline, dial(client.clone())).await? {
+            Err(_) if cached && client.closed() => {
+                let (next, _) = self.proxy_client().await?;
+                tokio::time::timeout_at(deadline, dial(next)).await?
+            }
+            result => result,
+        }
     }
 
     async fn l4_client(&self) -> io::Result<(l4::Client, bool)> {
@@ -351,7 +506,7 @@ impl SocketConnector for Connector {
     }
 
     fn supports_udp(&self) -> bool {
-        self.config.network != crate::config::MasqueNetwork::H3L4Proxy
+        self.config.network.supports_udp()
     }
 
     async fn connect(
@@ -359,7 +514,7 @@ impl SocketConnector for Connector {
         resolver: &Arc<dyn Resolver>,
         target: &ResolvedLocation,
     ) -> io::Result<Box<dyn AsyncStream>> {
-        if self.config.network == crate::config::MasqueNetwork::H3L4Proxy {
+        if self.config.network == MasqueNetwork::H3L4Proxy {
             // Cloudflare answers 403 to CONNECT requests that name a host.
             let addresses = match target.resolved_addr() {
                 Some(addr) => vec![addr],
@@ -393,6 +548,21 @@ impl SocketConnector for Connector {
             }
             return Err(last);
         }
+        if matches!(
+            self.config.network,
+            MasqueNetwork::ConnectUdp | MasqueNetwork::H2ConnectUdp
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "CONNECT-UDP supports UDP only",
+            ));
+        }
+        if !self.config.network.is_ip_tunnel() {
+            let target = target.location();
+            return self
+                .proxy_connect(|client| async move { client.connect_tcp(target).await })
+                .await;
+        }
         let stack = self.stack().await?;
         let addresses = self.destinations(&stack, resolver, target).await?;
         let mut last = None;
@@ -413,8 +583,14 @@ impl SocketConnector for Connector {
         if !self.supports_udp() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "h3-l4proxy supports TCP only",
+                "this MASQUE network supports TCP only",
             ));
+        }
+        if !self.config.network.is_ip_tunnel() {
+            let target = target.location();
+            return self
+                .proxy_connect(|client| async move { client.connect_udp(target).await })
+                .await;
         }
         let stack = self.stack().await?;
         let address = self.destinations(&stack, resolver, &target).await?[0];

@@ -332,6 +332,27 @@ fn report(counts: &FlowCounts, drops: &PacketDrops, event: &str) {
     );
 }
 
+// Flow ID zero and context ID zero each take one byte. Below the IPv6
+// minimum, keep the stack MTU and use capsules until the path recovers.
+async fn update_datagram_mtu(
+    conn: &quinn::Connection,
+    handle: &StackHandle,
+    mtu: &mut usize,
+) -> io::Result<bool> {
+    let capacity = conn
+        .max_datagram_size()
+        .unwrap_or_default()
+        .saturating_sub(2);
+    if capacity < 1280 {
+        return Ok(false);
+    }
+    if capacity < *mtu {
+        handle.set_mtu(capacity as u16).await?;
+        *mtu = capacity;
+    }
+    Ok(true)
+}
+
 async fn forward(stack: &mut PacketStack, channel: Channel, mtu: usize) {
     let Channel {
         conn,
@@ -354,6 +375,8 @@ async fn forward(stack: &mut PacketStack, channel: Channel, mtu: usize) {
         {}
     };
     let outbound = async {
+        // Already queued packets and inbound packets can still use the original MTU.
+        let mut send_mtu = mtu;
         let mut batch = Vec::with_capacity(32);
         while output.recv_batch(&mut batch, 32).await != 0 {
             if idle.is_some() {
@@ -362,12 +385,15 @@ async fn forward(stack: &mut PacketStack, channel: Channel, mtu: usize) {
             for packet in batch.drain(..) {
                 if let Some(conn) = &conn
                     && datagrams
-                    && conn.max_datagram_size().is_some_and(|size| size >= mtu + 2)
+                    && update_datagram_mtu(conn, &stack.handle, &mut send_mtu).await?
+                    && packet.len() <= send_mtu
                 {
                     match conn.send_datagram_wait(h3::encode(&packet)).await {
                         Ok(()) => continue,
                         // PMTUD can shrink the path between the size check and the send.
-                        Err(quinn::SendDatagramError::TooLarge) => (),
+                        Err(quinn::SendDatagramError::TooLarge) => {
+                            update_datagram_mtu(conn, &stack.handle, &mut send_mtu).await?;
+                        }
                         Err(err) => return Err(io::Error::other(err)),
                     }
                 }

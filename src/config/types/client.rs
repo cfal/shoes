@@ -16,21 +16,44 @@ use super::shadowsocks::ShadowsocksConfig;
 use super::transport::{ClientQuicConfig, TcpConfig, Transport};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum MasqueNetwork {
     #[default]
     H3,
     H2,
     #[serde(rename = "h3-l4proxy")]
     H3L4Proxy,
+    ConnectUdp,
+    H2ConnectUdp,
+    ConnectTcp,
+    H2ConnectTcp,
+    H3Proxy,
+    H2Proxy,
 }
 
 impl MasqueNetwork {
     pub(crate) fn transport(self) -> Transport {
         match self {
-            Self::H3 | Self::H3L4Proxy => Transport::Udp,
-            Self::H2 => Transport::Tcp,
+            Self::H3 | Self::H3L4Proxy | Self::ConnectUdp | Self::ConnectTcp | Self::H3Proxy => {
+                Transport::Udp
+            }
+            Self::H2 | Self::H2ConnectUdp | Self::H2ConnectTcp | Self::H2Proxy => Transport::Tcp,
         }
+    }
+
+    pub(crate) fn is_ip_tunnel(self) -> bool {
+        matches!(self, Self::H3 | Self::H2)
+    }
+
+    pub(crate) fn supports_udp(self) -> bool {
+        !matches!(
+            self,
+            Self::H3L4Proxy | Self::ConnectTcp | Self::H2ConnectTcp
+        )
+    }
+
+    pub(crate) fn is_dual_proxy(self) -> bool {
+        matches!(self, Self::H3Proxy | Self::H2Proxy)
     }
 }
 
@@ -179,6 +202,30 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(d).map(Some)
 }
 
+pub(crate) fn parse_masque_uri(raw: &str) -> std::io::Result<http::Uri> {
+    let invalid = || {
+        crate::config::composition::invalid(
+            "MASQUE uri requires an absolute HTTPS URI without credentials, unresolved templates or fragments",
+        )
+    };
+    let uri: http::Uri = raw.parse().map_err(|_| invalid())?;
+    let authority = uri.authority().ok_or_else(invalid)?.as_str();
+    let host =
+        crate::address::NetLocation::from_authority(authority, Some(443)).map_err(|_| invalid())?;
+    if uri.scheme_str() != Some("https")
+        || raw.contains(['#', '{', '}'])
+        || authority.contains('@')
+        || host.port() == 0
+        || host
+            .address()
+            .hostname()
+            .is_some_and(|h| crate::dns::canonical_hostname(h).is_none())
+    {
+        return Err(invalid());
+    }
+    Ok(uri)
+}
+
 impl<C> MasqueClientConfig<C> {
     pub(crate) fn is_warp(&self) -> bool {
         match self.protocol_mode {
@@ -208,41 +255,26 @@ impl<C> MasqueClientConfig<C> {
         (secs != 0).then(|| std::time::Duration::from_secs(secs.into()))
     }
 
+    pub(crate) fn sni_authority(&self) -> String {
+        let host = self.sni();
+        if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        }
+    }
+
     pub(crate) fn connect_uri(&self) -> std::io::Result<http::Uri> {
-        let invalid = || {
-            crate::config::composition::invalid(
-                "MASQUE uri requires an absolute HTTPS URI without credentials, unresolved templates or fragments",
-            )
-        };
         let raw = match (&self.uri, self.is_warp()) {
             (Some(uri), false) => uri.replace("{target}", "*").replace("{ipproto}", "*"),
             (Some(uri), true) => uri.clone(),
             (None, true) => "https://cloudflareaccess.com/".into(),
-            (None, false) => {
-                let host = self.sni();
-                let host = if host.contains(':') {
-                    format!("[{host}]")
-                } else {
-                    host.to_owned()
-                };
-                format!("https://{host}/.well-known/masque/ip/*/*/")
-            }
+            (None, false) => format!(
+                "https://{}/.well-known/masque/ip/*/*/",
+                self.sni_authority()
+            ),
         };
-        let uri: http::Uri = raw.parse().map_err(|_| invalid())?;
-        let authority = uri.authority().ok_or_else(invalid)?.as_str();
-        let host = crate::address::NetLocation::from_authority(authority, Some(443))
-            .map_err(|_| invalid())?;
-        if uri.scheme_str() != Some("https")
-            || raw.contains(['#', '{', '}'])
-            || authority.contains('@')
-            || host.port() == 0
-            || host
-                .address()
-                .hostname()
-                .is_some_and(|h| crate::dns::canonical_hostname(h).is_none())
-        {
-            return Err(invalid());
-        }
+        let uri = parse_masque_uri(&raw)?;
         if self.is_warp()
             && self.network == MasqueNetwork::H2
             && (uri.path() != "/" || uri.query().is_some())
