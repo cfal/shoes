@@ -912,16 +912,14 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_server_guard_stops_listener() -> Result<(), Box<dyn std::error::Error>> {
-        let mut port_helper = super::super::port_helper::PortHelper::new();
-        let (ip, port) = port_helper.get_listener_port();
-        let addr = format!("{ip}:{port}");
-        let server = start_local_http_server(&ip, port).await?;
-        port_helper.wait_for_all_ports().await?;
+        let server = start_local_http_server("127.0.0.1", 0).await?;
+        let addr = server.local_addr();
+        tokio::net::TcpStream::connect(addr).await?;
 
         drop(server);
 
         tokio::time::timeout(HANG_LIMIT, async {
-            while tokio::net::TcpStream::connect(&addr).await.is_ok() {
+            while tokio::net::TcpStream::connect(addr).await.is_ok() {
                 sleep(Duration::from_millis(10)).await;
             }
         })
