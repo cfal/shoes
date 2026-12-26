@@ -441,6 +441,56 @@ async fn reference_body_vectors_match_encoders_and_decoders() {
 }
 
 #[tokio::test]
+async fn authenticated_frames_precede_coalesced_frame_errors() {
+    for case in CASES
+        .iter()
+        .filter(|case| !matches!(case.cipher, Cipher::None))
+    {
+        for bad_end in [false, true] {
+            let mut wire = hex(case.body);
+            if bad_end {
+                wire.extend(hex(case.next));
+            }
+            let mut bad = hex(if bad_end { case.close } else { case.next });
+            bad[2] ^= 1;
+            wire.extend(bad);
+
+            let (io, _) = tokio::io::duplex(4096);
+            assert_eq!(
+                stream(case, io)
+                    .feed_initial_read_data(&wire)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidData
+            );
+
+            let (io, mut peer) = tokio::io::duplex(4096);
+            peer.write_all(&wire).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut reader = stream(case, io);
+            if case.udp {
+                assert_eq!(receive(&mut reader).await.unwrap(), PAYLOAD);
+                if bad_end {
+                    assert_eq!(receive(&mut reader).await.unwrap(), b"next");
+                }
+            } else {
+                let expected = if bad_end { b"wire-vectornext" } else { PAYLOAD };
+                let mut bytes = vec![0; expected.len()];
+                reader.read_exact(&mut bytes[..1]).await.unwrap();
+                reader.read_exact(&mut bytes[1..]).await.unwrap();
+                assert_eq!(bytes, expected);
+            }
+            assert_eq!(
+                read_frame(case, &mut reader).await.unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData,
+                "{} bad_end={bad_end}",
+                case.name
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn only_frame_boundaries_allow_transport_eof() {
     for case in CASES {
         for response in [false, true] {

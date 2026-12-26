@@ -92,6 +92,7 @@ pub struct VmessStream {
     unprocessed_pending_len: Option<(usize, usize)>,
 
     processed_buf: SlideBuffer,
+    pending_read_error: Option<std::io::Error>,
 
     write_cache: Box<[u8]>,
     write_cache_size: usize,
@@ -217,6 +218,7 @@ impl VmessStream {
             unprocessed_end_offset: 0,
             unprocessed_pending_len: None,
             processed_buf,
+            pending_read_error: None,
             write_cache,
             write_cache_size: 0,
             write_packet,
@@ -472,6 +474,7 @@ impl VmessStream {
 
         let processed_data_len = data_len - padding_len - self.tag_len;
         if processed_data_len == 0 {
+            self.unprocessed_start_offset += data_len;
             return Ok(DecryptState::ReceivedEof);
         }
         self.processed_buf.extend_from_slice(
@@ -748,39 +751,32 @@ impl AsyncRead for VmessStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
 
-        if this.read_header_state != ReadHeaderState::Done && !this.is_eof {
-            ready!(this.poll_response_header(cx))?;
-            if !this.is_eof {
-                this.decrypt_available()?;
-            }
-        }
-        if this.processed_buf.len() > 0 {
-            this.read_processed(buf);
-            return Poll::Ready(Ok(()));
-        }
-        if this.is_eof {
-            return Poll::Ready(Ok(()));
-        }
-
         loop {
-            if !ready!(this.poll_fill(cx))? {
-                return Poll::Ready(Ok(()));
-            }
-            // Process some data to free up unprocessed_buf space.
-            this.decrypt_available()?;
-
             if this.processed_buf.len() > 0 {
-                // Return the data we just got.
                 this.read_processed(buf);
                 return Poll::Ready(Ok(()));
             }
-
+            if let Some(error) = this.pending_read_error.take() {
+                return Poll::Ready(Err(error));
+            }
             if this.is_eof {
                 return Poll::Ready(Ok(()));
             }
 
-            // We don't want to return zero bytes, and we haven't yet hit a Poll::Pending,
-            // so try to read again.
+            if this.read_header_state != ReadHeaderState::Done {
+                ready!(this.poll_response_header(cx))?;
+                if this.is_eof {
+                    return Poll::Ready(Ok(()));
+                }
+            } else if !ready!(this.poll_fill(cx))? {
+                return Poll::Ready(Ok(()));
+            }
+
+            // Defers the error until earlier frames drain without reusing a mask or nonce.
+            if let Err(error) = this.decrypt_available() {
+                this.pending_read_error = Some(error);
+                this.is_eof = true;
+            }
         }
     }
 }
