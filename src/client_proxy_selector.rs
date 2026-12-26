@@ -221,12 +221,13 @@ impl ConnectAction {
 /// Caching is enabled by default when the rule count exceeds this value.
 const CACHE_RULE_THRESHOLD: usize = 16;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ClientProxySelector {
-    rules: Vec<ConnectRule>,
+    rules: Arc<[ConnectRule]>,
     /// LRU cache for routing decisions. Speeds up repeated lookups for the same destination.
     /// Traffic-dependent rules disable it; DNS-dependent and sniffed routes bypass it.
-    cache: Option<RoutingCache>,
+    cache: Option<Arc<RoutingCache>>,
+    inbound_type: Option<&'static str>,
     has_ip_rules: bool,
     has_hostname_rules: bool,
     has_protocol_rules: bool,
@@ -325,7 +326,7 @@ impl ClientProxySelector {
             && cache_capacity != 0
             && (force_cache || rules.len() > CACHE_RULE_THRESHOLD)
         {
-            Some(RoutingCache::new(cache_capacity))
+            Some(Arc::new(RoutingCache::new(cache_capacity)))
         } else {
             None
         };
@@ -349,8 +350,9 @@ impl ClientProxySelector {
             .iter()
             .any(|rule| rule.predicate.dependencies.hostname);
         Self {
-            rules,
+            rules: rules.into(),
             cache,
+            inbound_type: None,
             has_ip_rules,
             has_hostname_rules,
             has_protocol_rules,
@@ -369,6 +371,17 @@ impl ClientProxySelector {
 
     pub(crate) fn tracks_flows(&self) -> bool {
         self.tracks_flows
+    }
+
+    /// Returns a view that shares routing state but identifies its accepted protocol.
+    pub(crate) fn with_inbound_type(&self, inbound_type: &'static str) -> Self {
+        let mut selector = self.clone();
+        selector.inbound_type = Some(inbound_type);
+        selector
+    }
+
+    pub(crate) fn inbound_type(&self) -> Option<&'static str> {
+        self.inbound_type
     }
 
     pub(crate) fn start_notes(&self) -> Option<Arc<ConnectionNotes>> {
@@ -402,7 +415,7 @@ impl ClientProxySelector {
     ) -> std::io::Result<Self> {
         self.dns_interception = context.clone();
         self.fake_dns = context;
-        for rule in &self.rules {
+        for rule in self.rules.iter() {
             if let ConnectAction::Allow {
                 override_address: Some(target),
                 ..

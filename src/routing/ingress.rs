@@ -201,6 +201,7 @@ async fn route_prepared_udp<'a>(
     } else {
         Default::default()
     };
+    info.inbound_type = selector.inbound_type();
     info.notes = selector.start_notes();
     let resolver = connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Routing);
     let routed = selector
