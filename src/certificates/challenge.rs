@@ -173,6 +173,7 @@ async fn respond(mut stream: TcpStream, source: &Source) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[tokio::test]
     async fn cancellation_releases_listener_without_yielding() {
@@ -206,7 +207,7 @@ mod tests {
 
     #[tokio::test]
     async fn exact_http_routing_expiry_and_bounded_headers() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let source = Source::new("test".into(), super::super::Spec::Acme(super::super::AcmeConfig {
                 domains: vec!["proxy.test".into()], directory_url: "http://127.0.0.1:9/directory".into(),
                 state_dir: "unused".into(), terms_of_service: Some("https://ca.test/terms".into()), contacts: vec![],

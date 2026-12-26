@@ -6,12 +6,12 @@ use crate::port_forward_handler::PortForwardServerHandler;
 use crate::resolver::NativeResolver;
 use crate::tcp_factory::socket_connector_impl::SocketConnectorImpl;
 use crate::tls::wire::read_client_hello;
-use std::time::Duration;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::AsyncReadExt;
 
 #[tokio::test]
 async fn authentication_fallback_preserves_preread_and_live_bytes() {
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))

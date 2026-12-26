@@ -665,6 +665,7 @@ async fn serve_fallback(
 mod sniff_tests {
     use super::*;
     use crate::uot::UOT_V2_MAGIC_ADDRESS;
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -693,7 +694,7 @@ mod sniff_tests {
     #[tokio::test]
     async fn fake_dns_udp_modes() {
         use crate::routing::ingress::tests::{PacketMode, UdpCase, UdpFixture};
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for fixed in [false, true] {
                 for case in UdpCase::ALL {
                     let mut tasks = JoinSet::new();
@@ -732,7 +733,7 @@ mod sniff_tests {
     #[tokio::test]
     async fn fake_dns_adapter_contract() {
         use crate::tcp::ingress::tests::FakeTcpCase;
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for padded in [false, true] {
                 for case in [FakeTcpCase::Dns, FakeTcpCase::Tls, FakeTcpCase::Http, FakeTcpCase::Plain, FakeTcpCase::Unknown] {
                     let mut upstreams = JoinSet::new();
@@ -765,7 +766,7 @@ mod sniff_tests {
 
     #[tokio::test]
     async fn connect_validates_fake_destination_before_success() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
             let context = Arc::new(
                 crate::dns::DnsContext::new(Default::default(), resolver.clone())
@@ -813,7 +814,7 @@ mod sniff_tests {
 
     #[tokio::test]
     async fn padding_is_removed_before_sniff_and_early_data_is_preserved() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let mut tasks = tokio::task::JoinSet::new();
             let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
             let (selector, resolver) =

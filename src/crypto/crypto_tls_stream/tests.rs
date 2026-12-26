@@ -1,5 +1,6 @@
 use super::*;
 use futures::task::noop_waker_ref;
+use shoes_test_support::HANG_LIMIT;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -629,7 +630,7 @@ async fn vision_prefix_stays_in_one_record_after_peer_key_update() {
 
     const UUID: [u8; 16] = [0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 0];
 
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for size in [32, 8, 21, 27, 28, 47, 48, 64] {
             let hop = NetLocation::from_str("localhost:443", None).unwrap();
             let handler = create_tcp_client_handler(
@@ -858,7 +859,7 @@ async fn reality_shutdown_preserves_buffered_data_before_close_notify() {
     assert!(Pin::new(&mut sender).poll_shutdown(&mut cx).is_pending());
 
     let mut received = Vec::new();
-    let (shutdown, read) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let (shutdown, read) = tokio::time::timeout(HANG_LIMIT, async {
         tokio::join!(sender.shutdown(), receiver.read_to_end(&mut received))
     })
     .await
@@ -998,7 +999,7 @@ async fn ordinary_tls_drain_and_shutdown_preserve_data_and_fatal_alert_after_bac
         assert!(stream.session.wants_write());
 
         let mut wire = Vec::new();
-        let (shutdown, read) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (shutdown, read) = tokio::time::timeout(HANG_LIMIT, async {
             tokio::join!(
                 async move {
                     if drain_first {

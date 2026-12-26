@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::xhttp::XhttpLimits;
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 
 #[derive(Debug)]
 struct Echo;
@@ -206,7 +207,7 @@ async fn global_only_byte_cap_preserves_reordered_headroom() {
             sequence,
             vec![sequence as u8; 16],
         ));
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             loop {
                 {
                     let state = session.state.lock();
@@ -223,7 +224,7 @@ async fn global_only_byte_cap_preserves_reordered_headroom() {
         .unwrap();
     }
     posts.spawn(deferred_packet(state.clone(), 0, vec![0; 16]));
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut data = [0; 64];
         reader.read_exact(&mut data).await.unwrap();
         for (sequence, packet) in data.chunks(16).enumerate() {
@@ -261,7 +262,7 @@ async fn global_only_byte_cap_recovers_after_destination_stall() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut data = vec![0; 1_000_000];
         for sequence in 0..38 {
             reader.read_exact(&mut data).await.unwrap();
@@ -298,7 +299,7 @@ async fn default_h2_connection_admits_250_live_requests() {
         connection.await.unwrap();
     });
     let mut downloads = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for id in 0..250 {
             sender = sender.clone().ready().await.unwrap();
             let request = Request::get(format!("https://localhost/t/{id}"))
@@ -319,7 +320,7 @@ async fn default_h2_connection_admits_250_live_requests() {
     for (mut send, _) in downloads {
         send.send_reset(h2::Reason::CANCEL);
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while state.requests.snapshot().active != 0 || state.admission.snapshot().active != 0 {
             tokio::task::yield_now().await;
         }
@@ -383,7 +384,7 @@ async fn download_pipe_can_write_before_reading_a_full_packet() {
         StatusCode::OK
     );
     let response = request(&state, "GET", "a", b"").await;
-    let data = tokio::time::timeout(Duration::from_secs(1), response.into_body().collect())
+    let data = tokio::time::timeout(HANG_LIMIT, response.into_body().collect())
         .await
         .expect("download must not wait for packet memory")
         .unwrap()
@@ -433,7 +434,7 @@ async fn stream_upload_forwards_without_reserving_global_bytes_twice() {
     let upload = state.handle(upload, body).await;
     assert_eq!(upload.status(), StatusCode::OK);
     let download = request(&state, "GET", "a", b"").await;
-    let data = tokio::time::timeout(Duration::from_secs(1), download.into_body().collect())
+    let data = tokio::time::timeout(HANG_LIMIT, download.into_body().collect())
         .await
         .expect("stream upload must transfer its existing byte permits")
         .unwrap()
@@ -566,7 +567,7 @@ async fn streaming_carrier_with_h3_limit(
 
 #[tokio::test]
 async fn h3_idle_probes_preserve_stream_one_in_both_directions() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (carrier, _server, _endpoint) = streaming_carrier(service(), XhttpVersion::H3).await;
         let memory = Memory::new(Arc::new(Budget::new(Some(1024))), Some(1024));
         let (mut writer, reader) = pipe(memory.clone());
@@ -629,19 +630,19 @@ async fn ended_streaming_sessions_release_idle_request_bodies() {
             assert!(data.is_empty());
             if version == XhttpVersion::H2 {
                 result.unwrap();
-                tokio::time::timeout(Duration::from_secs(1), upload.wait())
+                tokio::time::timeout(HANG_LIMIT, upload.wait())
                     .await
                     .unwrap();
                 assert!(!upload.cancel.is_cancelled());
             } else {
                 // H3's idle sender observes STOP_SENDING on its ten-second probe.
-                tokio::time::timeout(Duration::from_secs(12), upload.cancel.cancelled())
+                tokio::time::timeout(HANG_LIMIT, upload.cancel.cancelled())
                     .await
                     .unwrap();
             }
             let next = Tasks::new();
             let response = tokio::time::timeout(
-                Duration::from_secs(2),
+                HANG_LIMIT,
                 carrier.request(
                     Request::builder()
                         .method("OPTIONS")
@@ -849,7 +850,7 @@ const XHTTP_SUCCESS_HEADERS: [&str; 7] = [
 
 #[tokio::test]
 async fn header_and_path_mismatches_return_plain_404s_on_every_version() {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for version in [XhttpVersion::H1, XhttpVersion::H2, XhttpVersion::H3] {
             for method in ["OPTIONS", "GET", "POST"] {
                 for (path, tokens) in [
@@ -950,12 +951,10 @@ async fn header_rejection_precedes_body_polling_and_session_admission() {
         }
         let (_writer, mut body) = pipe(state.new_memory());
         let started = body.defer();
-        let response = tokio::time::timeout(
-            Duration::from_secs(1),
-            state.handle(request.body(()).unwrap(), body),
-        )
-        .await
-        .unwrap();
+        let response =
+            tokio::time::timeout(HANG_LIMIT, state.handle(request.body(()).unwrap(), body))
+                .await
+                .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert!(response.headers().is_empty());
         assert!(started.await.is_err());
@@ -975,7 +974,7 @@ async fn rejected_requests_preserve_h2_h3_sibling_downloads() {
         UnmatchedPath,
     }
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for version in [XhttpVersion::H2, XhttpVersion::H3] {
             for case in [
                 Case::MissingHeader,
@@ -1089,7 +1088,7 @@ async fn rejected_requests_preserve_h2_h3_sibling_downloads() {
 
 #[tokio::test]
 async fn session_teardown_errors_preserve_sibling_downloads_on_another_carrier() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for version in [XhttpVersion::H2, XhttpVersion::H3] {
             let mut state = service();
             let config = &mut Arc::get_mut(&mut state).unwrap().config;
@@ -1199,7 +1198,7 @@ async fn session_teardown_errors_preserve_sibling_downloads_on_another_carrier()
 
 #[tokio::test]
 async fn errors_are_plain_while_successes_keep_xhttp_headers() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for version in [XhttpVersion::H1, XhttpVersion::H2, XhttpVersion::H3] {
             for (method, path, status) in [
                 ("GET", "/wrong".to_owned(), StatusCode::NOT_FOUND),
@@ -1356,7 +1355,7 @@ async fn known_path_errors_return_http_responses_and_release_resources() {
 
 #[tokio::test]
 async fn aggregate_request_overflow_refuses_individual_requests() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for version in [XhttpVersion::H1, XhttpVersion::H2, XhttpVersion::H3] {
             let state = service();
             let held = state
@@ -1410,7 +1409,7 @@ async fn aggregate_request_overflow_refuses_individual_requests() {
 
 #[tokio::test]
 async fn h3_required_headers_preserve_carrier_when_admission_is_full() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for connection_limit in [false, true] {
             for matching in [false, true] {
                 let mut state = service();
@@ -1491,7 +1490,7 @@ async fn h3_required_headers_preserve_carrier_when_admission_is_full() {
 
 #[tokio::test]
 async fn h1_rejection_never_reads_the_body_or_discloses_xhttp_headers() {
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for request_limit_reached in [false, true] {
             for (path, token_header) in [("/t/session/0", ""), ("/wrong", "X-Token: secret\r\n")] {
                 let mut state = service();
@@ -1818,7 +1817,7 @@ async fn tcp_header_deadline_includes_preface_detection() {
 
 #[tokio::test]
 async fn reset_parked_h2_packet_releases_admission_without_closing_session() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let state = service();
         let _reader = attached_reader(&state, "a");
         let session = state.session("a").unwrap();
@@ -1877,7 +1876,7 @@ async fn h2_reset_upload_releases_resources_and_keeps_carrier_usable() {
 }
 
 async fn reset_upload_releases_resources_and_keeps_carrier_usable(version: XhttpVersion) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let state = service();
         let (carrier, _server, _endpoint) = streaming_carrier(state.clone(), version).await;
         let memory = Memory::new(Arc::new(Budget::new(Some(1024))), Some(1024));
@@ -1998,7 +1997,7 @@ async fn h3_upload_only_reset_releases_request_without_response_read() {
 
 #[tokio::test]
 async fn h2_library_body_resets_remain_stream_local() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let state = service();
         let (client, server) = tokio::io::duplex(8192);
         let tasks = Tasks::new();
@@ -2070,7 +2069,7 @@ async fn completed_h2_requests_do_not_consume_stream_admission() {
     tasks.spawn(async move {
         let _ = connection.await;
     });
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for _ in 0..128 {
             sender = sender.ready().await.unwrap();
             let request = Request::builder()
@@ -2209,7 +2208,7 @@ async fn duplicate_receivers_keep_request_permits_and_leave_head_capacity() {
 
 #[tokio::test]
 async fn aggregate_request_limit_refuses_before_creating_another_session() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut state = service();
         Arc::get_mut(&mut state).unwrap().requests = Arc::new(Budget::new(Some(1)));
         let (carrier, _server, _endpoint) =
@@ -2296,7 +2295,7 @@ async fn packet_admission_precedes_body_buffering_and_cancellation_releases_wait
 #[tokio::test]
 async fn live_packet_request_limit_applies_across_carriers() {
     for version in [XhttpVersion::H1, XhttpVersion::H2, XhttpVersion::H3] {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let mut state = service();
             Arc::get_mut(&mut state)
                 .unwrap()
@@ -2371,7 +2370,7 @@ async fn live_packet_request_limit_applies_across_carriers() {
 #[tokio::test]
 async fn far_packet_timeout_releases_a_single_stream_carrier() {
     for version in [XhttpVersion::H1, XhttpVersion::H2, XhttpVersion::H3] {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let mut state = service();
             let limits = &mut Arc::get_mut(&mut state).unwrap().config.limits;
             limits.packet_timeout_secs = 1;
@@ -2433,7 +2432,7 @@ async fn packet_reordering_duplicates_and_download_ownership() {
     );
     let mut body = response.into_body();
     let mut data = Vec::new();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while data.len() < 11 {
             data.extend(body.frame().await.unwrap().unwrap().into_data().unwrap());
         }
@@ -2703,7 +2702,7 @@ async fn reordered_packets_leave_memory_for_the_missing_predecessor() {
     let mut next = Box::pin(request(&state, "POST", "a/4", b"ABCDEFGH"));
     assert!(futures::poll!(&mut next).is_pending());
     let mut received = [0; 48];
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (later, next, read) = tokio::join!(later, next, reader.read_exact(&mut received));
         read.unwrap();
         assert_eq!(later.status(), StatusCode::OK);
@@ -2745,7 +2744,7 @@ async fn contiguous_packets_wait_when_the_post_queue_is_full() {
         !requests.is_empty(),
         "full queues must backpressure, not reject"
     );
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         reader.read_exact(&mut [0; 88]).await.unwrap();
         while let Some(response) = requests.join_next().await {
             assert_eq!(response.unwrap(), StatusCode::OK);
@@ -2796,7 +2795,7 @@ async fn reserved_predecessors(attach_late: bool) {
         } else {
             None
         };
-        tokio::time::timeout(Duration::from_secs(1), admitted)
+        tokio::time::timeout(HANG_LIMIT, admitted)
             .await
             .expect("reserved predecessors must not hold back the successor body")
             .unwrap();
@@ -2808,7 +2807,7 @@ async fn reserved_predecessors(attach_late: bool) {
     }
     last.shutdown().await.unwrap();
     let mut data = Vec::new();
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         if let Some(reader) = reader.as_mut() {
             data.resize(64, 0);
             reader.read_exact(&mut data).await.unwrap();
@@ -2865,14 +2864,14 @@ async fn new_packet_reservations_wake_admission_waiters() {
                     .is_err()
             );
         } else {
-            tokio::time::timeout(Duration::from_secs(1), writer.flush())
+            tokio::time::timeout(HANG_LIMIT, writer.flush())
                 .await
                 .unwrap()
                 .unwrap();
         }
         writers.push(writer);
     }
-    tokio::time::timeout(Duration::from_secs(1), writers[1].flush())
+    tokio::time::timeout(HANG_LIMIT, writers[1].flush())
         .await
         .expect("reserving the missing predecessor must wake admission")
         .unwrap();
@@ -2906,7 +2905,7 @@ async fn duplicate_packet_reservations_are_released_on_cancellation() {
             posts.push(tokio::spawn(async move {
                 state.handle(post, body).await.status()
             }));
-            tokio::time::timeout(Duration::from_secs(1), writer.flush())
+            tokio::time::timeout(HANG_LIMIT, writer.flush())
                 .await
                 .unwrap()
                 .unwrap();
@@ -2974,7 +2973,7 @@ async fn cancellation_removes_reservation_markers_before_releasing_bytes() {
         if buffered {
             writer.write_all(b"partial").await.unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(1), writer.flush())
+        tokio::time::timeout(HANG_LIMIT, writer.flush())
             .await
             .unwrap()
             .unwrap();
@@ -3015,7 +3014,7 @@ async fn attached_duplicate_packets_are_queued_only_once() {
     tokio::task::yield_now().await;
     let duplicate_next = request(&state, "POST", "a/4", b"AAAAAAAA");
     let mut bytes = [0; 48];
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (later, duplicate_later, next, duplicate_next, read) = tokio::join!(
             later,
             duplicate_later,
@@ -3055,7 +3054,7 @@ async fn closing_an_idle_h1_download_releases_its_session() {
     assert!(client.read(&mut header).await.unwrap() > 0);
     assert_eq!(state.admission.snapshot().active, 1);
     drop(client);
-    let _ = tokio::time::timeout(Duration::from_secs(1), task)
+    let _ = tokio::time::timeout(HANG_LIMIT, task)
         .await
         .unwrap()
         .unwrap();

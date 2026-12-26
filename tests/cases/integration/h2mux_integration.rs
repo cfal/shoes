@@ -1,3 +1,4 @@
+use shoes_test_support as common;
 /// Integration tests for H2MUX protocol
 ///
 /// Tests h2mux multiplexing with sing-box client and shoes server.
@@ -10,7 +11,7 @@
 /// sing-box SOCKS inbound (with vless+h2mux outbound)
 ///   -> shoes VLESS server (with h2mux handler)
 ///      -> target destination
-use shoes_test_support as common;
+use shoes_test_support::HANG_LIMIT;
 
 use common::certs::generate_test_cert_files;
 use common::port_helper::PortHelper;
@@ -93,7 +94,7 @@ async fn send_tcp_via_socks5(
     let mut response_buf = Vec::with_capacity(expected_min + 1024);
     let mut temp_buf = [0u8; 8192];
 
-    let read_result = timeout(Duration::from_secs(10), async {
+    let read_result = timeout(HANG_LIMIT, async {
         loop {
             match tcp.read(&mut temp_buf).await {
                 Ok(0) => break, // EOF
@@ -130,7 +131,7 @@ async fn send_tcp_stream_via_socks5(
     tcp.write_all(payload).await?;
 
     let mut response = vec![0; payload.len()];
-    timeout(Duration::from_secs(10), tcp.read_exact(&mut response)).await??;
+    timeout(HANG_LIMIT, tcp.read_exact(&mut response)).await??;
     tcp.shutdown().await?;
     Ok(response)
 }

@@ -285,6 +285,7 @@ fn original_destination(stream: &tokio::net::TcpStream) -> io::Result<SocketAddr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[tokio::test]
     async fn redirect_accept_recovers_after_descriptor_exhaustion() -> io::Result<()> {
@@ -323,7 +324,7 @@ mod tests {
         tokio::pin!(accept);
         assert!(futures::poll!(&mut accept).is_pending());
         drop(files);
-        let (_, peer) = tokio::time::timeout(std::time::Duration::from_secs(2), accept).await?;
+        let (_, peer) = tokio::time::timeout(HANG_LIMIT, accept).await?;
         assert_eq!(peer, client.local_addr()?);
         Ok(())
     }

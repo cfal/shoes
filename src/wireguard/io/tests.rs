@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use std::time::Duration;
 
 fn direct(factory: Factory) -> (Udp, UdpSender, UdpReceiver) {
@@ -34,7 +35,7 @@ async fn receive_at_least(
     count: usize,
 ) -> Vec<(Vec<u8>, SocketAddr)> {
     let mut packets = Vec::new();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while packets.len() < count {
             receiver
                 .recv_many_from(buffer, pool, &mut packets)
@@ -146,7 +147,7 @@ async fn ip_source_drains_batches_and_gates_under_udp_congestion() {
     // does not deadlock when GotaTun drops packets internally before UDP completes.
     let second_batch: Vec<_> = source.recv(&mut pool).await.unwrap().collect();
     assert_eq!(second_batch.len(), CONGESTED_BATCH);
-    let recovered = tokio::time::timeout(Duration::from_secs(1), source.recv(&mut pool))
+    let recovered = tokio::time::timeout(HANG_LIMIT, source.recv(&mut pool))
         .await
         .expect("TxGate stalled without UDP completions")
         .unwrap();
@@ -162,7 +163,7 @@ async fn ip_source_drains_batches_and_gates_under_udp_congestion() {
         assert!(futures::poll!(&mut recv).is_pending());
         drop(sender);
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), recv)
+            tokio::time::timeout(HANG_LIMIT, recv)
                 .await
                 .expect("IpSource did not exit on output close")
                 .err()
@@ -201,11 +202,10 @@ async fn single_send_to_round_trips_via_raw_writable_path() {
         .await
         .unwrap();
     let mut pool = PacketBufPool::new(4);
-    let (received, source) =
-        tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut pool))
-            .await
-            .unwrap()
-            .unwrap();
+    let (received, source) = tokio::time::timeout(HANG_LIMIT, receiver.recv_from(&mut pool))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(&*received, b"single-datagram");
     assert_eq!(source, local);
 }

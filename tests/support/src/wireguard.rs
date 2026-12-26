@@ -1,3 +1,4 @@
+use crate::HANG_LIMIT;
 use crate::{
     socks5::{Socks5UdpAssociation, SocksDestination},
     test_servers::{TestServer, start_tcp_stream_echo_server, start_udp_echo_server_with_suffix},
@@ -5,7 +6,6 @@ use crate::{
 use std::{
     io,
     net::{IpAddr, SocketAddr},
-    time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -32,7 +32,7 @@ impl EchoTargets {
         SocketAddr::new(self.ip, self.udp.local_addr().port())
     }
     pub async fn check(&self, entry: u16, destination: Option<IpAddr>) -> io::Result<()> {
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let mut tcp = self.tcp();
             let mut udp = self.udp();
             if let Some(ip) = destination {

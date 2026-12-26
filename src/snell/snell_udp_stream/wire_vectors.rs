@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use std::future::poll_fn;
 use tokio::net::UdpSocket;
 
@@ -66,12 +67,9 @@ async fn sockets() -> (UdpSocket, UdpSocket) {
 
 #[tokio::test]
 async fn malformed_packets() {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        check_malformed_packets(),
-    )
-    .await
-    .unwrap();
+    tokio::time::timeout(HANG_LIMIT, check_malformed_packets())
+        .await
+        .unwrap();
 }
 
 async fn check_malformed_packets() {

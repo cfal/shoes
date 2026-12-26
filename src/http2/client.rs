@@ -245,6 +245,7 @@ impl StreamReservation {
 mod tests {
     use super::*;
     use http::Method;
+    use shoes_test_support::HANG_LIMIT;
 
     #[tokio::test(start_paused = true)]
     async fn keepalive_retires_blackholed_but_not_responsive_carriers() {
@@ -390,7 +391,7 @@ mod tests {
         filled_rx.await.unwrap();
         let (_, mut second) = session.open(request()).await.unwrap();
         let mut data = Vec::new();
-        tokio::time::timeout(Duration::from_secs(1), second.read_to_end(&mut data))
+        tokio::time::timeout(HANG_LIMIT, second.read_to_end(&mut data))
             .await
             .unwrap()
             .unwrap();
@@ -456,13 +457,10 @@ mod tests {
         assert!(weak.upgrade().is_some());
         stream.write_all(b"test").await.unwrap();
         let mut data = [0; 4];
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            stream.read_exact(&mut data),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::time::timeout(HANG_LIMIT, stream.read_exact(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&data, b"test");
         drop(stream);
         assert!(weak.upgrade().is_none());

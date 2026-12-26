@@ -1,5 +1,5 @@
 use super::*;
-use std::time::Duration;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn certificate() -> rcgen::CertifiedKey<rcgen::KeyPair> {
@@ -451,7 +451,7 @@ fn tls_base(source: &Arc<Source>, alpn: &str) -> Arc<rustls::ServerConfig> {
 
 #[tokio::test]
 async fn p521_signed_chains_validate_and_rotate() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -630,7 +630,7 @@ fn late_session_tickets_cannot_cross_certificate_generations() {
 
 #[tokio::test]
 async fn live_tls_rotation_keeps_existing_tunnel_and_socket() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let dir = tempfile::tempdir().unwrap();
         let first = certificate();
         let second = certificate();
@@ -708,7 +708,7 @@ async fn live_tls_rotation_keeps_existing_tunnel_and_socket() {
 
 #[tokio::test]
 async fn live_quic_rotation_keeps_existing_connection_and_endpoint() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let dir = tempfile::tempdir().unwrap();
         let first = certificate();
         let second = certificate();

@@ -420,7 +420,8 @@ async fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::time::{Duration, timeout};
+    use shoes_test_support::HANG_LIMIT;
+    use tokio::time::timeout;
 
     const UUID: [u8; 16] = [9; 16];
     const PASSWORD: &str = "pre-auth";
@@ -502,7 +503,7 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_readers_have_linear_polling_cost() {
-        timeout(Duration::from_secs(10), async {
+        timeout(HANG_LIMIT, async {
             let mut counts = Vec::new();
             for count in [64, 128] {
                 let limits = GlobalLimits::default();
@@ -540,7 +541,7 @@ mod tests {
 
     #[tokio::test]
     async fn staging_budget_drops_excess_and_releases_retained_allocations() {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let limits = GlobalLimits {
                 quic_receive_window: 65536,
                 quic_stream_window: 16384,
@@ -580,7 +581,7 @@ mod tests {
 
     #[tokio::test]
     async fn tiny_tcp_reads_share_capacity_charged_buffers() {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let (client, server, _endpoints) = pair(GlobalLimits::default()).await;
             let budget = Arc::new(Budget::new(Some(65804)));
             let task = tokio::spawn({
@@ -619,7 +620,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_unpolled_tcp_readers_resets_both_directions() {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let (client, server, _endpoints) = pair(GlobalLimits::default()).await;
             let (mut send, mut recv) = client.open_bi().await.unwrap();
             send.write_all(&[5]).await.unwrap();
@@ -647,7 +648,7 @@ mod tests {
 
     #[tokio::test]
     async fn authentication_hands_off_a_partially_read_body_without_loss() {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let limits = GlobalLimits::default();
             let settings = Settings::new(limits);
             let (client, server, _endpoints) = pair(limits).await;
@@ -680,7 +681,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_partial_bodies_releases_staging_memory() {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let limits = GlobalLimits::default();
             let settings = Settings::new(limits);
             let (client, server, _endpoints) = pair(limits).await;

@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use shoes_test_support::HANG_LIMIT;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{Protocol, session::Pool, udp::Association};
@@ -92,7 +93,7 @@ fn protocol() -> Protocol {
 
 #[tokio::test]
 async fn network_reset_cancels_warmed_pool_and_retained_connection_handles() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let network = crate::network_tasks::NetworkLifetime::default();
         let (server, dialer) = network.scope(async { endpoints() }).await;
         let pool = Pool::default();
@@ -116,7 +117,7 @@ async fn network_reset_cancels_warmed_pool_and_retained_connection_handles() {
 #[tokio::test]
 async fn exhausted_udp_ids_replace_the_connection_without_migrating_live_associations() {
     use crate::tcp::proxy_connector::ProxyConnector;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (server, dialer) = endpoints();
         let (accepted, mut connections) = tokio::sync::mpsc::channel(2);
         let peer = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -184,7 +185,7 @@ async fn exhausted_udp_ids_replace_the_connection_without_migrating_live_associa
 
 #[tokio::test]
 async fn generations_singleflight_reauthenticate_and_drain_after_retirement() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (server, dialer) = endpoints();
         let (accepted, mut connections) = tokio::sync::mpsc::channel(4);
         let peer = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -334,7 +335,7 @@ async fn native_placement_is_checked_in_builder_and_mixed_pools() {
 
 #[tokio::test]
 async fn closed_generations_are_evicted_without_another_dial() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (server, dialer) = endpoints();
         let accepting = tokio::spawn(async move {
             let connection = server.accept().await.unwrap().await.unwrap();
@@ -360,7 +361,7 @@ async fn closed_generations_are_evicted_without_another_dial() {
 #[tokio::test]
 async fn last_retired_tcp_lease_drains_fin_and_unacknowledged_tail() {
     use tokio::io::AsyncWriteExt;
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (server, dialer) = endpoints();
         let (accepted, received) = tokio::sync::oneshot::channel();
         let accepting = tokio::spawn(async move {

@@ -39,6 +39,10 @@ which requires exactly one passing child test, not just exit status zero. Custom
 namespace or environment launchers can use `assert_one_test_passed` on their
 captured output. Empty-filter and failed-child regressions exercise the guard.
 
+Use `shoes_test_support::HANG_LIMIT` for waits that only need to be stopped when a
+test hangs. Give a wait its own limit when time is part of the checked behavior, or
+when a shorter timeout of Shoes or a peer would also end it.
+
 `test_local_server` and `test_local_server_streaming` reject HTTP error responses. Use
 `test_http_with_options` for intentional error-status assertions, and
 `test_local_server_streaming_verified` for bulk-transfer correctness rather than

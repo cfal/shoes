@@ -566,12 +566,13 @@ mod tests {
     use super::*;
     use crate::address::NetLocation;
     use crate::h2mux::{H2MuxClientSession, H2MuxOptions};
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn fake_dns_udp_modes() {
         use crate::routing::ingress::tests::{PacketMode, UdpCase, UdpFixture};
-        timeout(Duration::from_secs(10), async {
+        timeout(HANG_LIMIT, async {
             for packet_addr in [false, true] {
                 for case in UdpCase::ALL {
                     let mut tasks = JoinSet::new();
@@ -641,7 +642,7 @@ mod tests {
     #[tokio::test]
     async fn udp_resolver_denial_is_not_a_policy_block() {
         use crate::routing::ingress::tests::{DeniedResolver, ip_rule_selector};
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let target = NetLocation::from_str("target.test:443", None).unwrap();
             let (client, server) = tokio::io::duplex(8192);
             let options = H2MuxOptions::default();
@@ -668,7 +669,7 @@ mod tests {
     #[tokio::test]
     async fn udp_optimistic_failures_close_without_a_second_status() {
         use crate::routing::ingress::tests::{PacketMode, protocol_failure_selector};
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             for blocked in [true, false] {
                 let target = NetLocation::from_str("192.0.2.1:443", None).unwrap();
                 let (mut peer, server) = tokio::io::duplex(8192);
@@ -731,7 +732,7 @@ mod tests {
     #[tokio::test]
     async fn fake_dns_adapter_contract() {
         use crate::tcp::ingress::tests::FakeTcpCase;
-        timeout(Duration::from_secs(10), async {
+        timeout(HANG_LIMIT, async {
             for case in [
                 FakeTcpCase::Dns,
                 FakeTcpCase::Tls,
@@ -783,7 +784,7 @@ mod tests {
 
     #[tokio::test]
     async fn sniffed_stream_preserves_lazy_status_early_data_and_half_close() {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let mut tasks = JoinSet::new();
             let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
             let (selector, resolver) =
@@ -933,12 +934,9 @@ mod tests {
         let mut stream = client.open_tcp(&location).await.unwrap();
         stream.write_all(b"probe").await.unwrap();
         stream.flush().await.unwrap();
-        let inbound = timeout(Duration::from_secs(1), server.accept())
-            .await
-            .unwrap()
-            .unwrap();
+        let inbound = timeout(HANG_LIMIT, server.accept()).await.unwrap().unwrap();
         drop(server);
-        timeout(Duration::from_secs(1), async {
+        timeout(HANG_LIMIT, async {
             while !driver.is_finished() {
                 tokio::task::yield_now().await;
             }

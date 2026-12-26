@@ -189,6 +189,7 @@ mod tests {
     use crate::config::ResolvedClientProxyConfig;
     use crate::resolver::NativeResolver;
     use crate::tcp::carrier_dialer::RouteKey;
+    use shoes_test_support::HANG_LIMIT;
     use std::net::{IpAddr, Ipv4Addr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -368,7 +369,7 @@ mod tests {
     async fn every_wrapper_wraps_the_transport_on_pool_misses() {
         for udp in [false, true] {
             for (name, handler) in wrapper_handlers(true) {
-                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::time::timeout(HANG_LIMIT, async {
                     let (client, mut peer) = tokio::io::duplex(4096);
                     let transport = ClientTransport {
                         route: Arc::new(UnopenedDialer(RouteKey(vec![1]))),
@@ -644,7 +645,7 @@ mod tests {
                     });
                 }
             });
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 for port in [80u8, 81] {
                     let target =
                         NetLocation::from_str(&format!("example.com:{port}"), None).unwrap();
@@ -815,7 +816,7 @@ mod tests {
             });
         }
         let chain = ClientProxyChain::new(entries, vec![]);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for (index, payload) in [b"cold request".as_slice(), b"warm request"]
                 .into_iter()
                 .enumerate()

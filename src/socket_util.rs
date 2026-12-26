@@ -381,6 +381,7 @@ pub(crate) fn assert_udp_buffers_match_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[test]
     fn udp_buffer_requests_match_os_supported_sizes() {
@@ -509,7 +510,7 @@ mod tests {
             ("127.0.0.1:0", format!("127.0.0.1:{port}")),
             ("[::1]:0", format!("[::1]:{port}")),
         ] {
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 let peer = match tokio::net::UdpSocket::bind(bind).await {
                     Ok(peer) => peer,
                     Err(error) if bind == "[::1]:0" && ipv6_unavailable(&error) => return,

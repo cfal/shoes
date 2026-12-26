@@ -515,12 +515,12 @@ mod tests {
     use crate::async_stream::AsyncPing;
     use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT};
     use crate::resolver::NativeResolver;
+    use shoes_test_support::HANG_LIMIT;
     use std::future::Future;
     use std::io;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Poll};
-    use std::time::Duration;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
     const USER_ID: &str = "b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4";
@@ -736,7 +736,7 @@ mod tests {
     async fn h2mux_response_is_flushed_before_session_handoff() {
         use crate::async_stream::test_streams::FlushGatedStream;
 
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let (server_io, mut client) = tokio::io::duplex(4096);
             let mut request = vec![0];
             request.extend_from_slice(&parse_uuid(USER_ID).unwrap());
@@ -761,7 +761,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_authentication_relays_every_byte_to_the_fallback() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for (name, probe) in rejected_requests() {
                 let (listener, fallback) = fallback_listener().await;
                 let (server_io, mut client) = tokio::io::duplex(4096);
@@ -782,7 +782,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_authentication_without_a_fallback_is_an_error() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for (name, probe) in rejected_requests() {
                 let (server_io, mut client) = tokio::io::duplex(4096);
                 client.write_all(&probe).await.unwrap();
@@ -801,7 +801,7 @@ mod tests {
 
     #[tokio::test]
     async fn vision_failed_authentication_takes_the_same_fallback_decision() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for (name, probe) in rejected_requests() {
                 let (listener, fallback) = fallback_listener().await;
                 let (server_io, mut client) = tokio::io::duplex(4096);
@@ -844,7 +844,7 @@ mod tests {
 
     #[tokio::test]
     async fn known_users_do_not_reach_the_fallback_whatever_happens_next() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let user_id = parse_uuid(USER_ID).unwrap();
             // The name, the request, whether UDP is enabled, then the outcome on the plain
             // path and on the Vision path.

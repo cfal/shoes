@@ -14,6 +14,7 @@ use crate::{
     },
 };
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 use tokio::{
     net::{TcpListener, UdpSocket},
     task::JoinSet,
@@ -21,7 +22,7 @@ use tokio::{
 
 #[tokio::test]
 async fn h1_stream_one_reuses_a_live_carrier_for_tcp_and_uot() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for disable_reuse in [false, true] {
             check_reuse(disable_reuse).await;
         }

@@ -1,6 +1,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -14,7 +15,6 @@ use crate::{
 };
 
 const UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
-const LIMIT: Duration = Duration::from_secs(10);
 
 pub(super) struct Tasks(pub(super) Vec<JoinHandle<()>>);
 impl Drop for Tasks {
@@ -78,7 +78,7 @@ async fn native_vision_rejects_h2mux_before_opening_a_stream() {
     )
     .unwrap();
     let (a, b) = tokio::io::duplex(8192);
-    let (result, _client) = timeout(LIMIT, async {
+    let (result, _client) = timeout(HANG_LIMIT, async {
         tokio::join!(handler.setup_server_stream(Box::new(b)), async {
             let mut client = ClientEncryption::new(&encryption)
                 .unwrap()
@@ -174,7 +174,7 @@ async fn legacy_and_native_address_forms_and_empty_udp_responses() {
             };
             stream
         };
-        timeout(LIMIT, async {
+        timeout(HANG_LIMIT, async {
             let destinations = |port, ipv6: Option<SocketAddr>| {
                 let mut destinations = vec![
                     VlessDestination::Ip(SocketAddr::from(([127, 0, 0, 1], port))),
@@ -225,7 +225,7 @@ async fn legacy_and_native_address_forms_and_empty_udp_responses() {
                         ),
                     ] {
                         udp.send_packet(payload).await.unwrap();
-                        let reply = udp.recv_packet(LIMIT).await.unwrap();
+                        let reply = udp.recv_packet(HANG_LIMIT).await.unwrap();
                         assert_eq!(reply, expected);
                     }
                     let mut xudp = XudpClient::connect(connect().await, parse_uuid(UUID).unwrap())
@@ -240,7 +240,7 @@ async fn legacy_and_native_address_forms_and_empty_udp_responses() {
                     })
                     .await
                     .unwrap();
-                    let reply = xudp.recv_frame(LIMIT).await.unwrap();
+                    let reply = xudp.recv_frame(HANG_LIMIT).await.unwrap();
                     assert_eq!(reply.session_id, 17);
                     assert_eq!(reply.payload.unwrap(), b"xudp address");
                 }
@@ -292,7 +292,7 @@ async fn non_vision_server_rejects_flow_with_backend_specific_guidance() {
         )
         .unwrap();
         let (client, server) = tokio::io::duplex(8192);
-        let (result, _client) = timeout(LIMIT, async {
+        let (result, _client) = timeout(HANG_LIMIT, async {
             tokio::join!(handler.setup_server_stream(Box::new(server)), async {
                 let mut client: Box<dyn AsyncStream> = if native {
                     Box::new(
@@ -362,7 +362,7 @@ async fn h2mux_multiplexes_concurrent_streams_over_one_encrypted_connection() {
         let (target, mut target_task) = echo().await;
         let target = NetLocation::new(Address::Ipv4(std::net::Ipv4Addr::LOCALHOST), target);
         for padding in [false, true] {
-            timeout(LIMIT, async {
+            timeout(HANG_LIMIT, async {
                 let socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
                 let carrier = client
                     .setup_client_tcp_stream(
@@ -442,7 +442,7 @@ async fn raw_quic_bind_addresses_share_tickets_and_capacity() {
         quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap(),
     );
     let (target, mut echo) = echo().await;
-    timeout(LIMIT, async {
+    timeout(HANG_LIMIT, async {
         for (ip, resumed, rejected) in [
             (1, false, false),
             (2, true, false),
@@ -521,7 +521,7 @@ async fn encrypted_xudp_control_empty_and_multiple_sessions_and_udp_flow_rejecti
         .await
         .unwrap();
     let destination = SocketAddr::from(([127, 0, 0, 1], target.local_addr().port()));
-    timeout(LIMIT, async {
+    timeout(HANG_LIMIT, async {
         for _ in 0..2 {
             let stream = client
                 .handshake(TcpStream::connect(("127.0.0.1", port)).await.unwrap())
@@ -544,7 +544,7 @@ async fn encrypted_xudp_control_empty_and_multiple_sessions_and_udp_flow_rejecti
                         // Shared XUDP semantics ignore empty DATA without treating it as EOF.
                         assert!(xudp.recv_frame(Duration::from_millis(50)).await.is_err());
                     } else {
-                        let reply = xudp.recv_frame(LIMIT).await.unwrap();
+                        let reply = xudp.recv_frame(HANG_LIMIT).await.unwrap();
                         assert_eq!(reply.session_id, session_id);
                         assert_eq!(
                             reply.payload.unwrap(),

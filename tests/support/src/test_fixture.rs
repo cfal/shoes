@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use crate::HANG_LIMIT;
 use crate::process::spawn_privileged_process;
 pub use crate::process::{
     ProcessGuard, SingBoxCapability, find_singbox_binary, find_singbox_naive_binary,
@@ -4173,7 +4174,7 @@ impl BuiltFixture {
 
         // Connect to proxy
         let proxy_addr = format!("{}:{}", self.entry_ip, self.entry_port);
-        let stream = timeout(Duration::from_secs(10), TcpStream::connect(&proxy_addr)).await??;
+        let stream = timeout(HANG_LIMIT, TcpStream::connect(&proxy_addr)).await??;
 
         // Helper macro to read headers from any AsyncRead stream
         async fn read_headers<R: AsyncRead + Unpin>(

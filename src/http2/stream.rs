@@ -119,6 +119,7 @@ impl AsyncStream for H2MultiStream {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     credit::tests::suite!(H2MultiStream, |s| s.send.lock().capacity(), |s| {
@@ -169,13 +170,10 @@ mod tests {
             .send_data(Bytes::from_static(b"hello"), true)
             .unwrap();
         let mut first = [0; 1];
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            client.read_exact(&mut first),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::time::timeout(HANG_LIMIT, client.read_exact(&mut first))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&first, b"h");
         assert_eq!(client.recv_buf.len(), 4);
         assert_eq!(client.recv.flow_control().used_capacity(), 4);
@@ -217,7 +215,7 @@ mod tests {
             server.read_to_end(&mut received).await.unwrap();
             assert_eq!(received, data);
         };
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             tokio::join!(&mut write, read);
         })
         .await
@@ -230,7 +228,7 @@ mod tests {
     async fn abandoned_stream_resets_peer() {
         let (client, server, driver) = pair().await;
         drop(client);
-        let result = tokio::time::timeout(std::time::Duration::from_secs(1), server.reset())
+        let result = tokio::time::timeout(HANG_LIMIT, server.reset())
             .await
             .unwrap()
             .unwrap();

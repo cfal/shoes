@@ -178,6 +178,7 @@ impl AsyncTargetedMessageStream for ChannelStream {
 mod tests {
     use super::*;
     use crate::client_proxy_selector::{ConnectAction, ConnectRule};
+    use shoes_test_support::HANG_LIMIT;
     use std::future::Future;
     use std::net::SocketAddr;
 
@@ -305,20 +306,16 @@ mod tests {
                 .send_to(Bytes::from_static(payload), original.clone())
                 .unwrap();
             let mut buf = [0; 64];
-            let (n, peer) = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                socket.recv_from(&mut buf),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let (n, peer) = tokio::time::timeout(HANG_LIMIT, socket.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(&buf[..n], payload);
             socket.send_to(payload, peer).await.unwrap();
-            let (reply, source) =
-                tokio::time::timeout(std::time::Duration::from_secs(1), relay.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let (reply, source) = tokio::time::timeout(HANG_LIMIT, relay.recv())
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(reply, payload);
             assert_eq!(source, original);
         }
@@ -349,7 +346,7 @@ mod tests {
                     NetLocation::from_str("unknown.invalid:53", None).unwrap(),
                 )
                 .unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 let mut buf = [0; 64];
                 let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
                 assert_eq!(&buf[..n], b"query");

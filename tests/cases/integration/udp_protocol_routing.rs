@@ -1,10 +1,10 @@
 use serde_json::json;
-use shoes_test_support::certs::generate_test_cert_files;
 use shoes_test_support::port_helper::PortHelper;
 use shoes_test_support::socks5::{
     Socks5UdpAssociation, SocksDestination, decode_udp_datagram, encode_udp_datagram,
 };
 use shoes_test_support::test_fixture::{start_shoes_server, start_singbox_server};
+use shoes_test_support::{HANG_LIMIT, certs::generate_test_cert_files};
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -38,12 +38,9 @@ async fn exchange(
             .send_to(&request, association.relay_addr())
             .await?;
         let mut reply = [0; 4096];
-        let (length, source) = timeout(
-            Duration::from_secs(10),
-            association.socket().recv_from(&mut reply),
-        )
-        .await
-        .map_err(|_| io::ErrorKind::TimedOut)??;
+        let (length, source) = timeout(HANG_LIMIT, association.socket().recv_from(&mut reply))
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)??;
         assert_eq!(source, association.relay_addr());
         assert_eq!(decode_udp_datagram(&reply[..length])?, payload);
         // Fixed replies carry no address; sing-box's AnyTLS adapter reports the carrier address.

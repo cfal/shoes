@@ -1,6 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
@@ -14,7 +15,7 @@ use crate::{
 
 #[tokio::test]
 async fn network_reset_retires_h2_and_h3_request_workers() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
         for version in ["h2", "h3"] {
@@ -215,7 +216,7 @@ async fn all_modes_and_carriers_exchange_data_before_upload_eof() {
             } else {
                 (chain, vec![])
             };
-            tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 let connect = async |target: crate::address::ResolvedLocation| {
                     loop {
                         match chain.connect_tcp(target.clone(), &resolver).await {

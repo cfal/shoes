@@ -2,6 +2,7 @@ use super::*;
 use crate::async_stream::{
     AsyncFlushMessage, AsyncPing, AsyncReadMessage, AsyncShutdownMessage, AsyncWriteMessage,
 };
+use shoes_test_support::HANG_LIMIT;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::Context;
 
@@ -442,7 +443,7 @@ async fn manager_shares_setup_limit_across_sockets() {
             PacketBuffer::copy_from_slice(b"x"),
         );
     };
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         send(&mut manager, 1000, 1);
         let (port, first) = attempts.recv().await.unwrap();
         assert_eq!(port, 1);
@@ -567,13 +568,12 @@ async fn empty_udp_reply_does_not_close_destination() {
                 .is_ok()
         );
         let mut bytes = [0; 64];
-        let (length, peer) =
-            tokio::time::timeout(Duration::from_secs(1), remote.recv_from(&mut bytes))
-                .await
-                .unwrap()
-                .unwrap();
+        let (length, peer) = tokio::time::timeout(HANG_LIMIT, remote.recv_from(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
         remote.send_to(&bytes[..length], peer).await.unwrap();
-        let (response, _, _) = tokio::time::timeout(Duration::from_secs(1), response_rx.recv())
+        let (response, _, _) = tokio::time::timeout(HANG_LIMIT, response_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -724,7 +724,7 @@ impl TestSession {
         let mut buf = [0; 2];
         // A paused clock jumps ahead while the runtime is idle, but loopback delivery takes real
         // time on some platforms. Yielding keeps the runtime busy.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + HANG_LIMIT;
         let n = loop {
             match self.remote.try_recv(&mut buf) {
                 Err(error)
@@ -741,7 +741,7 @@ impl TestSession {
     }
 
     async fn next(&mut self) -> u16 {
-        tokio::time::timeout(Duration::from_secs(1), self.started.recv())
+        tokio::time::timeout(HANG_LIMIT, self.started.recv())
             .await
             .unwrap()
             .unwrap()

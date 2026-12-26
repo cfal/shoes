@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 
 pub(super) fn wrap_singbox(
     mut config: Value,
@@ -201,7 +202,7 @@ async fn decision_case(
     }
     let server = start(server_kind, server_port, server_settings).await;
     let client = start(client_kind, client_port, client_settings).await;
-    timeout(Duration::from_secs(20), async {
+    timeout(HANG_LIMIT, async {
         let socket = socks_connect(client_port, target).await?;
         if let Some(connector) = connector {
             let mut tls = checked_transfer(

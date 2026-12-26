@@ -1,5 +1,5 @@
+use shoes_test_support::HANG_LIMIT;
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::time::Duration;
 
 pub(crate) struct TestGate {
     entered: SyncSender<()>,
@@ -30,7 +30,7 @@ impl TestGate {
     pub fn pause(self) {
         if self.entered.send(()).is_ok() {
             self.resume
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(HANG_LIMIT)
                 .expect("test did not release the TUN gate");
         }
     }
@@ -39,7 +39,7 @@ impl TestGate {
 impl GateControl {
     pub fn wait(&self) {
         self.entered
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(HANG_LIMIT)
             .expect("TUN thread did not reach the test gate");
     }
 }

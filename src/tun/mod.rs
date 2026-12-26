@@ -554,6 +554,7 @@ pub(crate) fn proxy_selector(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use std::os::fd::AsRawFd;
 
     fn compiled_config(yaml: &str) -> ResolvedTunConfig {
@@ -661,7 +662,7 @@ mod tests {
                 });
                 started.await.unwrap().unwrap();
                 peer.take();
-                tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                tokio::time::timeout(HANG_LIMIT, task)
                     .await
                     .unwrap()
                     .unwrap()
@@ -728,7 +729,7 @@ mod tests {
 
     #[tokio::test]
     async fn sniffed_ip_routes_and_replays_through_the_stack_connection() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let mut tasks = JoinSet::new();
             let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
             let (selector, resolver) =
@@ -759,7 +760,7 @@ mod tests {
     #[tokio::test]
     async fn fake_dns_adapter_contract() {
         use crate::tcp::ingress::tests::FakeTcpCase;
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for case in [
                 FakeTcpCase::Dns,
                 FakeTcpCase::Tls,
@@ -822,7 +823,7 @@ mod tests {
         received: &mut Vec<u8>,
         expected: &[u8],
     ) {
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while received.len() < expected.len() {
                 let mut bytes = [0; 64];
                 let count = control.dequeue_send_data(&mut bytes);

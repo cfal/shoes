@@ -1,4 +1,5 @@
 use crate::{Process, available_address, roundtrip};
+use shoes_test_support::HANG_LIMIT;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -65,7 +66,7 @@ async fn command(path: &Path, args: &[&str]) -> std::process::Output {
 }
 
 async fn request(listener: &TcpListener) -> TcpStream {
-    timeout(Duration::from_secs(8), async {
+    timeout(HANG_LIMIT, async {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
         while !bytes.ends_with(b"\r\n\r\n") {
@@ -87,7 +88,7 @@ async fn respond(mut stream: TcpStream, body: &[u8]) {
 }
 
 async fn blocked(address: std::net::SocketAddr) {
-    timeout(Duration::from_secs(2), async {
+    timeout(HANG_LIMIT, async {
         let mut stream = TcpStream::connect(address).await.unwrap();
         let _ = stream.write_all(b"denied").await;
         assert!(stream.read_u8().await.is_err());
@@ -685,10 +686,7 @@ async fn bootstrap_uses_inline_proxy_and_never_falls_back_to_direct() {
     });
     std::fs::write(&path, value.to_string()).unwrap();
     let mut child = Process::start(&path, &["--no-reload"]);
-    let (mut stream, _) = timeout(Duration::from_secs(8), proxy.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let (mut stream, _) = timeout(HANG_LIMIT, proxy.accept()).await.unwrap().unwrap();
     let mut greeting = [0; 3];
     stream.read_exact(&mut greeting).await.unwrap();
     assert_eq!(greeting, [5, 1, 0]);

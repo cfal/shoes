@@ -59,6 +59,7 @@ impl TcpServerHandler for ServerHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use std::pin::Pin;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -79,7 +80,7 @@ mod tests {
 
         for auth in [None, Some(("user".to_owned(), "pass".to_owned()))] {
             for layers in [1, 2] {
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::time::timeout(HANG_LIMIT, async {
                     let target = NetLocation::from_str("127.0.0.1:443", None).unwrap();
                     let mut client: Box<dyn TcpClientHandler> =
                         Box::new(SocksTcpClientHandler::new(auth.clone()));
@@ -157,7 +158,7 @@ mod tests {
         const USER_ID: &str = "b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4";
         for (command, session) in [(1, false), (1, true), (2, false), (3, false)] {
             for layers in [1, 2] {
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::time::timeout(HANG_LIMIT, async {
                     let mut handler: Box<dyn TcpServerHandler> = Box::new(
                         VlessTcpServerHandler::new(
                             USER_ID,

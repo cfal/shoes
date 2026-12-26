@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use http::{Request, Response};
 use http_body_util::BodyExt;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{
@@ -180,7 +181,7 @@ async fn delayed_headers_half_close_and_pool_isolation() {
             key: RouteKey(vec![2]),
             opens: AtomicUsize::new(0),
         });
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let mut survivor = client.open(first.clone()).await.unwrap();
             survivor.write_all(b"ok\0\xff").await.unwrap();
             survivor.read_exact(&mut [0; 4]).await.unwrap();
@@ -216,7 +217,7 @@ async fn delayed_headers_half_close_and_pool_isolation() {
 #[tokio::test]
 async fn h2_streaming_early_responses_preserve_download_tails() {
     for mode in [XhttpMode::StreamOne, XhttpMode::StreamUp] {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
             let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
             let tasks = Tasks::new();
@@ -295,7 +296,7 @@ async fn idle_routes_are_evicted_and_failed_dials_do_not_fill_the_pool() {
     let bad_address = ([127, 0, 0, 1], unavailable.local_addr().unwrap().port()).into();
     drop(unavailable);
     assert!(client.open(dial(99, bad_address)).await.is_err());
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for key in 0..6 {
             let dialer = dial(key, address);
             let mut stream = client.open(dialer.clone()).await.unwrap();
@@ -348,7 +349,7 @@ async fn draining_carriers_keep_their_physical_pool_slots_until_tails_finish() {
         key: RouteKey(vec![1]),
         opens: AtomicUsize::new(0),
     });
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut first = client.open(dialer.clone()).await.unwrap();
         first.write_all(b"a").await.unwrap();
         assert_eq!(first.read_u8().await.unwrap(), b'a');
@@ -372,7 +373,7 @@ async fn draining_carriers_keep_their_physical_pool_slots_until_tails_finish() {
 
 #[tokio::test]
 async fn h2_goaway_retires_carrier_without_closing_active_response() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (address, _server) = echo_peer(XhttpVersion::H2, true).await;
         let memory = Memory::new(Arc::new(Budget::new(Some(1024 * 1024))), Some(1024 * 1024));
         let tasks = Tasks::new();
@@ -414,7 +415,7 @@ async fn h2_goaway_retires_carrier_without_closing_active_response() {
 #[tokio::test]
 async fn h2_client_goaway_drains_completed_response_under_backpressure() {
     for size in [16, 8 * super::stream::CHUNK] {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
             let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
             let closed = tokio_util::sync::CancellationToken::new();
@@ -503,7 +504,7 @@ async fn rejected_and_delayed_response_errors_reach_reader() {
 #[tokio::test]
 async fn client_download_does_not_reserve_the_same_bytes_twice() {
     for global_limit in [16384, 65536] {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
             let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
             let tasks = Tasks::new();
@@ -542,7 +543,7 @@ async fn client_download_does_not_reserve_the_same_bytes_twice() {
 
 #[tokio::test]
 async fn sent_packet_releases_bytes_before_acknowledgement() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
         let tasks = Tasks::new();
@@ -621,7 +622,7 @@ async fn packet_upload_pipelines_written_requests_before_acknowledgement() {
         (8, 4 * 1024 * 1024, 30, false, true),
         (128, 8 * 1024, 30, false, true),
     ] {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
         let tasks = Tasks::new();
@@ -709,7 +710,7 @@ async fn packet_upload_pipelines_written_requests_before_acknowledgement() {
 
 #[tokio::test]
 async fn client_aggregate_packet_limit_releases_capacity_after_session_cancellation() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
         let tasks = Tasks::new();
@@ -779,7 +780,7 @@ async fn client_aggregate_packet_limit_releases_capacity_after_session_cancellat
 #[tokio::test]
 async fn packet_lanes_reacquire_after_h2_goaway() {
     for sessions in [1, 4] {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
             let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
             let tasks = Tasks::new();
@@ -918,7 +919,7 @@ async fn h2_header_timeout_keeps_the_healthy_carrier() {
 
 #[tokio::test]
 async fn client_accepts_server_padding_wider_than_its_own_range() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
         let tasks = Tasks::new();
@@ -957,7 +958,7 @@ async fn client_accepts_server_padding_wider_than_its_own_range() {
 
 #[tokio::test]
 async fn packet_bursts_release_opportunistic_request_lanes() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
         let tasks = Tasks::new();
@@ -1031,7 +1032,7 @@ async fn packet_bursts_release_opportunistic_request_lanes() {
 
 #[tokio::test]
 async fn packet_shutdown_preserves_an_active_download_tail() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for slow_reader in [false, true] {
             let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
             let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
@@ -1118,7 +1119,7 @@ async fn packet_shutdown_preserves_an_active_download_tail() {
 
 #[tokio::test]
 async fn packet_download_idle_timeout_starts_after_upload_and_resets_on_progress() {
-    tokio::time::timeout(Duration::from_secs(6), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
         let tasks = Tasks::new();
@@ -1183,7 +1184,7 @@ async fn packet_download_idle_timeout_starts_after_upload_and_resets_on_progress
 
 #[tokio::test]
 async fn packet_shutdown_waits_for_acknowledgement() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
         let tasks = Tasks::new();
@@ -1564,7 +1565,7 @@ async fn h2_packet_upload_inactivity_and_early_or_deferred_ack() {
 
 #[tokio::test]
 async fn h1_waiting_packet_ack_does_not_consume_another_sessions_connections() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
         let tasks = Tasks::new();
@@ -1689,7 +1690,7 @@ async fn h2_paused_downloads_leave_credit_for_an_admitted_session() {
         XhttpMode::StreamUp,
         XhttpMode::StreamOne,
     ] {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let (address, mut responses, _peer) = h2_download_peer(mode).await;
             let config = serde_json::from_value(serde_json::json!({
                 "pool": {"max_connections": 1, "h2_receive_admission": true}, "protocol": {"type": "socks"}
@@ -1739,7 +1740,7 @@ async fn h2_paused_downloads_leave_credit_for_an_admitted_session() {
 
 #[tokio::test]
 async fn h2_download_admission_is_opt_in_even_with_small_byte_caps() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (address, mut responses, _peer) = h2_download_peer(XhttpMode::StreamOne).await;
         let config = serde_json::from_value(serde_json::json!({
             "limits": {"max_buffered_bytes": 1048576},
@@ -1784,7 +1785,7 @@ async fn h2_download_admission_spills_refuses_and_recovers_without_blocking_uplo
         XhttpMode::StreamUp,
         XhttpMode::StreamOne,
     ] {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let (address, mut responses, _peer) = h2_download_peer(mode).await;
             let config = serde_json::from_value(serde_json::json!({
                 "limits": {"h2_stream_window_bytes": 65535, "h2_connection_window_bytes": 65535},
@@ -1902,7 +1903,7 @@ impl H1PacketPeer {
 
 #[tokio::test]
 async fn h1_packet_lookahead_batches_without_pipelining_or_bypassing_drain() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut peer = H1PacketPeer::new().await;
         let config = serde_json::from_value(serde_json::json!({
             "sc_max_each_post_bytes": 100003,
@@ -1945,7 +1946,7 @@ async fn h1_packet_lookahead_batches_without_pipelining_or_bypassing_drain() {
 
 #[tokio::test]
 async fn h1_capped_packet_upload_preserves_ack_gating_and_partial_batch_progress() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut peer = H1PacketPeer::new().await;
         let config = serde_json::from_value(serde_json::json!({
             "sc_min_posts_interval_ms": 1,
@@ -1981,7 +1982,7 @@ async fn h1_capped_packet_upload_preserves_ack_gating_and_partial_batch_progress
 
 #[tokio::test]
 async fn h1_packet_lookahead_discards_staging_on_ack_error_or_cancellation() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for cancel in [false, true] {
             let mut peer = H1PacketPeer::new().await;
             let config = serde_json::from_value(serde_json::json!({
@@ -2019,7 +2020,7 @@ async fn h1_packet_lookahead_discards_staging_on_ack_error_or_cancellation() {
 
 #[tokio::test]
 async fn h1_capped_upload_leaves_existing_headroom_for_download_before_ack() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut peer = H1PacketPeer::new().await;
         let config = serde_json::from_value(serde_json::json!({
             "sc_min_posts_interval_ms": 1,
@@ -2081,7 +2082,7 @@ async fn h1_split_lanes_dial_concurrently_and_release_admission_on_failure() {
             self.inner.open_stream().await
         }
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let peer = H1PacketPeer::new().await;
         let config = serde_json::from_value(serde_json::json!({
             "pool": {"max_h1_connections": 2}, "protocol": {"type": "socks"}
@@ -2266,7 +2267,7 @@ async fn url_test_h1_packet_redials_preserve_activity_context_without_replay() {
     }
 
     for background in [false, true] {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
             let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
             let received = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -2382,7 +2383,7 @@ async fn url_test_h1_packet_redials_preserve_activity_context_without_replay() {
 
 #[tokio::test]
 async fn tiny_writes_bound_packet_fragments_without_losing_bytes() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
         let tasks = Tasks::new();
@@ -2458,7 +2459,7 @@ async fn tiny_writes_bound_packet_fragments_without_losing_bytes() {
 
 #[tokio::test]
 async fn packet_pacing_preserves_live_bytes() {
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for (size, count) in [(16 * 1024, 64), (1200, 256)] {
             let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
             let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
@@ -2601,7 +2602,7 @@ async fn split_requests_share_service_across_listener_addresses() {
         .unwrap()
         .into_body();
     let mut greeting = [0; 2];
-    tokio::time::timeout(Duration::from_secs(1), down.read_exact(&mut greeting))
+    tokio::time::timeout(HANG_LIMIT, down.read_exact(&mut greeting))
         .await
         .unwrap()
         .unwrap();
@@ -2694,7 +2695,7 @@ async fn h3_packet_fin_does_not_write_frames_after_the_payload() {
         value
     }
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (outgoing, incoming, _endpoint) = quic_pair(1).await;
         let carrier = super::carrier::Carrier::quic(outgoing, 8192).await.unwrap();
         let tasks = Arc::new(Tasks::new());
@@ -2875,7 +2876,7 @@ async fn h3_stalled_packet_replacement_keeps_polling_other_acknowledgements() {
         }
     }
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (outgoing, incoming, _endpoint) = quic_pair(3).await;
         let dialer = Arc::new(Stalled {
             first: parking_lot::Mutex::new(Some(outgoing)),
@@ -2949,7 +2950,7 @@ async fn h3_stalled_packet_replacement_keeps_polling_other_acknowledgements() {
         stream.write_all(b"c").await.unwrap();
         dialer.opened.notified().await;
         reject.cancel();
-        let error = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut [0; 1]))
+        let error = tokio::time::timeout(HANG_LIMIT, stream.read(&mut [0; 1]))
             .await
             .expect("packet acknowledgement was blocked by an unrelated dial")
             .unwrap_err();
@@ -2961,7 +2962,7 @@ async fn h3_stalled_packet_replacement_keeps_polling_other_acknowledgements() {
 
 #[tokio::test]
 async fn h3_unused_stream_reservations_reset_without_transmitting_requests() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (carrier, mut driver, _endpoint) = h3_peer(1).await;
         let reservation = carrier.try_reserve().unwrap().unwrap();
         assert!(carrier.try_reserve().unwrap().is_none());
@@ -2978,7 +2979,7 @@ async fn h3_unused_stream_reservations_reset_without_transmitting_requests() {
             }
         });
         drop(reservation);
-        let reservation = tokio::time::timeout(Duration::from_secs(1), carrier.reserve())
+        let reservation = tokio::time::timeout(HANG_LIMIT, carrier.reserve())
             .await
             .unwrap()
             .unwrap();
@@ -3009,7 +3010,7 @@ async fn h3_unused_stream_reservations_reset_without_transmitting_requests() {
 async fn h3_empty_data_preserves_request_and_response_bodies() {
     use bytes::Buf;
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for payload in [b"".as_slice(), b"tail".as_slice()] {
             for trailers in [false, true] {
                 let (carrier, mut driver, _endpoint) = h3_peer(1).await;
@@ -3075,7 +3076,7 @@ async fn h3_empty_data_preserves_request_and_response_bodies() {
 
 #[tokio::test]
 async fn h3_goaway_preserves_active_response_and_refuses_new_reservations() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (carrier, mut driver, _endpoint) = h3_peer(2).await;
         let release = tokio_util::sync::CancellationToken::new();
         let released = release.clone();
@@ -3150,7 +3151,7 @@ async fn h3_idle_upload_observes_stop_sending_without_closing_the_carrier() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(12), tasks.cancel.cancelled())
+    tokio::time::timeout(HANG_LIMIT, tasks.cancel.cancelled())
         .await
         .unwrap();
     assert!(!carrier.closed());
@@ -3170,7 +3171,7 @@ async fn split_allocation_rolls_back_without_partial_batch_deadlock() {
         key: RouteKey(vec![1]),
         opens: AtomicUsize::new(0),
     });
-    let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (first, second) = tokio::time::timeout(HANG_LIMIT, async {
         tokio::join!(client.open(dialer.clone()), client.open(dialer.clone()))
     })
     .await
@@ -3223,7 +3224,7 @@ async fn stalled_route_dials_do_not_block_other_routes_or_leak_slots_on_cancel()
         key: RouteKey(vec![1]),
         opens: AtomicUsize::new(0),
     });
-    let good = tokio::time::timeout(Duration::from_secs(1), client.open(dialer))
+    let good = tokio::time::timeout(HANG_LIMIT, client.open(dialer))
         .await
         .unwrap()
         .unwrap();
@@ -3234,7 +3235,7 @@ async fn stalled_route_dials_do_not_block_other_routes_or_leak_slots_on_cancel()
         key: RouteKey(vec![2]),
         opens: AtomicUsize::new(0),
     });
-    let next = tokio::time::timeout(Duration::from_secs(1), client.open(dialer))
+    let next = tokio::time::timeout(HANG_LIMIT, client.open(dialer))
         .await
         .unwrap()
         .unwrap();
@@ -3244,7 +3245,7 @@ async fn stalled_route_dials_do_not_block_other_routes_or_leak_slots_on_cancel()
 
 #[tokio::test]
 async fn h3_response_timeout_does_not_replay_the_request() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (carrier, mut driver, _endpoint) = h3_peer(2).await;
         let seen = Arc::new(AtomicUsize::new(0));
         let received = seen.clone();

@@ -1,3 +1,4 @@
+use shoes_test_support as common;
 /// Integration tests for SOCKS5 UDP ASSOCIATE (RFC 1928)
 ///
 /// Test Architecture:
@@ -20,7 +21,7 @@
 /// 5. Multiple associations - multiple concurrent UDP relays
 /// 6. Error handling - disabled UDP, auth failures
 /// 7. Edge cases - various packet sizes, domain addresses
-use shoes_test_support as common;
+use shoes_test_support::HANG_LIMIT;
 
 use common::port_helper::PortHelper;
 use common::socks5::{
@@ -256,7 +257,7 @@ async fn test_udp_associate_rapid_fire() -> Result<(), Box<dyn std::error::Error
     }
 
     let mut response_buf = vec![0u8; 65536];
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         while !pending.is_empty() {
             let (length, source) = association.socket().recv_from(&mut response_buf).await?;
             if source != association.relay_addr() {
@@ -618,7 +619,7 @@ async fn test_udp_associate_wrong_auth() -> Result<(), Box<dyn std::error::Error
     control.write_all(&[5, 1, 2]).await?;
 
     let mut greeting = [0; 2];
-    timeout(Duration::from_secs(5), control.read_exact(&mut greeting)).await??;
+    timeout(HANG_LIMIT, control.read_exact(&mut greeting)).await??;
     assert_eq!(greeting, [5, 2]);
 
     let username = b"wronguser";
@@ -631,9 +632,9 @@ async fn test_udp_associate_wrong_auth() -> Result<(), Box<dyn std::error::Error
     control.write_all(&auth_request).await?;
 
     let mut response = [0; 2];
-    timeout(Duration::from_secs(5), control.read_exact(&mut response)).await??;
+    timeout(HANG_LIMIT, control.read_exact(&mut response)).await??;
     assert_eq!(response, [1, 1]);
-    match timeout(Duration::from_secs(5), control.read(&mut response))
+    match timeout(HANG_LIMIT, control.read(&mut response))
         .await
         .expect("server did not close the connection after rejecting credentials")
     {
@@ -647,7 +648,7 @@ async fn test_udp_associate_wrong_auth() -> Result<(), Box<dyn std::error::Error
     }
 
     let _association = timeout(
-        Duration::from_secs(5),
+        HANG_LIMIT,
         Socks5UdpAssociation::connect_with_password(
             &shoes_ip,
             shoes_port,

@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Context;
@@ -287,7 +288,7 @@ async fn concurrent_subscribers_wake_after_publisher_cancellation() {
             );
         }));
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         barrier.wait().await;
         assert_eq!(lookup.0.load(Ordering::Relaxed), 1);
         drop(owner);

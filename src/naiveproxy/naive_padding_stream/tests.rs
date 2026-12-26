@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use std::collections::VecDeque;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -187,7 +188,7 @@ async fn cancelled_write_does_not_consume_replacement_after_flush() {
         assert!(futures::poll!(std::pin::pin!(stream.flush())).is_pending());
 
         let mut wire = Vec::new();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             tokio::try_join!(
                 async {
                     stream.flush().await?;

@@ -1,5 +1,6 @@
 use super::*;
 use crate::address::Address;
+use shoes_test_support::HANG_LIMIT;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Barrier;
 
@@ -715,7 +716,7 @@ async fn concurrent_queries_coalesce_lazy_reconstruction_after_failure() {
         } else {
             assert_eq!(first.await.unwrap(), Vec::<u8>::new());
         }
-        let reply = tokio::time::timeout(Duration::from_secs(1), second)
+        let reply = tokio::time::timeout(HANG_LIMIT, second)
             .await
             .expect("coalesced waiter stranded after rebuild owner cancellation")
             .unwrap();

@@ -74,6 +74,7 @@ pub struct Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test(start_paused = true)]
@@ -361,7 +362,7 @@ mod tests {
             source.write_all(b"12345678").await.unwrap();
             assert_eq!(incoming.read_u8().await.unwrap(), b'1');
             let eof = incoming.eof.clone();
-            tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 let ((), result, bytes) = tokio::join!(
                     async {
                         source.flush().await.unwrap();

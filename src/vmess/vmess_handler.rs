@@ -905,6 +905,7 @@ impl VmessTcpClientHandler {
 #[cfg(test)]
 mod header_tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[tokio::test]
     async fn corrected_clock_drives_generation_and_preserves_replay_high_water() {
@@ -930,7 +931,7 @@ mod header_tests {
         .unwrap();
         let raw = unix_time_secs(SystemTime::now()).unwrap();
         let _first = crate::clock::test_offset(600_000_000);
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for udp in [false, true] {
                 let (transport, mut wire) = tokio::io::duplex(4096);
                 let target =
@@ -1004,15 +1005,14 @@ mod header_tests {
             MUX_DESTINATION_PORT,
         ));
         let (client_io, server_io) = tokio::io::duplex(4096);
-        let (client_result, server_result) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                tokio::join!(
-                    client.setup_client_tcp_stream(Box::new(client_io), target),
-                    server.setup_server_stream(Box::new(server_io))
-                )
-            })
-            .await
-            .unwrap();
+        let (client_result, server_result) = tokio::time::timeout(HANG_LIMIT, async {
+            tokio::join!(
+                client.setup_client_tcp_stream(Box::new(client_io), target),
+                server.setup_server_stream(Box::new(server_io))
+            )
+        })
+        .await
+        .unwrap();
         drop(client_result.unwrap());
         let TcpServerSetupResult::Session(session) = server_result.unwrap() else {
             panic!("expected H2MUX session");

@@ -686,6 +686,7 @@ impl crate::async_stream::AsyncMessageStream for UnconnectedUdpSocket {}
 mod tests {
     use super::*;
     use crate::option_util::NoneOrOne;
+    use shoes_test_support::HANG_LIMIT;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
     use tokio::time::Instant;
@@ -749,7 +750,7 @@ mod tests {
                 .is_err()
         );
         let stream = connector.connect(&resolver, &location).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), reachable.accept())
+        tokio::time::timeout(HANG_LIMIT, reachable.accept())
             .await
             .unwrap()
             .unwrap();
@@ -903,7 +904,7 @@ mod tests {
                     .unwrap()
                     .set_default_client_config(client_config.clone());
             }
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 let target = ResolvedLocation::new(config.address.clone());
                 let (client, peer) =
                     tokio::join!(connector.connect_quic(&resolver, &target), async {

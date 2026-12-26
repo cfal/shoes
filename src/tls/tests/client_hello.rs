@@ -1,6 +1,6 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 fn extension(kind: u16, data: &[u8]) -> Vec<u8> {
@@ -62,7 +62,7 @@ async fn stream_of(bytes: &[u8]) -> Box<dyn AsyncStream> {
 
 async fn parse(bytes: &[u8]) -> std::io::Result<ParsedClientHello> {
     let mut stream = stream_of(bytes).await;
-    tokio::time::timeout(Duration::from_secs(2), read_client_hello(&mut stream))
+    tokio::time::timeout(HANG_LIMIT, read_client_hello(&mut stream))
         .await
         .expect("ClientHello parsing must not wait beyond the supplied bytes")
 }

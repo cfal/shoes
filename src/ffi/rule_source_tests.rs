@@ -1,5 +1,6 @@
 use super::start_from_config;
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 use std::{io, os::fd::AsRawFd, os::unix::net::UnixDatagram, time::Duration};
 use tokio::{net::UdpSocket, sync::oneshot, time::timeout};
 
@@ -151,7 +152,7 @@ fn ffi_sources_route_tun_packets_and_preserve_the_borrowed_fd() {
     .unwrap();
     runtime.block_on(async {
         for named in [false, true] {
-            timeout(Duration::from_secs(10), route_source(&path, named))
+            timeout(HANG_LIMIT, route_source(&path, named))
                 .await
                 .expect("FFI source routing stalled");
         }

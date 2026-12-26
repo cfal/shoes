@@ -5,6 +5,7 @@ use std::time::Duration;
 use hickory_resolver::proto::op::{Edns, Query};
 use hickory_resolver::proto::rr::Name;
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 
 use crate::dns::{DnsContext, build_dns_registry};
 
@@ -695,7 +696,7 @@ async fn hosts_candidates_reach_real_socket_with_first_address_unavailable() {
     );
     let chain = build_direct_chain_group(resolver.clone());
     let target = NetLocation::from_str(&format!("proxy.invalid:{port}"), None).unwrap();
-    let (result, accepted) = tokio::time::timeout(Duration::from_secs(3), async {
+    let (result, accepted) = tokio::time::timeout(HANG_LIMIT, async {
         tokio::join!(
             chain.connect_tcp(target.into(), &resolver),
             listener.accept()

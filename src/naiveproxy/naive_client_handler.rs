@@ -170,6 +170,7 @@ mod tests {
     use super::*;
     use crate::tcp::carrier_dialer::RouteKey;
     use crate::tcp::tcp_handler::ClientTransport;
+    use shoes_test_support::HANG_LIMIT;
     use std::time::Duration;
 
     #[derive(Debug)]
@@ -292,7 +293,7 @@ mod tests {
         }
         drop(peers[4].take());
         drop(peers[15].take());
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while sessions[4].is_ready() || sessions[15].is_ready() {
                 tokio::task::yield_now().await;
             }
@@ -364,7 +365,7 @@ mod tests {
                 .unwrap();
         }
         assert!(weak.upgrade().is_none());
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             stream.write_all(b"after eviction").await.unwrap();
             stream.shutdown().await.unwrap();
             let mut echoed = Vec::new();
@@ -396,7 +397,7 @@ mod tests {
             _ = starting => {},
             _ = &mut opening => panic!("B should remain pending"),
         }
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let warm = handler.session_for(transport(1, None)).await.unwrap();
             assert!(first.same_generation(&warm));
             let (c, _peer_c) = tokio::io::duplex(8192);
@@ -542,7 +543,7 @@ mod tests {
         stream.flush().await.unwrap();
         stream.shutdown().await.unwrap();
         drop(stream);
-        let tail = tokio::time::timeout(std::time::Duration::from_secs(1), peer)
+        let tail = tokio::time::timeout(HANG_LIMIT, peer)
             .await
             .unwrap()
             .unwrap();
@@ -558,7 +559,7 @@ mod tests {
             .await
             .unwrap();
         drop(peer);
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while first.is_ready() {
                 tokio::task::yield_now().await;
             }
@@ -696,7 +697,7 @@ mod tests {
                 while connection.accept().await.is_some() {}
             });
             let result = tokio::time::timeout(
-                Duration::from_secs(1),
+                HANG_LIMIT,
                 handler.setup_client_tcp_stream(Box::new(b), target()),
             )
             .await

@@ -1,6 +1,7 @@
 use super::*;
 use crate::async_stream::test_streams::FlushGatedStream;
 use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT};
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn handlers(udp_enabled: bool) -> (SnellClientHandler, SnellServerHandler) {
@@ -42,7 +43,7 @@ async fn tcp_headers() {
         let wire = [&[1, 1, 0, name.len() as u8][..], name.as_bytes(), &[3, 85]].concat();
         let (local, remote) = tokio::io::duplex(2048);
         let mut remote = peer(remote, &client);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             tokio::join!(
                 async {
                     let result = client
@@ -104,21 +105,15 @@ async fn mux_destination_starts_session_after_tunnel_reply() {
     remote.write_all(&wire).await.unwrap();
     remote.flush().await.unwrap();
 
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        server.setup_server_stream(Box::new(local)),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let result = tokio::time::timeout(HANG_LIMIT, server.setup_server_stream(Box::new(local)))
+        .await
+        .unwrap()
+        .unwrap();
     let mut reply = [0xff];
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        remote.read_exact(&mut reply),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    tokio::time::timeout(HANG_LIMIT, remote.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(reply, [0]);
     let TcpServerSetupResult::Session(session) = result else {
         panic!("expected H2MUX session");

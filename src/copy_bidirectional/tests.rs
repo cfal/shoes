@@ -1,5 +1,6 @@
 use super::*;
 use crate::async_stream::AsyncPing;
+use shoes_test_support::HANG_LIMIT;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -213,7 +214,7 @@ where
     }
     let mut quota_yields = 0;
     tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        HANG_LIMIT,
         std::future::poll_fn(|cx| {
             let result = buffer.poll_copy(cx, Pin::new(&mut reader), Pin::new(&mut writer));
             assert!(result.is_pending(), "copy did not suspend: {result:?}");

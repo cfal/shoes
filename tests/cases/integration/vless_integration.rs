@@ -1,5 +1,6 @@
 //! VLESS integration tests using sing-box as a peer.
 use shoes_test_support as common;
+use shoes_test_support::HANG_LIMIT;
 
 // Import shared test infrastructure
 use common::test_fixture::{ProxyTestFixture, TEST_UUID, start_shoes_server, start_singbox_server};
@@ -31,7 +32,7 @@ async fn fixed_target_udp_preserves_empty_reply_and_keeps_connection_open()
     );
     let (_process, _config) = start_shoes_server(&config)?;
     ports.wait_for_all_ports().await?;
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         let stream = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
         let mut client = VlessUdpClient::connect(
             stream,
