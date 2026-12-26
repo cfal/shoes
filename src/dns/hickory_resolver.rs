@@ -5,8 +5,8 @@
 
 use std::fmt::Debug;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use hickory_resolver::Resolver;
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig};
@@ -45,10 +45,40 @@ impl Default for HickoryResolverOptions {
     }
 }
 
+#[derive(Default)]
+pub(super) struct LookupCache {
+    responses: OnceLock<hickory_resolver::ResponseCache>,
+    clocks: parking_lot::Mutex<Option<(Instant, SystemTime)>>,
+}
+
+impl LookupCache {
+    #[cfg(test)]
+    pub(super) fn set_previous_clocks(&self, instant: Instant, wall: SystemTime) {
+        *self.clocks.lock() = Some((instant, wall));
+    }
+
+    fn check_suspend(&self, resolver: &Resolver<ProxyRuntimeProvider>) {
+        let mut clocks = self.clocks.lock();
+        let now = (Instant::now(), SystemTime::now());
+        if let Some((instant, wall)) = clocks.replace(now) {
+            // Instant can stop during suspend while DNS records continue to age.
+            let elapsed = now.0.duration_since(instant);
+            if now
+                .1
+                .duration_since(wall)
+                .is_ok_and(|delta| delta.saturating_sub(elapsed) > Duration::from_secs(1))
+            {
+                resolver.clear_cache();
+            }
+        }
+    }
+}
+
 /// Resolver implementation using hickory-dns.
 /// Uses ProxyRuntimeProvider for all connections (both direct and proxied).
 pub struct HickoryResolver {
     inner: Resolver<ProxyRuntimeProvider>,
+    cache: Arc<LookupCache>,
     exchange: Arc<super::exchange::RawDnsExchange>,
     provider: ProxyRuntimeProvider,
     description: String,
@@ -94,12 +124,37 @@ impl HickoryResolver {
         options: HickoryResolverOptions,
         description: String,
     ) -> std::io::Result<Self> {
+        Self::build_pooled_cached(
+            servers,
+            chain_group,
+            bootstrap,
+            options,
+            description,
+            Arc::default(),
+        )
+    }
+
+    pub(super) fn build_pooled_cached(
+        servers: Vec<(std::net::IpAddr, ConnectionConfig)>,
+        chain_group: Arc<ClientChainGroup>,
+        bootstrap: Arc<dyn ShoesResolver>,
+        options: HickoryResolverOptions,
+        description: String,
+        cache: Arc<LookupCache>,
+    ) -> std::io::Result<Self> {
         let ns_configs: Vec<NameServerConfig> = servers
             .into_iter()
             .map(|(ip, conn_config)| NameServerConfig::new(ip, true, vec![conn_config]))
             .collect();
 
-        Self::build_with_ns_configs(ns_configs, chain_group, bootstrap, options, description)
+        Self::build_with_ns_configs_cached(
+            ns_configs,
+            chain_group,
+            bootstrap,
+            options,
+            description,
+            cache,
+        )
     }
 
     pub(super) fn build_with_ns_configs(
@@ -108,6 +163,24 @@ impl HickoryResolver {
         bootstrap: Arc<dyn ShoesResolver>,
         options: HickoryResolverOptions,
         description: String,
+    ) -> std::io::Result<Self> {
+        Self::build_with_ns_configs_cached(
+            ns_configs,
+            chain_group,
+            bootstrap,
+            options,
+            description,
+            Arc::default(),
+        )
+    }
+
+    pub(super) fn build_with_ns_configs_cached(
+        ns_configs: Vec<NameServerConfig>,
+        chain_group: Arc<ClientChainGroup>,
+        bootstrap: Arc<dyn ShoesResolver>,
+        options: HickoryResolverOptions,
+        description: String,
+        cache: Arc<LookupCache>,
     ) -> std::io::Result<Self> {
         if chain_group.may_connect_directly() {
             for server in &ns_configs {
@@ -127,6 +200,12 @@ impl HickoryResolver {
             resolver_opts.timeout = timeout;
         }
         resolver_opts.attempts = options.attempts;
+        let responses = cache.responses.get_or_init(|| {
+            hickory_resolver::ResponseCache::new(
+                resolver_opts.cache_size,
+                hickory_resolver::TtlConfig::from_opts(resolver_opts),
+            )
+        });
         let exchange = Arc::new(super::exchange::RawDnsExchange::new(
             ns_configs,
             provider.clone(),
@@ -135,11 +214,13 @@ impl HickoryResolver {
         let builder =
             builder.with_tls_config(crate::rustls_config_util::create_dns_client_config());
         let resolver = builder
+            .with_cache(responses.clone())
             .build()
             .map_err(|e| std::io::Error::other(format!("failed to build resolver: {e}")))?;
 
         Ok(Self {
             inner: resolver,
+            cache,
             exchange,
             provider,
             description,
@@ -186,10 +267,12 @@ impl ShoesResolver for HickoryResolver {
         let description = self.description.clone();
         let transport_id = self.provider.id();
         let resolver = self.inner.clone();
+        let cache = self.cache.clone();
 
         Box::pin(async move {
             let started = std::time::Instant::now();
 
+            cache.check_suspend(&resolver);
             let response = resolver.lookup_ip(&name).await.map_err(|e| {
                 let elapsed = started.elapsed();
                 log::debug!(
