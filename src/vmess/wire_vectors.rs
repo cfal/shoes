@@ -346,6 +346,34 @@ async fn decode_body(case: &Case, wire: &[u8]) -> std::io::Result<Vec<u8>> {
     read_frame(case, &mut stream(case, transport)).await
 }
 
+async fn encode_frames(case: &Case, response: bool) -> (Vec<u8>, usize, Vec<usize>) {
+    let (io, mut peer) = tokio::io::duplex(4096);
+    let mut sender = make_stream(case, io, response);
+    let mut wire = if response {
+        hex(RESPONSES[0])
+    } else {
+        Vec::new()
+    };
+    let header = wire.len();
+    let mut ends = Vec::new();
+    for data in [PAYLOAD, b"next"] {
+        if case.udp {
+            send(&mut sender, data).await.unwrap();
+            flush(&mut sender).await.unwrap();
+        } else {
+            sender.write_all(data).await.unwrap();
+            sender.flush().await.unwrap();
+        }
+        let mut frame = [0; 256];
+        let n = peer.read(&mut frame).await.unwrap();
+        wire.extend_from_slice(&frame[..n]);
+        ends.push(wire.len());
+    }
+    sender.shutdown().await.unwrap();
+    peer.read_to_end(&mut wire).await.unwrap();
+    (wire, header, ends)
+}
+
 #[tokio::test]
 async fn reference_body_vectors_match_encoders_and_decoders() {
     for case in CASES {
@@ -384,20 +412,7 @@ async fn reference_body_vectors_match_encoders_and_decoders() {
             std::io::ErrorKind::UnexpectedEof
         );
 
-        let (io, mut peer) = tokio::io::duplex(4096);
-        let mut sender = stream(case, io);
-        for data in [PAYLOAD, b"next"] {
-            if case.udp {
-                send(&mut sender, data).await.unwrap();
-                flush(&mut sender).await.unwrap();
-            } else {
-                sender.write_all(data).await.unwrap();
-                sender.flush().await.unwrap();
-            }
-        }
-        sender.shutdown().await.unwrap();
-        let mut encoded = Vec::new();
-        peer.read_to_end(&mut encoded).await.unwrap();
+        let (encoded, _, _) = encode_frames(case, false).await;
         let mut offset = 0;
         let (io, mut peer) = tokio::io::duplex(4096);
         let mut receiver = stream(case, io);
@@ -500,31 +515,7 @@ async fn authenticated_frames_precede_coalesced_frame_errors() {
 async fn only_frame_boundaries_allow_transport_eof() {
     for case in CASES {
         for response in [false, true] {
-            let (io, mut peer) = tokio::io::duplex(4096);
-            let mut sender = make_stream(case, io, response);
-            let mut wire = if response {
-                hex(RESPONSES[0])
-            } else {
-                Vec::new()
-            };
-            let header = wire.len();
-            let mut ends = Vec::new();
-            for data in [PAYLOAD, b"next"] {
-                if case.udp {
-                    send(&mut sender, data).await.unwrap();
-                    flush(&mut sender).await.unwrap();
-                } else {
-                    sender.write_all(data).await.unwrap();
-                    sender.flush().await.unwrap();
-                }
-                let mut frame = [0; 256];
-                let n = peer.read(&mut frame).await.unwrap();
-                wire.extend_from_slice(&frame[..n]);
-                ends.push(wire.len());
-            }
-            sender.shutdown().await.unwrap();
-            peer.read_to_end(&mut wire).await.unwrap();
-
+            let (wire, header, ends) = encode_frames(case, response).await;
             for cut in 0..=wire.len() {
                 let (io, mut peer) = tokio::io::duplex(4096);
                 peer.write_all(&wire[..cut]).await.unwrap();
