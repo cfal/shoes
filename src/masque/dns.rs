@@ -58,16 +58,17 @@ impl Cache {
     ) -> io::Result<Vec<IpAddr>> {
         let mut name = Name::from_utf8(host).map_err(io::Error::other)?;
         name.set_fqdn(true);
-        let a = self.lookup_type(stack, servers, assigned, (name.clone(), RecordType::A));
-        let aaaa = self.lookup_type(stack, servers, assigned, (name, RecordType::AAAA));
-        tokio::pin!(a, aaaa);
-        let (v4_first, first, other) = tokio::select! {
+        let mut a = self.lookup_type(stack, servers, assigned, (name.clone(), RecordType::A));
+        let mut aaaa = self.lookup_type(stack, servers, assigned, (name, RecordType::AAAA));
+        let (v4_first, first, mut other) = tokio::select! {
             result = &mut a => (true, result, aaaa),
             result = &mut aaaa => (false, result, a),
         };
         // A negative reply or error still needs the other family's full lookup.
         let second = if first.as_ref().is_ok_and(|ips| !ips.is_empty()) {
-            let Ok(result) = timeout(FAMILY_GRACE, other).await else {
+            let Ok(result) = timeout(FAMILY_GRACE, &mut other).await else {
+                // Keep polling the shared query so a late answer warms the cache.
+                tokio::spawn(crate::network_tasks::inherit(other));
                 return first;
             };
             result
@@ -90,22 +91,22 @@ impl Cache {
         if ips.is_empty() { Err(last) } else { Ok(ips) }
     }
 
-    async fn lookup_type(
+    fn lookup_type(
         &self,
         stack: &Arc<Stack>,
         servers: &[IpAddr],
         assigned: &[IpAddr],
         key: Key,
-    ) -> io::Result<Vec<IpAddr>> {
+    ) -> impl Future<Output = io::Result<Vec<IpAddr>>> + Unpin + use<> {
         let supported = |v4| assigned.iter().any(|ip| ip.is_ipv4() == v4);
         if !supported(key.1 == RecordType::A) {
-            return Ok(Vec::new());
+            return std::future::ready(Ok(Vec::new())).left_future();
         }
         let query = {
             let mut cache = self.0.lock().unwrap();
             let pending = match cache.get(&key) {
                 Some(Entry::Cached(answer)) if answer.expires > Instant::now() => {
-                    return Ok(answer.ips.clone());
+                    return std::future::ready(Ok(answer.ips.clone())).left_future();
                 }
                 Some(Entry::Pending(query)) => query.upgrade(),
                 _ => None,
@@ -122,7 +123,9 @@ impl Cache {
                 query
             })
         };
-        query.await.map_err(|e| io::Error::new(e.kind(), e))
+        query
+            .map(|result| result.map_err(|e| io::Error::new(e.kind(), e)))
+            .right_future()
     }
 
     fn resolve(&self, stack: Arc<Stack>, servers: Vec<IpAddr>, key: Key) -> Shared<QueryFuture> {
