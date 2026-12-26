@@ -134,7 +134,7 @@ fn bind_socket_interface(
         target_os = "macos"
     )))]
     {
-        let _ = socket;
+        let _ = (socket, interface);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "binding sockets to an interface is unsupported",
