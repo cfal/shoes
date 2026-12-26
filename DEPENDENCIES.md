@@ -166,6 +166,8 @@ MPL and Cloudflare license hashes. Retain both bundled texts.
 
 ### Hickory
 
+The fork adds `ResolverBuilder::with_cache` so Shoes can replace connections while retaining a pool’s response cache. The supplied cache determines capacity and TTL limits.
+
 The stable base remains [v0.26.3](https://github.com/hickory-dns/hickory-dns/releases/tag/v0.26.3),
 [`bd37cafbdd86112a6da32878f8c9bab22e14377e`](https://github.com/hickory-dns/hickory-dns/commit/bd37cafbdd86112a6da32878f8c9bab22e14377e).
 As of November 7, 2026, this is the latest non-yanked stable release of

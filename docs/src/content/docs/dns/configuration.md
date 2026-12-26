@@ -72,6 +72,14 @@ chain wrappers or a named group to preserve alternative routes.
 
 ## Transport Recovery
 
+Rebuilding a Hickory resolver after 60 seconds of inactivity or a transport
+failure keeps cached hostname answers until their original expiry. Each pool
+or separate fallback server has its own cache. A successful configuration
+reload or network refresh starts with empty caches. A rejected reload leaves
+the running caches intact. If the wall clock advances more than a second
+beyond the monotonic clock, as can happen during sleep, the next hostname
+lookup clears that cache.
+
 DoH transport failures retire the failed connection, including active sockets and
 background drivers. Later queries can reconnect without restarting Shoes or
 requiring an interface change. Resolver replacement is coalesced; a late failure
