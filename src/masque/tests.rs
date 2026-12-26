@@ -139,6 +139,17 @@ async fn pair() -> (
     quinn::Connection,
     quinn::Connection,
 ) {
+    pair_with_mtu(1400).await
+}
+
+async fn pair_with_mtu(
+    mtu: u16,
+) -> (
+    quinn::Endpoint,
+    quinn::Endpoint,
+    quinn::Connection,
+    quinn::Connection,
+) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
@@ -149,7 +160,7 @@ async fn pair() -> (
     .unwrap();
     let mut client_config = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
     let mut transport = quinn::TransportConfig::default();
-    transport.initial_mtu(1400).mtu_discovery_config(None);
+    transport.initial_mtu(mtu).mtu_discovery_config(None);
     let transport = Arc::new(transport);
     server_config.transport_config(transport.clone());
     client_config.transport_config(transport);
@@ -579,14 +590,16 @@ fn config(mut input: serde_json::Value) -> super::MasqueClientConfig {
 async fn standard_h3_assigns_addresses_and_falls_back_to_data_frames() {
     use super::capsules::{self, Address, Capsule, Route};
 
-    for (advertise, small, dynamic) in [
-        (false, false, true),
-        (true, true, true),
-        (true, false, false),
+    for (advertise, path_mtu, dynamic) in [
+        (false, 1400, true),
+        (true, 1200, true),
+        (true, 1400, true),
+        (true, 1400, false),
     ] {
         tokio::time::timeout(Duration::from_secs(6), async {
-            let (_client, _server, conn, peer) = pair().await;
-            let mtu = if small {
+            let (_client, _server, conn, peer) = pair_with_mtu(path_mtu).await;
+            let shrink = advertise && dynamic && path_mtu == 1400;
+            let mtu = if shrink {
                 conn.max_datagram_size().unwrap()
             } else {
                 1280
@@ -670,10 +683,26 @@ async fn standard_h3_assigns_addresses_and_falls_back_to_data_frames() {
                 .connect_udp("192.0.2.2:53".parse().unwrap())
                 .await
                 .unwrap();
+            if shrink {
+                // The first packet was queued at the configured MTU. It needs a
+                // capsule, but subsequent packets should use the reduced path.
+                let payload = vec![1; mtu - 28];
+                poll_fn(|cx| Pin::new(&mut udp).poll_write_message(cx, &payload))
+                    .await
+                    .unwrap();
+                let (kind, data) = h3::frame(&mut recv).await.unwrap();
+                assert_eq!(kind, 0);
+                let Capsule::Datagram(packet) =
+                    Capsule::read(&mut data.as_slice(), true).await.unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(&packet[28..], payload);
+            }
             poll_fn(|cx| Pin::new(&mut udp).poll_write_message(cx, b"ping"))
                 .await
                 .unwrap();
-            let mut packet = if advertise && !small {
+            let mut packet = if advertise && path_mtu == 1400 {
                 h3::decode(&peer.read_datagram().await.unwrap())
                     .unwrap()
                     .to_vec()
