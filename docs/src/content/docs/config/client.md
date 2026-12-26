@@ -32,7 +32,10 @@ quic_settings:
   key_exchange_groups: [X25519MLKEM768] # Optional; see TLS key exchange
 ```
 
-For Cloudflare WARP over HTTP/3 or HTTP/2, see [MASQUE](/protocols/masque/).
+[MASQUE](/protocols/masque/) supports IP tunnels, per-target TCP and UDP proxies,
+and Cloudflare WARP. Use it first in the chain. Omit `transport`, `tcp_settings`
+and `quic_settings`. The mode in `protocol.network` selects UDP for HTTP/3
+or TCP for HTTP/2.
 
 WireGuard clients use `address` for their peer endpoint and reject TCP/QUIC
 socket settings. See [WireGuard](/protocols/wireguard/) for their protocol fields.
