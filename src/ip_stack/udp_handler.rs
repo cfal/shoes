@@ -311,11 +311,9 @@ mod tests {
 
     #[tokio::test]
     async fn only_successful_response_enqueues_notify_the_stack() {
-        use std::os::{fd::AsRawFd, unix::net::UnixStream};
         use std::time::Duration;
         use tokio::sync::mpsc;
 
-        let (_peer, tun) = UnixStream::pair().unwrap();
         let (wake, mut receiver) = Wake::new().unwrap();
         let (_, input) = mpsc::channel(1);
         let (output, mut queued) = mpsc::channel(1);
@@ -328,40 +326,24 @@ mod tests {
             )
         };
         writer.send(message()).await.unwrap();
-        assert!(
-            receiver
-                .wait(tun.as_raw_fd(), Some(Duration::ZERO))
-                .unwrap()
-        );
+        assert!(receiver.wait(-1, Some(Duration::ZERO)).unwrap());
         receiver.drain().unwrap();
         let send = writer.send(message());
         tokio::pin!(send);
         assert!(futures::poll!(&mut send).is_pending());
         assert_eq!(queued.len(), 1);
-        assert!(
-            !receiver
-                .wait(tun.as_raw_fd(), Some(Duration::ZERO))
-                .unwrap()
-        );
+        assert!(!receiver.wait(-1, Some(Duration::ZERO)).unwrap());
         queued.recv().await.unwrap();
         send.await.unwrap();
         assert_eq!(queued.len(), 1);
-        assert!(
-            receiver
-                .wait(tun.as_raw_fd(), Some(Duration::ZERO))
-                .unwrap()
-        );
+        assert!(receiver.wait(-1, Some(Duration::ZERO)).unwrap());
         receiver.drain().unwrap();
         let send = writer.send(message());
         tokio::pin!(send);
         assert!(futures::poll!(&mut send).is_pending());
         drop(queued);
         assert_eq!(send.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-        assert!(
-            !receiver
-                .wait(tun.as_raw_fd(), Some(Duration::ZERO))
-                .unwrap()
-        );
+        assert!(!receiver.wait(-1, Some(Duration::ZERO)).unwrap());
     }
 
     #[test]

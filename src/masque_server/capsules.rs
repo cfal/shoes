@@ -6,11 +6,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub(super) const MAX_CAPSULE: usize = 65535;
 pub(super) const DATAGRAM: u64 = 0;
-#[cfg(unix)]
 pub(super) const ADDRESS_ASSIGN: u64 = 1;
-#[cfg(unix)]
 pub(super) const ADDRESS_REQUEST: u64 = 2;
-#[cfg(unix)]
 pub(super) const ROUTE_ADVERTISEMENT: u64 = 3;
 
 pub(super) fn invalid() -> io::Error {
@@ -67,10 +64,8 @@ pub(super) fn encode(kind: u64, payload: &[u8]) -> io::Result<Bytes> {
     Ok(out.into())
 }
 
-#[cfg(unix)]
 pub(super) use ip::{assignment, routes};
 
-#[cfg(unix)]
 mod ip {
     use super::*;
     use crate::masque_server::ip_pool::IpLease;

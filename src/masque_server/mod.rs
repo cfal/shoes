@@ -3,6 +3,8 @@ mod auth;
 mod capsules;
 mod h2;
 mod h3;
+#[cfg(test)]
+mod interop_tests;
 mod ip_pool;
 #[cfg(test)]
 mod tests;
@@ -63,9 +65,7 @@ struct Service {
     users: Vec<auth::Credential>,
     selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
-    #[cfg(unix)]
     pool: Arc<ip_pool::IpPool>,
-    #[cfg(unix)]
     routes: Bytes,
 }
 
@@ -81,7 +81,6 @@ struct Request<'a> {
 enum Target {
     Tcp(NetLocation),
     Udp(NetLocation),
-    #[cfg(unix)]
     Ip,
 }
 
@@ -128,16 +127,13 @@ impl Service {
             .iter()
             .map(auth::Credential::new)
             .collect::<io::Result<_>>()?;
-        #[cfg(unix)]
         let (pools, routes) = ip_pool::networks(&config)?;
         Ok(Arc::new(Self {
             config,
             users,
             selector,
             resolver,
-            #[cfg(unix)]
             pool: ip_pool::IpPool::new(pools),
-            #[cfg(unix)]
             routes: capsules::routes(&routes)?,
         }))
     }
@@ -182,10 +178,7 @@ impl Service {
                 if path != "/" && !path.starts_with(config.ip_path_prefix.as_deref().unwrap()) {
                     return Err(bad);
                 }
-                #[cfg(unix)]
-                return Ok(Target::Ip);
-                #[cfg(not(unix))]
-                return Err(StatusCode::NOT_IMPLEMENTED);
+                Ok(Target::Ip)
             }
             None | Some("connect-tcp" | "connect-udp" | "connect-ip" | "cf-connect-ip") => {
                 Err(StatusCode::FORBIDDEN)
@@ -316,7 +309,6 @@ impl Service {
                 let stream = response.respond(StatusCode::OK, true).await?.unwrap();
                 relay_udp(stream, datagrams, udp).await
             }
-            #[cfg(unix)]
             Target::Ip => self.serve_ip(response, datagrams).await,
         }
     }
@@ -393,7 +385,6 @@ async fn relay_udp(
     }
 }
 
-#[cfg(unix)]
 mod ip {
     use super::*;
     use crate::ip_stack::{driver::PacketStack, packet::PacketBuffer};
@@ -449,13 +440,13 @@ mod ip {
             stream.write_all(&self.routes).await?;
             stream.flush().await?;
 
-            let (reader, writer) = crate::tun::udp_handler::UdpHandler::new(
+            let (reader, writer) = crate::ip_stack::udp_handler::UdpHandler::new(
                 stack.udp.take().unwrap(),
                 stack.replies.clone(),
                 stack.handle.wake.clone(),
             )
             .split();
-            let udp = crate::tun::udp_manager::TunUdpManager::new(
+            let udp = crate::ip_stack::udp_manager::TunUdpManager::new(
                 reader,
                 writer,
                 self.selector.clone(),
@@ -481,7 +472,7 @@ mod ip {
                         let resolver = self.resolver.clone();
                         crate::network_tasks::spawn_in(&mut flows,async move {
                             let target = NetLocation::from_ip_addr(flow.target.ip(),flow.target.port());
-                            let _ = crate::tun::handle_tcp_connection(flow.connection,target,selector,resolver,Some(flow.source)).await;
+                            let _ = crate::ip_stack::handle_tcp_connection(flow.connection,target,selector,resolver,Some(flow.source)).await;
                         });
                         continue;
                     }

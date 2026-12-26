@@ -17,7 +17,7 @@ use tokio::{
     time::timeout,
 };
 
-fn routing() -> (Arc<ClientProxySelector>, Arc<dyn Resolver>) {
+pub(super) fn routing() -> (Arc<ClientProxySelector>, Arc<dyn Resolver>) {
     let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
     let selector =
         create_test_selector(vec![ResolvedRuleConfig::default()], resolver.clone()).unwrap();
@@ -47,7 +47,7 @@ fn listener(mut protocol: Value, quic: bool) -> (Value, rustls::ClientConfig) {
     (server, client)
 }
 
-fn compile(server: Value) -> io::Result<ResolvedServerConfig> {
+pub(super) fn compile(server: Value) -> io::Result<ResolvedServerConfig> {
     let config = serde_json::from_value(server).map_err(io::Error::other)?;
     let ResolvedConfig::Server(server) = config::create_server_configs(vec![config])?
         .configs
@@ -102,7 +102,6 @@ fn config_and_redaction() {
     assert!(config.connect_tcp && config.connect_udp && !config.connect_ip);
 }
 
-#[cfg(unix)]
 #[test]
 fn dual_stack_pool_releases_and_honors_requests() {
     let config: MasqueServerConfig =
@@ -121,7 +120,7 @@ fn dual_stack_pool_releases_and_honors_requests() {
     assert_eq!(pool.lease().unwrap().request(requested), Some(requested));
 }
 
-async fn tcp_echo(bind: &str) -> SocketAddr {
+pub(super) async fn tcp_echo(bind: &str) -> SocketAddr {
     let listener = TcpListener::bind(bind).await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -135,7 +134,7 @@ async fn tcp_echo(bind: &str) -> SocketAddr {
     addr
 }
 
-async fn udp_echo() -> SocketAddr {
+pub(super) async fn udp_echo() -> SocketAddr {
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = udp.local_addr().unwrap();
     tokio::spawn(async move {
@@ -263,7 +262,6 @@ async fn h2_open_udp_capsules() {
     .unwrap();
 }
 
-#[cfg(unix)]
 async fn ip_negotiation(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
     let (kind, assigned) = capsules::read(stream).await.unwrap().unwrap();
     assert_eq!(kind, 1);
@@ -282,7 +280,6 @@ async fn ip_negotiation(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
     assert_eq!(&assigned[..], &requested);
 }
 
-#[cfg(unix)]
 async fn ip_roundtrip(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     quic: Option<(quinn::Connection, u8)>,
@@ -363,7 +360,6 @@ async fn ip_roundtrip(
     tokio::select! { _ = traffic => (), _ = forward => panic!() }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn h2_ip_assign_request_udp_and_tcp() {
     timeout(HANG_LIMIT, async {
@@ -545,7 +541,6 @@ async fn h3_capsule_only_udp() {
     .unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn h3_connect_ip_udp_and_tcp() {
     timeout(HANG_LIMIT, async {
@@ -561,7 +556,6 @@ async fn h3_connect_ip_udp_and_tcp() {
     .unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn h3_cf_ip_capsule_fallback() {
     timeout(HANG_LIMIT, async {

@@ -53,10 +53,8 @@ pub(super) fn networks(
     Ok((pools, routes))
 }
 
-#[cfg(unix)]
 pub(super) use leases::{IpLease, IpPool};
 
-#[cfg(unix)]
 mod leases {
     use super::*;
     use crate::config::tun::next_ip_address;

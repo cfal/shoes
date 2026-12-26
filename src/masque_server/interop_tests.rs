@@ -1,0 +1,239 @@
+//! Real connector, TLS/QUIC listener, proxy selector and loopback destinations.
+use super::{
+    MasqueH3Server,
+    tests::{compile, routing, tcp_echo, udp_echo},
+};
+use crate::{
+    address::{NetLocation, ResolvedLocation},
+    async_stream::{AsyncFlushMessage, AsyncReadMessage, AsyncStream, AsyncWriteMessage},
+    config::ResolvedClientProxyConfig,
+    masque,
+    quic_endpoint::QuicEndpoint,
+    quic_server::QuicConnectionHandler,
+    resolver::Resolver,
+    tcp::{socket_connector::SocketConnector, tcp_handler::TcpServerSetupResult},
+    tcp_factory::tcp_server_handler_factory::create_tcp_server_handler,
+};
+use serde_json::{Value, json};
+use shoes_test_support::HANG_LIMIT;
+use std::{future::poll_fn, io, net::SocketAddr, pin::Pin, sync::Arc};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, ReadBuf},
+    net::TcpListener,
+    time::timeout,
+};
+use tokio_util::task::AbortOnDropHandle;
+
+struct Proxy {
+    client: Arc<dyn SocketConnector>,
+    resolver: Arc<dyn Resolver>,
+    _server: AbortOnDropHandle<()>,
+}
+
+fn location(addr: SocketAddr) -> NetLocation {
+    NetLocation::from_ip_addr(addr.ip(), addr.port())
+}
+
+impl Proxy {
+    async fn new(network: &str, mut server: Value, mut client: Value) -> Self {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let (selector, resolver) = routing();
+        // Each listener accepts exactly one connection. Concurrent flows must reuse it.
+        let (address, task) = if network.starts_with("h2") {
+            server["type"] = json!("masque");
+            let config = compile(json!({
+                "address": "127.0.0.1:443",
+                "protocol": {"type":"tls", "default_tls_target":{
+                    "cert": cert.cert.pem(), "key": cert.signing_key.serialize_pem(),
+                    "alpn_protocols": ["h2"], "protocol": server,
+                }},
+            }))
+            .unwrap();
+            let handler =
+                create_tcp_server_handler(config.protocol, &selector, &resolver, None).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let TcpServerSetupResult::Session(session) =
+                    handler.setup_server_stream(Box::new(tcp)).await.unwrap()
+                else {
+                    panic!("expected an H2 session")
+                };
+                session.await;
+            });
+            (address, task)
+        } else {
+            let server = MasqueH3Server::new(
+                serde_json::from_value(server).unwrap(),
+                selector,
+                resolver.clone(),
+            )
+            .unwrap();
+            let tls = crate::rustls_config_util::try_create_server_config(
+                cert.cert.pem().as_bytes(),
+                cert.signing_key.serialize_pem().as_bytes(),
+                vec![],
+                &["h3".into()],
+                &[],
+                &Default::default(),
+            )
+            .unwrap();
+            let crypto = crate::certificates::quic_config(Arc::new(tls), None).unwrap();
+            let mut config = quinn::ServerConfig::with_crypto(crypto);
+            let memory = crate::resources::configure_quic(&mut config, 100, 16);
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let endpoint = QuicEndpoint::new(Some(config), socket, memory).unwrap();
+            let address = endpoint.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                server
+                    .prepare(endpoint.accept().await.unwrap())
+                    .unwrap()
+                    .await;
+            });
+            (address, task)
+        };
+        client["type"] = json!("masque");
+        client["network"] = json!(network);
+        client["sni"] = json!("localhost");
+        client["ca_certs"] = json!([cert.cert.pem()]);
+        if network == "h2" {
+            let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert.cert.der());
+            let pin: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+            client["server_fingerprints"] = json!([pin]);
+        }
+        let ResolvedClientProxyConfig::Masque(config) =
+            crate::config::test_support::from_json(client).unwrap()
+        else {
+            panic!("expected a MASQUE client")
+        };
+        assert!(config.addresses.is_none());
+        let client = masque::connector(
+            location(address),
+            None,
+            Default::default(),
+            resolver.clone(),
+            *config,
+        )
+        .unwrap();
+        Self {
+            client,
+            resolver,
+            _server: AbortOnDropHandle::new(task),
+        }
+    }
+
+    async fn connect(&self, target: ResolvedLocation) -> io::Result<Box<dyn AsyncStream>> {
+        self.client.connect(&self.resolver, &target).await
+    }
+
+    async fn tcp(&self, hostname: bool) {
+        let target = if hostname {
+            let addr = tcp_echo("localhost:0").await;
+            NetLocation::from_str("localhost", Some(addr.port())).unwrap()
+        } else {
+            location(tcp_echo("127.0.0.1:0").await)
+        };
+        let mut stream = self.connect(target.into()).await.unwrap();
+        let payload = b"echo after FIN";
+        stream.write_all(payload).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, payload);
+    }
+
+    async fn udp(&self, id: u8) {
+        let mut stream = self
+            .client
+            .connect_udp_bidirectional(&self.resolver, location(udp_echo().await).into())
+            .await
+            .unwrap();
+        for sequence in 0..3 {
+            let payload = [id, sequence, 0, 0xff];
+            poll_fn(|cx| Pin::new(&mut stream).poll_write_message(cx, &payload))
+                .await
+                .unwrap();
+            poll_fn(|cx| Pin::new(&mut stream).poll_flush_message(cx))
+                .await
+                .unwrap();
+            let mut data = [0; 64];
+            let mut buf = ReadBuf::new(&mut data);
+            poll_fn(|cx| Pin::new(&mut stream).poll_read_message(cx, &mut buf))
+                .await
+                .unwrap();
+            assert_eq!(buf.filled(), &payload);
+        }
+    }
+}
+
+async fn connect_ip(network: &str, pool: &str, credentials: Value) {
+    timeout(HANG_LIMIT, async {
+        let server = json!({"connect_ip":true, "ip_pool":[pool], "users":[credentials],
+            "connect_tcp":false, "connect_udp":false});
+        let proxy = Proxy::new(network, server, credentials).await;
+        // With no static addresses, both flows need the server's assigned source IP.
+        proxy.tcp(false).await;
+        proxy.udp(1).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn h3_connect_ip_dynamic_basic() {
+    connect_ip(
+        "h3",
+        "10.200.0.0/24",
+        json!({"username":"alice", "password":"pass"}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn h2_connect_ip_dynamic_bearer_and_pin() {
+    connect_ip("h2", "10.201.0.0/24", json!({"bearer_token":"token"})).await;
+}
+
+#[tokio::test]
+async fn concurrent_connect_udp_streams() {
+    for network in ["connect-udp", "h2-connect-udp"] {
+        timeout(HANG_LIMIT, async {
+            let proxy = Proxy::new(network, json!({}), json!({})).await;
+            tokio::join!(proxy.udp(1), proxy.udp(2));
+        })
+        .await
+        .expect(network);
+    }
+}
+
+#[tokio::test]
+async fn connect_tcp_half_close() {
+    let uri = "https://localhost/.well-known/masque/tcp/{target_host}/{target_port}/";
+    for network in ["connect-tcp", "h2-connect-tcp"] {
+        timeout(HANG_LIMIT, async {
+            Proxy::new(network, json!({}), json!({}))
+                .await
+                .tcp(false)
+                .await;
+            Proxy::new(network, json!({}), json!({"uri":uri}))
+                .await
+                .tcp(true)
+                .await;
+        })
+        .await
+        .expect(network);
+    }
+}
+
+#[tokio::test]
+async fn tcp_and_udp_share_one_connection() {
+    for network in ["h3-proxy", "h2-proxy"] {
+        timeout(HANG_LIMIT, async {
+            let proxy = Proxy::new(network, json!({}), json!({})).await;
+            tokio::join!(proxy.tcp(false), proxy.udp(1));
+        })
+        .await
+        .expect(network);
+    }
+}
