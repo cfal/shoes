@@ -296,3 +296,98 @@ async fn cancelling_one_lookup_preserves_shared_queries_and_address_order() {
     assert_eq!(result.unwrap(), expected);
     assert_eq!(queries.len(), 2);
 }
+
+#[tokio::test]
+async fn large_udp_answer_is_not_truncated() {
+    let (_client, _server, conn, peer) = pair().await;
+    let assigned = ["192.0.2.1".parse().unwrap()];
+    let stack = Arc::new(stack::start(stack::Tunnel::H3(conn), &assigned, 1350).unwrap());
+    let servers = [IpAddr::from([192, 0, 2, 2])];
+    let ips = serve_until(
+        &peer,
+        Cache::default().lookup(&stack, &servers, &assigned, HOST),
+        |_, msg| {
+            for _ in 0..79 {
+                address(msg);
+            }
+            assert!(msg.to_vec().unwrap().len() > 1280);
+            Some(Duration::ZERO)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ips.len(), 79);
+}
+
+#[tokio::test]
+async fn late_family_warms_cache_after_grace() {
+    let (_client, _server, conn, peer) = pair().await;
+    let assigned = ["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+    let stack = Arc::new(stack::start(stack::Tunnel::H3(conn), &assigned, 1280).unwrap());
+    let servers = [IpAddr::from([192, 0, 2, 2])];
+    let cache = Cache::default();
+    let mut queries = 0;
+    serve_until(
+        &peer,
+        async {
+            let first = cache
+                .lookup(&stack, &servers, &assigned, HOST)
+                .await
+                .unwrap();
+            assert_eq!(first, [IpAddr::from([192, 0, 2, 42])]);
+            sleep(Duration::from_millis(150)).await;
+            let both = cache
+                .lookup(&stack, &servers, &assigned, HOST)
+                .await
+                .unwrap();
+            assert_eq!(
+                both,
+                [
+                    "192.0.2.42".parse::<IpAddr>().unwrap(),
+                    "2001:db8::42".parse().unwrap()
+                ]
+            );
+        },
+        |_, msg| {
+            queries += 1;
+            address(msg);
+            Some(if msg.queries[0].query_type == RecordType::A {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(100)
+            })
+        },
+    )
+    .await;
+    assert_eq!(queries, 2);
+}
+
+#[tokio::test]
+async fn positive_ttl_expires_after_one_day() {
+    let (_client, _server, conn, peer) = pair().await;
+    let assigned = ["192.0.2.1".parse().unwrap()];
+    let stack = Arc::new(stack::start(stack::Tunnel::H3(conn), &assigned, 1280).unwrap());
+    let servers = [IpAddr::from([192, 0, 2, 2])];
+    let cache = Cache::default();
+    let ips = serve_until(
+        &peer,
+        cache.lookup(&stack, &servers, &assigned, HOST),
+        |_, msg| {
+            address(msg);
+            msg.answers[0].ttl = 172_800;
+            Some(Duration::ZERO)
+        },
+    )
+    .await
+    .unwrap();
+
+    // No servers on the second and third lookups, so only cache hits succeed.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(86_399)).await;
+    assert_eq!(
+        cache.lookup(&stack, &[], &assigned, HOST).await.unwrap(),
+        ips
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(cache.lookup(&stack, &[], &assigned, HOST).await.is_err());
+}

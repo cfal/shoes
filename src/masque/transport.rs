@@ -81,8 +81,11 @@ pub(super) fn tls_config(
         .map_err(io::Error::other)?;
     let mut params = rcgen::CertificateParams::default();
     params.distinguished_name = rcgen::DistinguishedName::new();
-    params.not_before = SystemTime::now().into();
-    params.not_after = params.not_before + Duration::from_secs(86400);
+    let now = SystemTime::now();
+    params.not_before = (now - Duration::from_secs(3600)).into();
+    params.not_after = (now + Duration::from_secs(86400)).into();
+    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
     let cert = params.self_signed(&pair).map_err(io::Error::other)?;
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let key_pin = SubjectPublicKeyInfoDer::from_pem_slice(peer_public_key.as_bytes())
@@ -163,6 +166,16 @@ fn client_config(
     Ok((config, memory))
 }
 
+fn outer_mtu<C>(settings: &MasqueClientConfig<C>) -> u16 {
+    // Short header with a 20-byte CID, packet number, AEAD tag, Quinn's
+    // DATAGRAM size bound and two zero IDs.
+    if settings.network == crate::config::MasqueNetwork::H3L4Proxy {
+        1200
+    } else {
+        (settings.mtu() as u16 + 52).max(1200)
+    }
+}
+
 pub(super) async fn connect(
     endpoint: SocketAddr,
     settings: &MasqueClientConfig<impl Sync>,
@@ -170,13 +183,7 @@ pub(super) async fn connect(
     limits: crate::config::GlobalLimits,
     carrier: Option<Box<dyn crate::async_stream::AsyncMessageStream>>,
 ) -> io::Result<quinn::Connection> {
-    // Short header with a 20-byte CID, packet number, AEAD tag, Quinn's
-    // DATAGRAM size bound and two zero IDs. Keep the original 1350 floor.
-    let outer = if settings.network == crate::config::MasqueNetwork::H3L4Proxy {
-        1200
-    } else {
-        (settings.mtu() as u16 + 52).max(1350)
-    };
+    let outer = outer_mtu(settings);
     let (config, memory) = client_config(settings, limits, outer, carrier.is_some())?;
     let bind = if endpoint.is_ipv4() {
         SocketAddr::from(([0; 4], 0))
@@ -245,7 +252,118 @@ pub(super) mod tests {
         );
     }
 
+    use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+
+    #[derive(Debug)]
+    struct RegisteredClient(PinnedPeer);
+
+    impl ClientCertVerifier for RegisteredClient {
+        fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+            &[]
+        }
+
+        fn verify_client_cert(
+            &self,
+            leaf: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            now: UnixTime,
+        ) -> Result<ClientCertVerified, Error> {
+            let (_, cert) = x509_parser::parse_x509_certificate(leaf.as_ref()).unwrap();
+            if cert.public_key().raw != self.0.key.as_ref() {
+                return Err(Error::General("unregistered client key".into()));
+            }
+            let now = x509_parser::time::ASN1Time::from_timestamp(now.as_secs() as i64).unwrap();
+            assert!(cert.validity().is_valid_at(now));
+            assert!(cert.validity().not_before.timestamp() <= now.timestamp() - 3600);
+            assert_eq!(
+                cert.validity().not_after.timestamp() - cert.validity().not_before.timestamp(),
+                90000
+            );
+            assert!(cert.key_usage().unwrap().unwrap().value.digital_signature());
+            assert!(
+                cert.extended_key_usage()
+                    .unwrap()
+                    .unwrap()
+                    .value
+                    .client_auth
+            );
+            Ok(ClientCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            self.0.verify_tls12_signature(message, cert, dss)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            self.0.verify_tls13_signature(message, cert, dss)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.supported_verify_schemes()
+        }
+    }
+
+    #[tokio::test]
+    async fn mutual_tls_requires_registered_client_key() {
+        let key = usque_key();
+        let der = PrivateKeyDer::Sec1(STANDARD.decode(&key).unwrap().into());
+        let pair =
+            rcgen::KeyPair::from_der_and_sign_algo(&der, &rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let verifier = RegisteredClient(PinnedPeer {
+            key: SubjectPublicKeyInfoDer::from_pem_slice(pair.public_key_pem().as_bytes()).unwrap(),
+            algorithms: rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms,
+        });
+        let (server, peer) = server_with_verifier(Arc::new(verifier));
+        for (private_key, registered) in [(key, true), (usque_key(), false)] {
+            let settings: MasqueClientConfig = serde_json::from_value(serde_json::json!({
+                "private_key":private_key, "peer_public_key":peer, "addresses":["192.0.2.1"]
+            }))
+            .unwrap();
+            let (client, remote) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    connect(
+                        server.local_addr().unwrap(),
+                        &settings,
+                        None,
+                        Default::default(),
+                        None
+                    ),
+                    async { server.accept().await.unwrap().await }
+                )
+            })
+            .await
+            .unwrap();
+            // QUIC can report client handshake completion before the server checks its certificate.
+            if registered {
+                client.unwrap();
+                remote.unwrap();
+            } else {
+                assert!(
+                    remote
+                        .unwrap_err()
+                        .to_string()
+                        .contains("unregistered client key")
+                );
+            }
+        }
+    }
+
     pub(in crate::masque) fn server() -> (quinn::Endpoint, String) {
+        server_with_verifier(Arc::new(rustls::server::NoClientAuth))
+    }
+
+    fn server_with_verifier(verifier: Arc<dyn ClientCertVerifier>) -> (quinn::Endpoint, String) {
         let pair = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["server.test".into()])
             .unwrap()
@@ -256,7 +374,7 @@ pub(super) mod tests {
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
-        .with_no_client_auth()
+        .with_client_cert_verifier(verifier)
         .with_single_cert(
             vec![cert.into()],
             PrivateKeyDer::Pkcs8(pair.serialize_der().into()),
@@ -270,6 +388,18 @@ pub(super) mod tests {
         )
         .unwrap();
         (server, pair.public_key_pem())
+    }
+
+    #[test]
+    fn outer_packet_size_tracks_tunnel_mtu() {
+        for (mtu, expected) in [(1280, 1332), (1400, 1452)] {
+            let settings: MasqueClientConfig = serde_json::from_value(serde_json::json!({
+                "private_key": usque_key(), "peer_public_key": "unused",
+                "addresses": ["192.0.2.1"], "mtu": mtu
+            }))
+            .unwrap();
+            assert_eq!(outer_mtu(&settings), expected);
+        }
     }
 
     #[tokio::test]
@@ -305,7 +435,7 @@ pub(super) mod tests {
             let _remote = remote.unwrap();
             let controller = client.unwrap().congestion_state();
             if cc.is_some() {
-                assert_eq!(controller.initial_window(), 17 * 1350);
+                assert_eq!(controller.initial_window(), 17 * 1332);
             }
             assert_eq!(controller.into_any().as_ref().type_id(), expected);
         }

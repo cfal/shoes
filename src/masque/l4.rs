@@ -63,7 +63,7 @@ impl Client {
         let request = http::Request::connect(authority)
             .body(())
             .map_err(io::Error::other)?;
-        let mut stream = self.sender.send_request(request).await.map_err(|e| {
+        let request_error = |e| {
             if matches!(
                 e,
                 h3::error::StreamError::RemoteClosing | h3::error::StreamError::ConnectionError(_)
@@ -71,12 +71,17 @@ impl Client {
                 self.retired.store(true, Ordering::Release);
             }
             io::Error::other(e)
-        })?;
+        };
+        let mut stream = self
+            .sender
+            .send_request(request)
+            .await
+            .map_err(request_error)?;
         loop {
             let status = stream
                 .recv_response()
                 .await
-                .map_err(io::Error::other)?
+                .map_err(request_error)?
                 .status();
             if status.is_informational() {
                 continue;
@@ -93,7 +98,8 @@ impl Client {
             send: Some(send),
             recv,
             buffered: Bytes::new(),
-            pending: None,
+            pending: ReusableBoxFuture::new(std::future::pending()),
+            pending_active: false,
             _owner: self.sender,
         }))
     }
@@ -103,7 +109,8 @@ struct Stream {
     send: Option<Upload>,
     recv: RequestStream<h3_quinn::RecvStream, Bytes>,
     buffered: Bytes,
-    pending: Option<ReusableBoxFuture<'static, io::Result<Option<Upload>>>>,
+    pending: ReusableBoxFuture<'static, io::Result<Option<Upload>>>,
+    pending_active: bool,
     // Dropping the last H3 sender closes the connection, including active flows.
     _owner: Sender,
 }
@@ -149,10 +156,11 @@ impl AsyncWrite for Stream {
         // At most one bounded DATA frame is accepted ahead of QUIC flow control.
         let len = buf.len().min(16384);
         let chunk = Bytes::copy_from_slice(&buf[..len]);
-        self.pending = Some(ReusableBoxFuture::new(async move {
+        self.pending_active = true;
+        self.pending.set(async move {
             send.send_data(chunk).await.map_err(io::Error::other)?;
             Ok(Some(send))
-        }));
+        });
         if let Poll::Ready(result) = self.poll_flush(cx) {
             result?;
         }
@@ -160,9 +168,9 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(pending) = &mut self.pending {
-            let result = ready!(pending.poll(cx));
-            self.pending = None;
+        if self.pending_active {
+            let result = ready!(self.pending.poll(cx));
+            self.pending_active = false;
             self.send = result?;
         }
         Poll::Ready(Ok(()))
@@ -171,10 +179,11 @@ impl AsyncWrite for Stream {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.as_mut().poll_flush(cx))?;
         if let Some(mut send) = self.send.take() {
-            self.pending = Some(ReusableBoxFuture::new(async move {
+            self.pending_active = true;
+            self.pending.set(async move {
                 send.finish().await.map_err(io::Error::other)?;
                 Ok(None)
-            }));
+            });
         }
         self.poll_flush(cx)
     }

@@ -158,9 +158,25 @@ impl Connector {
         Duration::from_secs(self.config.handshake_timeout_secs.into())
     }
 
+    async fn dial_endpoint<T, F: Future<Output = io::Result<T>>>(
+        &self,
+        dial: impl Fn(SocketAddr) -> F,
+    ) -> io::Result<T> {
+        if self.carrier.is_some() {
+            // The carrier resolves the real target. Quinn still needs a peer
+            // address for its virtual socket, while H2 ignores it.
+            let peer = self
+                .endpoint
+                .to_socket_addr_nonblocking()
+                .unwrap_or_else(|| SocketAddr::from(([192, 0, 2, 1], self.endpoint.port())));
+            return dial(peer).await;
+        }
+        open_endpoint(&self.outer, &self.endpoint, self.setup_timeout(), dial).await
+    }
+
     async fn quic(&self, endpoint: SocketAddr) -> io::Result<quinn::Connection> {
         let socket = if let Some(chain) = &self.carrier {
-            let target = NetLocation::from_ip_addr(endpoint.ip(), endpoint.port()).into();
+            let target = self.endpoint.clone().into();
             Some(chain.connect_udp_bidirectional(&self.outer, target).await?)
         } else {
             None
@@ -179,7 +195,7 @@ impl Connector {
         let c = &self.config;
         if c.network == crate::config::MasqueNetwork::H2 {
             let socket = if let Some(chain) = &self.carrier {
-                let target = NetLocation::from_ip_addr(endpoint.ip(), endpoint.port()).into();
+                let target = self.endpoint.clone().into();
                 let result = chain.connect_tcp(target, &self.outer).await?;
                 Some(result.into_stream())
             } else {
@@ -196,23 +212,21 @@ impl Connector {
         Ok(stack)
     }
 
-    async fn l4_client(&self) -> io::Result<l4::Client> {
+    async fn l4_client(&self) -> io::Result<(l4::Client, bool)> {
         let mut session = self.session.lock().await;
         if let Some(client) = &session.l4
             && !client.closed()
         {
-            return Ok(client.clone());
+            return Ok((client.clone(), true));
         }
         session.l4 = None;
-        let client = open_endpoint(
-            &self.outer,
-            &self.endpoint,
-            self.setup_timeout(),
-            |addr| async move { l4::Client::new(self.quic(addr).await?).await },
-        )
-        .await?;
+        let client = self
+            .establish(&mut session, |addr| async move {
+                l4::Client::new(self.quic(addr).await?).await
+            })
+            .await?;
         session.l4 = Some(client.clone());
-        Ok(client)
+        Ok((client, false))
     }
 
     async fn stack(&self) -> io::Result<Arc<stack::Stack>> {
@@ -224,33 +238,30 @@ impl Connector {
             return Ok(stack.clone());
         }
         session.stack = None;
+        let stack = Arc::new(self.establish(&mut session, |addr| self.open(addr)).await?);
+        session.stack = Some(stack.clone());
+        Ok(stack)
+    }
+
+    async fn establish<T, F: Future<Output = io::Result<T>>>(
+        &self,
+        session: &mut Session,
+        dial: impl Fn(SocketAddr) -> F,
+    ) -> io::Result<T> {
         if session.retry_after.is_some_and(|t| t > Instant::now()) {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "MASQUE tunnel reconnect delayed after failure",
             ));
         }
-        match timeout(
-            self.setup_timeout(),
-            open_endpoint(&self.outer, &self.endpoint, self.setup_timeout(), |addr| {
-                self.open(addr)
-            }),
-        )
-        .await
-        .map_err(io::Error::from)
-        .and_then(|r| r)
-        {
-            Ok(stack) => {
-                let stack = Arc::new(stack);
-                session.stack = Some(stack.clone());
-                session.retry_after = None;
-                Ok(stack)
-            }
-            Err(err) => {
-                session.retry_after = Some(Instant::now() + Duration::from_secs(1));
-                Err(err)
-            }
-        }
+        let result = timeout(self.setup_timeout(), self.dial_endpoint(dial))
+            .await
+            .map_err(io::Error::from)
+            .and_then(|r| r);
+        session.retry_after = result
+            .is_err()
+            .then(|| Instant::now() + Duration::from_secs(1));
+        result
     }
 
     async fn destinations(
@@ -297,6 +308,12 @@ impl Connector {
 
 #[async_trait]
 impl SocketConnector for Connector {
+    fn record_demand(&self) {
+        if let Some(carrier) = &self.carrier {
+            carrier.record_carrier_demand();
+        }
+    }
+
     fn supports_udp(&self) -> bool {
         self.config.network != crate::config::MasqueNetwork::H3L4Proxy
     }
@@ -314,18 +331,31 @@ impl SocketConnector for Connector {
             };
             // Release the session lock before opening a stream. A slow CONNECT
             // must not delay other destinations on this connection.
-            return timeout(self.setup_timeout(), async {
-                let client = self.l4_client().await?;
-                let mut last = io::Error::other("no MASQUE destination");
-                for addr in addresses {
-                    match client.clone().connect(addr.to_string()).await {
+            let deadline = Instant::now() + self.setup_timeout();
+            let (mut client, mut cached) = self.l4_client().await?;
+            let mut last = io::Error::other("no MASQUE destination");
+            for addr in addresses {
+                loop {
+                    match tokio::time::timeout_at(
+                        deadline,
+                        client.clone().connect(addr.to_string()),
+                    )
+                    .await?
+                    {
                         Ok(stream) => return Ok(stream),
-                        Err(err) => last = err,
+                        Err(_) if cached && client.closed() => {
+                            // Recheck under the lock in case another flow already replaced it.
+                            (client, _) = self.l4_client().await?;
+                            cached = false;
+                        }
+                        Err(err) => {
+                            last = err;
+                            break;
+                        }
                     }
                 }
-                Err(last)
-            })
-            .await?;
+            }
+            return Err(last);
         }
         let addresses = self.destinations(resolver, target).await?;
         let stack = self.stack().await?;

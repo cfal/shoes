@@ -252,7 +252,7 @@ impl PacketStack {
         };
         let worker_counts = counts.clone();
         let thread = thread::Builder::new()
-            .name("shoes-wireguard-stack".into())
+            .name("shoes-ip-stack".into())
             .spawn(move || {
                 struct Stop(Arc<AtomicBool>);
                 impl Drop for Stop {
@@ -657,7 +657,7 @@ fn allocate_local(
     }
     Err(io::Error::new(
         io::ErrorKind::AddrNotAvailable,
-        "WireGuard ephemeral ports exhausted",
+        "IP stack ephemeral ports exhausted",
     ))
 }
 
