@@ -264,6 +264,17 @@ pub(super) fn expand_dns_specs(
             ));
         }
 
+        let cache_min_ttl_secs = spec.cache_min_ttl_secs();
+        if let Some(seconds) = cache_min_ttl_secs {
+            ExpandedDnsSpec::validate_cache_min_ttl_secs(seconds)?;
+        }
+        if cache_min_ttl_secs.is_some() && matches!(parsed_url, ParsedDnsUrl::System) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cache_min_ttl_secs is not supported for system DNS resolver",
+            ));
+        }
+
         // Expand and validate client chains
         let client_chains_raw = spec.client_chains();
         let mut expanded_chains: Vec<ResolvedClientChain> = Vec::new();
@@ -345,6 +356,7 @@ pub(super) fn expand_dns_specs(
             connect_timeout_secs: spec.connect_timeout_secs(),
             attempts: spec.attempts(),
             native_cache_secs: spec.native_cache_secs().unwrap_or(0),
+            cache_min_ttl_secs: cache_min_ttl_secs.unwrap_or(0),
         });
     }
 
