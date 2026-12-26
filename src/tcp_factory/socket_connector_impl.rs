@@ -208,6 +208,8 @@ fn wrap_quic_socket(
     buffer_size: usize,
     obfs: Option<&Obfuscation>,
 ) -> std::io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+    #[cfg(windows)]
+    crate::socket_util::disable_udp_icmp_errors(&socket)?;
     crate::socket_util::set_udp_socket_buffers(socket2::SockRef::from(&socket), buffer_size);
     let socket = quinn::TokioRuntime.wrap_udp_socket(socket)?;
     Ok(match obfs {
@@ -591,7 +593,7 @@ impl SocketConnector for SocketConnectorImpl {
         let client_socket = new_udp_socket(remote_addr.is_ipv6(), self.bind_interface.clone())?;
 
         #[cfg(windows)]
-        crate::socket_util::disable_udp_connreset(&client_socket)?;
+        crate::socket_util::disable_udp_icmp_errors(&client_socket)?;
 
         // Don't use connect() - wrap in UnconnectedUdpSocket instead.
         // A connected UDP socket filters incoming packets by source address,

@@ -147,36 +147,41 @@ pub fn new_socket2_udp_socket_with_buffer_size(
         reuse_port,
         buffer_size.map(UdpBufferSizes::symmetric),
     )?;
+    // DNS and NTP bypass this listener wrapper to retain ICMP reports for fast failure.
     #[cfg(windows)]
-    disable_udp_connreset(&socket)?;
+    disable_udp_icmp_errors(&socket)?;
     Ok(socket)
 }
 
 // Prevents ICMP for one destination from failing an unrelated receive.
 #[cfg(windows)]
-pub(crate) fn disable_udp_connreset(
+pub(crate) fn disable_udp_icmp_errors(
     socket: &impl std::os::windows::io::AsRawSocket,
 ) -> std::io::Result<()> {
     use std::ptr::null_mut;
-    use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, WSAGetLastError, WSAIoctl};
+    use windows_sys::Win32::Networking::WinSock::{
+        SIO_UDP_CONNRESET, SIO_UDP_NETRESET, WSAGetLastError, WSAIoctl,
+    };
 
     let disabled = 0u32;
-    let mut returned = 0;
-    // SAFETY: The synchronous call borrows a live socket and two DWORDs for its duration.
-    unsafe {
-        if WSAIoctl(
-            socket.as_raw_socket() as usize,
-            SIO_UDP_CONNRESET,
-            (&raw const disabled).cast(),
-            size_of::<u32>() as u32,
-            null_mut(),
-            0,
-            &mut returned,
-            null_mut(),
-            None,
-        ) != 0
-        {
-            return Err(std::io::Error::from_raw_os_error(WSAGetLastError()));
+    for code in [SIO_UDP_CONNRESET, SIO_UDP_NETRESET] {
+        let mut returned = 0;
+        // SAFETY: The synchronous call borrows a live socket and two DWORDs for its duration.
+        unsafe {
+            if WSAIoctl(
+                socket.as_raw_socket() as usize,
+                code,
+                (&raw const disabled).cast(),
+                size_of::<u32>() as u32,
+                null_mut(),
+                0,
+                &mut returned,
+                null_mut(),
+                None,
+            ) != 0
+            {
+                return Err(std::io::Error::from_raw_os_error(WSAGetLastError()));
+            }
         }
     }
     Ok(())
