@@ -517,3 +517,15 @@ impl<S: AsyncStream> AsyncStream for NaivePaddingStream<S> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::byte_cases(
+        |a, b| (
+            NaivePaddingStream::new(a, PaddingDirection::Client, PaddingType::Variant1),
+            NaivePaddingStream::new(b, PaddingDirection::Server, PaddingType::Variant1)
+        ),
+        crate::stream_contract::Close::DiscardedHeader
+    )
+);

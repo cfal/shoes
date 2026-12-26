@@ -83,7 +83,7 @@ pub struct AcmeConfig {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChallengeConfig {
     Http01 { listen: Vec<std::net::SocketAddr> },
-    TlsAlpn01,
+    TlsAlpn01 {},
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -484,47 +484,22 @@ type Visitor<'a> = dyn FnMut(&mut Option<Arc<Source>>, Option<&str>, &str, &str,
     + 'a;
 
 fn visit_proxy(protocol: &mut ServerProxyConfig, visitor: &mut Visitor<'_>) -> io::Result<()> {
-    match protocol {
-        ServerProxyConfig::Tls {
-            tls_targets,
-            default_tls_target,
-            shadowtls_targets,
-            reality_targets,
-            ..
-        } => {
-            for (sni, target) in tls_targets
-                .iter_mut()
-                .map(|(sni, target)| (Some(sni.as_str()), target))
-                .chain(
-                    default_tls_target
-                        .iter_mut()
-                        .map(|target| (None, target.as_mut())),
-                )
-            {
+    use crate::config::layers::Layer;
+    for layer in protocol.layers_mut() {
+        let inner = match layer {
+            Layer::Tls(sni, t) => {
                 visitor(
-                    &mut target.certificate_binding,
-                    target.certificate_source.as_deref(),
-                    &target.cert,
-                    &target.key,
+                    &mut t.certificate_binding,
+                    t.certificate_source.as_deref(),
+                    &t.cert,
+                    &t.key,
                     sni,
                 )?;
-                visit_proxy(&mut target.protocol, visitor)?;
+                &mut t.protocol
             }
-            for target in shadowtls_targets.values_mut() {
-                visit_proxy(&mut target.protocol, visitor)?;
-            }
-            for target in reality_targets.values_mut() {
-                visit_proxy(&mut target.protocol, visitor)?;
-            }
-        }
-        ServerProxyConfig::Websocket { targets } => {
-            for target in targets.iter_mut() {
-                visit_proxy(&mut target.protocol, visitor)?;
-            }
-        }
-        ServerProxyConfig::SudokuMask(target) => visit_proxy(&mut target.protocol, visitor)?,
-        ServerProxyConfig::Xhttp(target) => visit_proxy(&mut target.protocol, visitor)?,
-        _ => {}
+            other => other.split().1,
+        };
+        visit_proxy(inner, visitor)?;
     }
     Ok(())
 }
@@ -547,78 +522,29 @@ fn visit(configs: &mut [Config], visitor: &mut Visitor<'_>) -> io::Result<()> {
     Ok(())
 }
 
-fn visit_resolved_proxy(
-    protocol: &mut crate::config::ResolvedServerProxyConfig,
-    visitor: &mut Visitor<'_>,
-) -> io::Result<()> {
-    match protocol {
-        crate::config::ResolvedServerProxyConfig::Tls {
-            tls_targets,
-            default_tls_target,
-            shadowtls_targets,
-            reality_targets,
-            ..
-        } => {
-            for (sni, target) in tls_targets
-                .iter_mut()
-                .map(|(sni, target)| (Some(sni.as_str()), target))
-                .chain(
-                    default_tls_target
-                        .iter_mut()
-                        .map(|target| (None, target.as_mut())),
-                )
-            {
-                visitor(
-                    &mut target.certificate_binding,
-                    target.certificate_source.as_deref(),
-                    &target.cert,
-                    &target.key,
-                    sni,
-                )?;
-                visit_resolved_proxy(&mut target.protocol, visitor)?;
-            }
-            for target in shadowtls_targets.values_mut() {
-                visit_resolved_proxy(&mut target.protocol, visitor)?;
-            }
-            for target in reality_targets.values_mut() {
-                visit_resolved_proxy(&mut target.protocol, visitor)?;
-            }
-        }
-        crate::config::ResolvedServerProxyConfig::Websocket { targets } => {
-            for target in targets.iter_mut() {
-                visit_resolved_proxy(&mut target.protocol, visitor)?;
-            }
-        }
-        crate::config::ResolvedServerProxyConfig::SudokuMask(target) => {
-            visit_resolved_proxy(&mut target.protocol, visitor)?
-        }
-        crate::config::ResolvedServerProxyConfig::Xhttp(target) => {
-            visit_resolved_proxy(&mut target.protocol, visitor)?
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 fn visit_resolved(
     configs: &mut [crate::config::ResolvedConfig],
-    visitor: &mut Visitor<'_>,
-) -> io::Result<()> {
+    visitor: &mut impl FnMut(&mut Option<Arc<Source>>),
+) {
+    fn visit_proxy(
+        protocol: &mut crate::config::ResolvedServerProxyConfig,
+        visitor: &mut impl FnMut(&mut Option<Arc<Source>>),
+    ) {
+        for mut layer in protocol.layers_mut() {
+            if let crate::config::layers::Layer::Tls(_, t) = &mut layer {
+                visitor(&mut t.certificate_binding);
+            }
+            visit_proxy(layer.split().1, visitor);
+        }
+    }
     for config in configs {
         if let crate::config::ResolvedConfig::Server(server) = config {
             if let Some(quic) = &mut server.quic_settings {
-                visitor(
-                    &mut quic.certificate_binding,
-                    quic.certificate_source.as_deref(),
-                    &quic.cert,
-                    &quic.key,
-                    None,
-                )?;
+                visitor(&mut quic.certificate_binding);
             }
-            visit_resolved_proxy(&mut server.protocol, visitor)?;
+            visit_proxy(&mut server.protocol, visitor);
         }
     }
-    Ok(())
 }
 
 /// Attach resolvers before legacy PEM expansion erases file identity. Also called by
@@ -692,7 +618,7 @@ pub(crate) fn configure(configs: &mut [Config]) -> io::Result<Vec<Arc<Source>>> 
     for (i, address) in http_addresses.iter().enumerate() {
         if http_addresses[..i]
             .iter()
-            .any(|other| addresses_overlap(address, other))
+            .any(|other| crate::address::listeners_overlap(*address, *other))
         {
             return Err(invalid("HTTP-01 listen addresses overlap"));
         }
@@ -768,7 +694,7 @@ pub(crate) fn configure(configs: &mut [Config]) -> io::Result<Vec<Arc<Source>>> 
     })?;
     for source in sources.values() {
         if let Spec::Acme(acme) = &source.spec
-            && acme.challenge == ChallengeConfig::TlsAlpn01
+            && matches!(acme.challenge, ChallengeConfig::TlsAlpn01 {})
             && !acme.domains.iter().all(|domain| {
                 configs.iter().any(|config| {
                     let Config::Server(server) = config else {
@@ -811,8 +737,4 @@ pub(crate) fn configure(configs: &mut [Config]) -> io::Result<Vec<Arc<Source>>> 
         }
     }
     Ok(sources.into_values().collect())
-}
-
-fn addresses_overlap(a: &std::net::SocketAddr, b: &std::net::SocketAddr) -> bool {
-    a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
 }

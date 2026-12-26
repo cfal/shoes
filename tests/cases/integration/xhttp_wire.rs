@@ -7,6 +7,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use serde_json::json;
 use shoes_test_support::{
+    HANG_LIMIT,
     process::ProcessGuard,
     test_fixture::start_shoes_server,
     test_servers::{TestServer, start_tcp_stream_echo_server},
@@ -84,7 +85,7 @@ impl WireServer {
             );
         }
         Ok(tokio::time::timeout(
-            Duration::from_secs(5),
+            HANG_LIMIT,
             sender.send_request(request.body(Full::new(Bytes::copy_from_slice(body)))?),
         )
         .await??)
@@ -93,7 +94,7 @@ impl WireServer {
 
 async fn read_bytes(body: &mut Incoming, length: usize) -> Result<Vec<u8>> {
     let mut data = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while data.len() < length {
             let frame = body
                 .frame()

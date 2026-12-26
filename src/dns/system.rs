@@ -27,6 +27,7 @@ pub(super) struct SystemResolver {
 }
 
 impl SystemResolver {
+    #[cfg(any(unix, test))]
     pub(super) async fn check_native_configuration(forbidden: Arc<[IpNetwork]>) -> io::Result<()> {
         if forbidden.is_empty() {
             return Ok(());
@@ -97,9 +98,9 @@ impl SystemResolver {
                         .map_err(io::Error::other)??;
                     filter_endpoints(&mut config, &forbidden)?;
                     options.timeout = options.timeout.min(timeout);
-                    let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
-                        lookup.clone(),
-                    ));
+                    let chain = Arc::new(
+                        crate::tcp_factory::chain_builder::build_direct_chain_group(lookup.clone()),
+                    );
                     let provider = ProxyRuntimeProvider::with_bootstrap(chain, lookup, timeout);
                     *current = Some(Snapshot {
                         loaded: Instant::now(),
@@ -174,6 +175,7 @@ impl Resolver for SystemResolver {
     }
 }
 
+#[cfg(any(unix, test))]
 fn check_native_endpoints(
     endpoints: impl Iterator<Item = std::net::IpAddr>,
     forbidden: &[IpNetwork],
@@ -302,7 +304,7 @@ mod tests {
         });
         let lookup: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let provider = ProxyRuntimeProvider::with_bootstrap(
-            Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+            Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
                 lookup.clone(),
             )),
             lookup.clone(),
@@ -372,7 +374,7 @@ mod tests {
         let lookup: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let new_exchange = || {
             let provider = ProxyRuntimeProvider::with_bootstrap(
-                Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+                Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
                     lookup.clone(),
                 )),
                 lookup.clone(),
@@ -453,19 +455,21 @@ mod tests {
             rr::{Name, RecordType},
         };
 
+        // Windows retries a refused loopback connection for about two seconds.
+        let timeout = Duration::from_secs(10);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let lookup: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let provider = ProxyRuntimeProvider::with_bootstrap(
-            Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+            Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
                 lookup.clone(),
             )),
             lookup.clone(),
-            Duration::from_secs(1),
+            timeout,
         );
         let mut connection = ConnectionConfig::tcp();
         connection.port = address.port();
-        let system = SystemResolver::new(lookup, Arc::from([]), Duration::from_secs(1));
+        let system = SystemResolver::new(lookup, Arc::from([]), timeout);
         *system.snapshot.lock().await = Some(Snapshot {
             loaded: Instant::now(),
             exchange: Arc::new(RawDnsExchange::new(
@@ -483,7 +487,7 @@ mod tests {
         let error = system
             .exchange_with_deadline(
                 query.to_vec().unwrap(),
-                tokio::time::Instant::now() + Duration::from_secs(1),
+                tokio::time::Instant::now() + timeout,
             )
             .await
             .unwrap_err();

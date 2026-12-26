@@ -5,15 +5,13 @@ use std::{
 };
 
 use serde_json::json;
-use shoes_test_support::process::ProcessGuard;
+use shoes_test_support::{HANG_LIMIT, process::ProcessGuard};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     task::JoinSet,
     time::{interval, timeout},
 };
-
-const LIMIT: Duration = Duration::from_secs(20);
 
 async fn port() -> u16 {
     TcpListener::bind("0.0.0.0:0")
@@ -152,7 +150,7 @@ async fn run() {
             .spawn()
             .unwrap();
         let mut process = ProcessGuard::new(child, format!("vless-stress-{mode}"));
-        timeout(LIMIT, async {
+        timeout(HANG_LIMIT, async {
             let mut delay = interval(Duration::from_millis(10));
             loop {
                 assert!(
@@ -175,10 +173,17 @@ async fn run() {
         let mut rate = interval(Duration::from_millis(2));
         for _ in 0..256 {
             rate.tick().await;
-            if timeout(LIMIT, probe(proxy, target)).await.unwrap().is_err() {
+            if timeout(HANG_LIMIT, probe(proxy, target))
+                .await
+                .unwrap()
+                .is_err()
+            {
                 failures += 1;
                 // A capacity failure rejects this request; the next independent request must recover.
-                timeout(LIMIT, probe(proxy, target)).await.unwrap().unwrap();
+                timeout(HANG_LIMIT, probe(proxy, target))
+                    .await
+                    .unwrap()
+                    .unwrap();
             }
             let mut abandoned = TcpStream::connect(("127.0.0.1", server_port))
                 .await
@@ -194,9 +199,12 @@ async fn run() {
             let mut transfers = JoinSet::new();
             // Establish sequentially so deliberate cache invalidations do not mask transfer failures.
             for index in 0..16u8 {
-                let stream = match timeout(LIMIT, probe(proxy, target)).await.unwrap() {
+                let stream = match timeout(HANG_LIMIT, probe(proxy, target)).await.unwrap() {
                     Ok(stream) => stream,
-                    Err(_) => timeout(LIMIT, probe(proxy, target)).await.unwrap().unwrap(),
+                    Err(_) => timeout(HANG_LIMIT, probe(proxy, target))
+                        .await
+                        .unwrap()
+                        .unwrap(),
                 };
                 transfers.spawn(async move {
                     let (mut read, mut write) = stream.into_split();
@@ -226,7 +234,7 @@ async fn run() {
                     if index % 4 == 0 {
                         assert!(timeout(Duration::from_millis(1), transfer).await.is_err());
                     } else {
-                        timeout(LIMIT, transfer).await.unwrap().unwrap();
+                        timeout(HANG_LIMIT, transfer).await.unwrap().unwrap();
                     }
                 });
             }
@@ -235,8 +243,15 @@ async fn run() {
             }
         }
         // New handshakes must remain available after all cancelled and slow connections.
-        if timeout(LIMIT, probe(proxy, target)).await.unwrap().is_err() {
-            timeout(LIMIT, probe(proxy, target)).await.unwrap().unwrap();
+        if timeout(HANG_LIMIT, probe(proxy, target))
+            .await
+            .unwrap()
+            .is_err()
+        {
+            timeout(HANG_LIMIT, probe(proxy, target))
+                .await
+                .unwrap()
+                .unwrap();
         }
         assert!(
             std::fs::read_to_string(log_path)

@@ -59,6 +59,7 @@ fn dtls(mut packet: &[u8]) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::wire_vectors::hex;
 
     // Fixtures from sing-box common/sniff/{stun,dtls}_test.go at 0af5fae7.
     pub(crate) fn stun_packet() -> Vec<u8> {
@@ -69,13 +70,6 @@ pub(crate) mod tests {
         hex(
             "16fefd0000000000000000007e010000720000000000000072fefd668a43523798e064bd806d0c87660de9c611a59bbdfc3892c4e072d94f2cafc40000000cc02bc02fc00ac014c02cc0300100003c000d0010000e0403050306030401050106010807ff01000100000a00080006001d00170018000b00020100000e000900060008000700010000170000",
         )
-    }
-
-    fn hex(value: &str) -> Vec<u8> {
-        (0..value.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&value[i..i + 2], 16).unwrap())
-            .collect()
     }
 
     #[test]

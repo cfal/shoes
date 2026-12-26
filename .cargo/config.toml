@@ -5,3 +5,6 @@ rustflags = ["-C", "target-feature=+crt-static"]
 [target.armv7-unknown-linux-musleabihf]
 # GCC-built jemalloc uses __ffsdi2, which Rust's compiler builtins do not supply.
 rustflags = ["-C", "link-arg=-lgcc"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

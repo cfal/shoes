@@ -320,14 +320,7 @@ impl AsyncWrite for TcpConnection {
     }
 }
 
-impl crate::async_stream::AsyncPing for TcpConnection {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl crate::async_stream::AsyncPing for TcpConnection {}
 
 impl crate::async_stream::AsyncStream for TcpConnection {}
 
@@ -423,3 +416,6 @@ mod tests {
         assert_eq!(control.recv_state(), TcpSocketState::Closed);
     }
 }
+
+#[cfg(test)]
+include!("tcp_conn_contract.rs");

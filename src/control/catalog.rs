@@ -586,16 +586,11 @@ impl Catalog {
 
 pub fn protocol_type(protocol: &ResolvedClientProxyConfig) -> &str {
     match protocol {
-        ResolvedClientProxyConfig::Tls(config) => protocol_type(&config.protocol),
-        ResolvedClientProxyConfig::Reality { protocol, .. }
-        | ResolvedClientProxyConfig::ShadowTls { protocol, .. } => protocol_type(protocol),
-        ResolvedClientProxyConfig::Websocket(config) => protocol_type(&config.protocol),
-        ResolvedClientProxyConfig::SudokuMask(config) => protocol_type(&config.protocol),
-        ResolvedClientProxyConfig::Xhttp(config) => protocol_type(&config.protocol),
         ResolvedClientProxyConfig::Socks { .. } => "Socks5",
-        ResolvedClientProxyConfig::Vless { .. } => "VLESS",
         ResolvedClientProxyConfig::Vmess { .. } => "Vmess",
-        other => other.protocol_name(),
+        _ => protocol
+            .inner()
+            .map_or_else(|| protocol.protocol_name(), protocol_type),
     }
 }
 

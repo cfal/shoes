@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixDatagram;
 use std::sync::atomic::AtomicUsize;
@@ -41,7 +42,7 @@ async fn ntp_ffi_cancellation_errors_abort_and_restart_release_the_clock() {
     let source = config.clone();
     let task = tokio::spawn(async move { start_from_config(&source, receiver).await });
     let mut request = [0; 48];
-    timeout(Duration::from_secs(3), socket.recv_from(&mut request))
+    timeout(HANG_LIMIT, socket.recv_from(&mut request))
         .await
         .unwrap()
         .unwrap();
@@ -86,7 +87,7 @@ async fn ntp_ffi_cancellation_errors_abort_and_restart_release_the_clock() {
         let (shutdown, receiver) = oneshot::channel();
         let source = config.clone();
         let task = tokio::spawn(async move { start_from_config(&source, receiver).await });
-        timeout(Duration::from_secs(3), async {
+        timeout(HANG_LIMIT, async {
             while crate::clock::unix_seconds()
                 .unwrap()
                 .abs_diff(raw_seconds() + 600)

@@ -11,19 +11,28 @@ use crate::naiveproxy::UserLookup;
 use crate::reality::{RealityServerTarget, setup_reality_server_stream};
 use crate::resolver::Resolver;
 use crate::rustls_connection_util::feed_rustls_server_connection;
-use crate::shadow_tls::{
-    ParsedClientHello, ShadowTlsServerTarget, read_client_hello, setup_shadowtls_server_stream,
-};
+use crate::shadow_tls::{ShadowTlsServerTarget, setup_shadowtls_server_stream};
 use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
+use crate::tls::wire::{ParsedClientHello, read_client_hello};
 
 use crate::address::NetLocation;
 
 /// Configuration for Vision VLESS inner protocol
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VisionVlessConfig {
     pub user_id: Box<[u8]>,
     pub udp_enabled: bool,
     pub fallback: Option<NetLocation>,
+}
+
+impl std::fmt::Debug for VisionVlessConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VisionVlessConfig")
+            .field("udp_enabled", &self.udp_enabled)
+            .field("fallback", &self.fallback)
+            .field("user_id", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Configuration for NaiveProxy inner protocol
@@ -270,9 +279,10 @@ impl TcpServerHandler for TlsServerHandler {
 mod tests {
     use super::*;
     use crate::port_forward_handler::PortForwardServerHandler;
+    use shoes_test_support::HANG_LIMIT;
 
     fn server_config(cert: &rcgen::CertifiedKey<rcgen::KeyPair>) -> rustls::ServerConfig {
-        rustls::ServerConfig::builder()
+        shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.cert.der().clone()],
@@ -304,10 +314,10 @@ mod tests {
     #[tokio::test]
     async fn acme_offers_preserve_reality_forwarding_and_case_sensitive_routing() {
         use crate::client_proxy_chain::{ClientProxyChain, InitialHopEntry};
-        use crate::tcp::socket_connector_impl::SocketConnectorImpl;
+        use crate::tcp_factory::socket_connector_impl::SocketConnectorImpl;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for uppercase in [false, true] {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let dest = NetLocation::from_ip_addr(
@@ -366,11 +376,10 @@ mod tests {
                     None,
                     Arc::new(crate::resolver::NativeResolver::new()),
                 );
-                let mut config = rustls::ClientConfig::builder_with_protocol_versions(&[
-                    &rustls::version::TLS12,
-                ])
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth();
+                let mut config =
+                    shoes_test_support::tls::client_builder(&[&rustls::version::TLS12])
+                        .with_root_certificates(rustls::RootCertStore::empty())
+                        .with_no_client_auth();
                 config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
                 if !uppercase {
                     config.alpn_protocols.push(b"h2".to_vec());
@@ -427,7 +436,7 @@ mod tests {
         );
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let mut client_config = rustls::ClientConfig::builder()
+        let mut client_config = shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
             .with_root_certificates(roots)
             .with_no_client_auth();
         // The smallest fragment rustls allows splits the ClientHello across many records.
@@ -438,7 +447,7 @@ mod tests {
                 .connect("localhost".try_into().unwrap(), client_io)
                 .await
         };
-        let (setup, client) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (setup, client) = tokio::time::timeout(HANG_LIMIT, async {
             tokio::join!(handler.setup_server_stream(Box::new(server_io)), client)
         })
         .await

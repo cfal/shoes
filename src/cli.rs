@@ -10,63 +10,162 @@ use crate::shadowsocks::ShadowsocksCipher;
 use crate::thread_util::set_num_threads;
 use crate::{logging, process, uuid_util};
 
-mod tendns_generator;
+pub(crate) mod tendns_generator;
 
-fn print_usage_and_exit(arg0: String) -> ! {
-    eprintln!("{arg0} [OPTIONS] <config.yaml> [config.yaml...]");
-    eprintln!();
-    eprintln!("OPTIONS:");
-    eprintln!("    -t, --threads NUM    Set the number of worker threads (default: CPU count)");
-    eprintln!(
-        "    -l, --log-file PATH  Log to file (repeatable; \"-\" means stderr; default: stderr)"
-    );
-    eprintln!(
-        "    -d, --dry-run        Validate config and certificates without starting listeners"
-    );
-    eprintln!("    --no-reload          Disable automatic config reloading on file changes");
-    eprintln!(
-        "    global_settings.reload_grace_secs sets the TCP reload drain deadline (default: 300)"
-    );
-    eprintln!("    QUIC connections disconnect immediately on reload.");
-    eprintln!("    -V                   Print the short version and exit");
-    eprintln!("    --version            Print version, target, and compiler and exit");
-    eprintln!();
-    eprintln!("RESOURCE LIMITS:");
-    eprintln!("    Optional YAML entry: - global_settings: {{ max_connections: 1024 }}");
-    eprintln!(
-        "    Admission is unlimited unless configured. Only one global_settings entry is allowed."
-    );
-    eprintln!();
-    eprintln!("COMMANDS:");
-    eprintln!("    check <config.yaml>                            Validate configuration and exit");
-    eprintln!("    version                                        Print version information");
+fn usage(arg0: &str) -> String {
     #[cfg(target_os = "linux")]
-    eprintln!(
-        "    cleanup-tun                                    Recover owned managed-TUN state in this network namespace"
-    );
-    eprintln!("    SIGHUP reloads configuration even with --no-reload.");
-    eprintln!("    SIGINT/SIGTERM stop listeners and exit without waiting for TCP reload drains.");
-    eprintln!(
-        "    generate-reality-keypair                       Generate a new Reality X25519 keypair"
-    );
-    eprintln!("    generate-shadowsocks-2022-password <cipher>    Generate a Shadowsocks password");
-    eprintln!(
-        "    generate-reality-mldsa65-keypair                Generate optional REALITY ML-DSA-65 keys"
-    );
-    eprintln!(
-        "    generate-vless-user-id                         Generate a random VLESS/VMESS user ID (UUID v4)"
-    );
-    eprintln!(
-        "    generate-vless-encryption [options]             Generate matched VLESS encryption credentials"
-    );
-    eprintln!("      --auth x25519|mlkem768 (repeatable), --mode native|xorpub|random");
-    eprintln!("      --rtt 0rtt|1rtt, --lifetime 600s|N-Ms|0s");
-    eprintln!(
-        "    generate-tendns-txt [options]                  Generate an encrypted tendns TXT value"
-    );
-    eprintln!("      --name OWNER, --entry LABEL:TYPE:VALUE (repeatable), --valid-for-secs N");
-    eprintln!("      Reads the discovery key from TENDNS_KEY; default validity: 86400 seconds");
+    let linux_commands = "    cleanup-tun                                    Recover owned managed-TUN state in this network namespace\n";
+    #[cfg(not(target_os = "linux"))]
+    let linux_commands = "";
+    #[cfg(unix)]
+    let signals = "    SIGHUP reloads configuration even with --no-reload.
+    SIGINT/SIGTERM stop listeners and exit without waiting for TCP reload drains.";
+    #[cfg(not(unix))]
+    let signals = "    Ctrl-C stops listeners and exits without waiting for TCP reload drains.";
+    format!(
+        r#"{arg0} [OPTIONS] <config.yaml> [config.yaml...]
+
+OPTIONS:
+    -t, --threads NUM    Set the number of worker threads (default: CPU count)
+    -l, --log-file PATH  Log to file (repeatable; "-" means stderr; default: stderr)
+    -d, --dry-run        Validate config and certificates without starting listeners
+    --no-reload          Disable automatic config reloading on file changes
+    global_settings.reload_grace_secs sets the TCP reload drain deadline (default: 300)
+    QUIC connections disconnect immediately on reload.
+    -V                   Print the short version and exit
+    --version            Print version, target, and compiler and exit
+    -h, --help           Print this usage and exit
+
+RESOURCE LIMITS:
+    Optional YAML entry: - global_settings: {{ max_connections: 1024 }}
+    Admission is unlimited unless configured. Only one global_settings entry is allowed.
+
+COMMANDS:
+    check <config.yaml>                            Validate configuration and exit
+    version                                        Print version information
+{linux_commands}{signals}
+    generate-reality-keypair                       Generate a new Reality X25519 keypair
+    generate-shadowsocks-2022-password <cipher>    Generate a Shadowsocks password
+    generate-reality-mldsa65-keypair                Generate optional REALITY ML-DSA-65 keys
+    generate-vless-user-id                         Generate a random VLESS/VMESS user ID (UUID v4)
+    generate-vless-encryption [options]             Generate matched VLESS encryption credentials
+      --auth x25519|mlkem768 (repeatable), --mode native|xorpub|random
+      --rtt 0rtt|1rtt, --lifetime 600s|N-Ms|0s
+    generate-tendns-txt [options]                  Generate an encrypted tendns TXT value
+      --name OWNER, --entry LABEL:TYPE:VALUE (repeatable), --valid-for-secs N
+      Reads the discovery key from TENDNS_KEY; default validity: 86400 seconds
+"#
+    )
+}
+
+fn print_usage_and_exit(arg0: &str) -> ! {
+    eprint!("{}", usage(arg0));
     std::process::exit(1);
+}
+
+#[derive(Debug, PartialEq, Eq, Default)]
+struct CliOptions {
+    num_threads: usize,
+    dry_run: bool,
+    no_reload: bool,
+    log_files: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Help,
+    ShortVersion,
+    Version,
+    CleanupTun,
+    GenerateTendnsTxt(Vec<String>),
+    GenerateVlessEncryption(Vec<String>),
+    GenerateRealityMldsa65Keypair,
+    GenerateRealityKeypair,
+    GenerateShadowsocks2022Password(Option<String>),
+    GenerateVlessUserId,
+    Run(Vec<String>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedArgs {
+    options: CliOptions,
+    command: Command,
+}
+
+fn parse_option_prefix(
+    args: &mut std::vec::IntoIter<String>,
+    options: &mut CliOptions,
+) -> Result<Option<Command>, String> {
+    while args
+        .as_slice()
+        .first()
+        .is_some_and(|arg| arg.starts_with('-'))
+    {
+        match args.next().unwrap().as_str() {
+            "--threads" | "-t" => {
+                options.num_threads = match args
+                    .next()
+                    .ok_or("Missing threads argument.")?
+                    .parse::<usize>()
+                {
+                    Ok(n) => n,
+                    Err(e) => return Err(format!("Invalid thread count: {e}")),
+                };
+            }
+            "--log-file" | "-l" => {
+                options
+                    .log_files
+                    .push(args.next().ok_or("Missing log-file argument.")?);
+            }
+            "--dry-run" | "-d" => options.dry_run = true,
+            "--no-reload" => options.no_reload = true,
+            "-V" => return Ok(Some(Command::ShortVersion)),
+            "--version" => return Ok(Some(Command::Version)),
+            "--help" | "-h" => return Ok(Some(Command::Help)),
+            other => return Err(format!("Invalid argument: {other}")),
+        }
+    }
+    Ok(None)
+}
+
+fn parse_args(args: Vec<String>) -> Result<ParsedArgs, String> {
+    let mut args = args.into_iter();
+    let mut options = CliOptions::default();
+    if let Some(command) = parse_option_prefix(&mut args, &mut options)? {
+        return Ok(ParsedArgs { options, command });
+    }
+
+    // After check, options still apply but every other argument is a config path.
+    if args.as_slice().first().is_some_and(|arg| arg == "check") {
+        args.next();
+        options.dry_run = true;
+        if let Some(command) = parse_option_prefix(&mut args, &mut options)? {
+            return Ok(ParsedArgs { options, command });
+        }
+        return Ok(ParsedArgs {
+            options,
+            command: Command::Run(args.collect()),
+        });
+    }
+
+    let command = match args.as_slice().first().map(String::as_str) {
+        Some("version") => Command::Version,
+        Some("generate-tendns-txt") => Command::GenerateTendnsTxt(args.skip(1).collect()),
+        Some("generate-vless-encryption") => {
+            Command::GenerateVlessEncryption(args.skip(1).collect())
+        }
+        Some("generate-reality-mldsa65-keypair") => Command::GenerateRealityMldsa65Keypair,
+        Some("generate-reality-keypair") => Command::GenerateRealityKeypair,
+        Some("generate-shadowsocks-2022-password") => {
+            Command::GenerateShadowsocks2022Password(args.nth(1))
+        }
+        Some("generate-vless-user-id") => Command::GenerateVlessUserId,
+        Some("cleanup-tun") if cfg!(target_os = "linux") && !options.dry_run && args.len() == 1 => {
+            Command::CleanupTun
+        }
+        _ => Command::Run(args.collect()),
+    };
+    Ok(ParsedArgs { options, command })
 }
 
 pub fn main() {
@@ -87,58 +186,40 @@ impl Drop for FileLogShutdownGuard {
 }
 
 fn run() -> i32 {
-    let mut args: Vec<String> = std::env::args().collect();
-    let arg0 = args.remove(0);
-    if args.first().is_some_and(|arg| arg == "check") {
-        args[0] = "--dry-run".into();
-    } else if args.first().is_some_and(|arg| arg == "version") {
-        args[0] = "--version".into();
-    }
-    let mut num_threads = 0usize;
-    let mut dry_run = false;
-    let mut no_reload = false;
-    let mut log_files: Vec<String> = Vec::new();
-
-    while !args.is_empty() && args[0].starts_with("-") {
-        match args.remove(0).as_str() {
-            "--threads" | "-t" => {
-                if args.is_empty() {
-                    eprintln!("Missing threads argument.");
-                    print_usage_and_exit(arg0);
-                }
-                num_threads = match args.remove(0).parse::<usize>() {
-                    Ok(n) => n,
-                    Err(e) => {
-                        eprintln!("Invalid thread count: {e}");
-                        print_usage_and_exit(arg0);
-                    }
-                };
-            }
-            "--log-file" | "-l" => {
-                if args.is_empty() {
-                    eprintln!("Missing log-file argument.");
-                    print_usage_and_exit(arg0);
-                }
-                log_files.push(args.remove(0));
-            }
-            "--dry-run" | "-d" => dry_run = true,
-            "--no-reload" => no_reload = true,
-            "-V" => {
-                println!("shoes {}", env!("SHOES_VERSION"));
-                return 0;
-            }
-            "--version" => {
-                println!("shoes {}", env!("SHOES_VERSION"));
-                println!("target: {}", env!("SHOES_TARGET"));
-                println!("compiler: {}", env!("SHOES_COMPILER"));
-                return 0;
-            }
-            other => {
-                eprintln!("Invalid argument: {other}");
-                print_usage_and_exit(arg0);
-            }
+    let mut raw_args = std::env::args();
+    let arg0 = raw_args.next().unwrap();
+    let ParsedArgs { options, command } = match parse_args(raw_args.collect()) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("{error}");
+            print_usage_and_exit(&arg0);
         }
+    };
+
+    match &command {
+        Command::Help => {
+            print!("{}", usage(&arg0));
+            return 0;
+        }
+        Command::ShortVersion => {
+            println!("shoes {}", env!("SHOES_VERSION"));
+            return 0;
+        }
+        Command::Version => {
+            println!("shoes {}", env!("SHOES_VERSION"));
+            println!("target: {}", env!("SHOES_TARGET"));
+            println!("compiler: {}", env!("SHOES_COMPILER"));
+            return 0;
+        }
+        _ => {}
     }
+
+    let CliOptions {
+        mut num_threads,
+        dry_run,
+        no_reload,
+        log_files,
+    } = options;
 
     let directives = logging::resolve_directives();
     let mut writers: Vec<Box<dyn logging::LogWriter>> = Vec::new();
@@ -172,131 +253,126 @@ fn run() -> i32 {
         return 1;
     }
 
-    if args.first().is_some_and(|s| s == "generate-tendns-txt") {
-        match tendns_generator::generate(&args[1..]) {
-            Ok(txt) => println!("{txt}"),
-            Err(error) => {
-                eprintln!("Tendns TXT generation failed: {error:#}");
-                return 1;
-            }
-        }
-        return 0;
-    }
-
-    if args
-        .first()
-        .is_some_and(|s| s == "generate-vless-encryption")
-    {
-        match crate::vless::encryption::generator::generate(&args[1..]) {
-            Ok((encryption, decryption)) => {
-                println!("encryption: {encryption}");
-                println!("decryption: {}", *decryption);
-            }
-            Err(error) => {
-                eprintln!("VLESS encryption generation failed: {error}");
-                return 1;
-            }
-        }
-        return 0;
-    }
-
-    if args.iter().any(|s| s == "generate-reality-mldsa65-keypair") {
-        match crate::reality::generate_mldsa65_keypair() {
-            Ok((seed, verify)) => {
-                println!("mldsa65_seed: {seed}");
-                println!("mldsa65_verify: {verify}");
-            }
-            Err(error) => {
-                eprintln!("ML-DSA-65 key generation failed: {error}");
-                return 1;
-            }
-        }
-        return 0;
-    }
-
-    if args.iter().any(|s| s == "generate-reality-keypair") {
-        let (private_key, public_key) = generate_keypair().unwrap();
-        println!(
-            "--------------------------------------------------------------------------------"
-        );
-        println!("REALITY private key: {}", private_key);
-        println!("REALITY public key: {}", public_key);
-        println!(
-            "--------------------------------------------------------------------------------"
-        );
-        return 0;
-    }
-
-    if let Some(pos) = args
-        .iter()
-        .position(|s| s == "generate-shadowsocks-2022-password")
-    {
-        let cipher = args.get(pos + 1).map(|s| s.as_str());
-        match cipher {
-            Some(c) => {
-                // Strip 2022-blake3- prefix if present for cipher lookup
-                let base_cipher = match c.strip_prefix("2022-blake3-") {
-                    Some(b) => b,
-                    None => {
-                        eprintln!(
-                            "Password generation is only necessary for shadowsocks 2022 ciphers."
-                        );
-                        return 1;
-                    }
-                };
-                match ShadowsocksCipher::try_from(base_cipher) {
-                    Ok(cipher) => {
-                        let rng = SystemRandom::new();
-                        let mut key_bytes = vec![0u8; cipher.key_len()];
-                        rng.fill(&mut key_bytes).expect("RNG failed");
-                        let password = STANDARD.encode(&key_bytes);
-                        println!(
-                            "--------------------------------------------------------------------------------"
-                        );
-                        println!("Cipher: {}", c);
-                        println!("Password: {}", password);
-                        println!(
-                            "--------------------------------------------------------------------------------"
-                        );
-                    }
-                    Err(_) => {
-                        eprintln!("Unknown cipher: {}", c);
-                        eprintln!("Supported shadowsocks 2022 ciphers:");
-                        eprintln!("  2022-blake3-aes-128-gcm");
-                        eprintln!("  2022-blake3-aes-256-gcm");
-                        eprintln!("  2022-blake3-chacha20-poly1305");
-                        return 1;
-                    }
+    let run_configs = match command {
+        Command::GenerateTendnsTxt(sub_args) => {
+            match tendns_generator::generate(&sub_args) {
+                Ok(txt) => println!("{txt}"),
+                Err(error) => {
+                    eprintln!("Tendns TXT generation failed: {error:#}");
+                    return 1;
                 }
             }
-            None => {
-                eprintln!(
-                    "Usage: {} generate-shadowsocks-2022-password <cipher>",
-                    arg0
-                );
-                eprintln!("Supported shadowsocks 2022 ciphers:");
-                eprintln!("  2022-blake3-aes-128-gcm");
-                eprintln!("  2022-blake3-aes-256-gcm");
-                eprintln!("  2022-blake3-chacha20-poly1305");
-                return 1;
-            }
+            return 0;
         }
-        return 0;
-    }
+        Command::GenerateVlessEncryption(sub_args) => {
+            match crate::vless::encryption::generator::generate(&sub_args) {
+                Ok((encryption, decryption)) => {
+                    println!("encryption: {encryption}");
+                    println!("decryption: {}", *decryption);
+                }
+                Err(error) => {
+                    eprintln!("VLESS encryption generation failed: {error}");
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        Command::GenerateRealityMldsa65Keypair => {
+            match crate::reality::generate_mldsa65_keypair() {
+                Ok((seed, verify)) => {
+                    println!("mldsa65_seed: {seed}");
+                    println!("mldsa65_verify: {verify}");
+                }
+                Err(error) => {
+                    eprintln!("ML-DSA-65 key generation failed: {error}");
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        Command::GenerateRealityKeypair => {
+            let (private_key, public_key) = generate_keypair().unwrap();
+            println!(
+                "--------------------------------------------------------------------------------"
+            );
+            println!("REALITY private key: {}", private_key);
+            println!("REALITY public key: {}", public_key);
+            println!(
+                "--------------------------------------------------------------------------------"
+            );
+            return 0;
+        }
+        Command::GenerateShadowsocks2022Password(cipher) => {
+            match cipher.as_deref() {
+                Some(c) => {
+                    // Strip 2022-blake3- prefix if present for cipher lookup
+                    let base_cipher = match c.strip_prefix("2022-blake3-") {
+                        Some(b) => b,
+                        None => {
+                            eprintln!(
+                                "Password generation is only necessary for shadowsocks 2022 ciphers."
+                            );
+                            return 1;
+                        }
+                    };
+                    match base_cipher.parse::<ShadowsocksCipher>() {
+                        Ok(cipher) => {
+                            let rng = SystemRandom::new();
+                            let mut key_bytes = vec![0u8; cipher.key_len()];
+                            rng.fill(&mut key_bytes).expect("RNG failed");
+                            let password = STANDARD.encode(&key_bytes);
+                            println!(
+                                "--------------------------------------------------------------------------------"
+                            );
+                            println!("Cipher: {}", c);
+                            println!("Password: {}", password);
+                            println!(
+                                "--------------------------------------------------------------------------------"
+                            );
+                        }
+                        Err(_) => {
+                            eprintln!("Unknown cipher: {}", c);
+                            eprintln!("Supported shadowsocks 2022 ciphers:");
+                            eprintln!("  2022-blake3-aes-128-gcm");
+                            eprintln!("  2022-blake3-aes-256-gcm");
+                            eprintln!("  2022-blake3-chacha20-poly1305");
+                            return 1;
+                        }
+                    }
+                }
+                None => {
+                    eprintln!(
+                        "Usage: {} generate-shadowsocks-2022-password <cipher>",
+                        arg0
+                    );
+                    eprintln!("Supported shadowsocks 2022 ciphers:");
+                    eprintln!("  2022-blake3-aes-128-gcm");
+                    eprintln!("  2022-blake3-aes-256-gcm");
+                    eprintln!("  2022-blake3-chacha20-poly1305");
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        Command::GenerateVlessUserId => {
+            let uuid = uuid_util::generate_uuid();
+            println!(
+                "--------------------------------------------------------------------------------"
+            );
+            println!("VLESS/VMESS User ID: {}", uuid);
+            println!(
+                "--------------------------------------------------------------------------------"
+            );
+            return 0;
+        }
+        Command::CleanupTun => None,
+        Command::Run(configs) => Some(configs),
+        Command::Help | Command::ShortVersion | Command::Version => unreachable!(),
+    };
+    let cleanup_tun = run_configs.is_none();
+    let mut args = run_configs.unwrap_or_default();
 
-    if args.iter().any(|s| s == "generate-vless-user-id") {
-        let uuid = uuid_util::generate_uuid();
-        println!(
-            "--------------------------------------------------------------------------------"
-        );
-        println!("VLESS/VMESS User ID: {}", uuid);
-        println!(
-            "--------------------------------------------------------------------------------"
-        );
-        return 0;
-    }
-
-    if args.is_empty() {
+    if args.is_empty() && !cleanup_tun {
         println!("No config specified, assuming loading from file config.shoes.yaml");
         args.push("config.shoes.yaml".to_string())
     }
@@ -337,7 +413,7 @@ fn run() -> i32 {
 
     let result = runtime.block_on(async {
         #[cfg(target_os = "linux")]
-        if !dry_run && args.len() == 1 && args[0] == "cleanup-tun" {
+        if cleanup_tun {
             return crate::desktop::cleanup().await;
         }
         process::run(args, dry_run, no_reload).await
@@ -351,4 +427,241 @@ fn run() -> i32 {
     };
     runtime.shutdown_timeout(std::time::Duration::from_secs(5));
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn run_case(dry_run: bool, num_threads: usize, configs: &[&str]) -> Result<ParsedArgs, String> {
+        Ok(ParsedArgs {
+            options: CliOptions {
+                dry_run,
+                num_threads,
+                ..CliOptions::default()
+            },
+            command: Command::Run(strings(configs)),
+        })
+    }
+
+    fn command(command: Command) -> Result<ParsedArgs, String> {
+        Ok(ParsedArgs {
+            options: CliOptions::default(),
+            command,
+        })
+    }
+
+    #[test]
+    fn argument_lists_map_to_expected_actions() {
+        let cases: Vec<(&str, Vec<&str>, Result<ParsedArgs, String>)> = vec![
+            ("long help", vec!["--help"], command(Command::Help)),
+            ("short help", vec!["-h"], command(Command::Help)),
+            (
+                "help ignores trailing invalid flag",
+                vec!["--help", "--bogus"],
+                command(Command::Help),
+            ),
+            (
+                "unknown option",
+                vec!["--bogus"],
+                Err("Invalid argument: --bogus".into()),
+            ),
+            (
+                "missing threads",
+                vec!["--threads"],
+                Err("Missing threads argument.".into()),
+            ),
+            (
+                "missing log file",
+                vec!["-l"],
+                Err("Missing log-file argument.".into()),
+            ),
+            ("short version", vec!["-V"], command(Command::ShortVersion)),
+            ("long version", vec!["--version"], command(Command::Version)),
+            (
+                "version subcommand",
+                vec!["version"],
+                command(Command::Version),
+            ),
+            (
+                "version subcommand after options",
+                vec!["-l", "out.log", "version"],
+                Ok(ParsedArgs {
+                    options: CliOptions {
+                        log_files: strings(&["out.log"]),
+                        ..CliOptions::default()
+                    },
+                    command: Command::Version,
+                }),
+            ),
+            (
+                "version as second config",
+                vec!["a.yaml", "version"],
+                run_case(false, 0, &["a.yaml", "version"]),
+            ),
+            (
+                "check version treats version as config",
+                vec!["check", "version"],
+                run_case(true, 0, &["version"]),
+            ),
+            (
+                "check check treats check as config",
+                vec!["check", "check"],
+                run_case(true, 0, &["check"]),
+            ),
+            (
+                "check options then subcommand-named config",
+                vec!["check", "-t", "1", "version"],
+                run_case(true, 1, &["version"]),
+            ),
+            ("dry run flag alone", vec!["-d"], run_case(true, 0, &[])),
+            (
+                "check alias with following option",
+                vec!["check", "-t", "1", "a.yaml"],
+                run_case(true, 1, &["a.yaml"]),
+            ),
+            (
+                "check subcommand after options",
+                vec!["-t", "1", "check", "a.yaml"],
+                run_case(true, 1, &["a.yaml"]),
+            ),
+            (
+                "check as second config",
+                vec!["a.yaml", "check"],
+                run_case(false, 0, &["a.yaml", "check"]),
+            ),
+            (
+                "reality keypair after log option",
+                vec!["-l", "out.log", "generate-reality-keypair"],
+                Ok(ParsedArgs {
+                    options: CliOptions {
+                        log_files: strings(&["out.log"]),
+                        ..CliOptions::default()
+                    },
+                    command: Command::GenerateRealityKeypair,
+                }),
+            ),
+            (
+                "reality keypair after dry run option",
+                vec!["-d", "generate-reality-keypair"],
+                Ok(ParsedArgs {
+                    options: CliOptions {
+                        dry_run: true,
+                        ..CliOptions::default()
+                    },
+                    command: Command::GenerateRealityKeypair,
+                }),
+            ),
+            (
+                "mldsa keypair subcommand",
+                vec!["generate-reality-mldsa65-keypair"],
+                command(Command::GenerateRealityMldsa65Keypair),
+            ),
+            (
+                "vless user id subcommand",
+                vec!["generate-vless-user-id"],
+                command(Command::GenerateVlessUserId),
+            ),
+            (
+                "ss password with cipher",
+                vec![
+                    "generate-shadowsocks-2022-password",
+                    "2022-blake3-aes-256-gcm",
+                ],
+                command(Command::GenerateShadowsocks2022Password(Some(
+                    "2022-blake3-aes-256-gcm".into(),
+                ))),
+            ),
+            (
+                "ss password without cipher",
+                vec!["generate-shadowsocks-2022-password"],
+                command(Command::GenerateShadowsocks2022Password(None)),
+            ),
+            (
+                "vless encryption forwards own flags",
+                vec!["generate-vless-encryption", "--auth", "x25519"],
+                command(Command::GenerateVlessEncryption(strings(&[
+                    "--auth", "x25519",
+                ]))),
+            ),
+            (
+                "tendns txt forwards own flags",
+                vec!["generate-tendns-txt", "--name", "example.com"],
+                command(Command::GenerateTendnsTxt(strings(&[
+                    "--name",
+                    "example.com",
+                ]))),
+            ),
+            (
+                "cleanup tun first after options",
+                vec!["-l", "-", "cleanup-tun"],
+                Ok(ParsedArgs {
+                    options: CliOptions {
+                        log_files: strings(&["-"]),
+                        ..CliOptions::default()
+                    },
+                    command: if cfg!(target_os = "linux") {
+                        Command::CleanupTun
+                    } else {
+                        Command::Run(strings(&["cleanup-tun"]))
+                    },
+                }),
+            ),
+            (
+                "dry run cleanup tun is a config",
+                vec!["--dry-run", "-t", "1", "cleanup-tun"],
+                run_case(true, 1, &["cleanup-tun"]),
+            ),
+            (
+                "check cleanup tun is a config",
+                vec!["check", "-t", "1", "cleanup-tun"],
+                run_case(true, 1, &["cleanup-tun"]),
+            ),
+            (
+                "no config defaults to empty run configs",
+                vec!["--no-reload"],
+                Ok(ParsedArgs {
+                    options: CliOptions {
+                        no_reload: true,
+                        ..CliOptions::default()
+                    },
+                    command: Command::Run(Vec::new()),
+                }),
+            ),
+        ];
+
+        for (name, args, expected) in cases {
+            let actual = parse_args(strings(&args));
+            assert_eq!(actual, expected, "case {name}: args {args:?}");
+        }
+
+        let invalid_threads = parse_args(strings(&["-t", "two"]));
+        assert!(
+            invalid_threads
+                .as_ref()
+                .is_err_and(|error| error.starts_with("Invalid thread count: ")),
+            "unexpected result: {invalid_threads:?}"
+        );
+    }
+
+    #[test]
+    fn generator_names_after_a_config_stay_config_paths() {
+        for name in [
+            "generate-reality-keypair",
+            "generate-reality-mldsa65-keypair",
+            "generate-shadowsocks-2022-password",
+            "generate-vless-user-id",
+            "generate-vless-encryption",
+        ] {
+            let tail = ["a.yaml", name, "2022-blake3-aes-256-gcm"];
+            assert_eq!(parse_args(strings(&tail)), run_case(false, 0, &tail));
+            let mut check = vec!["check"];
+            check.extend(&tail[1..]);
+            assert_eq!(parse_args(strings(&check)), run_case(true, 0, &tail[1..]));
+        }
+    }
 }

@@ -7,11 +7,12 @@ mod offload_failure;
 #[path = "tun_kernel/clash_api.rs"]
 mod clash_api;
 
-use shoes_test_support::test_fixture::{
-    ProcessGuard, RouteGuard, add_route_via_device, start_shoes_server_with_sudo,
-};
 use shoes_test_support::test_servers::{
     start_tcp_stream_echo_server, start_udp_echo_server_with_suffix,
+};
+use shoes_test_support::{
+    HANG_LIMIT,
+    test_fixture::{ProcessGuard, RouteGuard, add_route_via_device, start_shoes_server_with_sudo},
 };
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -137,7 +138,7 @@ impl KernelTun {
             offload = offload.map_or("null", |enabled| if enabled { "true" } else { "false" }),
         );
         let (process, config) = start(&config)?;
-        timeout(Duration::from_secs(10), async {
+        timeout(HANG_LIMIT, async {
             loop {
                 if let Ok(addresses) = run_ip(&["-j", "-4", "address", "show", "dev", &name]) {
                     let devices: serde_json::Value = serde_json::from_str(&addresses).unwrap();
@@ -313,7 +314,7 @@ async fn reload_removes_tun_and_active_upstreams_without_exiting() -> io::Result
                 );
                 drop(reservation);
                 std::fs::write(tun._config.path(), replacement)?;
-                timeout(Duration::from_secs(10), async {
+                timeout(HANG_LIMIT, async {
                     while interface.try_exists()? {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
@@ -325,7 +326,7 @@ async fn reload_removes_tun_and_active_upstreams_without_exiting() -> io::Result
                     Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
                     result => panic!("upstream not closed on shutdown: {result:?}"),
                 }
-                let mut replacement = timeout(Duration::from_secs(5), async {
+                let mut replacement = timeout(HANG_LIMIT, async {
                     loop {
                         if let Ok(stream) = TcpStream::connect(address).await {
                             return io::Result::Ok(stream);
@@ -370,7 +371,7 @@ async fn reload_recreates_same_named_tun_and_routes_new_connections() -> io::Res
                     serde_yaml::to_string(&config).map_err(io::Error::other)?,
                 )?;
 
-                timeout(Duration::from_secs(10), async {
+                timeout(HANG_LIMIT, async {
                     loop {
                         if let Ok(addresses) =
                             run_ip(&["-j", "-4", "address", "show", "dev", &tun.name])
@@ -467,7 +468,7 @@ async fn link_down_drops_replies_and_recovers_without_restarting() -> io::Result
                 run_ip(&["link", "set", &tun.name, "down"])?;
                 upstream.write_all(b"during").await?;
                 // The kernel increments rx_dropped before returning EIO for a down TUN.
-                timeout(Duration::from_secs(5), async {
+                timeout(HANG_LIMIT, async {
                     while dropped()? == before {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
@@ -601,8 +602,7 @@ fn payload(flow: usize, sequence: usize, size: usize) -> Vec<u8> {
 async fn udp_exchange(socket: &UdpSocket, target: SocketAddr, data: &[u8]) -> io::Result<()> {
     assert_eq!(socket.send_to(data, target).await?, data.len());
     let mut received = vec![0; data.len() + 1];
-    let (length, source) =
-        timeout(Duration::from_secs(5), socket.recv_from(&mut received)).await??;
+    let (length, source) = timeout(HANG_LIMIT, socket.recv_from(&mut received)).await??;
     assert_eq!(source, target);
     assert_eq!(&received[..length], data);
     Ok(())

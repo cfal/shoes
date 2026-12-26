@@ -90,7 +90,7 @@ fn build(
         panic!()
     };
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
-    let chain = crate::tcp::chain_builder::try_build_client_proxy_chain(
+    let chain = crate::tcp_factory::chain_builder::try_build_client_proxy_chain(
         client_chains.iter().next().unwrap().hops.clone(),
         resolver.clone(),
     )
@@ -165,7 +165,7 @@ async fn exercise() {
         .unwrap()
         .into();
     let downstream: Arc<dyn ProxyConnector> =
-        crate::tcp::proxy_connector_impl::create_proxy_connector(
+        crate::tcp_factory::proxy_connector_impl::create_proxy_connector(
             crate::config::test_support::from_json(json!({
                 "address": "192.0.2.100:80", "protocol": {"type": "socks"}
             }))

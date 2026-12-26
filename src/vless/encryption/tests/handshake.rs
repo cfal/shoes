@@ -1,6 +1,7 @@
 use super::*;
 use crate::async_stream::AsyncPing;
 use crate::vless::encryption::tests::fixture_pair;
+use shoes_test_support::HANG_LIMIT;
 use std::{
     pin::Pin,
     task::{Context, Poll},
@@ -108,7 +109,7 @@ async fn every_fresh_control_field_is_authenticated_before_use() {
             } else {
                 right.corrupt = Some(field);
             }
-            let (c, s) = tokio::time::timeout(Duration::from_secs(2), async {
+            let (c, s) = tokio::time::timeout(HANG_LIMIT, async {
                 tokio::join!(
                     async {
                         let mut stream = client.handshake(left).await?;
@@ -177,7 +178,7 @@ async fn cancellation_before_authenticating_server_flight_never_publishes_a_tick
             } else {
                 right.stop = Some((field, notify.clone()));
             }
-            tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 let client_run = async {
                     let mut stream = client.handshake(left).await?;
                     stream.read_u8().await
@@ -212,7 +213,7 @@ async fn cancelling_server_padding_read_preserves_authenticated_client_ticket() 
         let (mut left, mut right) = (FaultRead::new(left), FaultRead::new(right));
         left.stop = Some((SERVER_FIELDS[3] + 1, client_stopped.clone()));
         right.stop = Some((field, server_stopped.clone()));
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let client_run = async {
                 let mut stream = client.handshake(left).await?;
                 stream.read_u8().await
@@ -238,7 +239,7 @@ async fn cancelling_server_padding_read_preserves_authenticated_client_ticket() 
         );
 
         let (left, right) = tokio::io::duplex(8192);
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             tokio::join!(
                 async {
                     let mut stream = client.handshake(left).await.unwrap();
@@ -320,7 +321,7 @@ async fn extended_ephemeral_offer_authenticates_but_only_standard_keys_derive_re
             stream.read_exact(&mut bytes).await.unwrap();
             assert_eq!(&bytes, b"extended offer");
         };
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             tokio::join!(client_run, server_run);
         })
         .await

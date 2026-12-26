@@ -19,7 +19,7 @@ protocol:
   type: tls
 
   # Standard TLS targets (by SNI)
-  tls_targets:                 # Aliases: sni_targets, targets
+  tls_targets:
     "example.com":
       cert: string             # Certificate (path or named PEM)
       key: string              # Private key (path or named PEM)
@@ -32,7 +32,7 @@ protocol:
       override_rules: [RuleConfig] # Optional rule override
 
   # Default TLS target (for unmatched/no SNI)
-  default_tls_target:          # Aliases: default_target
+  default_tls_target:
     cert: string
     key: string
     # ... same fields as tls_targets

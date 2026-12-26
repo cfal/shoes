@@ -3,7 +3,7 @@
   transport: tcp
   protocol:
     type: tls
-    sni_targets:
+    tls_targets:
       # Clients requesting SNI google.com will get forwarded to the vmess server
       google.com:
         cert: cert.pem

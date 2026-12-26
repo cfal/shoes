@@ -6,6 +6,7 @@
 //! Device creation and the long idle test are ignored and must be selected explicitly.
 
 use shoes_test_support as common;
+use shoes_test_support::HANG_LIMIT;
 
 use std::time::Duration;
 
@@ -354,7 +355,7 @@ async fn test_tun_tcp_idle_connection() -> Result<(), Box<dyn std::error::Error>
     tokio::time::sleep(Duration::from_secs(1)).await;
     let _route = add_route_via_device("10.200.249.2/32", "shoes_idle")?;
     let mut stream = timeout(
-        Duration::from_secs(5),
+        HANG_LIMIT,
         TcpStream::connect(("10.200.249.2", echo.local_addr().port())),
     )
     .await??;
@@ -364,7 +365,7 @@ async fn test_tun_tcp_idle_connection() -> Result<(), Box<dyn std::error::Error>
             eprintln!("[TEST] Waiting 6 minutes to test idle connection survival...");
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             stream.write_all(message).await?;
             let mut reply = [0; 11];
             stream.read_exact(&mut reply).await?;
@@ -682,11 +683,8 @@ async fn test_tun_udp_vless_echo() -> Result<(), Box<dyn std::error::Error>> {
 
     // Wait for response
     let mut response_buf = vec![0u8; 65536];
-    let recv_result = tokio::time::timeout(
-        Duration::from_secs(10),
-        test_socket.recv_from(&mut response_buf),
-    )
-    .await;
+    let recv_result =
+        tokio::time::timeout(HANG_LIMIT, test_socket.recv_from(&mut response_buf)).await;
 
     match recv_result {
         Ok(Ok((n, addr))) => {
@@ -1156,34 +1154,29 @@ async fn test_tun_udp_multi_local_address() -> Result<(), Box<dyn std::error::Er
     let mut received = [false; 3];
     let mut response_buf = vec![0u8; 65536];
 
-    for _ in 0..3 {
-        // Try to receive from any socket that has data
-        for (i, socket) in sockets.iter().enumerate() {
-            match tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut response_buf))
-                .await
-            {
-                Ok(Ok((n, _addr))) => {
-                    let response = String::from_utf8_lossy(&response_buf[..n]);
-                    eprintln!("[TEST] App {} received: {}", i, response);
+    for (i, socket) in sockets.iter().enumerate() {
+        match tokio::time::timeout(HANG_LIMIT, socket.recv_from(&mut response_buf)).await {
+            Ok(Ok((n, _addr))) => {
+                let response = String::from_utf8_lossy(&response_buf[..n]);
+                eprintln!("[TEST] App {} received: {}", i, response);
 
-                    // Verify response contains correct app ID
-                    let expected_msg = format!("App{}", i);
-                    assert!(
-                        response.contains(&expected_msg),
-                        "App {} received wrong response: {} (expected to contain {})",
-                        i,
-                        response,
-                        expected_msg
-                    );
+                // Verify response contains correct app ID
+                let expected_msg = format!("App{}", i);
+                assert!(
+                    response.contains(&expected_msg),
+                    "App {} received wrong response: {} (expected to contain {})",
+                    i,
+                    response,
+                    expected_msg
+                );
 
-                    received[i] = true;
-                }
-                Ok(Err(e)) => {
-                    eprintln!("[TEST] App {} recv error: {}", i, e);
-                }
-                Err(_) => {
-                    // Timeout, try next socket
-                }
+                received[i] = true;
+            }
+            Ok(Err(e)) => {
+                eprintln!("[TEST] App {} recv error: {}", i, e);
+            }
+            Err(_) => {
+                eprintln!("[TEST] App {} timed out", i);
             }
         }
     }
@@ -1348,12 +1341,7 @@ async fn test_tun_udp_multi_destination() -> Result<(), Box<dyn std::error::Erro
     let mut response_buf = vec![0u8; 65536];
 
     for _ in 0..3 {
-        match tokio::time::timeout(
-            Duration::from_secs(5),
-            test_socket.recv_from(&mut response_buf),
-        )
-        .await
-        {
+        match tokio::time::timeout(HANG_LIMIT, test_socket.recv_from(&mut response_buf)).await {
             Ok(Ok((n, addr))) => {
                 let response = String::from_utf8_lossy(&response_buf[..n]);
                 eprintln!("[TEST] Received from {}: {}", addr, response);
@@ -1530,7 +1518,7 @@ async fn test_tun_udp_stress() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 while !pending.is_empty() {
                     let (length, source) = test_socket.recv_from(&mut response_buf).await?;
                     if source != dest {

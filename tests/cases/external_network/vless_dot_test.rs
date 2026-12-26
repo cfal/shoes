@@ -180,7 +180,7 @@ async fn test_dot_direct_no_proxy() -> Result<(), Box<dyn std::error::Error>> {
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(
-        rustls::ClientConfig::builder()
+        shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
             .with_root_certificates(root_store)
             .with_no_client_auth(),
     ));
@@ -352,7 +352,7 @@ async fn test_shoes_vless_vision_dot_cloudflare() -> Result<(), Box<dyn std::err
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(
-        rustls::ClientConfig::builder()
+        shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
             .with_root_certificates(root_store)
             .with_no_client_auth(),
     ));

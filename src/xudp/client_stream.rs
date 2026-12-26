@@ -2,7 +2,7 @@ use std::io::{self, ErrorKind};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::frame::{FrameMetadata, FrameOption, SessionStatus, TargetNetwork};
@@ -11,6 +11,7 @@ use crate::async_stream::{
     AsyncFlushMessage, AsyncMessageStream, AsyncPing, AsyncReadMessage, AsyncShutdownMessage,
     AsyncStream, AsyncWriteMessage,
 };
+use crate::drain::poll_drain_bytes;
 
 // Xray reserves 666 bytes for metadata in its 8192-byte outbound buffer.
 const MAX_OUTBOUND_PAYLOAD: usize = 8192 - 666;
@@ -40,17 +41,6 @@ impl XudpClientStream {
             closing: false,
         }
     }
-
-    fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while !self.write.is_empty() {
-            let count = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.write))?;
-            if count == 0 {
-                return Poll::Ready(Err(ErrorKind::WriteZero.into()));
-            }
-            self.write.advance(count);
-        }
-        Poll::Ready(Ok(()))
-    }
 }
 
 impl AsyncWriteMessage for XudpClientStream {
@@ -70,7 +60,7 @@ impl AsyncWriteMessage for XudpClientStream {
         if data.is_empty() {
             return Poll::Ready(Ok(()));
         }
-        ready!(this.drain(cx))?;
+        ready!(poll_drain_bytes(&mut this.inner, cx, &mut this.write))?;
         let mut frame = BytesMut::new();
         FrameMetadata {
             session_id: 0,
@@ -153,20 +143,18 @@ impl AsyncReadMessage for XudpClientStream {
 impl AsyncFlushMessage for XudpClientStream {
     fn poll_flush_message(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.drain(cx))?;
+        ready!(poll_drain_bytes(&mut this.inner, cx, &mut this.write))?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 }
 
 impl AsyncShutdownMessage for XudpClientStream {
-    fn poll_shutdown_message(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        if !self.closing {
-            ready!(self.drain(cx))?;
-            self.closing = true;
-            if self.started {
+    fn poll_shutdown_message(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if !this.closing {
+            ready!(poll_drain_bytes(&mut this.inner, cx, &mut this.write))?;
+            this.closing = true;
+            if this.started {
                 FrameMetadata {
                     session_id: 0,
                     status: SessionStatus::End,
@@ -174,11 +162,11 @@ impl AsyncShutdownMessage for XudpClientStream {
                     target: None,
                     network: None,
                 }
-                .encode(&mut self.write)?;
+                .encode(&mut this.write)?;
             }
         }
-        ready!(self.as_mut().poll_flush_message(cx))?;
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        ready!(Pin::new(&mut *this).poll_flush_message(cx))?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -196,12 +184,13 @@ impl AsyncMessageStream for XudpClientStream {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use std::future::poll_fn;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn new_keep_end_survive_backpressure_without_duplicate_messages() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let (inner, mut peer) = tokio::io::duplex(3);
             let target = NetLocation::from_str("127.0.0.1:443", None).unwrap();
             let mut stream = XudpClientStream::new(Box::new(inner), target);
@@ -249,7 +238,7 @@ mod tests {
 
     #[tokio::test]
     async fn fragmented_responses_keep_small_buffer_data_and_skip_controls() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let (inner, mut peer) = tokio::io::duplex(1);
             let mut stream = XudpClientStream::new(Box::new(inner), NetLocation::UNSPECIFIED);
             let writer = tokio::spawn(async move {
@@ -309,3 +298,6 @@ mod tests {
         assert_eq!(stream.write[4], SessionStatus::New as u8);
     }
 }
+
+#[cfg(test)]
+include!("client_stream_contract.rs");

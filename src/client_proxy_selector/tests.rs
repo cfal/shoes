@@ -1014,7 +1014,7 @@ fn mock_resolver() -> Arc<dyn Resolver> {
 // Rule-matching fixtures use a single direct chain; rotation is tested in client_proxy_chain.
 fn mock_chain_group() -> ClientChainGroup {
     use crate::resolver::NativeResolver;
-    use crate::tcp::chain_builder::build_direct_chain_group;
+    use crate::tcp_factory::chain_builder::build_direct_chain_group;
     let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
     build_direct_chain_group(resolver)
 }

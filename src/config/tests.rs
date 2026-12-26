@@ -208,3 +208,26 @@ async fn representative_examples_pass_native_validation() {
         assert!(!validated.configs.is_empty(), "{example}");
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn path_permissions_loader_preserves_leading_zero_octal_modes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.yaml");
+    let paths = [path.to_str().unwrap().to_owned()];
+    for mode in ["0600", "\"0600\"", "600", "0o600"] {
+        std::fs::write(&path, format!(
+            "- path: listener.sock\n  protocol: {{type: socks}}\n  path_permissions: {{mode: {mode}}}\n"
+        )).unwrap();
+        let configs = load_configs(&paths).await;
+        if matches!(mode, "600" | "0o600") {
+            assert!(configs.is_err(), "{mode}");
+            continue;
+        }
+        let validated = compile_configs(configs.unwrap()).await.unwrap();
+        let super::ResolvedConfig::Server(server) = &validated.configs[0] else {
+            panic!()
+        };
+        assert_eq!(server.path_permissions.unwrap().mode.unwrap().0, 0o600);
+    }
+}

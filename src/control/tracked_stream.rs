@@ -257,6 +257,7 @@ impl AsyncMessageStream for TrackedMessageStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -414,12 +415,12 @@ mod tests {
         let relay = tokio::spawn(crate::tcp::tcp_server::run_udp_copy(
             inbound, outbound, false, false,
         ));
-        tokio::time::timeout(Duration::from_secs(1), blocked.notified())
+        tokio::time::timeout(HANG_LIMIT, blocked.notified())
             .await
             .unwrap();
         assert_eq!(entry.counters.totals(), (0, 7));
         entry.cancel.cancel();
-        let error = tokio::time::timeout(Duration::from_secs(1), relay)
+        let error = tokio::time::timeout(HANG_LIMIT, relay)
             .await
             .unwrap()
             .unwrap()
@@ -448,11 +449,11 @@ mod tests {
         let relay = tokio::spawn(crate::tcp::tcp_server::run_udp_copy(
             inbound, outbound, false, false,
         ));
-        tokio::time::timeout(Duration::from_secs(1), shutdown_started.notified())
+        tokio::time::timeout(HANG_LIMIT, shutdown_started.notified())
             .await
             .unwrap();
         entry.cancel.cancel();
-        let error = tokio::time::timeout(Duration::from_secs(1), relay)
+        let error = tokio::time::timeout(HANG_LIMIT, relay)
             .await
             .unwrap()
             .unwrap()
@@ -468,8 +469,13 @@ mod tests {
         let mut tracked = TrackedStream::new(Box::new(outbound), guard);
         let (mut inbound, mut client) = tokio::io::duplex(4);
         let relay = tokio::spawn(async move {
-            crate::copy_bidirectional::copy_bidirectional(&mut inbound, &mut tracked, false, false)
-                .await
+            crate::copy_bidirectional::copy_spliceable(
+                &mut inbound,
+                &mut tracked,
+                false,
+                Some(crate::util::SHUTDOWN_TIMEOUT),
+            )
+            .await
         });
         let exchange = async {
             let send = async {
@@ -491,12 +497,10 @@ mod tests {
             };
             tokio::join!(send, receive);
         };
-        tokio::time::timeout(Duration::from_secs(2), exchange)
-            .await
-            .unwrap();
+        tokio::time::timeout(HANG_LIMIT, exchange).await.unwrap();
         assert_eq!(entry.counters.totals(), (14, 13));
         entry.cancel.cancel();
-        let error = tokio::time::timeout(Duration::from_secs(1), relay)
+        let error = tokio::time::timeout(HANG_LIMIT, relay)
             .await
             .unwrap()
             .unwrap()
@@ -524,8 +528,13 @@ mod tests {
         let mut tracked = TrackedStream::new(Box::new(outbound), guard);
         assert!(tracked.plain_tcp().is_some());
         let relay = tokio::spawn(async move {
-            crate::copy_bidirectional::copy_bidirectional(&mut inbound, &mut tracked, false, false)
-                .await
+            crate::copy_bidirectional::copy_spliceable(
+                &mut inbound,
+                &mut tracked,
+                false,
+                Some(crate::util::SHUTDOWN_TIMEOUT),
+            )
+            .await
         });
         let payload = vec![37; 1024 * 1024];
         let exchange = async {
@@ -543,14 +552,12 @@ mod tests {
             client.read_exact(&mut reply).await.unwrap();
             assert_eq!(&reply, b"reply");
         };
-        tokio::time::timeout(Duration::from_secs(5), exchange)
-            .await
-            .unwrap();
+        tokio::time::timeout(HANG_LIMIT, exchange).await.unwrap();
         assert_eq!(entry.counters.totals(), (payload.len() as u64, 5));
         assert!(crate::splice::TEST_SPLICED_BYTES.get() > 0);
         entry.cancel.cancel();
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), relay)
+            tokio::time::timeout(HANG_LIMIT, relay)
                 .await
                 .unwrap()
                 .unwrap()
@@ -560,3 +567,24 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::bytes(|a, b| (
+        TrackedStream::new(Box::new(a), super::flows::test_guard()),
+        TrackedStream::new(Box::new(b), super::flows::test_guard())
+    ))
+);
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    message_stream_contract,
+    crate::stream_contract::messages(
+        |s| TrackedMessageStream::new(
+            Box::new(crate::vless::VlessMessageStream::new(s)),
+            super::flows::test_guard()
+        ),
+        65535
+    )
+);

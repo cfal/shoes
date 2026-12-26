@@ -133,7 +133,7 @@ pub(crate) fn validate_early_data(
     for (name, value) in headers.into_iter().flatten() {
         let name = http::header::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| invalid("invalid WebSocket matching header name"))?;
-        http::HeaderValue::from_str(value)
+        http::HeaderValue::from_bytes(value.as_bytes())
             .map_err(|_| invalid("invalid WebSocket matching header value"))?;
         if !names.insert(name.clone()) || early.header.as_deref() == Some(name.as_str()) {
             return Err(invalid("duplicate or conflicting WebSocket header"));
@@ -231,6 +231,11 @@ mod tests {
                     .is_err()
             );
         }
+        let mut headers = host.clone();
+        headers.insert("X-Token".into(), "caf\u{e9}".into());
+        for server in [false, true] {
+            assert!(validate_early_data(Some("/ws"), Some(&headers), 32, None, server).is_ok());
+        }
         for authority in ["", "http://example.test", "user@example.test", "a b"] {
             let headers = HashMap::from_iter([("Host".into(), authority.into())]);
             assert!(
@@ -309,13 +314,17 @@ mod tests {
                 value["early_data_header_name"] = "Sec-WebSocket-Protocol".into();
             }
             let config: crate::config::ClientProxyConfig = serde_json::from_value(value).unwrap();
-            let serialized = serde_json::to_value(config).unwrap();
+            let mut serialized = serde_json::to_value(config).unwrap();
             assert_eq!(serialized.get("max_early_data").is_some(), enabled);
             assert_eq!(
                 serialized
                     .get("early_data_header_name")
                     .and_then(|v| v.as_str()),
                 enabled.then_some("Sec-WebSocket-Protocol")
+            );
+            assert_eq!(
+                serialized.as_object_mut().unwrap().remove("type"),
+                Some(serde_json::json!("websocket"))
             );
             let config: crate::config::WebsocketServerConfig =
                 serde_json::from_value(serialized).unwrap();

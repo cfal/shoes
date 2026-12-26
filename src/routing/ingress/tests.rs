@@ -7,6 +7,7 @@ use crate::resolver::{DnsExchangeFuture, ResolveFuture};
 use crate::rules::{Compiler, Expression, Network, Protocol};
 use hickory_resolver::proto::op::{Message, Query, ResponseCode};
 use hickory_resolver::proto::rr::{Name, RecordType};
+use shoes_test_support::HANG_LIMIT;
 use std::pin::Pin;
 use tokio::io::ReadBuf;
 
@@ -82,7 +83,9 @@ impl PacketMode {
             Self::Socks => crate::socks_handler::write_location_to_vec(target).unwrap(),
             Self::Uot => {
                 let mut bytes = vec![0; 260];
-                let len = crate::uot::uot_common::write_uot_address(&mut bytes, target).unwrap();
+                let len = crate::uot::PacketAddress::UOT
+                    .write(&mut bytes, target)
+                    .unwrap();
                 bytes.truncate(len);
                 bytes
             }
@@ -197,7 +200,7 @@ impl UdpFixture {
                 false,
                 ConnectAction::new_allow(
                     Some(destination),
-                    crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                    crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone()),
                 ),
             ));
             if case == UdpCase::StunHostname {
@@ -297,6 +300,38 @@ async fn policy_block_is_distinct_from_transport_permission_denial() {
         io::ErrorKind::PermissionDenied,
         "outbound handshake rejected"
     )));
+}
+
+#[derive(Debug)]
+pub(crate) struct DeniedResolver;
+
+impl Resolver for DeniedResolver {
+    fn resolve_location(&self, _: &NetLocation) -> ResolveFuture {
+        Box::pin(async { Err(io::ErrorKind::PermissionDenied.into()) })
+    }
+}
+
+pub(crate) fn ip_rule_selector() -> Arc<ClientProxySelector> {
+    udp_failure_selector(
+        Expression::IpCidr(vec!["192.0.2.0/24".into()]),
+        io::ErrorKind::ConnectionRefused,
+    )
+}
+
+#[tokio::test]
+async fn resolver_denial_is_not_a_policy_block() {
+    let resolver: Arc<dyn Resolver> = Arc::new(DeniedResolver);
+    let selector = ip_rule_selector();
+    let error = route_udp(
+        &selector,
+        NetLocation::from_str("target.test:443", None).unwrap(),
+        &resolver,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(!is_policy_block(&error));
 }
 
 #[derive(Debug)]
@@ -452,18 +487,19 @@ async fn classified_udp_reaches_flow_metadata_and_notes() {
             (false, crate::sniff::udp::tests::stun_packet(), "", vec![]),
         ] {
             let registry = Arc::new(FlowRegistry::new(true));
-            let group = crate::tcp::chain_builder::build_direct_chain_group(resolver.clone())
-                .with_description(Some(Arc::new(RuleDescription {
-                    payload: "traffic".into(),
-                    proxy: "DIRECT".into(),
-                    context: Some(Arc::new(FlowContext {
-                        registry: registry.clone(),
-                        generation: 1,
-                        inbound: "test".into(),
-                        scope: "root".into(),
-                        protocol: "Socks5".into(),
-                    })),
-                })));
+            let group =
+                crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone())
+                    .with_description(Some(Arc::new(RuleDescription {
+                        payload: "traffic".into(),
+                        proxy: "DIRECT".into(),
+                        context: Some(Arc::new(FlowContext {
+                            registry: registry.clone(),
+                            generation: 1,
+                            inbound: "test".into(),
+                            scope: "root".into(),
+                            protocol: "Socks5".into(),
+                        })),
+                    })));
             let condition = if enabled {
                 Expression::Any(vec![
                     Expression::Protocol(vec![Protocol::Stun, Protocol::Dtls]),
@@ -540,7 +576,7 @@ async fn snell_dns_hostname_replies_are_resolved_before_ip_only_framing() {
         }
     }
 
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let resolver: Arc<dyn Resolver> = Arc::new(DnsAddress);
         let context = Arc::new(DnsContext::new(Default::default(), resolver.clone()).unwrap());
         let selector = Arc::new(
@@ -596,7 +632,7 @@ async fn legacy_replies_preserve_domain_encoded_fake_ips_without_resolution() {
         vec![NetLocationMask::from("encoded.example").unwrap()],
         ConnectAction::new_allow(
             None,
-            crate::tcp::chain_builder::build_direct_chain_group(real.clone()),
+            crate::tcp_factory::chain_builder::build_direct_chain_group(real.clone()),
         ),
     )])
     .with_fake_dns_context(Some(context.clone()))
@@ -652,7 +688,7 @@ async fn restored_target_is_frozen_and_override_to_53_does_not_reintercept() {
         vec![NetLocationMask::from("first.example").unwrap()],
         ConnectAction::new_allow(
             Some(override_address.clone()),
-            crate::tcp::chain_builder::build_direct_chain_group(real.clone()),
+            crate::tcp_factory::chain_builder::build_direct_chain_group(real.clone()),
         ),
     )])
     .with_fake_dns_context(Some(context.clone()))

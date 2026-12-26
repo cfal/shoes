@@ -1,0 +1,12 @@
+# Adds the coverage counters that libFuzzer needs. These are stable codegen options, unlike the
+# sanitizers, so the targets build with the same toolchain as Shoes.
+[build]
+# An explicit target keeps the flags away from build scripts and procedural macros.
+target = "host-tuple"
+rustflags = [
+    "-Cpasses=sancov-module",
+    "-Cllvm-args=-sanitizer-coverage-level=4",
+    "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
+    "-Cllvm-args=-sanitizer-coverage-pc-table",
+    "-Cllvm-args=-sanitizer-coverage-trace-compares",
+]

@@ -4,7 +4,7 @@
   protocol:
     type: tls
     # target for all SNIs
-    default_target:
+    default_tls_target:
       # can be generated using openssl, eg: openssl req -x509 -newkey rsa:4096 -keyout key.pem -out cert.pem -days 365000 -nodes -subj "/CN=localhost"
       cert: cert.pem
       key: key.pem

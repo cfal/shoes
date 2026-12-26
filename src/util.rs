@@ -43,7 +43,11 @@ pub fn allocate_vec(len: usize) -> Vec<u8> {
     vec![0; len]
 }
 
-// a cancellable alternative to AsyncWriteExt::write_all
+/// Writes the whole buffer and returns on the first error.
+///
+/// `AsyncWriteExt::write_all` retries `Interrupted` within one poll. Non-blocking sockets never
+/// report it, and shoes uses it for lasting states such as a retired network, so a stream that
+/// repeats the error would block its thread forever and ignore timeouts.
 #[inline]
 pub async fn write_all<T: AsyncWriteExt + Unpin>(
     stream: &mut T,

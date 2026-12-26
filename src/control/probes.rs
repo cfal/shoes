@@ -196,7 +196,7 @@ impl ProbeTransports {
             return Ok(connector.clone());
         }
         let route = catalog.route(name)?;
-        let chain = crate::tcp::chain_builder::try_build_client_proxy_chain(
+        let chain = crate::tcp_factory::chain_builder::try_build_client_proxy_chain(
             route.hops,
             self.resolver.clone(),
         )?;
@@ -842,7 +842,21 @@ impl ProbeResolver {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn private_name_test_wrapper(inner: Arc<dyn Resolver>) -> Arc<dyn Resolver> {
+    Arc::new(ProbeResolver {
+        inner,
+        target: NetLocation::UNSPECIFIED,
+        forbidden_ranges: Vec::new(),
+        denied: forbidden,
+    })
+}
+
 impl Resolver for ProbeResolver {
+    fn is_private_name(&self, host: &str) -> io::Result<bool> {
+        self.inner.is_private_name(host)
+    }
+
     fn resolve_location(&self, location: &NetLocation) -> crate::resolver::ResolveFuture {
         let resolve = self.inner.resolve_location(location);
         if location != &self.target {

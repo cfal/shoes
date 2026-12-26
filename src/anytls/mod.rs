@@ -14,6 +14,8 @@ mod anytls_client_session;
 mod anytls_padding;
 mod anytls_server_handler;
 mod anytls_server_session;
+#[cfg(test)]
+pub(crate) use anytls_server_session::AnyTlsSession;
 mod anytls_stream;
 mod anytls_types;
 

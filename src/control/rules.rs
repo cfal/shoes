@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use super::catalog::RuleDescription;
 use super::flows::{FlowContext, FlowRegistry};
-use crate::config::client_visit::sorted_targets;
 use crate::config::{
     ResolvedConfig, ResolvedRuleConfig, ResolvedServerProxyConfig, ValidatedConfigs,
 };
@@ -91,81 +90,46 @@ impl Builder {
         scope: &str,
         inherited: &NoneOrSome<ResolvedRuleConfig>,
     ) {
-        match protocol {
-            ResolvedServerProxyConfig::Tls {
-                tls_targets,
-                default_tls_target,
-                shadowtls_targets,
-                reality_targets,
-                ..
-            } => {
-                for (key, target) in sorted_targets(tls_targets) {
-                    let scope = format!("{scope}/tls/{key}");
-                    self.project_target(
-                        &mut target.override_rules,
-                        &mut target.protocol,
-                        inherited,
-                        inbound,
-                        &scope,
-                    );
-                }
-                if let Some(target) = default_tls_target {
-                    let scope = format!("{scope}/tls/default");
-                    self.project_target(
-                        &mut target.override_rules,
-                        &mut target.protocol,
-                        inherited,
-                        inbound,
-                        &scope,
-                    );
-                }
-                for (key, target) in sorted_targets(shadowtls_targets) {
-                    let scope = format!("{scope}/shadowtls/{key}");
-                    self.project_target(
-                        &mut target.override_rules,
-                        &mut target.protocol,
-                        inherited,
-                        inbound,
-                        &scope,
-                    );
-                }
-                for (key, target) in sorted_targets(reality_targets) {
-                    let scope = format!("{scope}/reality/{key}");
-                    self.project_target(
-                        &mut target.override_rules,
-                        &mut target.protocol,
-                        inherited,
-                        inbound,
-                        &scope,
-                    );
+        use crate::config::layers::Layer;
+        for layer in protocol.layers_mut() {
+            match layer {
+                Layer::Tls(name, t) => self.project_target(
+                    &mut t.override_rules,
+                    &mut t.protocol,
+                    inherited,
+                    inbound,
+                    &format!("{scope}/tls/{}", name.unwrap_or("default")),
+                ),
+                Layer::Shadow(name, t) => self.project_target(
+                    &mut t.override_rules,
+                    &mut t.protocol,
+                    inherited,
+                    inbound,
+                    &format!("{scope}/shadowtls/{name}"),
+                ),
+                Layer::Reality(name, t) => self.project_target(
+                    &mut t.override_rules,
+                    &mut t.protocol,
+                    inherited,
+                    inbound,
+                    &format!("{scope}/reality/{name}"),
+                ),
+                Layer::Websocket(i, t) => self.project_target(
+                    &mut t.override_rules,
+                    &mut t.protocol,
+                    inherited,
+                    inbound,
+                    &format!("{scope}/websocket/{i}"),
+                ),
+                Layer::Wrapper(label, p) => {
+                    let path = format!("{scope}/{label}");
+                    if label == "xhttp" {
+                        self.project_target(&mut NoneOrSome::None, p, inherited, inbound, &path)
+                    } else {
+                        self.project_protocol(p, inbound, &path, inherited)
+                    }
                 }
             }
-            ResolvedServerProxyConfig::Websocket { targets } => {
-                for (index, target) in targets.iter_mut().enumerate() {
-                    let scope = format!("{scope}/websocket/{index}");
-                    self.project_target(
-                        &mut target.override_rules,
-                        &mut target.protocol,
-                        inherited,
-                        inbound,
-                        &scope,
-                    );
-                }
-            }
-            ResolvedServerProxyConfig::SudokuMask(config) => self.project_protocol(
-                &mut config.protocol,
-                inbound,
-                &format!("{scope}/sudoku_mask"),
-                inherited,
-            ),
-            ResolvedServerProxyConfig::Xhttp(config) => self.project_target(
-                &mut NoneOrSome::None,
-                &mut config.protocol,
-                inherited,
-                inbound,
-                &format!("{scope}/xhttp"),
-            ),
-            _ => {}
         }
     }
 }
@@ -185,7 +149,12 @@ pub fn inbound_type(protocol: &ResolvedServerProxyConfig) -> &'static str {
         ResolvedServerProxyConfig::Websocket { .. } => "WebSocket",
         ResolvedServerProxyConfig::SudokuMask(config) => inbound_type(&config.protocol),
         ResolvedServerProxyConfig::Xhttp(_) => "XHTTP",
-        _ => "Shoes",
+        // Port forwarding uses mihomo's tunnel metadata type.
+        ResolvedServerProxyConfig::PortForward { .. } => "Tunnel",
+        ResolvedServerProxyConfig::Hysteria2 { .. } => "Hysteria2",
+        ResolvedServerProxyConfig::TuicV5 { .. } => "Tuic",
+        ResolvedServerProxyConfig::Mixed { .. } => "Mixed",
+        ResolvedServerProxyConfig::Naiveproxy { .. } => "NaiveProxy",
     }
 }
 
@@ -388,7 +357,7 @@ mod tests {
                 "type": "sudoku_mask",
                 "protocol": {
                     "type": "tls",
-                    "default_target": {
+                    "default_tls_target": {
                         "cert": cert.cert.pem(),
                         "key": cert.signing_key.serialize_pem(),
                         "override_rules": "block-all",
@@ -490,5 +459,240 @@ mod tests {
             panic!()
         };
         assert!(targets.iter().next().unwrap().override_rules.is_empty());
+    }
+
+    fn assert_flow_protocol(
+        context: &std::sync::Arc<crate::control::flows::FlowContext>,
+        expected: &str,
+    ) {
+        use crate::address::NetLocation;
+        use crate::control::flows::FlowInfo;
+
+        assert_eq!(context.protocol, expected);
+        let guard = context.register(
+            "tcp",
+            &NetLocation::from_str("192.0.2.1:443", None).unwrap().into(),
+            vec!["DIRECT".into()],
+            "match all",
+            FlowInfo::default(),
+        );
+        let metadata = serde_json::to_value(&guard.entry.metadata).unwrap();
+        assert_eq!(metadata["type"], expected);
+    }
+
+    #[test]
+    fn inbound_type_names_each_server_protocol() {
+        use serde_json::{Value, json};
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.signing_key.serialize_pem();
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let ss_password = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode([7u8; 16])
+        };
+
+        let plain = |protocol: Value| {
+            json!({
+                "name": "entry",
+                "address": "127.0.0.1:0",
+                "rules": "allow-all-direct",
+                "protocol": protocol,
+            })
+        };
+        let quic = |protocol: Value| {
+            json!({
+                "name": "entry",
+                "address": "127.0.0.1:0",
+                "transport": "quic",
+                "quic_settings": {"cert": cert_pem, "key": key_pem},
+                "rules": "allow-all-direct",
+                "protocol": protocol,
+            })
+        };
+
+        let cases = vec![
+            ("Socks5", plain(json!({"type": "socks"}))),
+            ("HTTP", plain(json!({"type": "http"}))),
+            ("Mixed", plain(json!({"type": "mixed"}))),
+            ("VLESS", plain(json!({"type": "vless", "user_id": uuid}))),
+            (
+                "Vmess",
+                plain(json!({"type": "vmess", "user_id": uuid, "cipher": "aes-128-gcm"})),
+            ),
+            (
+                "Shadowsocks",
+                plain(
+                    json!({"type": "shadowsocks", "cipher": "aes-128-gcm", "password": ss_password}),
+                ),
+            ),
+            (
+                "Snell",
+                plain(json!({"type": "snell", "cipher": "aes-128-gcm", "password": "secret"})),
+            ),
+            (
+                "Trojan",
+                plain(json!({"type": "trojan", "password": "secret"})),
+            ),
+            (
+                "AnyTLS",
+                plain(json!({"type": "anytls", "users": [{"password": "secret"}]})),
+            ),
+            (
+                "Tunnel",
+                plain(json!({"type": "portforward", "targets": "127.0.0.1:80"})),
+            ),
+            (
+                "Hysteria2",
+                quic(json!({"type": "hysteria2", "password": "secret"})),
+            ),
+            (
+                "Tuic",
+                quic(json!({"type": "tuic", "uuid": uuid, "password": "secret"})),
+            ),
+            (
+                "TLS",
+                plain(json!({
+                    "type": "tls",
+                    "default_tls_target": {
+                        "cert": cert_pem,
+                        "key": key_pem,
+                        "protocol": {"type": "socks"}
+                    }
+                })),
+            ),
+            (
+                "WebSocket",
+                plain(json!({
+                    "type": "websocket",
+                    "targets": [{"protocol": {"type": "socks"}}]
+                })),
+            ),
+            (
+                "XHTTP",
+                plain(json!({"type": "xhttp", "protocol": {"type": "socks"}})),
+            ),
+            (
+                "Socks5",
+                plain(json!({"type": "sudoku_mask", "protocol": {"type": "socks"}})),
+            ),
+        ];
+
+        for (expected, server) in cases {
+            let configs = serde_json::from_value(json!([server])).unwrap();
+            let validated = crate::config::create_server_configs(configs)
+                .unwrap_or_else(|error| panic!("{expected} config failed: {error}"));
+            let ResolvedConfig::Server(server) = &validated.configs[0] else {
+                panic!("expected server config")
+            };
+            assert_eq!(inbound_type(&server.protocol), expected);
+        }
+    }
+
+    #[test]
+    fn flow_metadata_uses_same_inbound_type_names() {
+        use crate::control::flows::FlowRegistry;
+        use serde_json::json;
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.signing_key.serialize_pem();
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+
+        let configs = serde_json::from_value(json!([
+            {
+                "name": "mixed-in",
+                "address": "127.0.0.1:0",
+                "rules": "allow-all-direct",
+                "protocol": {"type": "mixed"}
+            },
+            {
+                "name": "pf-in",
+                "address": "127.0.0.1:0",
+                "rules": "allow-all-direct",
+                "protocol": {"type": "portforward", "targets": "127.0.0.1:80"}
+            },
+            {
+                "name": "hy2-in",
+                "address": "127.0.0.1:0",
+                "transport": "quic",
+                "quic_settings": {"cert": cert_pem, "key": key_pem},
+                "rules": "allow-all-direct",
+                "protocol": {"type": "hysteria2", "password": "secret"}
+            },
+            {
+                "name": "tuic-in",
+                "address": "127.0.0.1:0",
+                "transport": "quic",
+                "quic_settings": {"cert": cert_pem, "key": key_pem},
+                "rules": "allow-all-direct",
+                "protocol": {"type": "tuic", "uuid": uuid, "password": "secret"}
+            },
+            {
+                "name": "tls-in",
+                "address": "127.0.0.1:0",
+                "rules": "allow-all-direct",
+                "protocol": {
+                    "type": "tls",
+                    "default_tls_target": {
+                        "cert": cert_pem,
+                        "key": key_pem,
+                        "override_rules": "allow-all-direct",
+                        "protocol": {
+                            "type": "naive",
+                            "users": [{"username": "user", "password": "secret"}]
+                        }
+                    }
+                }
+            }
+        ]))
+        .unwrap();
+        let mut validated = crate::config::create_server_configs(configs).unwrap();
+        attach(
+            &mut validated,
+            9,
+            Some(std::sync::Arc::new(FlowRegistry::default())),
+        )
+        .unwrap();
+
+        let expected_root = ["Mixed", "Tunnel", "Hysteria2", "Tuic", "TLS"];
+        for (index, expected) in expected_root.into_iter().enumerate() {
+            let ResolvedConfig::Server(server) = &validated.configs[index] else {
+                panic!("expected server config")
+            };
+            let rule = server.rules.iter().next().unwrap();
+            let context = rule
+                .criteria
+                .description
+                .as_ref()
+                .unwrap()
+                .context
+                .as_ref()
+                .unwrap();
+            assert_flow_protocol(context, expected);
+        }
+
+        let ResolvedConfig::Server(tls_server) = &validated.configs[4] else {
+            panic!("expected server config")
+        };
+        let ResolvedServerProxyConfig::Tls {
+            default_tls_target: Some(target),
+            ..
+        } = &tls_server.protocol
+        else {
+            panic!("expected default TLS target")
+        };
+        assert_eq!(inbound_type(&target.protocol), "NaiveProxy");
+        let inner_rule = target.override_rules.iter().next().unwrap();
+        let inner_context = inner_rule
+            .criteria
+            .description
+            .as_ref()
+            .unwrap()
+            .context
+            .as_ref()
+            .unwrap();
+        assert_flow_protocol(inner_context, "NaiveProxy");
     }
 }

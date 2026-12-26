@@ -21,7 +21,7 @@ use log::debug;
 use rand::RngExt;
 use tokio::sync::oneshot;
 
-use crate::address::{Address, NetLocation};
+use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::http2::transport::TransportErrors;
 
@@ -114,7 +114,7 @@ impl NaiveClientSession {
         auth_header: &str,
         padding_enabled: bool,
     ) -> io::Result<Box<dyn AsyncStream>> {
-        let authority = format_authority(target);
+        let authority = target.authority();
 
         let mut request = Request::builder()
             .method(Method::CONNECT)
@@ -196,24 +196,16 @@ impl NaiveClientSession {
     }
 }
 
-/// Format authority for CONNECT request
-fn format_authority(location: &NetLocation) -> String {
-    match location.address() {
-        Address::Ipv6(addr) => format!("[{}]:{}", addr, location.port()),
-        Address::Ipv4(addr) => format!("{}:{}", addr, location.port()),
-        Address::Hostname(host) => format!("{}:{}", host, location.port()),
-    }
-}
-
 #[cfg(test)]
 mod transport_tests {
     use super::*;
     use crate::http2::transport::tests::{cases, peer};
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::AsyncReadExt;
 
     #[tokio::test]
     async fn established_stream_preserves_transport_causes() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for (make_error, local) in cases() {
                 let (client, fault, mut sends, driver) = peer(make_error);
                 let mut session = NaiveClientSession::new(Box::new(client)).await.unwrap();
@@ -249,6 +241,7 @@ mod transport_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[tokio::test(start_paused = true)]
     async fn last_owner_drain_is_bounded_when_peer_stalls() {
@@ -304,37 +297,14 @@ mod tests {
         assert!(weak.upgrade().is_some());
         stream.write_all(b"test").await.unwrap();
         let mut data = [0; 4];
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            stream.read_exact(&mut data),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::time::timeout(HANG_LIMIT, stream.read_exact(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&data, b"test");
         drop(stream);
         assert!(weak.upgrade().is_none());
         server.abort();
         let _ = server.await;
-    }
-
-    #[test]
-    fn test_format_authority_ipv4() {
-        use std::net::Ipv4Addr;
-        let loc = NetLocation::new(Address::Ipv4(Ipv4Addr::new(192, 168, 1, 1)), 8080);
-        assert_eq!(format_authority(&loc), "192.168.1.1:8080");
-    }
-
-    #[test]
-    fn test_format_authority_ipv6() {
-        use std::net::Ipv6Addr;
-        let loc = NetLocation::new(Address::Ipv6(Ipv6Addr::LOCALHOST), 443);
-        assert_eq!(format_authority(&loc), "[::1]:443");
-    }
-
-    #[test]
-    fn test_format_authority_hostname() {
-        let loc = NetLocation::new(Address::Hostname("example.com".to_string()), 443);
-        assert_eq!(format_authority(&loc), "example.com:443");
     }
 }

@@ -1,6 +1,6 @@
+use crate::address::listeners_overlap;
 use std::collections::HashSet;
 use std::io;
-use std::net::SocketAddr;
 
 use super::store::{absolute_path, lock_path};
 use crate::config::{BindLocation, ResolvedConfig, Transport, ValidatedConfigs};
@@ -42,7 +42,10 @@ pub fn validate_resources(validated: &ValidatedConfigs) -> io::Result<()> {
             BindLocation::Address(ranges) => {
                 for range in ranges.iter() {
                     for address in range.to_socket_addrs()? {
-                        if addresses.iter().any(|other| overlaps(*other, address)) {
+                        if addresses
+                            .iter()
+                            .any(|other| listeners_overlap(*other, address))
+                        {
                             return Err(io::Error::new(
                                 io::ErrorKind::AddrInUse,
                                 "Clash API listener addresses overlap",
@@ -100,11 +103,11 @@ pub fn validate_resources(validated: &ValidatedConfigs) -> io::Result<()> {
                     if server.transport == Transport::Tcp && !addresses.is_empty() =>
                 {
                     for range in ranges.iter() {
-                        if range
-                            .to_socket_addrs()?
-                            .iter()
-                            .any(|address| addresses.iter().any(|other| overlaps(*address, *other)))
-                        {
+                        if range.to_socket_addrs()?.iter().any(|address| {
+                            addresses
+                                .iter()
+                                .any(|other| listeners_overlap(*address, *other))
+                        }) {
                             return Err(io::Error::new(
                                 io::ErrorKind::AddrInUse,
                                 "proxy listener overlaps Clash API listener",
@@ -119,48 +122,9 @@ pub fn validate_resources(validated: &ValidatedConfigs) -> io::Result<()> {
     Ok(())
 }
 
-fn overlaps(a: SocketAddr, b: SocketAddr) -> bool {
-    if a.port() == 0 || a.port() != b.port() {
-        return false;
-    }
-    let a = a.ip().to_canonical();
-    let b = b.ip().to_canonical();
-    match (a, b) {
-        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) => {
-            a == b || a.is_unspecified() || b.is_unspecified()
-        }
-        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) => {
-            a == b || a.is_unspecified() || b.is_unspecified()
-        }
-        // IPv6 wildcard listeners may also accept IPv4 connections.
-        (std::net::IpAddr::V6(v6), _) | (_, std::net::IpAddr::V6(v6)) => v6.is_unspecified(),
-    }
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-
-    #[test]
-    fn listener_overlap_respects_address_families_and_dual_stack_wildcards() {
-        for (a, b, expected) in [
-            ("0.0.0.0:9090", "[::1]:9090", false),
-            ("0.0.0.0:9090", "127.0.0.1:9090", true),
-            ("[::]:9090", "127.0.0.1:9090", true),
-            ("[::]:9090", "0.0.0.0:9090", true),
-            ("[::]:9090", "[::1]:9090", true),
-            ("127.0.0.1:9090", "[::ffff:127.0.0.1]:9090", true),
-            ("0.0.0.0:9090", "[::ffff:127.0.0.1]:9090", true),
-            ("127.0.0.1:9090", "[::1]:9090", false),
-            ("0.0.0.0:9090", "127.0.0.1:9091", false),
-            ("0.0.0.0:0", "0.0.0.0:0", false),
-        ] {
-            let a = a.parse().unwrap();
-            let b = b.parse().unwrap();
-            assert_eq!(overlaps(a, b), expected, "{a}, {b}");
-            assert_eq!(overlaps(b, a), expected, "{b}, {a}");
-        }
-    }
 
     #[test]
     fn ipv4_controller_wildcard_allows_ipv6_loopback_listeners() {

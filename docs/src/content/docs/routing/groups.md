@@ -15,8 +15,6 @@ chain wrappers defines separate alternatives selected by the group's policy.
 Group references inside a path contribute their entire selected path, so
 alternatives may have different hop counts. Stages accept group references,
 inline clients, and `{pool: [...]}`. Unknown group chain-wrapper fields are rejected.
-Legacy group `client_proxy` / `client_proxies` lists retain their alternative-member
-behavior with a deprecation warning; see [migration examples](/routing/rules/#legacy-proxy-fields).
 
 The following fragments reference groups defined elsewhere:
 

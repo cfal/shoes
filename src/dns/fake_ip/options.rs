@@ -3,11 +3,22 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum FakeIpConfig {
     Enabled(bool),
     Options(FakeIpOptions),
+}
+
+impl<'de> Deserialize<'de> for FakeIpConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match serde_yaml::Value::deserialize(deserializer)? {
+            serde_yaml::Value::Bool(enabled) => Ok(Self::Enabled(enabled)),
+            value => FakeIpOptions::deserialize(value)
+                .map(Self::Options)
+                .map_err(serde::de::Error::custom),
+        }
+    }
 }
 
 impl FakeIpConfig {

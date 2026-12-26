@@ -13,6 +13,7 @@ use crate::crypto::tls_deframer::TlsDeframer;
 use crate::crypto::{CryptoTlsStream, TlsConnection, TlsReadMode};
 use crate::reality::{RealityClientConfig, RealityServerConfig};
 use futures::task::noop_waker_ref;
+use shoes_test_support::HANG_LIMIT;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::Arc;
@@ -150,7 +151,7 @@ fn new_connections(backend: Backend) -> (TlsConnection, TlsConnection) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let mut config = rustls::ServerConfig::builder_with_protocol_versions(&[version])
+    let mut config = shoes_test_support::tls::server_builder(&[version])
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.cert.der().clone()],
@@ -158,7 +159,7 @@ fn new_connections(backend: Backend) -> (TlsConnection, TlsConnection) {
         )
         .unwrap();
     config.send_tls13_tickets = 0;
-    let client_config = rustls::ClientConfig::builder_with_protocol_versions(&[version])
+    let client_config = shoes_test_support::tls::client_builder(&[version])
         .with_root_certificates(roots)
         .with_no_client_auth();
     let client = TlsConnection::new(
@@ -623,7 +624,7 @@ async fn vision_udp_client_uses_mux_and_exchanges_arbitrary_datagrams() {
     use crate::vless::vless_client_handler::setup_vision_vless_udp_bidirectional;
     use crate::vless::vless_server_handler::setup_custom_tls_vision_vless_server_stream;
     use futures::future::poll_fn;
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for backend in BACKENDS {
             for target in ["127.0.0.1:443", "[::1]:53", "localhost:123"] {
                 let (client, server) = connection_pair(backend);
@@ -705,14 +706,14 @@ async fn vision_udp_small_tls_buffers_keep_the_initial_prefix_in_one_record() {
         AsyncFlushMessage, AsyncReadSessionMessage, AsyncShutdownMessageExt,
         AsyncWriteSessionMessage,
     };
-    use crate::tcp::tcp_client_handler_factory::create_tcp_client_handler;
+    use crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_handler;
     use crate::xudp::message_stream::XudpMessageStream;
     use futures::future::poll_fn;
     use tokio::io::AsyncReadExt;
 
     const UUID: [u8; 16] = [0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 0];
 
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for backend in [Backend::Tls12, Backend::Tls13] {
             for size in [8, 1, 16, 20, 21, 22, 64, 1024] {
                 let hop = NetLocation::from_str("localhost:443", None).unwrap();
@@ -849,7 +850,7 @@ async fn vision_target_auth_fallback_preserves_all_plaintext() {
             let TcpServerSetupResult::Session(session) = result else {
                 panic!("expected authentication fallback");
             };
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 tokio::join!(session, async {
                     let (mut socket, _) = listener.accept().await.unwrap();
                     let mut received = Vec::new();
@@ -1085,7 +1086,7 @@ async fn handshake_handoff_preserves_partial_record() {
             ]),
         });
         let mut tls = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
+            HANG_LIMIT,
             CryptoTlsStream::handshake(io, server, TlsReadMode::PreserveRecords, &flight[..3]),
         )
         .await
@@ -1127,7 +1128,7 @@ async fn tls12_client_handshake_preserves_buffered_response() {
         reads: VecDeque::from([flight.into()]),
     });
     let tls = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
+        HANG_LIMIT,
         CryptoTlsStream::handshake(io, client, TlsReadMode::PreserveRecords, &[]),
     )
     .await
@@ -1306,3 +1307,18 @@ fn initial_direct_preserves_session_plaintext() {
 fn initial_direct_accepts_empty_session() {
     assert_initial_mode_transition(UnpadCommand::Direct, b"");
 }
+
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::byte_cases(
+        |a, b| {
+            let (c, s) = connection_pair(Backend::Tls13);
+            let make = |io, session| CryptoTlsStream::new(io, session, Some(TlsDeframer::new()));
+            (
+                VisionStream::new_client(make(a, c), [7; 16]).unwrap(),
+                VisionStream::new_server(make(b, s), [7; 16], b"").unwrap(),
+            )
+        },
+        crate::stream_contract::Close::TruncatedHeader
+    )
+);

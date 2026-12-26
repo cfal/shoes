@@ -153,12 +153,6 @@ struct RawClientGroup {
         deserialize_with = "deserialize_present"
     )]
     client_chains: Option<OneOrSome<ClientGroupMember>>,
-    #[serde(
-        default,
-        alias = "client_proxy",
-        deserialize_with = "deserialize_present"
-    )]
-    client_proxies: Option<OneOrSome<ConfigSelection<ClientConfig>>>,
     url: Option<String>,
     interval: Option<u64>,
     timeout: Option<u64>,
@@ -182,26 +176,9 @@ impl TryFrom<RawClientGroup> for ClientConfigGroup {
     type Error = String;
 
     fn try_from(raw: RawClientGroup) -> Result<Self, Self::Error> {
-        let client_chains = match (raw.client_chains, raw.client_proxies) {
-            (Some(_), Some(_)) => {
-                return Err("cannot specify both client_proxy/client_proxies and client_chain/client_chains in a client group".into());
-            }
-            (Some(chains), None) => chains,
-            (None, Some(proxies)) => {
-                log::warn!(
-                    "client_proxy/client_proxies is deprecated; use client_chain/client_chains. \
-                     Preserve group alternatives with explicit wrappers: [{{chain: [a]}}, {{chain: [b]}}]; \
-                     a bare [a, b] now specifies sequential hops."
-                );
-                match proxies {
-                    OneOrSome::One(proxy) => OneOrSome::One(ClientGroupMember::Client(proxy)),
-                    OneOrSome::Some(proxies) => OneOrSome::Some(
-                        proxies.into_iter().map(ClientGroupMember::Client).collect(),
-                    ),
-                }
-            }
-            (None, None) => return Err("client group requires client_chain/client_chains".into()),
-        };
+        let client_chains = raw
+            .client_chains
+            .ok_or("client group requires client_chain/client_chains")?;
         let kind = raw.kind.as_str();
         if kind != "selector" && raw.default.is_some() {
             return Err("default is only valid for selector groups".into());
@@ -286,7 +263,7 @@ mod group_type_tests {
 
     #[test]
     fn removed_fallback_type_and_health_check_are_rejected() {
-        let base = json!({"client_group":"out", "type":"fallback", "client_proxies":["direct"]});
+        let base = json!({"client_group":"out", "type":"fallback", "client_chains":[{"chain":["direct"]}]});
         let error = serde_json::from_value::<ClientConfigGroup>(base.clone()).unwrap_err();
         assert!(
             error
@@ -357,17 +334,18 @@ mod group_type_tests {
     }
 
     #[test]
-    fn legacy_group_fields_keep_alternatives_and_serialize_unambiguously() {
-        for field in ["client_proxy", "client_proxies"] {
+    fn selector_members_keep_names_and_default_across_round_trip() {
+        for field in ["client_chain", "client_chains"] {
             let group: ClientConfigGroup = serde_json::from_value(json!({
-                "client_group": "rr", field: ["a", "b"]
+                "client_group": "rr", "type":"selector", "default":"b", field: [{"chain":["a"]},{"chain":["b"]}]
             }))
             .unwrap();
             assert_eq!(group.client_chains.len(), 2);
             let encoded = serde_json::to_value(&group).unwrap();
-            assert!(encoded.get(field).is_none());
+            assert_eq!(encoded["default"], "b");
             let decoded: ClientConfigGroup = serde_json::from_value(encoded).unwrap();
             assert_eq!(decoded.client_chains.len(), 2);
+            assert_eq!(decoded.default.as_deref(), Some("b"));
             for (member, expected) in decoded.client_chains.iter().zip(["a", "b"]) {
                 assert_eq!(member.explicit_name(), Some(expected));
             }
@@ -562,10 +540,19 @@ pub struct NamedPem {
     pub source: PemSource,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum PemSource {
     Path(String),
     Data(String),
+}
+
+impl std::fmt::Debug for PemSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Path(path) => f.debug_tuple("Path").field(path).finish(),
+            Self::Data(_) => f.write_str("Data(<redacted>)"),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for NamedPem {
@@ -611,7 +598,10 @@ impl<'de> Deserialize<'de> for NamedPem {
                             if data.is_some() {
                                 return Err(Error::duplicate_field("data"));
                             }
-                            data = Some(map.next_value()?);
+                            data = Some(
+                                map.next_value()
+                                    .map_err(|_| Error::custom("expected a PEM data string"))?,
+                            );
                         }
                         _ => {
                             return Err(Error::unknown_field(&key, &["pem", "path", "data"]));
@@ -709,21 +699,14 @@ impl<'de> serde::de::Deserialize<'de> for Config {
                 "rule_cache_dir must be inside global_settings",
             ));
         }
-        if map.contains_key("global_settings") || map.contains_key("global_limits") {
+        if map.contains_key("global_settings") {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct GlobalSettingsEntry {
-                #[serde(alias = "global_limits")]
                 global_settings: Option<GlobalSettings>,
             }
-            let legacy = map.contains_key("global_limits");
             let entry = serde_yaml::from_value::<GlobalSettingsEntry>(value)
                 .map_err(|e| Error::custom(format!("invalid global settings: {e}")))?;
-            if legacy {
-                log::warn!(
-                    "global_limits will be deprecated in the next version; rename it to global_settings"
-                );
-            }
             return Ok(Config::GlobalSettings(
                 entry.global_settings.unwrap_or_default(),
             ));

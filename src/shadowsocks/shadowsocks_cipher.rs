@@ -10,6 +10,12 @@ pub struct ShadowsocksCipher {
     name: &'static str,
 }
 
+impl PartialEq for ShadowsocksCipher {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
 impl ShadowsocksCipher {
     fn chacha20_ietf_poly1305() -> Self {
         Self::new(&CHACHA20_POLY1305, 32, "chacha20-ietf-poly1305")
@@ -51,10 +57,10 @@ impl ShadowsocksCipher {
     }
 }
 
-impl TryFrom<&str> for ShadowsocksCipher {
-    type Error = std::io::Error;
+impl std::str::FromStr for ShadowsocksCipher {
+    type Err = std::io::Error;
 
-    fn try_from(name: &str) -> Result<Self, Self::Error> {
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
         match name {
             "chacha20-ietf-poly1305" | "chacha20-poly1305" => {
                 Ok(ShadowsocksCipher::chacha20_ietf_poly1305())

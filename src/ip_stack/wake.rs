@@ -136,6 +136,7 @@ impl WakeReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use std::{sync::mpsc, thread};
 
     #[test]
@@ -179,7 +180,7 @@ mod tests {
         });
         ready_rx.recv().unwrap();
         wake.notify();
-        let result = done_rx.recv_timeout(Duration::from_secs(1));
+        let result = done_rx.recv_timeout(HANG_LIMIT);
         if result.is_err() {
             let _ = peer.write(&[1]);
         }

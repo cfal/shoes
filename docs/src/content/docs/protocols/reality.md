@@ -13,6 +13,11 @@ Configure a `type: tls` server with `reality_targets`. See the
 [TLS server reference](/protocols/tls/#server) for target selection, credentials,
 and inner protocol settings.
 
+Choose a TLS 1.3 target that accepts an initial `X25519MLKEM768` or `X25519`
+share from your clients. A target that prefers P-384 may send a
+HelloRetryRequest to a client offering only an X25519 share. In that case
+shoes forwards the connection to the target and REALITY authentication fails.
+
 ## Client
 
 See the [basic client](/examples/reality_client/) and

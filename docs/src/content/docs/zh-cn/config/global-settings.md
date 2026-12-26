@@ -17,8 +17,6 @@ description: "默认 DNS、可选 NTP、准入限制、远程规则缓存、QUIC
 
 `rule_cache_dir` 是可选的。省略它或将其设置为 `null` 以仅在内存中保留远程规则。一个配置的目录为所有远程源提供服务；不接受每个源缓存目录和独立的 `rule_cache_dir` 条目。它的路径是相对于声明配置文件的。有关所有权、权限、引导和重新启动要求，请参阅[远程规则源](/zh-cn/routing/remote-sources/)。
 
-`global_limits` 仍然是兼容性别名，但会记录警告并将被弃用。将其重命名为 `global_settings`。两个名称均计入相同的单条目限制，即使对于空条目也是如此。序列化始终使用 `global_settings`。
-
 <a id="default-dns"></a>
 ## 默认 DNS
 
@@ -36,6 +34,13 @@ description: "默认 DNS、可选 NTP、准入限制、远程规则缓存、QUIC
 内联默认配置会创建一个共享的解析器组。如果启用 Fake IP，所有继承该配置的入站将共享一个映射池和状态文件，其所有者为 `global_settings`，不依赖监听器身份。
 
 独立的 DNS 引导、NTP、规则下载、ACME、WireGuard 对等端准备和控制器探测不会继承此设置。上游选项和引导要求参见[DNS 配置](/zh-cn/dns/configuration/)。
+
+<a id="private-names"></a>
+## 私有名称
+
+`global_settings.tendns` 用 `discovery` 域名/密钥对和 `hex_zones` 设置私有名称。它与 `default_dns` 并列，适用于每个解析器，即使监听器使用显式 `dns`。省略或设为 `null` 即关闭。
+
+参见[私有名称（tendns）](/zh-cn/dns/tendns/)和 [tendns.yaml](/zh-cn/examples/tendns/)。
 
 ## NTP
 

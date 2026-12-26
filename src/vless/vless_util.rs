@@ -1,9 +1,9 @@
-use std::net::{Ipv4Addr, Ipv6Addr};
+use crate::address_codec::{VMESS, parse_name, vmess_type_error};
 use std::sync::LazyLock;
 
 use tokio::io::AsyncReadExt;
 
-use crate::address::{Address, NetLocation};
+use crate::address::NetLocation;
 use crate::stream_reader::StreamReader;
 
 // VLESS protocol command types
@@ -103,58 +103,9 @@ pub async fn parse_remote_location_from_reader<S: AsyncReadExt + Unpin>(
     stream_reader: &mut StreamReader,
     stream: &mut S,
 ) -> std::io::Result<NetLocation> {
-    let port = stream_reader.read_u16_be(stream).await?;
-    let address_type = stream_reader.read_u8(stream).await?;
-
-    match address_type {
-        1 => {
-            // 4 byte ipv4 address
-            let address_bytes = stream_reader.read_slice(stream, 4).await?;
-            let v4addr = Ipv4Addr::new(
-                address_bytes[0],
-                address_bytes[1],
-                address_bytes[2],
-                address_bytes[3],
-            );
-            Ok(NetLocation::new(Address::Ipv4(v4addr), port))
-        }
-        2 => {
-            // domain name
-            let domain_name_len = stream_reader.read_u8(stream).await?;
-            let domain_name_bytes = stream_reader
-                .read_slice(stream, domain_name_len as usize)
-                .await?;
-
-            let address_str = std::str::from_utf8(domain_name_bytes).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("Failed to decode address: {e}"),
-                )
-            })?;
-
-            Ok(NetLocation::new(Address::from(address_str)?, port))
-        }
-        3 => {
-            // 16 byte ipv6 address
-            let address_bytes = stream_reader.read_slice(stream, 16).await?;
-            let v6addr = Ipv6Addr::new(
-                ((address_bytes[0] as u16) << 8) | (address_bytes[1] as u16),
-                ((address_bytes[2] as u16) << 8) | (address_bytes[3] as u16),
-                ((address_bytes[4] as u16) << 8) | (address_bytes[5] as u16),
-                ((address_bytes[6] as u16) << 8) | (address_bytes[7] as u16),
-                ((address_bytes[8] as u16) << 8) | (address_bytes[9] as u16),
-                ((address_bytes[10] as u16) << 8) | (address_bytes[11] as u16),
-                ((address_bytes[12] as u16) << 8) | (address_bytes[13] as u16),
-                ((address_bytes[14] as u16) << 8) | (address_bytes[15] as u16),
-            );
-
-            Ok(NetLocation::new(Address::Ipv6(v6addr), port))
-        }
-        invalid_type => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("Invalid address type: {invalid_type}"),
-        )),
-    }
+    VMESS
+        .read(stream, Some(stream_reader), vmess_type_error, parse_name)
+        .await
 }
 
 pub fn vision_flow_addon_data() -> &'static [u8] {

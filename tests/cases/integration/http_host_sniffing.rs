@@ -1,5 +1,5 @@
 use serde_json::json;
-use shoes_test_support::{port_helper::PortHelper, test_fixture::start_shoes_server};
+use shoes_test_support::{HANG_LIMIT, port_helper::PortHelper, test_fixture::start_shoes_server};
 use std::{io, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -118,7 +118,7 @@ async fn wire_ingress_sniffs_http(protocol: &str) -> io::Result<()> {
 #[tokio::test]
 async fn late_host_after_timeout_keeps_the_fallback_route() -> io::Result<()> {
     for protocol in ["socks", "http"] {
-        timeout(Duration::from_secs(10), async {
+        timeout(HANG_LIMIT, async {
             let fallback = TcpListener::bind("0.0.0.0:0").await?;
             let hinted = TcpListener::bind("0.0.0.0:0").await?;
             let mut ports = PortHelper::new();
@@ -170,7 +170,7 @@ async fn late_host_after_timeout_keeps_the_fallback_route() -> io::Result<()> {
 #[tokio::test]
 async fn http_upgrade_keeps_its_route_and_replays_opaque_traffic() -> io::Result<()> {
     for protocol in ["socks", "http"] {
-        timeout(Duration::from_secs(10), async {
+        timeout(HANG_LIMIT, async {
             let first = TcpListener::bind("0.0.0.0:0").await?;
             let second = TcpListener::bind("0.0.0.0:0").await?;
             let mut ports = PortHelper::new();
@@ -224,7 +224,7 @@ async fn http_upgrade_keeps_its_route_and_replays_opaque_traffic() -> io::Result
 
 #[tokio::test]
 async fn host_changes_stay_on_one_route_but_new_connections_are_rejudged() -> io::Result<()> {
-    timeout(Duration::from_secs(20), async {
+    timeout(HANG_LIMIT, async {
         for protocol in ["http", "socks"] {
             let exit_a = TcpListener::bind("0.0.0.0:0").await?;
             let exit_b = TcpListener::bind("0.0.0.0:0").await?;
@@ -342,7 +342,7 @@ async fn host_changes_stay_on_one_route_but_new_connections_are_rejudged() -> io
 #[tokio::test]
 async fn forward_proxy_sniffs_rewritten_origin_form_without_changing_the_target() -> io::Result<()>
 {
-    timeout(Duration::from_secs(10), async {
+    timeout(HANG_LIMIT, async {
         let target = TcpListener::bind("0.0.0.0:0").await?;
         let target_port = target.local_addr()?.port();
         let mut ports = PortHelper::new();

@@ -5,7 +5,47 @@ use serde::Deserialize;
 
 use crate::shadowsocks::ShadowsocksCipher;
 
-#[derive(Clone)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fields {
+    cipher: String,
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
+    password: String,
+    #[serde(default = "super::common::default_true")]
+    udp_enabled: bool,
+}
+
+pub(super) fn deserialize_shadowsocks_client<'de, D>(
+    deserializer: D,
+) -> Result<(ShadowsocksConfig, bool), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+
+    let temp = Fields::deserialize(deserializer)?;
+    let config = ShadowsocksConfig::from_client_fields(&temp.cipher, &temp.password)
+        .map_err(Error::custom)?;
+
+    Ok((config, temp.udp_enabled))
+}
+
+pub(super) fn deserialize_shared<'de, D>(
+    deserializer: D,
+) -> Result<(ShadowsocksConfig, bool), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+
+    let temp = Fields::deserialize(deserializer)?;
+    let config =
+        ShadowsocksConfig::from_fields(&temp.cipher, &temp.password).map_err(Error::custom)?;
+
+    Ok((config, temp.udp_enabled))
+}
+
+#[derive(Clone, PartialEq)]
 pub enum ShadowsocksConfig {
     Legacy {
         cipher: ShadowsocksCipher,
@@ -81,7 +121,7 @@ impl ShadowsocksConfig {
     pub fn from_fields(cipher: &str, password: &str) -> std::io::Result<Self> {
         match cipher.strip_prefix("2022-blake3-") {
             Some(stripped) => {
-                let cipher: ShadowsocksCipher = stripped.try_into()?;
+                let cipher: ShadowsocksCipher = stripped.parse()?;
                 let key_bytes = BASE64.decode(password).map_err(|e| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -100,7 +140,7 @@ impl ShadowsocksConfig {
                 Ok(config)
             }
             None => {
-                let cipher: ShadowsocksCipher = cipher.try_into()?;
+                let cipher: ShadowsocksCipher = cipher.parse()?;
                 Ok(ShadowsocksConfig::Legacy {
                     cipher,
                     password: password.to_string(),
@@ -182,12 +222,20 @@ impl<'de> serde::de::Deserialize<'de> for ShadowsocksConfig {
         D: serde::de::Deserializer<'de>,
     {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct ShadowsocksConfigTemp {
             cipher: String,
+            #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
             password: String,
         }
 
-        let temp = ShadowsocksConfigTemp::deserialize(deserializer)?;
+        let value = serde_yaml::Value::deserialize(deserializer)?;
+        if !value.is_mapping() {
+            return Err(serde::de::Error::custom(
+                "expected a mapping for shadowsocks",
+            ));
+        }
+        let temp = ShadowsocksConfigTemp::deserialize(value).map_err(serde::de::Error::custom)?;
         Self::from_fields(&temp.cipher, &temp.password).map_err(serde::de::Error::custom)
     }
 }

@@ -4,6 +4,7 @@ use common::test_fixture::ProxyTestFixture;
 /// Tests SOCKS5 server/client implementations
 /// Tests interoperability with sing-box
 use shoes_test_support as common;
+use shoes_test_support::HANG_LIMIT;
 
 // SOCKS Server Tests (shoes as server, sing-box as client)
 
@@ -45,8 +46,6 @@ async fn test_shoes_socks_to_socks() -> Result<(), Box<dyn std::error::Error>> {
 
 // SOCKS client chains with credentials or inside ShadowTLS, where each negotiation
 // reply must reach the client before it sends the next request.
-
-const SOCKS_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Opens a tunnel through a shoes SOCKS inbound to an echo server and checks the echo.
 async fn echo_through_socks_inbound(
@@ -123,7 +122,7 @@ async fn test_shoes_socks_client_with_auth_to_singbox() -> Result<(), Box<dyn st
     ports.wait_for_all_ports().await?;
 
     tokio::time::timeout(
-        SOCKS_TEST_TIMEOUT,
+        HANG_LIMIT,
         echo_through_socks_inbound(inbound_port, echo_port),
     )
     .await?
@@ -154,7 +153,7 @@ async fn test_shoes_socks_to_socks_with_auth() -> Result<(), Box<dyn std::error:
     ports.wait_for_all_ports().await?;
 
     tokio::time::timeout(
-        SOCKS_TEST_TIMEOUT,
+        HANG_LIMIT,
         echo_through_socks_inbound(inbound_port, echo_port),
     )
     .await?
@@ -200,7 +199,7 @@ async fn test_shoes_socks_over_shadowtls() -> Result<(), Box<dyn std::error::Err
         ports.wait_for_all_ports().await?;
 
         tokio::time::timeout(
-            SOCKS_TEST_TIMEOUT,
+            HANG_LIMIT,
             echo_through_socks_inbound(inbound_port, echo_port),
         )
         .await??;

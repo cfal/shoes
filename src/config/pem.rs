@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use log::debug;
 
 use super::types::{
-    ClientChainHop, ClientConfig, ClientConfigGroup, ClientProxyConfig, Config, NamedPem,
-    PemSource, RuleActionConfig, ServerConfig, ServerProxyConfig, ShadowTlsServerHandshakeConfig,
-    TlsServerConfig,
+    ClientProxyConfig, Config, NamedPem, PemSource, ServerProxyConfig,
+    ShadowTlsServerHandshakeConfig,
 };
+#[cfg(test)]
 use crate::config::ConfigSelection;
 
 /// Converts all PEM file references to inline data.
@@ -53,12 +53,8 @@ pub async fn convert_cert_paths(
                 path_pem_names.insert(path, loaded_config.pem.clone());
                 data_configs.push(Config::NamedPem(loaded_config));
             }
-            Config::Server(server_config) => {
-                server_configs.push(Config::Server(server_config));
-            }
-            Config::ClientConfigGroup(client_group_config) => {
-                client_group_configs.push(client_group_config);
-            }
+            Config::Server(_) => server_configs.push(config),
+            Config::ClientConfigGroup(_) => client_group_configs.push(config),
             _ => other_configs.push(config),
         }
     }
@@ -69,18 +65,11 @@ pub async fn convert_cert_paths(
         process_pem_path(pem, &path_pem_names, &mut unknown_pem_paths);
     };
 
-    // Gather all paths that are inlined but not named.
-    // We do this as a separate step because we can't load the data in an async manner
-    // right away due to recursion.
-    for config in server_configs.iter_mut() {
-        visit_config_pems(config, &mut collect)?;
-    }
-
-    for config in client_group_configs.iter_mut() {
-        gather_pem_file_paths_from_client_config_group(config, &mut collect);
-    }
-
-    for config in &mut other_configs {
+    for config in server_configs
+        .iter_mut()
+        .chain(&mut client_group_configs)
+        .chain(&mut other_configs)
+    {
         visit_config_pems(config, &mut collect)?;
     }
 
@@ -102,10 +91,7 @@ pub async fn convert_cert_paths(
 
     updated_configs.append(&mut other_configs);
 
-    for client_group_config in client_group_configs.into_iter() {
-        updated_configs.push(Config::ClientConfigGroup(client_group_config));
-    }
-
+    updated_configs.append(&mut client_group_configs);
     updated_configs.append(&mut server_configs);
 
     Ok((updated_configs, load_count))
@@ -188,110 +174,32 @@ fn pem_dependencies(
 }
 
 fn visit_config_pems(config: &mut Config, visitor: &mut PemVisitor<'_>) -> std::io::Result<()> {
-    crate::rule_set::visit_sources(std::slice::from_mut(config), &mut |source| {
-        if let Some(download) = &mut source.download {
-            for hop in download.client_chain.hops.iter_mut() {
-                gather_pem_file_paths_from_chain_hop(hop, visitor);
+    super::client_visit::visit_source_configs(std::slice::from_mut(config), &mut |client| {
+        if let Some(quic) = &mut client.quic_settings {
+            visit_optional_pem(&mut quic.cert, visitor);
+            visit_optional_pem(&mut quic.key, visitor);
+        }
+        let mut next = Some(&mut client.protocol);
+        while let Some(protocol) = next {
+            if let ClientProxyConfig::Tls(tls) = protocol {
+                visit_optional_pem(&mut tls.cert, visitor);
+                visit_optional_pem(&mut tls.key, visitor);
             }
+            next = protocol.inner_mut();
         }
         Ok(())
     })?;
-    match config {
-        Config::GlobalSettings(settings) => {
-            if let Some(dns) = &mut settings.default_dns {
-                gather_dns_pem_paths(&mut dns.servers, visitor);
-            }
-        }
-        Config::Server(server) => gather_pem_file_paths_from_server_config(server, visitor)?,
-        Config::ClientConfigGroup(group) => {
-            gather_pem_file_paths_from_client_config_group(group, visitor)
-        }
-        Config::TunServer(tun) => {
-            for rule in tun.rules.iter_mut() {
-                gather_pem_file_paths_from_rule(rule, visitor);
-            }
-            if let Some(dns) = &mut tun.dns {
-                gather_dns_pem_paths(&mut dns.servers, visitor);
-            }
-        }
-        Config::DnsConfigGroup(group) => {
-            gather_dns_pem_paths(&mut group.dns_servers, visitor);
-        }
-        Config::RuleConfigGroup(group) => {
-            for rule in group.rules.iter_mut() {
-                if let RuleActionConfig::Allow { client_chains, .. } = &mut rule.action {
-                    for chain in client_chains.iter_mut() {
-                        for hop in chain.hops.iter_mut() {
-                            gather_pem_file_paths_from_chain_hop(hop, visitor);
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn gather_pem_file_paths_from_server_config(
-    server_config: &mut ServerConfig,
-    visitor: &mut PemVisitor<'_>,
-) -> std::io::Result<()> {
-    // Check QUIC settings
-    if let Some(ref mut quic_settings) = server_config.quic_settings {
+    let Config::Server(server_config) = config else {
+        return Ok(());
+    };
+    if let Some(quic_settings) = &mut server_config.quic_settings {
         visitor(&mut quic_settings.cert, PemUsage::ServerIdentity);
         visitor(&mut quic_settings.key, PemUsage::ServerIdentity);
         for cert in quic_settings.client_ca_certs.iter_mut() {
             visitor(cert, PemUsage::Reload);
         }
     }
-
-    // Recursively check the protocol
-    gather_pem_file_paths_from_server_proxy(&mut server_config.protocol, visitor)?;
-
-    // Check rules
-    for rule in server_config.rules.iter_mut() {
-        gather_pem_file_paths_from_rule(rule, visitor);
-    }
-    if let Some(dns) = &mut server_config.dns {
-        gather_dns_pem_paths(&mut dns.servers, visitor);
-    }
-    Ok(())
-}
-
-fn gather_dns_pem_paths(
-    specs: &mut crate::option_util::NoneOrSome<super::DnsServerSpec>,
-    visitor: &mut PemVisitor<'_>,
-) {
-    for spec in specs.iter_mut() {
-        if let super::DnsServerSpec::WithOptions { client_chain, .. } = spec {
-            for chain in client_chain.iter_mut() {
-                for hop in chain.hops.iter_mut() {
-                    gather_pem_file_paths_from_chain_hop(hop, visitor);
-                }
-            }
-        }
-    }
-}
-
-fn gather_pem_file_paths_from_client_config_group(
-    client_group_config: &mut ClientConfigGroup,
-    visitor: &mut PemVisitor<'_>,
-) {
-    for selection in client_group_config.client_chains.iter_mut() {
-        match selection {
-            super::ClientGroupMember::Client(ConfigSelection::Config(client)) => {
-                gather_pem_file_paths_from_client_config(client, visitor)
-            }
-            super::ClientGroupMember::Chain { chain, .. } => {
-                for hop in chain.hops.iter_mut() {
-                    gather_pem_file_paths_from_chain_hop(hop, visitor);
-                }
-            }
-            _ => {}
-        }
-        // GroupName selections are resolved later, skip here
-    }
+    visit_server_pems(&mut server_config.protocol, visitor)
 }
 
 /// Validates that Vision is only enabled when the inner protocol is VLESS.
@@ -321,207 +229,50 @@ fn validate_vision_protocol(
     }
 }
 
-fn gather_pem_file_paths_from_server_proxy(
+fn visit_server_pems(
     server_proxy: &mut ServerProxyConfig,
     visitor: &mut PemVisitor<'_>,
 ) -> std::io::Result<()> {
-    match server_proxy {
-        ServerProxyConfig::Wireguard(config) => {
-            if let Some(chain) = &mut config.peer_client_chain {
-                for hop in chain.hops.iter_mut() {
-                    gather_pem_file_paths_from_chain_hop(hop, visitor);
-                }
-            }
-        }
-        ServerProxyConfig::Tls {
-            tls_targets,
-            default_tls_target,
-            shadowtls_targets,
-            reality_targets,
-            ..
-        } => {
-            for (sni, tls_config) in tls_targets.iter_mut() {
-                gather_pem_file_paths_from_tls_target(
-                    tls_config,
-                    &format!("TLS target '{}'", sni),
-                    visitor,
-                )?;
-            }
-            if let Some(tls_config) = default_tls_target {
-                gather_pem_file_paths_from_tls_target(tls_config, "default TLS target", visitor)?;
-            }
+    use super::layers::Layer;
 
-            // Process ShadowTLS targets
-            for shadowtls_config in shadowtls_targets.values_mut() {
-                if let ShadowTlsServerHandshakeConfig::Local(ref mut handshake) =
-                    shadowtls_config.handshake
-                {
-                    visitor(&mut handshake.cert, PemUsage::Reload);
-                    visitor(&mut handshake.key, PemUsage::Reload);
-                    for cert in handshake.client_ca_certs.iter_mut() {
+    for layer in server_proxy.layers_mut() {
+        let inner = match layer {
+            Layer::Tls(sni, t) => {
+                let label = sni.map_or_else(
+                    || "default TLS target".to_owned(),
+                    |name| format!("TLS target '{name}'"),
+                );
+                visitor(&mut t.cert, PemUsage::ServerIdentity);
+                visitor(&mut t.key, PemUsage::ServerIdentity);
+                for cert in t.client_ca_certs.iter_mut() {
+                    visitor(cert, PemUsage::Reload);
+                }
+                validate_vision_protocol(t.vision, &t.protocol, &label)?;
+                &mut t.protocol
+            }
+            Layer::Shadow(_, t) => {
+                if let ShadowTlsServerHandshakeConfig::Local(h) = &mut t.handshake {
+                    visitor(&mut h.cert, PemUsage::Reload);
+                    visitor(&mut h.key, PemUsage::Reload);
+                    for cert in h.client_ca_certs.iter_mut() {
                         visitor(cert, PemUsage::Reload);
                     }
-                } else if let ShadowTlsServerHandshakeConfig::Remote(handshake) =
-                    &mut shadowtls_config.handshake
-                {
-                    for hop in handshake.client_chain.iter_mut() {
-                        gather_pem_file_paths_from_chain_hop(hop, visitor);
-                    }
                 }
-                // Recurse into inner protocol
-                gather_pem_file_paths_from_server_proxy(&mut shadowtls_config.protocol, visitor)?;
-                // Check override rules
-                for rule in shadowtls_config.override_rules.iter_mut() {
-                    gather_pem_file_paths_from_rule(rule, visitor);
-                }
+                &mut t.protocol
             }
-
-            // Process Reality targets
-            for (sni, reality_config) in reality_targets.iter_mut() {
-                for hop in reality_config.dest_client_chain.iter_mut() {
-                    gather_pem_file_paths_from_chain_hop(hop, visitor);
-                }
-                // Validate Vision configuration
+            Layer::Reality(name, t) => {
                 validate_vision_protocol(
-                    reality_config.vision,
-                    &reality_config.protocol,
-                    &format!("Reality target '{}'", sni),
+                    t.vision,
+                    &t.protocol,
+                    &format!("Reality target '{name}'"),
                 )?;
-
-                // Recurse into inner protocol
-                gather_pem_file_paths_from_server_proxy(&mut reality_config.protocol, visitor)?;
-                // Check override rules
-                for rule in reality_config.override_rules.iter_mut() {
-                    gather_pem_file_paths_from_rule(rule, visitor);
-                }
+                &mut t.protocol
             }
-        }
-        ServerProxyConfig::Websocket { targets } => {
-            for websocket_config in targets.iter_mut() {
-                // Recurse into inner protocol
-                gather_pem_file_paths_from_server_proxy(&mut websocket_config.protocol, visitor)?;
-                // Check override rules
-                for rule in websocket_config.override_rules.iter_mut() {
-                    gather_pem_file_paths_from_rule(rule, visitor);
-                }
-            }
-        }
-        ServerProxyConfig::SudokuMask(config) => {
-            gather_pem_file_paths_from_server_proxy(&mut config.protocol, visitor)?;
-        }
-        ServerProxyConfig::Xhttp(config) => {
-            gather_pem_file_paths_from_server_proxy(&mut config.protocol, visitor)?;
-        }
-        _ => {}
+            other => other.split().1,
+        };
+        visit_server_pems(inner, visitor)?;
     }
     Ok(())
-}
-
-fn gather_pem_file_paths_from_tls_target(
-    target: &mut TlsServerConfig,
-    label: &str,
-    visitor: &mut PemVisitor<'_>,
-) -> std::io::Result<()> {
-    visitor(&mut target.cert, PemUsage::ServerIdentity);
-    visitor(&mut target.key, PemUsage::ServerIdentity);
-    for cert in target.client_ca_certs.iter_mut() {
-        visitor(cert, PemUsage::Reload);
-    }
-    validate_vision_protocol(target.vision, &target.protocol, label)?;
-    gather_pem_file_paths_from_server_proxy(&mut target.protocol, visitor)?;
-    for rule in target.override_rules.iter_mut() {
-        gather_pem_file_paths_from_rule(rule, visitor);
-    }
-    Ok(())
-}
-
-fn gather_pem_file_paths_from_rule(
-    rule_selection: &mut ConfigSelection<super::types::RuleConfig>,
-    visitor: &mut PemVisitor<'_>,
-) {
-    if let ConfigSelection::Config(rule) = rule_selection
-        && let RuleActionConfig::Allow {
-            ref mut client_chains,
-            ..
-        } = rule.action
-    {
-        for chain in client_chains.iter_mut() {
-            for hop in chain.hops.iter_mut() {
-                gather_pem_file_paths_from_chain_hop(hop, visitor);
-            }
-        }
-    }
-}
-
-fn gather_pem_file_paths_from_chain_hop(hop: &mut ClientChainHop, visitor: &mut PemVisitor<'_>) {
-    match hop {
-        ClientChainHop::Single(selection) => {
-            if let ConfigSelection::Config(client_config) = selection {
-                gather_pem_file_paths_from_client_config(client_config, visitor);
-            }
-            // GroupName selections are resolved later, skip here
-        }
-        ClientChainHop::Pool(selections) => {
-            for selection in selections.iter_mut() {
-                if let ConfigSelection::Config(client_config) = selection {
-                    gather_pem_file_paths_from_client_config(client_config, visitor);
-                }
-                // GroupName selections are resolved later, skip here
-            }
-        }
-    }
-}
-
-fn gather_pem_file_paths_from_client_config(
-    client_config: &mut ClientConfig,
-    visitor: &mut PemVisitor<'_>,
-) {
-    // Check QUIC settings
-    if let Some(ref mut quic_config) = client_config.quic_settings {
-        visit_optional_pem(&mut quic_config.cert, visitor);
-        visit_optional_pem(&mut quic_config.key, visitor);
-    }
-
-    // Recurse into client proxy config
-    gather_pem_file_paths_from_client_proxy(&mut client_config.protocol, visitor);
-}
-
-fn gather_pem_file_paths_from_client_proxy(
-    client_proxy: &mut ClientProxyConfig,
-    visitor: &mut PemVisitor<'_>,
-) {
-    match client_proxy {
-        ClientProxyConfig::Wireguard(config) => {
-            if let Some(chain) = &mut config.peer_client_chain {
-                for hop in chain.hops.iter_mut() {
-                    gather_pem_file_paths_from_chain_hop(hop, visitor);
-                }
-            }
-        }
-        ClientProxyConfig::Tls(tls_config) => {
-            visit_optional_pem(&mut tls_config.cert, visitor);
-            visit_optional_pem(&mut tls_config.key, visitor);
-            // Recurse into inner protocol
-            gather_pem_file_paths_from_client_proxy(&mut tls_config.protocol, visitor);
-        }
-        ClientProxyConfig::Reality { protocol, .. } => {
-            // Reality doesn't have cert/key PEM files, but recurse into inner protocol
-            gather_pem_file_paths_from_client_proxy(protocol, visitor);
-        }
-        ClientProxyConfig::ShadowTls { protocol, .. } => {
-            gather_pem_file_paths_from_client_proxy(protocol, visitor);
-        }
-        ClientProxyConfig::Websocket(ws_config) => {
-            gather_pem_file_paths_from_client_proxy(&mut ws_config.protocol, visitor);
-        }
-        ClientProxyConfig::SudokuMask(config) => {
-            gather_pem_file_paths_from_client_proxy(&mut config.protocol, visitor);
-        }
-        ClientProxyConfig::Xhttp(config) => {
-            gather_pem_file_paths_from_client_proxy(&mut config.protocol, visitor);
-        }
-        _ => {}
-    }
 }
 
 pub(crate) fn is_pem_file_path(s: &str) -> bool {

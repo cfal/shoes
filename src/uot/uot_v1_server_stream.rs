@@ -5,10 +5,6 @@
 //! | ATYP | address  | port  | length | data     |
 //! | u8   | variable | u16be | u16be  | variable |
 //! ```
-//!
-//! The address serializer depends on the transport:
-//! - UoT V1 and V2 non-connect use sing `AddrParser`
-//! - h2mux `packet_addr` uses SOCKS-style `SocksaddrSerializer`
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -16,8 +12,7 @@ use std::task::{Context, Poll};
 use futures::ready;
 use tokio::io::ReadBuf;
 
-use super::socks_addr::{parse_socks_packet_address, write_socks_packet_address};
-use super::uot_common::{parse_uot_address, write_uot_address};
+use super::PacketAddress;
 use crate::address::NetLocation;
 use crate::async_stream::{
     AsyncFlushMessage, AsyncPing, AsyncReadTargetedMessage, AsyncShutdownMessage, AsyncStream,
@@ -29,27 +24,10 @@ use crate::util::allocate_vec;
 /// Buffer size for reading and writing packet-address frames.
 const BUFFER_SIZE: usize = u16::MAX as usize + 1 + 1 + u8::MAX as usize + 2 + 2;
 
-type ParseFn = fn(&[u8]) -> std::io::Result<Option<(NetLocation, usize)>>;
-
-struct AddressCodec {
-    parse: ParseFn,
-    write: fn(&mut [u8], &NetLocation) -> std::io::Result<usize>,
-}
-
-const UOT_ADDR_CODEC: AddressCodec = AddressCodec {
-    parse: parse_uot_address,
-    write: write_uot_address,
-};
-
-const SOCKS_ADDR_CODEC: AddressCodec = AddressCodec {
-    parse: parse_socks_packet_address,
-    write: write_socks_packet_address,
-};
-
 /// Packet-address stream for multi-destination UDP transports.
 pub struct PacketAddrStream<S> {
     stream: S,
-    codec: &'static AddressCodec,
+    format: PacketAddress,
 
     /// Buffer for reading - accumulates bytes until we have a complete packet
     read_buf: SlideBuffer,
@@ -63,10 +41,10 @@ pub struct PacketAddrStream<S> {
 }
 
 impl<S: AsyncStream> PacketAddrStream<S> {
-    fn new_with_codec(stream: S, codec: &'static AddressCodec) -> Self {
+    fn new(stream: S, format: PacketAddress) -> Self {
         Self {
             stream,
-            codec,
+            format,
             read_buf: SlideBuffer::new(BUFFER_SIZE),
             write_buf: allocate_vec(BUFFER_SIZE).into_boxed_slice(),
             write_buf_len: 0,
@@ -77,12 +55,12 @@ impl<S: AsyncStream> PacketAddrStream<S> {
 
     /// Create a stream that uses sing UoT `AddrParser` packet addresses.
     pub fn new_uot(stream: S) -> Self {
-        Self::new_with_codec(stream, &UOT_ADDR_CODEC)
+        Self::new(stream, PacketAddress::UOT)
     }
 
     /// Create a stream that uses sing-mux SOCKS packet addresses.
     pub fn new_socks(stream: S) -> Self {
-        Self::new_with_codec(stream, &SOCKS_ADDR_CODEC)
+        Self::new(stream, PacketAddress::SOCKS)
     }
 
     /// Feed initial data that was read before the stream was created.
@@ -94,6 +72,19 @@ impl<S: AsyncStream> PacketAddrStream<S> {
         }
     }
 
+    /// Writes the pending packet and empties the write buffer.
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        ready!(crate::drain::poll_drain(
+            &mut self.stream,
+            cx,
+            &self.write_buf[..self.write_buf_len],
+            &mut self.write_buf_sent
+        ))?;
+        self.write_buf_len = 0;
+        self.write_buf_sent = 0;
+        Poll::Ready(Ok(()))
+    }
+
     /// Try to parse a complete packet-address frame from the read buffer.
     /// Returns Ok(Some((location, payload_start, payload_len))) if a complete packet is available.
     /// Returns Ok(None) if more data is needed.
@@ -103,7 +94,7 @@ impl<S: AsyncStream> PacketAddrStream<S> {
         let data = self.read_buf.as_slice();
 
         // Try to parse the address
-        let (location, addr_len) = match (self.codec.parse)(data)? {
+        let (location, addr_len) = match self.format.parse(data)? {
             Some(result) => result,
             None => return Ok(None),
         };
@@ -224,24 +215,10 @@ impl<S: AsyncStream> AsyncWriteSourcedMessage for PacketAddrStream<S> {
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
 
-        // If there's pending data to send, flush it first
-        while this.write_buf_sent < this.write_buf_len {
-            let remaining = &this.write_buf[this.write_buf_sent..this.write_buf_len];
-            match Pin::new(&mut this.stream).poll_write(cx, remaining) {
-                Poll::Ready(Ok(n)) => {
-                    this.write_buf_sent += n;
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-
-        // Reset write buffer
-        this.write_buf_len = 0;
-        this.write_buf_sent = 0;
+        ready!(this.poll_drain(cx))?;
 
         // Calculate required space: address + length(2) + payload
-        let offset = (this.codec.write)(&mut this.write_buf, source)?;
+        let offset = this.format.write(&mut this.write_buf, source)?;
         let total_len = offset + 2 + buf.len();
 
         if buf.len() > u16::MAX as usize || total_len > this.write_buf.len() {
@@ -268,22 +245,7 @@ impl<S: AsyncStream> AsyncFlushMessage for PacketAddrStream<S> {
     fn poll_flush_message(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
 
-        // Flush any pending write data
-        while this.write_buf_sent < this.write_buf_len {
-            let remaining = &this.write_buf[this.write_buf_sent..this.write_buf_len];
-            match Pin::new(&mut this.stream).poll_write(cx, remaining) {
-                Poll::Ready(Ok(n)) => {
-                    this.write_buf_sent += n;
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-
-        this.write_buf_len = 0;
-        this.write_buf_sent = 0;
-
-        // Flush the underlying stream
+        ready!(this.poll_drain(cx))?;
         Pin::new(&mut this.stream).poll_flush(cx)
     }
 }
@@ -299,15 +261,7 @@ impl<S: AsyncStream> AsyncShutdownMessage for PacketAddrStream<S> {
     }
 }
 
-impl<S: AsyncStream> AsyncPing for PacketAddrStream<S> {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl<S: AsyncStream> AsyncPing for PacketAddrStream<S> {}
 
 impl<S: AsyncStream> AsyncTargetedMessageStream for PacketAddrStream<S> {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
@@ -359,13 +313,9 @@ mod tests {
         poll_fn(|cx| Pin::new(&mut *stream).poll_flush_message(cx)).await
     }
 
-    fn encode_packet(
-        write_addr: fn(&mut [u8], &NetLocation) -> std::io::Result<usize>,
-        addr: &NetLocation,
-        payload: &[u8],
-    ) -> Vec<u8> {
+    fn encode_packet(format: PacketAddress, addr: &NetLocation, payload: &[u8]) -> Vec<u8> {
         let mut frame = vec![0u8; BUFFER_SIZE];
-        let addr_len = write_addr(&mut frame, addr).unwrap();
+        let addr_len = format.write(&mut frame, addr).unwrap();
         frame[addr_len..addr_len + 2].copy_from_slice(&(payload.len() as u16).to_be_bytes());
         frame[addr_len + 2..addr_len + 2 + payload.len()].copy_from_slice(payload);
         frame.truncate(addr_len + 2 + payload.len());
@@ -374,18 +324,13 @@ mod tests {
 
     #[tokio::test]
     async fn coalesced_small_frame_does_not_starve_maximum_frame() {
-        for socks in [false, true] {
+        for format in [PacketAddress::UOT, PacketAddress::SOCKS] {
             let source = NetLocation::new(crate::address::Address::Hostname("h".repeat(255)), 9001);
             let payload = vec![7; u16::MAX as usize];
-            let codec = if socks {
-                &SOCKS_ADDR_CODEC
-            } else {
-                &UOT_ADDR_CODEC
-            };
-            let mut frames = encode_packet(codec.write, &NetLocation::UNSPECIFIED, b"first");
-            frames.extend_from_slice(&encode_packet(codec.write, &source, &payload));
+            let mut frames = encode_packet(format, &NetLocation::UNSPECIFIED, b"first");
+            frames.extend_from_slice(&encode_packet(format, &source, &payload));
             let (left, mut right) = tcp_pair().await.unwrap();
-            let mut reader = PacketAddrStream::new_with_codec(left, codec);
+            let mut reader = PacketAddrStream::new(left, format);
             reader.feed_initial_data(&frames[..BUFFER_SIZE]);
             right.write_all(&frames[BUFFER_SIZE..]).await.unwrap();
             assert_eq!(read_packet(&mut reader).await.unwrap().1, b"first");
@@ -437,7 +382,7 @@ mod tests {
     async fn test_new_uot_reads_uot_packets() {
         let source = NetLocation::from_ip_addr(Ipv4Addr::new(198, 51, 100, 10).into(), 4444);
         let payload = b"uot payload";
-        let frame = encode_packet(write_uot_address, &source, payload);
+        let frame = encode_packet(PacketAddress::UOT, &source, payload);
 
         let (client, mut server) = tcp_pair().await.unwrap();
         let mut stream = PacketAddrStream::new_uot(client);
@@ -457,7 +402,7 @@ mod tests {
     async fn test_new_socks_reads_socks_packets() {
         let source = NetLocation::from_ip_addr(Ipv4Addr::new(203, 0, 113, 20).into(), 5353);
         let payload = b"socks payload";
-        let frame = encode_packet(write_socks_packet_address, &source, payload);
+        let frame = encode_packet(PacketAddress::SOCKS, &source, payload);
 
         let (client, mut server) = tcp_pair().await.unwrap();
         let mut stream = PacketAddrStream::new_socks(client);
@@ -499,7 +444,7 @@ mod tests {
     #[tokio::test]
     async fn test_new_socks_rejects_uot_packets() {
         let source = NetLocation::from_ip_addr(Ipv4Addr::new(198, 51, 100, 11).into(), 7001);
-        let frame = encode_packet(write_uot_address, &source, b"wrong codec");
+        let frame = encode_packet(PacketAddress::UOT, &source, b"wrong codec");
 
         let (client, mut server) = tcp_pair().await.unwrap();
         let mut stream = PacketAddrStream::new_socks(client);
@@ -518,7 +463,7 @@ mod tests {
     async fn test_new_socks_writes_socks_packets() {
         let source = NetLocation::from_ip_addr(Ipv4Addr::new(203, 0, 113, 22).into(), 9000);
         let payload = b"write socks";
-        let expected = encode_packet(write_socks_packet_address, &source, payload);
+        let expected = encode_packet(PacketAddress::SOCKS, &source, payload);
 
         let (client, mut server) = tcp_pair().await.unwrap();
         let mut stream = PacketAddrStream::new_socks(client);
@@ -534,7 +479,7 @@ mod tests {
     async fn test_new_uot_writes_uot_packets() {
         let source = NetLocation::from_ip_addr(Ipv4Addr::new(198, 51, 100, 12).into(), 9001);
         let payload = b"write uot";
-        let expected = encode_packet(write_uot_address, &source, payload);
+        let expected = encode_packet(PacketAddress::UOT, &source, payload);
 
         let (client, mut server) = tcp_pair().await.unwrap();
         let mut stream = PacketAddrStream::new_uot(client);
@@ -544,5 +489,41 @@ mod tests {
         let mut actual = vec![0u8; expected.len()];
         server.read_exact(&mut actual).await.unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn buffered_write_progress() {
+        use crate::drain::ShortWriter;
+        use std::future::poll_fn;
+        let source = NetLocation::from_str("127.0.0.1:53", None).unwrap();
+        for zero in [true, false] {
+            for op in 0..3 {
+                let writer = ShortWriter {
+                    zero,
+                    pending_at: Some(1),
+                    ..Default::default()
+                };
+
+                let mut stream = PacketAddrStream::new_uot(writer);
+                stream.write_buf[..4].copy_from_slice(b"test");
+                stream.write_buf_len = 4;
+
+                let result = poll_fn(|cx| {
+                    let stream = Pin::new(&mut stream);
+                    match op {
+                        0 => stream.poll_write_sourced_message(cx, b"next", &source),
+                        1 => stream.poll_flush_message(cx),
+                        _ => stream.poll_shutdown_message(cx),
+                    }
+                })
+                .await;
+                if zero {
+                    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WriteZero);
+                } else {
+                    result.unwrap();
+                    assert_eq!(*stream.stream.bytes.lock().unwrap(), b"test");
+                }
+            }
+        }
     }
 }

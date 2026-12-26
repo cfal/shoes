@@ -20,15 +20,6 @@ impl<T> ConfigSelection<T> {
         }
     }
 
-    pub fn unwrap_config_mut(&mut self) -> &mut T {
-        match self {
-            ConfigSelection::Config(config) => config,
-            ConfigSelection::GroupName(_) => {
-                panic!("Tried to unwrap a ConfigSelection::GroupName");
-            }
-        }
-    }
-
     fn replace<'a, U>(
         iter: impl Iterator<Item = &'a ConfigSelection<U>>,
         client_groups: &HashMap<String, Vec<U>>,

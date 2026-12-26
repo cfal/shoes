@@ -546,18 +546,14 @@ fn create_tls_config(
 
     // Create server config based on TLS version
     let config = match tls_version {
-        TlsVersion::Tls12Only => {
-            ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
-                .with_no_client_auth()
-                .with_single_cert(certs, key.into())
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
-        }
-        TlsVersion::Tls13Only => {
-            ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                .with_no_client_auth()
-                .with_single_cert(certs, key.into())
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
-        }
+        TlsVersion::Tls12Only => crate::tls::server_builder(&[&rustls::version::TLS12])
+            .with_no_client_auth()
+            .with_single_cert(certs, key.into())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+        TlsVersion::Tls13Only => crate::tls::server_builder(&[&rustls::version::TLS13])
+            .with_no_client_auth()
+            .with_single_cert(certs, key.into())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
     };
 
     Ok(Arc::new(config))
@@ -687,7 +683,11 @@ pub async fn start_tls_stream_echo_server(
 pub fn reality_tls_template_config() -> std::io::Result<Arc<ServerConfig>> {
     use rustls::crypto::aws_lc_rs::{cipher_suite, kx_group};
 
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])
+    // The template's 128-byte CertificateVerify record is sized for P-256.
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(std::io::Error::other)?;
+    let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+        .and_then(|params| params.self_signed(&key))
         .map_err(std::io::Error::other)?;
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.cipher_suites = vec![cipher_suite::TLS13_AES_128_GCM_SHA256];
@@ -697,8 +697,8 @@ pub fn reality_tls_template_config() -> std::io::Result<Arc<ServerConfig>> {
         .map_err(std::io::Error::other)?
         .with_no_client_auth()
         .with_single_cert(
-            vec![cert.cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
         )
         .map_err(std::io::Error::other)?;
     Ok(Arc::new(config))
@@ -796,6 +796,7 @@ pub use super::certs::generate_test_cert_files as generate_test_cert;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HANG_LIMIT;
     use std::time::Duration;
     use tokio::time::sleep;
 
@@ -900,7 +901,7 @@ mod tests {
         let mut client = tokio::net::TcpStream::from_std(client)?;
         let mut response = Vec::new();
         tokio::time::timeout(
-            Duration::from_secs(2),
+            HANG_LIMIT,
             tokio::io::AsyncReadExt::read_to_end(&mut client, &mut response),
         )
         .await??;
@@ -919,7 +920,7 @@ mod tests {
 
         drop(server);
 
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while tokio::net::TcpStream::connect(&addr).await.is_ok() {
                 sleep(Duration::from_millis(10)).await;
             }
@@ -932,7 +933,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_tls_template_closes_pending_handshake()
     -> Result<(), Box<dyn std::error::Error>> {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let server = start_reality_tls_template().await?;
             let address = ("127.0.0.1", server.local_addr().port());
             let mut stream = tokio::net::TcpStream::connect(address).await?;
@@ -977,11 +978,11 @@ mod tests {
         client.send_to(b"hello", addr).await?;
         let mut response = [0; 32];
         let (length, _) =
-            tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut response)).await??;
+            tokio::time::timeout(HANG_LIMIT, client.recv_from(&mut response)).await??;
         assert_eq!(&response[..length], b"hello [ECHO]");
 
         drop(server);
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             loop {
                 if UdpSocket::bind(addr).await.is_ok() {
                     break;
@@ -1003,7 +1004,7 @@ mod tests {
 
         let mut response = [0; 32];
         let (length, peer) =
-            tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut response)).await??;
+            tokio::time::timeout(HANG_LIMIT, client.recv_from(&mut response)).await??;
         assert_eq!(peer, response_address);
         assert_eq!(&response[..length], b"request response");
         Ok(())

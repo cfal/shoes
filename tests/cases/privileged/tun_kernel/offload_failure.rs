@@ -1,5 +1,5 @@
 use super::*;
-use shoes_test_support::process::spawn_privileged_process;
+use shoes_test_support::{HANG_LIMIT, process::spawn_privileged_process};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Write;
@@ -117,7 +117,7 @@ fn publish_handoff(path: &Path, contents: &str) -> io::Result<()> {
 }
 
 async fn wait_for_exit(directory: &Path) -> io::Result<i32> {
-    timeout(Duration::from_secs(10), async {
+    timeout(HANG_LIMIT, async {
         loop {
             match fs::read_to_string(directory.join("exit")) {
                 Ok(code) => {

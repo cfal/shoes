@@ -51,6 +51,18 @@ pub(crate) fn tcp_poll_delay<'a>(
         .min()
 }
 
+/// Reports whether the socket or connection buffers have work for the stack loop before waiting.
+pub(crate) fn tcp_local_work(socket: &TcpSocket<'_>, control: &TcpConnectionControl) -> bool {
+    let is_closed = socket.state() == TcpState::Closed;
+    (!is_closed && control.should_abort())
+        || (socket.can_recv() && !control.recv_buffer_full())
+        || (socket.can_send() && !control.send_buffer_empty())
+        || (!is_closed
+            && control.send_state() == TcpSocketState::Close
+            && control.send_buffer_empty()
+            && socket.send_queue() == 0)
+}
+
 pub(crate) fn tcp_socket(buffer_size: usize) -> TcpSocket<'static> {
     let mut socket = TcpSocket::new(
         SocketBuffer::new(vec![0; buffer_size]),

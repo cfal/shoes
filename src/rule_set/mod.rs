@@ -1,6 +1,8 @@
 mod binary;
 #[cfg(test)]
 mod config_tests;
+#[cfg(feature = "fuzzing")]
+pub(crate) mod fuzzing;
 mod geodata;
 mod json;
 mod mihomo;
@@ -40,7 +42,7 @@ pub enum Format {
     GeoipDat,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RuleSource<C = crate::config::ClientChain> {
     #[serde(default)]
@@ -61,7 +63,7 @@ pub struct RuleSource<C = crate::config::ClientChain> {
     pub attributes: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Download<C = crate::config::ClientChain> {
     pub client_chain: C,
@@ -69,20 +71,25 @@ pub struct Download<C = crate::config::ClientChain> {
 }
 
 pub(crate) type ResolvedRuleSource = RuleSource<crate::config::ResolvedClientChain>;
+#[cfg(unix)]
 pub(crate) type ResolvedDownload = Download<crate::config::ResolvedClientChain>;
 
 pub(crate) type MemorySources = std::collections::BTreeMap<PathBuf, Arc<MemorySource>>;
 
 pub(crate) struct MemorySource {
+    #[cfg(unix)]
     identity: blake3::Hash,
     format: Format,
     predicate: Arc<Predicate>,
     retained_bytes: usize,
+    #[cfg(unix)]
     pub(crate) digest: blake3::Hash,
+    #[cfg(unix)]
     pub(crate) updated: std::time::Instant,
 }
 
 impl MemorySource {
+    #[cfg(unix)]
     pub(crate) fn matches<C>(&self, source: &RuleSource<C>) -> io::Result<bool> {
         Ok(self.identity == source.content_identity()?)
     }
@@ -733,6 +740,7 @@ fn read_file(
     read_data(source, path, SourceInput::File(file), compiler).map(|(_, predicate)| predicate)
 }
 
+#[cfg(unix)]
 pub(crate) fn load_memory<C>(
     source: &RuleSource<C>,
     bytes: &[u8],
@@ -759,6 +767,7 @@ pub(crate) fn load_memory<C>(
 
 enum SourceInput<'a> {
     File(std::fs::File),
+    #[cfg_attr(not(unix), allow(dead_code))]
     Memory(&'a [u8]),
 }
 
@@ -828,7 +837,7 @@ fn read_data<C>(
             // JSON may retain doubled escape scratch alongside an owned map key.
             let factor = if format == Format::SingboxJson { 4 } else { 2 };
             compiler.charge(size.saturating_mul(factor).saturating_add(64), 0)?;
-            let bytes = match input {
+            let bytes: std::borrow::Cow<'_, [u8]> = match input {
                 SourceInput::Memory(bytes) => std::borrow::Cow::Borrowed(bytes),
                 SourceInput::File(file) => {
                     let mut bytes = Vec::with_capacity(size + 1);

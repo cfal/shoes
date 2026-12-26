@@ -4,11 +4,12 @@
 
 use std::io;
 
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{BufMut, BytesMut};
 use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::address::{Address, NetLocation};
+use crate::address_codec::SOCKS;
 use crate::util::write_all;
 
 use super::MuxProtocol;
@@ -198,238 +199,68 @@ impl StreamRequest {
     }
 }
 
-/// Stream response (status).
-/// Reserved for future client-side response parsing.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct StreamResponse {
-    pub status: u8,
-    pub message: Option<String>,
-}
-
-#[allow(dead_code)]
-impl StreamResponse {
-    pub fn success() -> Self {
-        Self {
-            status: STATUS_SUCCESS,
-            message: None,
-        }
+/// Encodes a rejection: the error status and the message, cut to the length that peers accept.
+pub fn encode_error_response(message: &str) -> BytesMut {
+    let mut len = message.len().min(MAX_ERROR_MESSAGE_LEN);
+    while !message.is_char_boundary(len) {
+        len -= 1;
     }
-
-    pub fn error(message: impl Into<String>) -> Self {
-        Self {
-            status: STATUS_ERROR,
-            message: Some(message.into()),
-        }
+    let mut buf = BytesMut::with_capacity(1 + 2 + len);
+    buf.put_u8(STATUS_ERROR);
+    if len < 128 {
+        buf.put_u8(len as u8);
+    } else {
+        buf.put_u8((len & 0x7F) as u8 | 0x80);
+        buf.put_u8((len >> 7) as u8);
     }
-
-    pub fn is_success(&self) -> bool {
-        self.status == STATUS_SUCCESS
-    }
-
-    /// Encode stream response to bytes
-    pub fn encode(&self) -> BytesMut {
-        let mut buf = BytesMut::with_capacity(64);
-        buf.put_u8(self.status);
-
-        if self.status == STATUS_ERROR {
-            let message = self.message.as_deref().unwrap_or_default();
-            let mut len = message.len().min(MAX_ERROR_MESSAGE_LEN);
-            while !message.is_char_boundary(len) {
-                len -= 1;
-            }
-            if len < 128 {
-                buf.put_u8(len as u8);
-            } else {
-                buf.put_u8((len & 0x7F) as u8 | 0x80);
-                buf.put_u8((len >> 7) as u8);
-            }
-            buf.put_slice(&message.as_bytes()[..len]);
-        }
-        buf
-    }
-
-    /// Decode stream response from reader
-    pub async fn decode<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Self> {
-        let status = reader.read_u8().await?;
-
-        let message = if status == STATUS_ERROR {
-            let len = read_error_length(reader).await?;
-            if len > 0 {
-                let mut msg_buf = vec![0u8; len];
-                reader.read_exact(&mut msg_buf).await?;
-                Some(String::from_utf8_lossy(&msg_buf).to_string())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        Ok(Self { status, message })
-    }
+    buf.put_slice(&message.as_bytes()[..len]);
+    buf
 }
 
 /// Encode a NetLocation to SOCKS5 address format.
 /// Returns error if hostname exceeds 255 bytes.
 pub fn encode_socks_address(buf: &mut BytesMut, location: &NetLocation) -> io::Result<()> {
-    match location.address() {
-        Address::Ipv4(ip) => {
-            buf.put_u8(0x01);
-            buf.put_slice(&ip.octets());
-        }
-        Address::Ipv6(ip) => {
-            buf.put_u8(0x04);
-            buf.put_slice(&ip.octets());
-        }
-        Address::Hostname(host) => {
-            let host_bytes = host.as_bytes();
-            if host_bytes.len() > 255 {
-                // Truncate hostname in error message to avoid huge logs
-                let preview = std::str::from_utf8(&host_bytes[..64.min(host_bytes.len())])
-                    .unwrap_or("<invalid utf8>");
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "hostname too long: {} bytes (max 255): {}...",
-                        host_bytes.len(),
-                        preview
-                    ),
-                ));
-            }
-            buf.put_u8(0x03);
-            buf.put_u8(host_bytes.len() as u8);
-            buf.put_slice(host_bytes);
-        }
-    }
-    buf.put_u16(location.port());
-    Ok(())
-}
-
-/// Decode a SOCKS5 address from bytes.
-/// Reserved for synchronous parsing paths.
-#[allow(dead_code)]
-pub fn decode_socks_address(data: &mut &[u8]) -> io::Result<NetLocation> {
-    if data.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "address too short",
-        ));
-    }
-
-    let addr_type = data.get_u8();
-    let address = match addr_type {
-        0x01 => {
-            // IPv4
-            if data.len() < 4 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "IPv4 address too short",
-                ));
-            }
-            let mut octets = [0u8; 4];
-            octets.copy_from_slice(&data[..4]);
-            data.advance(4);
-            Address::Ipv4(std::net::Ipv4Addr::from(octets))
-        }
-        0x03 => {
-            // Domain
-            if data.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "domain length missing",
-                ));
-            }
-            let len = data.get_u8() as usize;
-            if data.len() < len {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "domain too short",
-                ));
-            }
-            let domain = String::from_utf8_lossy(&data[..len]).to_string();
-            data.advance(len);
-            Address::Hostname(domain)
-        }
-        0x04 => {
-            // IPv6
-            if data.len() < 16 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "IPv6 address too short",
-                ));
-            }
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&data[..16]);
-            data.advance(16);
-            Address::Ipv6(std::net::Ipv6Addr::from(octets))
-        }
-        _ => {
+    if let Address::Hostname(host) = location.address() {
+        let host_bytes = host.as_bytes();
+        if host_bytes.len() > 255 {
+            // Truncate hostname in error message to avoid huge logs
+            let preview = std::str::from_utf8(&host_bytes[..64.min(host_bytes.len())])
+                .unwrap_or("<invalid utf8>");
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unknown address type: {}", addr_type),
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "hostname too long: {} bytes (max 255): {}...",
+                    host_bytes.len(),
+                    preview
+                ),
             ));
         }
-    };
-
-    if data.len() < 2 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "port missing"));
     }
-    let port = data.get_u16();
-
-    Ok(NetLocation::new(address, port))
+    SOCKS.put(buf, location);
+    Ok(())
 }
 
 /// Decode a SOCKS5 address from async reader
 pub async fn decode_socks_address_async<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> io::Result<NetLocation> {
-    let addr_type = reader.read_u8().await?;
-    let address = match addr_type {
-        0x01 => {
-            // IPv4
-            let mut octets = [0u8; 4];
-            reader.read_exact(&mut octets).await?;
-            Address::Ipv4(std::net::Ipv4Addr::from(octets))
-        }
-        0x03 => {
-            // Domain
-            let len = reader.read_u8().await? as usize;
-            let mut domain_buf = vec![0u8; len];
-            reader.read_exact(&mut domain_buf).await?;
-            Address::Hostname(String::from_utf8_lossy(&domain_buf).to_string())
-        }
-        0x04 => {
-            // IPv6
-            let mut octets = [0u8; 16];
-            reader.read_exact(&mut octets).await?;
-            Address::Ipv6(std::net::Ipv6Addr::from(octets))
-        }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unknown address type: {}", addr_type),
-            ));
-        }
-    };
-
-    let port = reader.read_u16().await?;
-    Ok(NetLocation::new(address, port))
-}
-
-#[allow(dead_code)]
-async fn read_error_length<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<usize> {
-    let mut prefix = [0; 2];
-    for end in 1..=prefix.len() {
-        prefix[end - 1] = reader.read_u8().await?;
-        if let Some((len, _)) = decode_error_length(&prefix[..end])? {
-            return Ok(len);
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "invalid h2mux error length",
-    ))
+    SOCKS
+        .read(
+            reader,
+            None,
+            |tag| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unknown address type: {tag}"),
+                )
+            },
+            |bytes| {
+                Ok(Address::Hostname(
+                    String::from_utf8_lossy(bytes).into_owned(),
+                ))
+            },
+        )
+        .await
 }
 
 #[cfg(test)]
@@ -437,18 +268,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn absent_and_empty_error_messages_have_identical_encoding() {
-        for message in [None, Some(String::new())] {
-            let response = StreamResponse {
-                status: STATUS_ERROR,
-                message,
-            };
-            assert_eq!(response.encode().as_ref(), &[STATUS_ERROR, 0]);
-        }
-    }
-
-    #[tokio::test]
-    async fn error_lengths_are_bounded_before_reading_bodies() {
+    fn error_lengths_are_bounded() {
         for prefix in [
             vec![0x81, 0x20], // 4097
             vec![0x80, 0x80, 0],
@@ -459,44 +279,28 @@ mod tests {
                 decode_error_length(&prefix).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
-            let mut response = vec![STATUS_ERROR];
-            response.extend(prefix);
-            assert_eq!(
-                StreamResponse::decode(&mut response.as_slice())
-                    .await
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::InvalidData
-            );
         }
         assert_eq!(decode_error_length(&[]).unwrap(), None);
         assert_eq!(decode_error_length(&[0x80]).unwrap(), None);
         assert_eq!(decode_error_length(&[0x80, 0x20]).unwrap(), Some((4096, 2)));
         assert_eq!(decode_error_length(&[0]).unwrap(), Some((0, 1)));
-        for bytes in [vec![STATUS_ERROR, 0x80], vec![STATUS_ERROR, 1]] {
-            assert_eq!(
-                StreamResponse::decode(&mut bytes.as_slice())
-                    .await
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::UnexpectedEof
-            );
-        }
     }
 
-    #[tokio::test]
-    async fn encoded_errors_truncate_at_a_utf8_boundary() {
-        for message in [
-            "x".repeat(4096),
-            "x".repeat(4097),
-            format!("{}\u{20ac}", "x".repeat(4095)),
+    #[test]
+    fn encoded_errors_truncate_at_a_utf8_boundary() {
+        for (message, kept) in [
+            (String::new(), 0),
+            ("x".repeat(127), 127),
+            ("x".repeat(128), 128),
+            ("x".repeat(4096), 4096),
+            ("x".repeat(4097), 4096),
+            (format!("{}\u{20ac}", "x".repeat(4095)), 4095),
         ] {
-            let encoded = StreamResponse::error(&message).encode();
-            assert!(encoded.len() <= MAX_ERROR_RESPONSE_LEN);
-            let response = StreamResponse::decode(&mut encoded.as_ref()).await.unwrap();
-            let decoded = response.message.unwrap();
-            assert!(decoded.len() <= MAX_ERROR_MESSAGE_LEN);
-            assert!(message.starts_with(&decoded));
+            let encoded = encode_error_response(&message);
+            assert_eq!(encoded[0], STATUS_ERROR);
+            let (len, prefix) = decode_error_length(&encoded[1..]).unwrap().unwrap();
+            assert_eq!(len, kept);
+            assert_eq!(&encoded[1 + prefix..], &message.as_bytes()[..kept]);
         }
     }
 
@@ -568,68 +372,6 @@ mod tests {
     }
 
     #[test]
-    fn test_stream_response_success() {
-        let resp = StreamResponse::success();
-        let encoded = resp.encode();
-        assert_eq!(encoded.len(), 1);
-        assert_eq!(encoded[0], STATUS_SUCCESS);
-    }
-
-    #[test]
-    fn test_stream_response_error() {
-        let resp = StreamResponse::error("connection refused");
-        let encoded = resp.encode();
-        assert_eq!(encoded[0], STATUS_ERROR);
-        // Check that message is encoded
-        assert!(encoded.len() > 2);
-    }
-
-    #[tokio::test]
-    async fn test_stream_response_error_roundtrip() {
-        let message = "connection refused by server";
-        let resp = StreamResponse::error(message);
-        let encoded = resp.encode();
-
-        let mut cursor = std::io::Cursor::new(encoded);
-        let decoded = StreamResponse::decode(&mut cursor).await.unwrap();
-
-        assert_eq!(decoded.status, STATUS_ERROR);
-        assert_eq!(decoded.message.as_deref(), Some(message));
-    }
-
-    #[tokio::test]
-    async fn test_stream_response_error_long_message() {
-        // Message > 128 chars to test multi-byte varint encoding
-        let message = "x".repeat(200);
-        let resp = StreamResponse::error(&message);
-        let encoded = resp.encode();
-
-        // Verify varint is multi-byte (message len 200 requires 2 bytes)
-        assert!(
-            encoded[1] & 0x80 != 0,
-            "varint should be multi-byte for len > 127"
-        );
-
-        let mut cursor = std::io::Cursor::new(encoded);
-        let decoded = StreamResponse::decode(&mut cursor).await.unwrap();
-
-        assert_eq!(decoded.status, STATUS_ERROR);
-        assert_eq!(decoded.message.as_deref(), Some(message.as_str()));
-    }
-
-    #[tokio::test]
-    async fn test_stream_response_success_roundtrip() {
-        let resp = StreamResponse::success();
-        let encoded = resp.encode();
-
-        let mut cursor = std::io::Cursor::new(encoded);
-        let decoded = StreamResponse::decode(&mut cursor).await.unwrap();
-
-        assert_eq!(decoded.status, STATUS_SUCCESS);
-        assert!(decoded.message.is_none());
-    }
-
-    #[test]
     fn test_encode_socks_address_ipv4() {
         let loc = NetLocation::new(Address::Ipv4(std::net::Ipv4Addr::new(192, 168, 1, 1)), 8080);
         let mut buf = BytesMut::new();
@@ -664,26 +406,29 @@ mod tests {
         assert!(err.to_string().contains("hostname too long"));
     }
 
-    #[test]
-    fn test_decode_socks_address_ipv4() {
+    #[tokio::test]
+    async fn test_decode_socks_address_ipv4() {
         let data = [0x01, 127, 0, 0, 1, 0x1F, 0x90]; // 127.0.0.1:8080
         let mut slice = &data[..];
-        let loc = decode_socks_address(&mut slice).unwrap();
+        let loc = decode_socks_address_async(&mut slice).await.unwrap();
 
         assert!(matches!(loc.address(), Address::Ipv4(ip) if ip.octets() == [127, 0, 0, 1]));
         assert_eq!(loc.port(), 8080);
     }
 
-    #[test]
-    fn test_decode_socks_address_ipv6() {
+    #[tokio::test]
+    async fn test_decode_socks_address_ipv6() {
         let mut data = vec![0x04]; // IPv6 type
         data.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]); // ::1
         data.extend_from_slice(&[0x00, 0x50]); // port 80
 
         let mut slice = &data[..];
-        let loc = decode_socks_address(&mut slice).unwrap();
+        let loc = decode_socks_address_async(&mut slice).await.unwrap();
 
         assert!(matches!(loc.address(), Address::Ipv6(_)));
         assert_eq!(loc.port(), 80);
     }
 }
+
+#[cfg(test)]
+mod wire_vectors;

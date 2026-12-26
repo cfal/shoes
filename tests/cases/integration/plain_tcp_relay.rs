@@ -1,5 +1,5 @@
-use shoes_test_support::port_helper::PortHelper;
 use shoes_test_support::test_fixture::start_shoes_server;
+use shoes_test_support::{HANG_LIMIT, port_helper::PortHelper};
 use std::{io, net::SocketAddrV4, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -188,7 +188,7 @@ async fn server_half_close_preserves_later_client_upload() -> io::Result<()> {
 
 #[tokio::test]
 async fn upstream_handshake_banner_follows_inbound_success_response() -> io::Result<()> {
-    timeout(Duration::from_secs(10), async {
+    timeout(HANG_LIMIT, async {
         let peer = TcpListener::bind("0.0.0.0:0").await?;
         let peer_port = peer.local_addr()?.port();
         let mut ports = PortHelper::new();

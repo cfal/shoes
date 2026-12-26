@@ -20,7 +20,7 @@ use crate::{
     client_proxy_chain::ClientProxyChain,
     config::ResolvedClientChain,
     resolver::{NativeResolver, Resolver},
-    tcp::chain_builder::try_build_client_proxy_chain,
+    tcp_factory::chain_builder::try_build_client_proxy_chain,
 };
 
 #[path = "interop_relay.rs"]

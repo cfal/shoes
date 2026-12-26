@@ -180,13 +180,23 @@ During deferred polling, pending challenge responses remain
 available until their 10-minute lease expires, the order leaves the pending
 state, or the source is stopped.
 
-CA traffic goes directly through the OS resolver and shoes' protected TCP socket
-helper, not through proxy rules or the certificate being issued. HTTPS verifies
-the CA hostname and public roots. Optional `ca_cert: /path/to/test-ca.crt`
-replaces those roots for a private CA. Requests have a 30-second total timeout,
-32 KiB response header limit and 1 MiB response body limit; redirects are not
-followed. Plain HTTP directories/endpoints are accepted only on numeric loopback
-addresses for local testing. Never disable verification for a public CA.
+CA traffic goes directly through shoes' protected TCP socket helper, not through
+proxy rules or the certificate being issued, and resolves endpoint hostnames as
+described below. HTTPS verifies the CA hostname and public roots. Optional
+`ca_cert: /path/to/test-ca.crt` replaces those roots for a private CA. Requests
+have a 30-second total timeout, 32 KiB response header limit and 1 MiB response
+body limit; redirects are not followed. Plain HTTP directories/endpoints are
+accepted only on numeric loopback addresses for local testing. Never disable
+verification for a public CA.
+
+With `global_settings.tendns`, the hostnames of `directory_url` and the ACME
+endpoints it returns can be [private names](/dns/tendns/). Shoes resolves them
+on each CA request with current keys, so reused workers follow successful
+reloads and rejected reloads change nothing. Failed lookups fail the CA request
+without public DNS fallback. On Android and iOS, names in `discovery` domains do
+not work as ACME directory hostnames, but hex-zone names do. Certificate
+`domains` are resolved by the CA, not Shoes. Public challenge and TLS
+verification rules are unchanged.
 
 Configuration reload reuses unchanged sources and their workers, accounts and
 pending challenges. Changed sources hand off storage and challenge listeners

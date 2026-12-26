@@ -89,6 +89,7 @@ pub(crate) fn bootstrap() -> Option<Arc<dyn Resolver>> {
     None
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn bootstrap_endpoints() -> Option<Vec<std::net::SocketAddr>> {
     #[cfg(target_os = "linux")]
     return POLICY

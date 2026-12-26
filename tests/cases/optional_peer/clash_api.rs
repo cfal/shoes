@@ -7,7 +7,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use serde_json::{Value, json};
-use shoes_test_support::process::ProcessGuard;
+use shoes_test_support::{HANG_LIMIT, process::ProcessGuard};
 use tokio_util::task::AbortOnDropHandle;
 
 const SECRET: &str = "controller-differential-test";
@@ -27,7 +27,7 @@ async fn request(
     body: Value,
     authenticated: bool,
 ) -> (u16, Value) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
@@ -70,7 +70,7 @@ async fn request(
 }
 
 async fn ready(address: SocketAddr, process: &mut ProcessGuard) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             assert!(
                 process.try_wait().unwrap().is_none(),
@@ -109,7 +109,7 @@ async fn start_shoes(path: &Path) -> ProcessGuard {
             }
         }
     });
-    tokio::time::timeout(Duration::from_secs(10), started)
+    tokio::time::timeout(HANG_LIMIT, started)
         .await
         .expect("Shoes forwarding activation timed out")
         .expect("Shoes exited before forwarding activation");
@@ -117,7 +117,7 @@ async fn start_shoes(path: &Path) -> ProcessGuard {
 }
 
 async fn proxy_ready(address: SocketAddr, name: &str) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while request(
             address,
             "GET",
@@ -138,7 +138,7 @@ async fn proxy_ready(address: SocketAddr, name: &str) {
 async fn forwarding_ready(socks: SocketAddr, target: SocketAddr, process: &mut ProcessGuard) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     // Mihomo publishes its catalog/listeners before the tunnel leaves its loading state.
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             assert!(
                 process.try_wait().unwrap().is_none(),
@@ -334,7 +334,7 @@ async fn clash_api_quic_tcp_udp_accounting_and_stream_cancellation() {
         let mut first_id = None;
         for _ in 0..2 {
             let mut stream = tokio::time::timeout(
-                Duration::from_secs(10),
+                HANG_LIMIT,
                 shoes_test_support::wireguard::connect(socks.port(), tcp_target),
             )
             .await
@@ -342,7 +342,7 @@ async fn clash_api_quic_tcp_udp_accounting_and_stream_cancellation() {
             .unwrap();
             stream.write_all(b"payload").await.unwrap();
             let mut reply = [0; 7];
-            tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut reply))
+            tokio::time::timeout(HANG_LIMIT, stream.read_exact(&mut reply))
                 .await
                 .unwrap()
                 .unwrap();
@@ -360,13 +360,10 @@ async fn clash_api_quic_tcp_udp_accounting_and_stream_cancellation() {
             .await
             .unwrap();
         assert_eq!(
-            tokio::time::timeout(
-                Duration::from_secs(10),
-                association.send_to(udp_target, b"datagram")
-            )
-            .await
-            .unwrap()
-            .unwrap(),
+            tokio::time::timeout(HANG_LIMIT, association.send_to(udp_target, b"datagram"))
+                .await
+                .unwrap()
+                .unwrap(),
             b"datagram",
             "{protocol}"
         );
@@ -423,7 +420,7 @@ async fn clash_api_quic_tcp_udp_accounting_and_stream_cancellation() {
             2,
             "{protocol}"
         );
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             streams[1].write_all(b"payload").await.unwrap();
             let mut reply = [0; 7];
             streams[1].read_exact(&mut reply).await.unwrap();

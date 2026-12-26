@@ -35,7 +35,7 @@ use tokio::sync::{
 
 use super::TunServerConfig;
 use super::packet::PacketBuffer;
-use super::tcp_conn::{TcpConnection, TcpConnectionControl, TcpSocketState};
+use super::tcp_conn::{TcpConnection, TcpConnectionControl};
 use super::wake::{Wake, WakeReceiver};
 
 pub const PACKET_QUEUE_CAPACITY: usize = 64;
@@ -772,13 +772,7 @@ fn reconcile_sockets(
             return false;
         }
         let control = &info.control;
-        has_local_work |= (!is_closed && control.should_abort())
-            || (socket.can_recv() && !control.recv_buffer_full())
-            || (socket.can_send() && !control.send_buffer_empty())
-            || (!is_closed
-                && control.send_state() == TcpSocketState::Close
-                && control.send_buffer_empty()
-                && socket.send_queue() == 0);
+        has_local_work |= crate::ip_stack::tcp_local_work(socket, control);
         true
     });
     has_local_work

@@ -208,6 +208,10 @@ impl FakeDnsResolver {
 }
 
 impl Resolver for FakeDnsResolver {
+    fn is_private_name(&self, host: &str) -> io::Result<bool> {
+        self.real.is_private_name(host)
+    }
+
     fn resolve_location(
         &self,
         location: &crate::address::NetLocation,
@@ -241,5 +245,126 @@ impl Resolver for FakeDnsResolver {
         deadline: tokio::time::Instant,
     ) -> crate::resolver::DnsExchangeFuture {
         self.real.exchange_with_deadline(request, deadline)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::address::NetLocation;
+    use crate::resolver::{DnsExchangeFuture, ResolveFuture};
+    use hickory_resolver::proto::op::{Edns, Query};
+    use hickory_resolver::proto::rr::{Name, rdata::opt::EdnsOption};
+
+    #[derive(Debug)]
+    struct PaddedReply(usize);
+
+    impl Resolver for PaddedReply {
+        fn resolve_location(&self, _: &NetLocation) -> ResolveFuture {
+            unreachable!()
+        }
+
+        fn exchange(&self, request: Vec<u8>) -> DnsExchangeFuture {
+            let size = self.0;
+            Box::pin(async move {
+                let mut reply = Message::from_vec(&request).unwrap().into_response();
+                reply.metadata.authentic_data = true;
+                let mut edns = Edns::new();
+                edns.set_max_payload(u16::MAX);
+                // The option code and length occupy four bytes in addition to the OPT record.
+                reply.edns = Some(edns);
+                let padding = size - reply.to_vec().unwrap().len() - 4;
+                reply
+                    .edns
+                    .as_mut()
+                    .unwrap()
+                    .options_mut()
+                    .insert(EdnsOption::Unknown(12, vec![0; padding]));
+                Ok(reply.to_vec().unwrap())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn drops_malformed_requests() {
+        let context = DnsContext::real(Arc::new(PaddedReply(0)));
+        let mut missing_question = vec![0; 12];
+        missing_question[5] = 1;
+        for bytes in [vec![], vec![0; 11], missing_question, vec![0; 65536]] {
+            for tcp in [false, true] {
+                assert!(
+                    context
+                        .exchange(bytes.clone(), tcp)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn omits_oversized_question_section_from_udp_error() {
+        let context = DnsContext::real(Arc::new(PaddedReply(0)));
+        let mut request = Message::query();
+        for i in 0..64 {
+            let name = Name::from_ascii(format!("host{i}.example.test.")).unwrap();
+            request.add_query(Query::query(name, RecordType::A));
+        }
+        let bytes = request.to_vec().unwrap();
+        let tcp = context
+            .exchange(bytes.clone(), true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(tcp.len() > 512);
+        assert_eq!(Message::from_vec(&tcp).unwrap().queries, request.queries);
+        let udp = context.exchange(bytes, false).await.unwrap().unwrap();
+        assert!(udp.len() <= 512);
+        let reply = Message::from_vec(&udp).unwrap();
+        assert_eq!(reply.metadata.response_code, ResponseCode::FormErr);
+        assert!(reply.metadata.truncation);
+        assert!(reply.queries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn truncates_only_above_udp_payload_limit() {
+        for (advertised, limit) in [(512, 512), (900, 900), (4096, UDP_PAYLOAD_LIMIT)] {
+            let mut request = Message::query();
+            request.add_query(Query::query(
+                Name::from_ascii("example.test.").unwrap(),
+                RecordType::TXT,
+            ));
+            let mut edns = Edns::new();
+            edns.set_max_payload(advertised);
+            request.edns = Some(edns);
+            let request = request.to_vec().unwrap();
+            for extra in [0, 1] {
+                let size = usize::from(limit) + extra;
+                let context = DnsContext::real(Arc::new(PaddedReply(size)));
+                let tcp = context
+                    .exchange(request.clone(), true)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(tcp.len(), size);
+                let udp = context
+                    .exchange(request.clone(), false)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if extra == 0 {
+                    assert_eq!(udp, tcp);
+                } else {
+                    assert!(udp.len() <= usize::from(limit));
+                    let reply = Message::from_vec(&udp).unwrap();
+                    assert!(reply.metadata.truncation);
+                    assert!(!reply.metadata.authentic_data);
+                    let edns = reply.edns.unwrap();
+                    assert_eq!(edns.max_payload(), limit);
+                    assert!(edns.options().as_ref().is_empty());
+                }
+            }
+        }
     }
 }

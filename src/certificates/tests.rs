@@ -1,5 +1,5 @@
 use super::*;
-use std::time::Duration;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn certificate() -> rcgen::CertifiedKey<rcgen::KeyPair> {
@@ -105,6 +105,18 @@ fn compile(yaml: &str) -> io::Result<crate::config::ValidatedConfigs> {
 }
 
 #[test]
+fn http01_ipv4_wildcard_allows_ipv6_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = managed_yaml(
+        dir.path(),
+        "type: http01, listen: ['0.0.0.0:18443']",
+        "certificate_source: public",
+    )
+    .replace("127.0.0.1:18443", "'[::1]:18443'");
+    compile(&yaml).unwrap();
+}
+
+#[test]
 fn managed_validation_has_no_state_or_network_side_effects() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("not-created");
@@ -153,6 +165,11 @@ fn managed_directory_urls_reject_http_uri_normalization() {
 fn managed_schema_references_and_coverage() {
     let dir = tempfile::tempdir().unwrap();
     let good = managed_yaml(dir.path(), "type: tls_alpn01", "certificate_source: public");
+    assert!(
+        compile(&good.replace("type: tls_alpn01", "type: tls_alpn01, typo: true"))
+            .err()
+            .is_some_and(|e| e.to_string().contains("typo"))
+    );
     for bad in [
         good.replace(
             "certificate_source: public\n        protocol",
@@ -434,7 +451,7 @@ fn tls_base(source: &Arc<Source>, alpn: &str) -> Arc<rustls::ServerConfig> {
 
 #[tokio::test]
 async fn p521_signed_chains_validate_and_rotate() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -613,7 +630,7 @@ fn late_session_tickets_cannot_cross_certificate_generations() {
 
 #[tokio::test]
 async fn live_tls_rotation_keeps_existing_tunnel_and_socket() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let dir = tempfile::tempdir().unwrap();
         let first = certificate();
         let second = certificate();
@@ -691,7 +708,7 @@ async fn live_tls_rotation_keeps_existing_tunnel_and_socket() {
 
 #[tokio::test]
 async fn live_quic_rotation_keeps_existing_connection_and_endpoint() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let dir = tempfile::tempdir().unwrap();
         let first = certificate();
         let second = certificate();

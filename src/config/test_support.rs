@@ -43,7 +43,7 @@ impl Inline for ResolvedClientConfig {
                 .map(ResolvedClientChain::inline),
             _ => None,
         };
-        super::lower::client(source, carrier)
+        super::lower::client(source, carrier, None).unwrap()
     }
 }
 
@@ -193,22 +193,21 @@ impl Inline for ResolvedServerProxyConfig {
                 password,
                 udp_enabled,
             } => Self::Snell {
-                cipher,
+                cipher: Compiled::new(cipher.clone(), cipher.parse().unwrap()),
                 password,
                 udp_enabled,
             },
             ServerProxyConfig::Vless {
                 user_id,
                 decryption,
-                _invalid_encryption,
+                _invalid_encryption: _,
                 vision,
                 encryption_limits,
                 udp_enabled,
                 fallback,
             } => Self::Vless {
-                user_id,
+                user_id: Compiled::uuid(user_id).unwrap(),
                 decryption,
-                _invalid_encryption,
                 vision,
                 encryption_limits,
                 udp_enabled,
@@ -226,8 +225,8 @@ impl Inline for ResolvedServerProxyConfig {
                 user_id,
                 udp_enabled,
             } => Self::Vmess {
-                cipher,
-                user_id,
+                cipher: cipher.try_into().unwrap(),
+                user_id: Compiled::uuid(user_id).unwrap(),
                 udp_enabled,
             },
             ServerProxyConfig::Anytls {
@@ -254,7 +253,7 @@ impl Inline for ResolvedServerProxyConfig {
                 password,
                 zero_rtt_handshake,
             } => Self::TuicV5 {
-                uuid,
+                uuid: Compiled::uuid(uuid).unwrap(),
                 password,
                 zero_rtt_handshake,
             },
@@ -289,6 +288,7 @@ impl Inline for ResolvedServerConfig {
             name: source.name,
             sniff: source.sniff,
             bind_location: source.bind_location,
+            path_permissions: source.path_permissions.map(|p| p.resolve().unwrap()),
             protocol: ResolvedServerProxyConfig::inline(source.protocol),
             transport: source.transport,
             tcp_settings: source.tcp_settings,
@@ -394,9 +394,16 @@ impl Inline for ResolvedRealityServerConfig {
     type Source = super::RealityServerConfig;
     fn inline(source: Self::Source) -> Self {
         Self {
-            mldsa65_seed: source.mldsa65_seed,
-            private_key: source.private_key,
-            short_ids: source.short_ids,
+            mldsa65_seed: source.mldsa65_seed.map(|s| {
+                Compiled::new(s.clone(), crate::reality::mldsa65_signing_key(&s).unwrap())
+            }),
+            private_key: Compiled::new(
+                source.private_key.clone(),
+                crate::reality::decode_private_key(&source.private_key).unwrap(),
+            ),
+            short_ids: one(source.short_ids, |s| {
+                Compiled::new(s.clone(), crate::reality::decode_short_id(&s).unwrap())
+            }),
             dest: source.dest,
             max_time_diff: source.max_time_diff,
             min_client_version: source.min_client_version,
@@ -413,23 +420,17 @@ impl Inline for ResolvedRealityServerConfig {
 impl Inline for ResolvedXhttpClientConfig {
     type Source = super::xhttp::XhttpClientConfig;
     fn inline(source: Self::Source) -> Self {
-        Self {
-            path: source.path,
-            host: source.host,
-            mode: source.mode,
-            http_version: source.http_version,
-            x_padding_bytes: source.x_padding_bytes,
-            sc_max_each_post_bytes: source.sc_max_each_post_bytes,
-            sc_min_posts_interval_ms: source.sc_min_posts_interval_ms,
-            no_grpc_header: source.no_grpc_header,
-            download_idle_timeout_secs: source.download_idle_timeout_secs,
-            packet_pipeline_depth: source.packet_pipeline_depth,
-            headers: source.headers,
-            limits: source.limits,
-            pool: source.pool,
-            protocol: Box::new(ResolvedClientProxyConfig::inline(*source.protocol)),
-        }
+        super::lower::xhttp_client(source, |p| Ok(ResolvedClientProxyConfig::inline(p))).unwrap()
     }
+}
+
+pub(crate) fn xhttp_layout(
+    mut fields: serde_json::Value,
+) -> std::io::Result<ResolvedXhttpClientConfig> {
+    fields["protocol"] = serde_json::json!({"type": "socks"});
+    let config: ResolvedXhttpClientConfig = from_json(fields).map_err(std::io::Error::other)?;
+    config.validate()?;
+    Ok(config)
 }
 
 impl Inline for ResolvedXhttpServerConfig {

@@ -1,11 +1,13 @@
 mod detour;
 mod io;
+mod tcp_outcomes;
 #[cfg(test)]
 #[path = "../../tests/cases/wireguard_support.rs"]
 pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
+use self::tcp_outcomes::TcpOutcomes;
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gotatun::{
@@ -38,7 +40,7 @@ use crate::{
     },
     dns::DnsRegistry,
     ip_stack::driver::{PacketStack, StackHandle},
-    resolver::{NativeResolver, Resolver, resolve_addresses},
+    resolver::{Resolver, resolve_addresses},
     tcp::socket_connector::SocketConnector,
 };
 
@@ -58,7 +60,7 @@ fn canonical_socket_addr(mut address: SocketAddr) -> SocketAddr {
 
 struct Connector {
     name: String,
-    active: Mutex<Option<ActiveEndpoint>>,
+    active: Mutex<Option<Arc<ActiveEndpoint>>>,
     addresses: Vec<IpAddr>,
     routes: Vec<IpNetwork>,
 }
@@ -67,7 +69,23 @@ struct Connector {
 struct ActiveEndpoint {
     handle: StackHandle,
     carrier: Option<Arc<crate::client_proxy_chain::ClientProxyChain>>,
+    admission: CancellationToken,
+    tcp: Arc<TcpOutcomes>,
 }
+
+impl ActiveEndpoint {
+    async fn dial<T>(&self, open: impl Future<Output = stdio::Result<T>>) -> stdio::Result<T> {
+        if let Some(carrier) = &self.carrier {
+            carrier.record_carrier_demand();
+        }
+        tokio::select! {
+            biased;
+            _ = self.admission.cancelled() => Err(stdio::ErrorKind::NotConnected.into()),
+            result = open => result,
+        }
+    }
+}
+
 impl fmt::Debug for Connector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WireguardConnector")
@@ -76,17 +94,13 @@ impl fmt::Debug for Connector {
     }
 }
 impl Connector {
-    fn handle(&self) -> stdio::Result<StackHandle> {
-        let active = self.active.lock().clone().ok_or_else(|| {
+    fn active(&self) -> stdio::Result<Arc<ActiveEndpoint>> {
+        self.active.lock().clone().ok_or_else(|| {
             stdio::Error::new(
                 stdio::ErrorKind::NotConnected,
                 format!("WireGuard endpoint {} is not active", self.name),
             )
-        })?;
-        if let Some(carrier) = active.carrier {
-            carrier.record_carrier_demand();
-        }
-        Ok(active.handle)
+        })
     }
     fn reachable(&self, address: SocketAddr) -> bool {
         self.addresses
@@ -139,13 +153,15 @@ impl SocketConnector for Connector {
         resolver: &Arc<dyn Resolver>,
         target: &ResolvedLocation,
     ) -> stdio::Result<Box<dyn AsyncStream>> {
-        let handle = self.handle()?;
-        let addresses = self.destinations(resolver, target).await?;
-        let stream =
-            crate::tcp::socket_connector_impl::connect_tcp_candidates(addresses, |address| {
-                Ok(handle.connect(address))
-            })
-            .await?;
+        let active = self.active()?;
+        let open = async {
+            let addresses = self.destinations(resolver, target).await?;
+            active
+                .tcp
+                .connect(addresses, |address| active.handle.connect(address))
+                .await
+        };
+        let stream = active.tcp.measure(active.dial(open)).await?;
         Ok(Box::new(stream))
     }
     async fn connect_udp_bidirectional(
@@ -153,9 +169,14 @@ impl SocketConnector for Connector {
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
     ) -> stdio::Result<Box<dyn AsyncMessageStream>> {
-        let handle = self.handle()?;
-        let address = self.destinations(resolver, &target).await?[0];
-        Ok(Box::new(handle.open_udp(address).await?))
+        let active = self.active()?;
+        let stream = active
+            .dial(async {
+                let address = self.destinations(resolver, &target).await?[0];
+                active.handle.open_udp(address).await
+            })
+            .await?;
+        Ok(Box::new(stream))
     }
     fn bind_interface(&self) -> Option<&str> {
         None
@@ -231,12 +252,14 @@ struct PreparedEndpoint {
     connector: Arc<Connector>,
     global_limits: crate::config::GlobalLimits,
     outer_resolver: Arc<dyn Resolver>,
+    private: Option<Arc<crate::config::PrivateDns>>,
     report_interval: Duration,
 }
 
 #[derive(Default)]
 pub(crate) struct Prepared {
     endpoints: Vec<PreparedEndpoint>,
+    forbidden: Arc<[IpNetwork]>,
 }
 
 impl Prepared {
@@ -259,14 +282,21 @@ impl Prepared {
             .collect();
         let mut ranges = ranges.map_err(stdio::Error::other)?;
         ranges.extend_from_slice(inherited);
-        if !ranges.is_empty() {
+        if !ranges.is_empty()
+            || (!validated.wireguard_endpoints.is_empty()
+                && crate::config::protects_tun_endpoints(&validated.configs))
+        {
             ranges.extend(
                 crate::config::tun_endpoint_ips(&validated.configs)
                     .map(|ip| IpNetwork::from(ip.to_canonical())),
             );
             validated.validate_network_endpoints(&ranges)?;
         }
-        let resolver = crate::dns::real_only(Arc::new(NativeResolver::new()), ranges.into());
+        ranges.sort_unstable();
+        ranges.dedup();
+        let forbidden: Arc<[_]> = ranges.into();
+        let private = validated.dns_groups.private.clone();
+        let resolver = crate::dns::direct_system_resolver(forbidden.clone(), private.as_deref());
         for config in &validated.wireguard_endpoints {
             config.validate()?;
             let mut peers = Vec::new();
@@ -343,16 +373,23 @@ impl Prepared {
                 connector,
                 global_limits: validated.global_limits,
                 outer_resolver: resolver.clone(),
+                private: private.clone(),
                 report_interval: REPORT_INTERVAL,
             };
             endpoint.build_outer_chain()?;
             endpoints.push(endpoint);
         }
-        Ok(Self { endpoints })
+        Ok(Self {
+            endpoints,
+            forbidden,
+        })
     }
 
     pub async fn start(&self, dns: &mut DnsRegistry, running: &mut Running) -> stdio::Result<()> {
         for endpoint in &self.endpoints {
+            if running.reuse_retained(&endpoint.connector).await {
+                continue;
+            }
             let runtime = endpoint.start(dns).await?;
             running.endpoints.push(runtime);
         }
@@ -360,6 +397,14 @@ impl Prepared {
     }
 
     pub(crate) async fn refresh_peers(&mut self) -> stdio::Result<()> {
+        // Publications cached on the previous network can outlive the peer address.
+        if let Some(private) = self.endpoints.first().and_then(|e| e.private.as_deref()) {
+            let resolver =
+                crate::dns::direct_system_resolver(self.forbidden.clone(), Some(private));
+            for endpoint in &mut self.endpoints {
+                endpoint.outer_resolver = resolver.clone();
+            }
+        }
         let mut failure = None;
         for endpoint in &mut self.endpoints {
             for (peer, current) in endpoint.config.peers.iter().zip(&mut endpoint.peers) {
@@ -377,20 +422,105 @@ impl Prepared {
 }
 
 struct EndpointRuntime {
+    connector: Arc<Mutex<Arc<Connector>>>,
     cancel: CancellationToken,
     task: JoinHandle<()>,
 }
+
+impl EndpointRuntime {
+    fn is_running(&self) -> bool {
+        !self.cancel.is_cancelled() && !self.task.is_finished()
+    }
+
+    fn try_transfer(&self, previous: &Prepared, next: &Prepared) -> bool {
+        let mut current = self.connector.lock();
+        let Some(old) = previous
+            .endpoints
+            .iter()
+            .find(|endpoint| Arc::ptr_eq(&endpoint.connector, &current))
+        else {
+            return false;
+        };
+        let Some(replacement) = next
+            .endpoints
+            .iter()
+            .find(|endpoint| old.can_reuse(endpoint))
+        else {
+            return false;
+        };
+        if !self.is_running() {
+            return false;
+        }
+
+        // Revoke pending dials from retired DNS, probes and selectors without
+        // disturbing established flows on the shared stack.
+        let Some(mut active) = current.active.lock().take() else {
+            return false;
+        };
+        active.admission.cancel();
+        Arc::make_mut(&mut active).admission = CancellationToken::new();
+        *replacement.connector.active.lock() = Some(active);
+        *current = replacement.connector.clone();
+        true
+    }
+}
+
 impl Drop for EndpointRuntime {
     fn drop(&mut self) {
         self.cancel.cancel();
+        *self.connector.lock().active.lock() = None;
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Running {
     endpoints: Vec<EndpointRuntime>,
+    // Only this prefix survives a failed activation attempt.
+    retained_len: usize,
 }
+
 impl Running {
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.endpoints.len()
+    }
+
+    pub async fn retain_for_reload(&mut self, previous: &Prepared, next: &Prepared) {
+        if previous.forbidden != next.forbidden {
+            self.stop().await;
+            return;
+        }
+        self.retained_len = 0;
+        for index in 0..self.endpoints.len() {
+            if self.endpoints[index].try_transfer(previous, next) {
+                self.endpoints.swap(self.retained_len, index);
+                self.retained_len += 1;
+            }
+        }
+        self.stop_unretained().await;
+    }
+
+    async fn reuse_retained(&mut self, connector: &Arc<Connector>) -> bool {
+        let Some(index) = self.endpoints[..self.retained_len]
+            .iter()
+            .position(|runtime| Arc::ptr_eq(&runtime.connector.lock(), connector))
+        else {
+            return false;
+        };
+        let runtime = &mut self.endpoints[index];
+        if runtime.is_running() && connector.active.lock().is_some() {
+            return true;
+        }
+
+        // A device can stop between handoff and activation. Its replacement
+        // belongs to this attempt, not the retained prefix.
+        runtime.cancel.cancel();
+        let _ = (&mut runtime.task).await;
+        self.endpoints.remove(index);
+        self.retained_len -= 1;
+        false
+    }
+
     pub(crate) fn cancel(&self) {
         for endpoint in &self.endpoints {
             endpoint.cancel.cancel();
@@ -398,14 +528,68 @@ impl Running {
     }
 
     pub async fn stop(&mut self) {
-        self.cancel();
-        for mut endpoint in self.endpoints.drain(..) {
+        self.retained_len = 0;
+        self.stop_unretained().await;
+    }
+
+    pub async fn stop_unretained(&mut self) {
+        for endpoint in &self.endpoints[self.retained_len..] {
+            endpoint.cancel.cancel();
+        }
+        // Keep the task in the list until joined in case shutdown interrupts us.
+        while self.endpoints.len() > self.retained_len {
+            let endpoint = self.endpoints.last_mut().unwrap();
             let _ = (&mut endpoint.task).await;
+            self.endpoints.pop();
         }
     }
 }
 
 impl PreparedEndpoint {
+    fn can_reuse(&self, next: &Self) -> bool {
+        // Client IDs depend on traversal order. Inbound selectors and detours own
+        // generation-specific policy, so only compare independent direct clients.
+        let WireguardDeviceConfig {
+            id: _,
+            private_key,
+            addresses,
+            peers,
+            listen,
+            bind_interface,
+            peer_client_chain,
+            mtu,
+            inbound,
+            resource_limits,
+        } = &self.config;
+        let new = &next.config;
+        if inbound.is_some()
+            || new.inbound.is_some()
+            || peer_client_chain.is_some()
+            || new.peer_client_chain.is_some()
+            || listen.is_some()
+            || new.listen.is_some()
+        {
+            return false;
+        }
+
+        private_key == &new.private_key
+            && addresses == &new.addresses
+            && peers == &new.peers
+            && (self.private == next.private
+                || !peers
+                    .iter()
+                    .any(|peer| hostname_endpoint(peer.endpoint.as_deref()).is_some()))
+            && bind_interface == &new.bind_interface
+            && *mtu == new.mtu
+            && resource_limits == &new.resource_limits
+            && self.global_limits == next.global_limits
+            && self
+                .peers
+                .iter()
+                .map(|p| &p.endpoints)
+                .eq(next.peers.iter().map(|p| &p.endpoints))
+    }
+
     fn peers_for_socket(&self, local: Option<SocketAddr>) -> stdio::Result<Vec<Peer>> {
         self.peers
             .iter()
@@ -439,7 +623,7 @@ impl PreparedEndpoint {
         let Some(config) = &self.config.peer_client_chain else {
             return Ok(None);
         };
-        let chain = crate::tcp::chain_builder::build_client_proxy_chain_with_limits(
+        let chain = crate::tcp_factory::chain_builder::build_client_proxy_chain_with_limits(
             config.hops.clone(),
             self.outer_resolver.clone(),
             self.global_limits,
@@ -459,7 +643,7 @@ impl PreparedEndpoint {
             let resolver = dns.get_for_server(inbound.dns.as_ref());
             let rules = inbound.rules.clone().into_vec();
             let selector = Arc::new(
-                crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector(
+                crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_proxy_selector(
                     rules,
                     resolver.clone(),
                 )?
@@ -525,12 +709,15 @@ impl PreparedEndpoint {
             .map_err(|error| {
                 stdio::Error::other(format!("WireGuard device startup failed: {error}"))
             })?;
-        *self.connector.active.lock() = Some(ActiveEndpoint {
+        let tcp = Arc::new(TcpOutcomes::default());
+        *self.connector.active.lock() = Some(Arc::new(ActiveEndpoint {
             handle: stack.handle.clone(),
             carrier: outer_chain,
-        });
-        let connector = self.connector.clone();
-        let name = config.id.clone();
+            admission: CancellationToken::new(),
+            tcp: tcp.clone(),
+        }));
+        let connector = Arc::new(Mutex::new(self.connector.clone()));
+        let current = connector.clone();
         let report_interval = self.report_interval;
         let cancel = CancellationToken::new();
         let shutdown = cancel.clone();
@@ -552,12 +739,22 @@ impl PreparedEndpoint {
                     _ = &mut stack.done => break true,
                     _ = tasks.join_next(), if !tasks.is_empty() => break true,
                     _ = report.tick() => {
+                        let name = current.lock().name.clone();
                         log::info!(
-                            "WireGuard endpoint {name} tcp_flows={} outbound_udp_flows={} inbound_udp_destinations={} {}",
+                            "WireGuard endpoint {name} tcp_flows={} outbound_udp_flows={} inbound_udp_destinations={} {} \
+                             {tcp} tcp_expired={} tcp_limit_rejected={} tcp_limit_deferred={} \
+                             synack_established={} synack_ignored={} synack_unmatched={} synack_late={}",
                             stack.counts.tcp.load(Ordering::Relaxed),
                             stack.counts.outbound_udp.load(Ordering::Relaxed),
                             inbound_udp_count.as_ref().map_or(0, |count| count.snapshot().active),
                             stack.drops,
+                            stack.counts.tcp_expired.load(Ordering::Relaxed),
+                            stack.counts.tcp_limit_rejected.load(Ordering::Relaxed),
+                            stack.counts.tcp_limit_deferred.load(Ordering::Relaxed),
+                            stack.counts.synack_established.load(Ordering::Relaxed),
+                            stack.counts.synack_ignored.load(Ordering::Relaxed),
+                            stack.counts.synack_unmatched.load(Ordering::Relaxed),
+                            stack.counts.synack_late.load(Ordering::Relaxed),
                         );
                         let peers = device.peers().await;
                         for peer in &peers {
@@ -579,7 +776,11 @@ impl PreparedEndpoint {
                     }
                 }
             };
-            *connector.active.lock() = None;
+            let name = {
+                let connector = current.lock();
+                *connector.active.lock() = None;
+                connector.name.clone()
+            };
             if failed {
                 log::error!("WireGuard endpoint {name} stopped unexpectedly; routes remain closed");
             }
@@ -590,7 +791,11 @@ impl PreparedEndpoint {
             log::info!("WireGuard endpoint {name} stopped; {}", stack.drops);
             drop(stack);
         }));
-        Ok(EndpointRuntime { cancel, task })
+        Ok(EndpointRuntime {
+            connector,
+            cancel,
+            task,
+        })
     }
 }
 
@@ -626,6 +831,12 @@ struct EndpointUpdate {
     last_handshake_at: Option<Instant>,
 }
 
+fn hostname_endpoint(endpoint: Option<&str>) -> Option<NetLocation> {
+    let location = NetLocation::from_str(endpoint?, None).ok()?;
+    location.address().hostname()?;
+    Some(location)
+}
+
 impl StalePeerRefresh {
     fn new(endpoint: &PreparedEndpoint, local: SocketAddr) -> Option<Self> {
         let started = Instant::now();
@@ -634,8 +845,7 @@ impl StalePeerRefresh {
             .peers
             .iter()
             .filter_map(|peer| {
-                let location = NetLocation::from_str(peer.endpoint.as_deref()?, None).ok()?;
-                location.address().hostname()?;
+                let location = hostname_endpoint(peer.endpoint.as_deref())?;
                 Some(HostnamePeer {
                     public_key: PublicKey::from(peer.public_key.0),
                     location,

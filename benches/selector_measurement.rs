@@ -79,7 +79,7 @@ fn selector_measurement() {
         vec![NetLocationMask::ANY],
         ConnectAction::new_allow(
             None,
-            crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+            crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone()),
         ),
     ));
     let cache_enabled = mode == "warm" || mode == "cold";

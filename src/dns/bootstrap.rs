@@ -32,7 +32,7 @@ pub(crate) fn controlled(endpoints: &[SocketAddr]) -> io::Result<Arc<dyn Resolve
         ));
     }
     let literal: Arc<dyn Resolver> = Arc::new(LiteralResolver);
-    let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+    let chain = Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
         literal.clone(),
     ));
     let servers = endpoints

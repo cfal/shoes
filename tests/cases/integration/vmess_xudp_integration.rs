@@ -1,3 +1,4 @@
+use shoes_test_support as common;
 /// Integration tests for VMess XUDP (UDP-over-TCP) protocol
 ///
 /// Test Architecture:
@@ -12,12 +13,11 @@
 ///      -> shoes VMess+XUDP Server
 ///         -> UDP Echo Server (modifies packets)
 ///
-use shoes_test_support as common;
+use shoes_test_support::HANG_LIMIT;
 
 use common::test_fixture::{start_shoes_server, start_singbox_server};
 use common::test_servers::start_udp_echo_server;
 
-use std::time::Duration;
 use tokio::net::UdpSocket;
 
 const TEST_UUID: &str = "b85798ef-e9dc-46a4-9a87-8da4499d36d0";
@@ -159,8 +159,7 @@ async fn test_shoes_vmess_xudp_udp_echo() -> Result<(), Box<dyn std::error::Erro
     eprintln!("[TEST] Waiting for UDP echo response...");
     let mut recv_buf = vec![0u8; 65536];
 
-    let read_result =
-        tokio::time::timeout(Duration::from_secs(5), udp_client.recv_from(&mut recv_buf)).await;
+    let read_result = tokio::time::timeout(HANG_LIMIT, udp_client.recv_from(&mut recv_buf)).await;
 
     match read_result {
         Ok(Ok((n, _addr))) => {

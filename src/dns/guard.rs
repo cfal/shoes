@@ -35,6 +35,10 @@ pub(crate) fn real_only(
 }
 
 impl Resolver for RealResolver {
+    fn is_private_name(&self, host: &str) -> io::Result<bool> {
+        self.inner.is_private_name(host)
+    }
+
     fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
         let future = self.inner.resolve_location(location);
         let forbidden = self.forbidden.clone();

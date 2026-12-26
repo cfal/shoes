@@ -287,15 +287,18 @@ async fn socks_target_at(
 ) -> (Arc<ClientProxySelector>, Arc<dyn Resolver>) {
     let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     let rule = crate::config::test_support::from_yaml(&format!(
-        "masks: {mask}\nclient_proxy:\n  address: '127.0.0.1:{}'\n  protocol: {{type: socks}}\n",
+        "masks: {mask}\nclient_chain:\n  address: '127.0.0.1:{}'\n  protocol: {{type: socks}}\n",
         listener.local_addr().unwrap().port(),
     ))
     .unwrap();
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     let selector = Arc::new(
-        crate::tcp::tcp_client_handler_factory::create_test_selector(vec![rule], resolver.clone())
-            .unwrap()
-            .with_sniff(true),
+        crate::tcp_factory::tcp_client_handler_factory::create_test_selector(
+            vec![rule],
+            resolver.clone(),
+        )
+        .unwrap()
+        .with_sniff(true),
     );
     let target = NetLocation::from_str(target, None).unwrap();
     tasks.spawn(async move {
@@ -438,7 +441,7 @@ async fn http_host_routes_only_the_original_destination_and_port() {
         let rule =
             crate::config::test_support::from_yaml("masks: sniff.example:443\naction: allow")
                 .unwrap();
-        let selector = crate::tcp::tcp_client_handler_factory::create_test_selector(
+        let selector = crate::tcp_factory::tcp_client_handler_factory::create_test_selector(
             vec![rule],
             resolver.clone(),
         )
@@ -492,10 +495,12 @@ async fn http_sniff_example_blocks_private_targets_before_host_allows() {
     ));
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     let rules = config.rules.into_vec();
-    let selector =
-        crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone())
-            .unwrap()
-            .with_sniff(config.sniff);
+    let selector = crate::tcp_factory::tcp_client_handler_factory::create_test_selector(
+        rules,
+        resolver.clone(),
+    )
+    .unwrap()
+    .with_sniff(config.sniff);
     for (target, blocked) in [
         ("0.0.0.0:80", true),
         ("[::]:80", true),
@@ -541,10 +546,12 @@ async fn http_sniff_eligibility_and_misses_keep_ordinary_routing() {
             "- masks: sniff.example\n  action: block\n- masks: 0.0.0.0/0\n  action: allow",
         )
         .unwrap();
-        let selector =
-            crate::tcp::tcp_client_handler_factory::create_test_selector(rules, resolver.clone())
-                .unwrap()
-                .with_sniff(enabled);
+        let selector = crate::tcp_factory::tcp_client_handler_factory::create_test_selector(
+            rules,
+            resolver.clone(),
+        )
+        .unwrap()
+        .with_sniff(enabled);
         for (target, bytes, blocked) in [
             (TARGET, crate::sniff::tests::http_request(), enabled),
             (

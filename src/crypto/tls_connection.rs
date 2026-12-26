@@ -199,10 +199,9 @@ mod tests {
     use std::sync::Arc;
 
     fn client() -> rustls::ClientConnection {
-        let config =
-            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth();
+        let config = shoes_test_support::tls::client_builder(&[&rustls::version::TLS13])
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
         rustls::ClientConnection::new(Arc::new(config), "cover.test".try_into().unwrap()).unwrap()
     }
 

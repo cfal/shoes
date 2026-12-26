@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use bytes::Bytes;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::naive_client_session::NaiveClientSession;
@@ -86,7 +87,7 @@ async fn response_headers_larger_than_16_kib_remain_accepted() {
         while connection.accept().await.is_some() {}
     });
     let mut session = NaiveClientSession::new(Box::new(client)).await.unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(2), async {
+    let result = tokio::time::timeout(HANG_LIMIT, async {
         let mut stream = session
             .open_stream(
                 &NetLocation::from_str("example.com:443", None).unwrap(),
@@ -142,7 +143,7 @@ async fn peer_stream_limit_queues_without_dropping_existing_tunnel() {
     let mut session = NaiveClientSession::new(Box::new(client)).await.unwrap();
     let target = NetLocation::from_str("example.com:443", None).unwrap();
     let mut first = tokio::time::timeout(
-        Duration::from_secs(5),
+        HANG_LIMIT,
         session.open_stream(&target, "Basic dTpw", false),
     )
     .await
@@ -158,7 +159,7 @@ async fn peer_stream_limit_queues_without_dropping_existing_tunnel() {
     );
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         first.write_all(b"first").await.unwrap();
         first.shutdown().await.unwrap();
         first.read_to_end(&mut response).await.unwrap();
@@ -167,13 +168,13 @@ async fn peer_stream_limit_queues_without_dropping_existing_tunnel() {
     .expect("first tunnel did not finish while the second was queued");
     assert_eq!(response, b"first");
     drop(first);
-    let mut second = tokio::time::timeout(Duration::from_secs(1), second)
+    let mut second = tokio::time::timeout(HANG_LIMIT, second)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 2);
     response.clear();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         second.write_all(b"second").await.unwrap();
         second.shutdown().await.unwrap();
         second.read_to_end(&mut response).await.unwrap();

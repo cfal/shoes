@@ -273,7 +273,7 @@ impl XhttpServer {
         bind_ip: Option<IpAddr>,
     ) -> io::Result<Self> {
         config.validate()?;
-        let inner = crate::tcp::tcp_server_handler_factory::create_tcp_server_handler(
+        let inner = crate::tcp_factory::tcp_server_handler_factory::create_tcp_server_handler(
             *config.protocol.clone(),
             selector,
             resolver,
@@ -399,7 +399,7 @@ impl XhttpServer {
                         .await
                         .map_err(io::Error::other)?;
                     loop {
-                        // h3 0.0.8 has no send-side cancellation waiter. An empty
+                        // h3 has no send-side cancellation waiter. An empty
                         // DATA frame detects STOP_SENDING without changing the
                         // inner byte stream or closing a shared QUIC connection.
                         let frame =

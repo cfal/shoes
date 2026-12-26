@@ -198,3 +198,9 @@ impl<S: AsyncStream> AsyncMessageStream for VlessMessageStream<S> {}
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::messages(VlessMessageStream::new, 65535)
+);

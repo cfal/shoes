@@ -3,10 +3,11 @@ use std::{collections::HashMap, io, sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::{Protocol, hysteria2, tuic, udp};
+use super::{Protocol, udp};
 use crate::tcp::carrier_dialer::{CarrierDialer, QuicCarrier, RouteKey};
+use crate::{hysteria2::client as hysteria2, tuic::client as tuic};
 
-pub(super) const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 // Exposes the inner io::Error to resource-exhaustion checks; Arc's Error impl skips it.
 #[derive(Clone, Debug)]
@@ -112,13 +113,13 @@ impl Pool {
     }
 }
 
-pub(super) struct Generation {
+pub(crate) struct Generation {
     carrier: QuicCarrier,
-    pub protocol: Protocol,
-    pub udp_enabled: bool,
-    pub registry: Arc<parking_lot::Mutex<udp::Registry>>,
-    pub dissociate: Option<tokio::sync::mpsc::Sender<tuic::Dissociate>>,
-    pub commands: Option<tuic::CommandWriter>,
+    pub(super) protocol: Protocol,
+    pub(super) udp_enabled: bool,
+    pub(super) registry: Arc<parking_lot::Mutex<udp::Registry>>,
+    pub(super) dissociate: Option<tokio::sync::mpsc::Sender<tuic::Dissociate>>,
+    pub(super) commands: Option<tuic::CommandWriter>,
     tasks: Vec<AbortOnDropHandle<()>>,
     initialized: bool,
     // Retains pointer-based route identities for the entire pooled lifetime.

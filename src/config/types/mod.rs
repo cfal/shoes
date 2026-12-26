@@ -18,8 +18,12 @@ pub mod client;
 pub mod common;
 pub mod dns;
 pub mod global;
+mod tendns;
+pub(crate) use tendns::PrivateDns;
+pub use tendns::{DnsGroups, TendnsSettings};
 pub mod groups;
 pub mod ntp;
+pub mod path_permissions;
 pub mod quic_client;
 pub mod rules;
 pub mod selection;
@@ -47,6 +51,7 @@ pub use groups::{
     UrlTestConfig,
 };
 pub use ntp::NtpConfig;
+pub use path_permissions::PathPermissions;
 pub use rules::{ClientChain, ClientChainHop, RuleActionConfig, RuleConfig};
 pub use selection::ConfigSelection;
 pub use server::{
@@ -58,3 +63,6 @@ pub use shadowsocks::ShadowsocksConfig;
 pub use tls::TlsKeyExchangeGroups;
 pub use transport::{BindLocation, ClientQuicConfig, ServerQuicConfig, TcpConfig, Transport};
 pub use tun::TunConfig;
+
+#[cfg(test)]
+mod credential_debug;

@@ -9,6 +9,7 @@ use std::{
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::HANG_LIMIT;
 use crate::process::ProcessGuard;
 
 pub const VERSION: &str = "26.10.31";
@@ -38,7 +39,7 @@ pub fn binary() -> io::Result<PathBuf> {
 }
 
 pub async fn wait_socks(address: SocketAddr) -> io::Result<()> {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             if let Ok(mut stream) = tokio::net::TcpStream::connect(address).await {
                 stream.write_all(&[5, 1, 0]).await?;
@@ -84,7 +85,7 @@ pub async fn start(mut config: Value) -> io::Result<Peer> {
         _process: ProcessGuard::new(child, "xray"),
         _files: files,
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             if let Some(status) = peer._process.try_wait()? {
                 return Err(io::Error::other(format!(

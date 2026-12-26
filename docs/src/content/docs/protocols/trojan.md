@@ -29,8 +29,5 @@ protocol:
     cipher: string
     password: string
   h2mux:                         # Optional multiplexing; see H2MUX
-    max_connections: 4
-    min_streams: 4
-    max_streams: 0
     padding: false
 ```

@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use std::net::ToSocketAddrs;
 
 fn isolated_hosts(contents: &str) -> io::Result<tempfile::NamedTempFile> {
@@ -155,10 +156,10 @@ fn peer_hostname_is_resolved_again_on_process_reload() -> io::Result<()> {
                 0
             );
             assert!(!matches!(
-                timeout(Duration::from_secs(5), stream.read(&mut [0])).await,
+                timeout(HANG_LIMIT, stream.read(&mut [0])).await,
                 Err(_) | Ok(Ok(1))
             ));
-            timeout(Duration::from_secs(10), async {
+            timeout(HANG_LIMIT, async {
                 loop {
                     if TcpStream::connect(("127.0.0.1", entry)).await.is_ok() {
                         return;

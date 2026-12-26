@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
+    time::Duration,
 };
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -165,17 +166,37 @@ impl Error for RecoveredError {
     }
 }
 
+pub(crate) type LastReceived = Arc<parking_lot::Mutex<tokio::time::Instant>>;
+
+/// Returns true once a silent connection leaves a PING unanswered, or false if the connection ended.
+pub(crate) async fn pong_overdue(
+    mut ping: h2::PingPong,
+    received: LastReceived,
+    receive_idle: Duration,
+    pong_timeout: Duration,
+) -> bool {
+    loop {
+        let deadline = *received.lock() + receive_idle;
+        tokio::time::sleep_until(deadline).await;
+        if tokio::time::Instant::now() < *received.lock() + receive_idle {
+            continue;
+        }
+        match tokio::time::timeout(pong_timeout, ping.ping(h2::Ping::opaque())).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
 pub(crate) struct ObservedIo<T> {
     inner: T,
     errors: TransportErrors,
-    received: Option<Arc<parking_lot::Mutex<tokio::time::Instant>>>,
+    received: Option<LastReceived>,
 }
 
 impl<T> ObservedIo<T> {
-    pub(crate) fn observe_receive(
-        mut self,
-        received: Arc<parking_lot::Mutex<tokio::time::Instant>>,
-    ) -> Self {
+    pub(crate) fn observe_receive(mut self, received: LastReceived) -> Self {
         self.received = Some(received);
         self
     }

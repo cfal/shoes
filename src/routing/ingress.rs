@@ -56,6 +56,7 @@ pub(crate) fn classify_target(
     }
 }
 
+#[cfg(any(unix, test))]
 pub(crate) async fn connect_udp_packet(
     selector: &ClientProxySelector,
     destination: NetLocation,

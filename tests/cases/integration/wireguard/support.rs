@@ -1,6 +1,7 @@
 use crate::wireguard_support as config;
 use serde_json::{Value, json};
 use shoes_test_support::{
+    HANG_LIMIT,
     port_helper::PortHelper,
     test_fixture::{ProcessGuard, start_shoes_server},
 };
@@ -63,7 +64,7 @@ impl Pair {
 }
 
 pub async fn exchange(stream: &mut tokio::net::TcpStream, bytes: &[u8]) -> io::Result<()> {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         stream.write_all(bytes).await?;
         let mut reply = vec![0; bytes.len()];
         stream.read_exact(&mut reply).await?;
@@ -81,7 +82,7 @@ pub async fn udp_echo(
 ) -> io::Result<()> {
     use shoes_test_support::socks5::SocksDestination;
     use std::time::Duration;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             match association
                 .send_to_with_timeout(

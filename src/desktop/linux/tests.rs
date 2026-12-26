@@ -1,6 +1,7 @@
 use super::*;
 mod reconnect;
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 
 mod fallback;
 
@@ -1004,8 +1005,7 @@ async fn kernel_capture() -> io::Result<()> {
         for (client, peer) in &unreplied {
             client.send(b"still-native").await?;
             let mut bytes = [0; 128];
-            let length =
-                tokio::time::timeout(Duration::from_secs(3), peer.recv(&mut bytes)).await??;
+            let length = tokio::time::timeout(HANG_LIMIT, peer.recv(&mut bytes)).await??;
             assert_eq!(&bytes[..length], b"still-native");
         }
         device_bound_connections(&session).await.map_err(|error| {
@@ -1051,8 +1051,7 @@ async fn kernel_capture() -> io::Result<()> {
                 socket.send_to(b"captured-udp", target).await?;
                 let mut bytes = [0; 128];
                 let (length, peer) =
-                    tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut bytes))
-                        .await??;
+                    tokio::time::timeout(HANG_LIMIT, socket.recv_from(&mut bytes)).await??;
                 assert_eq!(peer, target);
                 assert_eq!(&bytes[..length], b"captured-udp");
                 let socket = if source.is_ipv4() {
@@ -1063,12 +1062,10 @@ async fn kernel_capture() -> io::Result<()> {
                 if bound {
                     socket.bind(bind)?;
                 }
-                let mut stream =
-                    tokio::time::timeout(Duration::from_secs(3), socket.connect(target)).await??;
+                let mut stream = tokio::time::timeout(HANG_LIMIT, socket.connect(target)).await??;
                 stream.write_all(b"captured-tcp").await?;
                 let mut answer = [0; 12];
-                tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut answer))
-                    .await??;
+                tokio::time::timeout(HANG_LIMIT, stream.read_exact(&mut answer)).await??;
                 assert_eq!(&answer, b"captured-tcp");
             }
         }
@@ -1203,7 +1200,7 @@ async fn dns_ready(record: &journal::Record) -> io::Result<()> {
     let query = query.to_vec().map_err(io::Error::other)?;
     for address in record.spec.dns_addresses()? {
         let endpoint = std::net::SocketAddr::new(address, 53);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let udp = tokio::net::UdpSocket::bind(if address.is_ipv6() {
                 "[::]:0"
             } else {
@@ -1300,7 +1297,7 @@ async fn resolved_fixture() -> io::Result<Vec<tokio::process::Child>> {
         .args(["--config-file=/run/managed-bus.conf", "--nofork"])
         .kill_on_drop(true)
         .spawn()?;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while tokio::net::UnixStream::connect("/run/dbus/system_bus_socket")
             .await
             .is_err()
@@ -1313,7 +1310,7 @@ async fn resolved_fixture() -> io::Result<Vec<tokio::process::Child>> {
         .kill_on_drop(true)
         .spawn()?;
     let journal = Journal::lock()?;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             if resolved::Resolved::preflight(journal.lease()).await.is_ok() {
                 break;
@@ -1458,7 +1455,7 @@ async fn resolved_service_loss() -> io::Result<()> {
     let pid = credentials["data"][0].as_u64().unwrap() as i32;
     assert!(pid > 1);
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while resolved_link_settings(session.record.ifindex.unwrap()).is_ok() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1636,7 +1633,7 @@ async fn managed_dns_egress(redirect: bool, ipv6: bool) -> io::Result<()> {
         )
         .await?;
     session.activate().await?;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut stream = tokio::net::TcpStream::connect((target, port)).await?;
         stream.write_all(b"bootstrap").await?;
         let mut bytes = [0; 9];
@@ -1668,7 +1665,7 @@ async fn managed_dns_egress(redirect: bool, ipv6: bool) -> io::Result<()> {
         ));
         let request = query.to_vec().map_err(io::Error::other)?;
         let counts = redirect_counts(&session).await?;
-        let response = tokio::time::timeout(Duration::from_secs(5), async {
+        let response = tokio::time::timeout(HANG_LIMIT, async {
             if tcp_client {
                 let mut stream = tokio::net::TcpStream::connect((dns_target, 53)).await?;
                 stream.write_u16(request.len() as u16).await?;
@@ -1790,8 +1787,7 @@ async fn resolved_integration(udp_limit: usize, redirect: bool) -> io::Result<()
         .send_to(&query.to_vec().unwrap(), "127.0.0.53:53")
         .await?;
     let mut bytes = [0; 4096];
-    let (length, _) =
-        tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut bytes)).await??;
+    let (length, _) = tokio::time::timeout(HANG_LIMIT, socket.recv_from(&mut bytes)).await??;
     let reply = Message::from_vec(&bytes[..length]).map_err(io::Error::other)?;
     assert_eq!(reply.answers.len(), 1, "{reply:?}");
     assert_eq!(
@@ -1804,7 +1800,7 @@ async fn resolved_integration(udp_limit: usize, redirect: bool) -> io::Result<()
             RecordType::TXT,
         );
         let query = query.to_vec().map_err(io::Error::other)?;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let mut tcp = tokio::net::TcpStream::connect("127.0.0.53:53").await?;
             tcp.write_u16(query.len() as u16).await?;
             tcp.write_all(&query).await?;
@@ -1861,7 +1857,7 @@ async fn orphan_helper_recovery() -> io::Result<()> {
         .args(KERNEL_TEST_ARGS)
         .kill_on_drop(true)
         .spawn()?;
-    let pid: i32 = tokio::time::timeout(Duration::from_secs(10), async {
+    let pid: i32 = tokio::time::timeout(HANG_LIMIT, async {
         loop {
             if let Ok(pid) = std::fs::read_to_string("/run/helper.pid")
                 && let Ok(pid) = pid.trim().parse::<i32>()
@@ -1879,7 +1875,7 @@ async fn orphan_helper_recovery() -> io::Result<()> {
         "recovery raced a surviving helper"
     );
     assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         loop {
             if let Ok(journal) = Journal::lock() {
                 let record = journal.load().unwrap().unwrap();
@@ -1901,7 +1897,7 @@ async fn exchange_native_dns(
     server: &mut tokio::net::TcpStream,
 ) -> io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         client.write_all(b"native-dns").await?;
         let mut bytes = [0; 10];
         server.read_exact(&mut bytes).await?;
@@ -1969,17 +1965,14 @@ async fn tun_subnet_rejected(session: &Session) -> io::Result<()> {
         for _ in 0..8 {
             udp.send_to(b"no-recursion", (ip, 9)).await?;
         }
-        let connection = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::net::TcpStream::connect((ip, 80)),
-        )
-        .await?;
+        let connection =
+            tokio::time::timeout(HANG_LIMIT, tokio::net::TcpStream::connect((ip, 80))).await?;
         match connection {
             Ok(mut stream) => {
                 let _ = stream.write_all(b"no-recursion").await;
                 let mut bytes = [0; 32];
                 assert!(
-                    !matches!(tokio::time::timeout(Duration::from_secs(2), stream.read(&mut bytes)).await?, Ok(n) if n > 0)
+                    !matches!(tokio::time::timeout(HANG_LIMIT, stream.read(&mut bytes)).await?, Ok(n) if n > 0)
                 );
             }
             Err(error) => assert!(matches!(
@@ -2133,7 +2126,7 @@ async fn redirect_dual_stack_limit(
     let mut first = tokio::net::TcpStream::connect(("198.51.100.2", port)).await?;
     first.write_all(b"one").await?;
     let mut bytes = [0; 3];
-    tokio::time::timeout(Duration::from_secs(3), first.read_exact(&mut bytes)).await??;
+    tokio::time::timeout(HANG_LIMIT, first.read_exact(&mut bytes)).await??;
     assert_eq!(&bytes, b"one");
     assert!(
         tokio::time::timeout(
@@ -2148,7 +2141,7 @@ async fn redirect_dual_stack_limit(
         let mut second = tokio::net::TcpStream::connect(("fd00:2::2", port)).await?;
         let _ = second.write_all(b"two").await;
         assert!(
-            !matches!(tokio::time::timeout(Duration::from_secs(2), second.read(&mut bytes)).await?, Ok(n) if n > 0),
+            !matches!(tokio::time::timeout(HANG_LIMIT, second.read(&mut bytes)).await?, Ok(n) if n > 0),
             "{}",
             run(
                 "nft",
@@ -2167,7 +2160,7 @@ async fn redirect_dual_stack_limit(
         );
     }
     first.write_all(b"one").await?;
-    tokio::time::timeout(Duration::from_secs(3), first.read_exact(&mut bytes)).await??;
+    tokio::time::timeout(HANG_LIMIT, first.read_exact(&mut bytes)).await??;
     let after = redirect_counts(session).await?;
     for family in 0..2 {
         if session.redirect_ports[family].is_some() {
@@ -2182,21 +2175,18 @@ async fn redirect_dual_stack_limit(
     socket2::SockRef::from(&first).set_linger(Some(Duration::ZERO))?;
     drop(first);
     drop(
-        tokio::time::timeout(Duration::from_secs(3), admission.acquire())
+        tokio::time::timeout(HANG_LIMIT, admission.acquire())
             .await?
             .unwrap(),
     );
-    let mut dns = tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio::net::TcpStream::connect(("fd73::2", 53)),
-    )
-    .await??;
+    let mut dns =
+        tokio::time::timeout(HANG_LIMIT, tokio::net::TcpStream::connect(("fd73::2", 53))).await??;
     let query = hickory_resolver::proto::op::Message::query()
         .to_vec()
         .unwrap();
     dns.write_u16(query.len() as u16).await?;
     dns.write_all(&query).await?;
-    let length = tokio::time::timeout(Duration::from_secs(3), dns.read_u16()).await??;
+    let length = tokio::time::timeout(HANG_LIMIT, dns.read_u16()).await??;
     let mut answer = vec![0; length as usize];
     dns.read_exact(&mut answer).await?;
     assert_eq!(
@@ -2209,13 +2199,13 @@ async fn redirect_dual_stack_limit(
     let mut redirected = tokio::net::TcpStream::connect(("198.51.100.2", port)).await?;
     let _ = redirected.write_all(b"two").await;
     assert!(
-        !matches!(tokio::time::timeout(Duration::from_secs(2), redirected.read(&mut bytes)).await?, Ok(n) if n > 0),
+        !matches!(tokio::time::timeout(HANG_LIMIT, redirected.read(&mut bytes)).await?, Ok(n) if n > 0),
         "REDIRECT admitted TCP while TUN held the only permit",
     );
     socket2::SockRef::from(&dns).set_linger(Some(Duration::ZERO))?;
     drop(dns);
     drop(
-        tokio::time::timeout(Duration::from_secs(3), admission.acquire())
+        tokio::time::timeout(HANG_LIMIT, admission.acquire())
             .await?
             .unwrap(),
     );
@@ -2282,7 +2272,7 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
         reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
         expected: &str,
     ) -> io::Result<()> {
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let mut line = String::new();
             loop {
                 line.clear();
@@ -2302,15 +2292,12 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
         for destination in ["198.51.100.2", "fd00:2::2"] {
             for _ in 0..4 {
                 let target = (destination.parse::<std::net::IpAddr>().unwrap(), port);
-                let mut stream = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    tokio::net::TcpStream::connect(target),
-                )
-                .await??;
+                let mut stream =
+                    tokio::time::timeout(HANG_LIMIT, tokio::net::TcpStream::connect(target))
+                        .await??;
                 stream.write_all(b"process").await?;
                 let mut bytes = [0; 7];
-                tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut bytes))
-                    .await??;
+                tokio::time::timeout(HANG_LIMIT, stream.read_exact(&mut bytes)).await??;
                 assert_eq!(&bytes, expected);
                 let bind = if target.0.is_ipv6() {
                     "[::]:0"
@@ -2320,8 +2307,7 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
                 let socket = tokio::net::UdpSocket::bind(bind).await?;
                 socket.send_to(b"process", target).await?;
                 let (length, peer) =
-                    tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut bytes))
-                        .await??;
+                    tokio::time::timeout(HANG_LIMIT, socket.recv_from(&mut bytes)).await??;
                 assert_eq!(peer, std::net::SocketAddr::from(target));
                 assert_eq!(&bytes[..length], expected);
             }
@@ -2389,11 +2375,7 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
         let mut stderr = tokio::io::BufReader::new(child.stderr.take().unwrap());
         if let Err(error) = line(&mut stdout, "Servers ready").await {
             let mut diagnostic = String::new();
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                stderr.read_to_string(&mut diagnostic),
-            )
-            .await??;
+            tokio::time::timeout(HANG_LIMIT, stderr.read_to_string(&mut diagnostic)).await??;
             return Err(io::Error::other(format!("{error}: {diagnostic}")));
         }
         let index = routes::link(&handle, "shoes0").await?.unwrap().header.index;
@@ -2440,7 +2422,7 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
         assert_eq!(identity()?, original_identity);
         captured(port, b"process").await?;
         signal(&child, shutdown_signal);
-        let status = tokio::time::timeout(Duration::from_secs(15), child.wait()).await??;
+        let status = tokio::time::timeout(HANG_LIMIT, child.wait()).await??;
         assert_eq!(status.success(), shutdown_signal == libc::SIGTERM);
         assert!(routes::link(&handle, "shoes0").await?.is_none());
         if shutdown_signal == libc::SIGTERM {
@@ -2483,7 +2465,7 @@ async fn native_unreplied_udp() -> io::Result<Vec<(tokio::net::UdpSocket, tokio:
         client.connect(peer.local_addr()?).await?;
         client.send(b"unreplied").await?;
         let mut bytes = [0; 128];
-        let length = tokio::time::timeout(Duration::from_secs(3), peer.recv(&mut bytes)).await??;
+        let length = tokio::time::timeout(HANG_LIMIT, peer.recv(&mut bytes)).await??;
         assert_eq!(&bytes[..length], b"unreplied");
         connections.push((client, peer));
     }
@@ -2537,7 +2519,7 @@ async fn device_bound_connections(session: &Session) -> io::Result<()> {
                 tokio::net::TcpSocket::new_v6()?
             };
             socket2::SockRef::from(&socket).bind_device(Some(b"native0"))?;
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 let mut client = socket.connect(listener.local_addr()?).await?;
                 let (mut server, _) = listener.accept().await?;
                 server.write_all(b"native").await?;
@@ -2629,11 +2611,10 @@ async fn native_services(session: &Session) -> io::Result<()> {
             }
             peer.send_to(b"inbound", destination).await?;
             let (length, source) =
-                tokio::time::timeout(Duration::from_secs(3), server.recv_from(&mut bytes))
-                    .await??;
+                tokio::time::timeout(HANG_LIMIT, server.recv_from(&mut bytes)).await??;
             server.send_to(&bytes[..length], source).await?;
             let (length, source) =
-                tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut bytes)).await??;
+                tokio::time::timeout(HANG_LIMIT, peer.recv_from(&mut bytes)).await??;
             assert_eq!(source, destination);
             assert_eq!(&bytes[..length], b"inbound");
             if untracked {
@@ -2654,11 +2635,10 @@ async fn native_services(session: &Session) -> io::Result<()> {
         );
         protected.send_to(b"protected", peer.local_addr()?).await?;
         let (length, source) =
-            tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut bytes)).await??;
+            tokio::time::timeout(HANG_LIMIT, peer.recv_from(&mut bytes)).await??;
         assert_eq!(&bytes[..length], b"protected");
         peer.send_to(&bytes[..length], source).await?;
-        let length =
-            tokio::time::timeout(Duration::from_secs(3), protected.recv(&mut bytes)).await??;
+        let length = tokio::time::timeout(HANG_LIMIT, protected.recv(&mut bytes)).await??;
         assert_eq!(&bytes[..length], b"protected");
         let family = if local.is_ipv4() { "-4" } else { "-6" };
         let gateway = if local.is_ipv4() {
@@ -2691,8 +2671,7 @@ async fn native_services(session: &Session) -> io::Result<()> {
         protected
             .send_to(b"no-main-route", peer.local_addr()?)
             .await?;
-        let (length, _) =
-            tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut bytes)).await??;
+        let (length, _) = tokio::time::timeout(HANG_LIMIT, peer.recv_from(&mut bytes)).await??;
         assert_eq!(&bytes[..length], b"no-main-route");
         run("ip", &[family, "route", "add", "default", "via", gateway])?;
         run(
@@ -2719,15 +2698,14 @@ async fn native_services(session: &Session) -> io::Result<()> {
             Ok(std::net::TcpStream::from(socket))
         })?;
         let mut client = tokio::net::TcpStream::from_std(client)?;
-        let (mut accepted, _) =
-            tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
+        let (mut accepted, _) = tokio::time::timeout(HANG_LIMIT, listener.accept()).await??;
         assert_eq!(
             socket2::SockRef::from(&accepted).mark()?,
             session.record.spec.linux.bypass_mark
         );
         accepted.write_all(b"listener").await?;
         let mut answer = [0; 8];
-        tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut answer)).await??;
+        tokio::time::timeout(HANG_LIMIT, client.read_exact(&mut answer)).await??;
         assert_eq!(&answer, b"listener");
     }
     Ok(())

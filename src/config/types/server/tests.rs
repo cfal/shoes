@@ -49,6 +49,7 @@ fn create_test_server_config_http() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        path_permissions: None,
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080)
             .into(),
         protocol: ServerProxyConfig::Http {
@@ -67,6 +68,7 @@ fn create_test_server_config_socks() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        path_permissions: None,
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 1080)
             .into(),
         protocol: ServerProxyConfig::Socks {
@@ -86,10 +88,11 @@ fn create_test_server_config_shadowsocks() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        path_permissions: None,
         bind_location: BindLocation::Path(PathBuf::from("/tmp/ss.sock")),
         protocol: ServerProxyConfig::Shadowsocks {
             config: ShadowsocksConfig::Legacy {
-                cipher: "aes-256-gcm".try_into().unwrap(),
+                cipher: "aes-256-gcm".parse().unwrap(),
                 password: "secret123".to_string(),
             },
             udp_enabled: true,
@@ -106,6 +109,7 @@ fn create_test_server_config_vless() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        path_permissions: None,
         bind_location: NetLocation::from_ip_addr(
             IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
             443,
@@ -142,12 +146,13 @@ fn create_test_server_config_trojan() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        path_permissions: None,
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 443)
             .into(),
         protocol: ServerProxyConfig::Trojan {
             password: "trojan_password".to_string(),
             shadowsocks: Some(ShadowsocksConfig::Legacy {
-                cipher: "chacha20-poly1305".try_into().unwrap(),
+                cipher: "chacha20-poly1305".parse().unwrap(),
                 password: "ss_password".to_string(),
             }),
         },
@@ -182,6 +187,7 @@ fn create_test_server_config_tls() -> ServerConfig {
     );
 
     ServerConfig {
+        path_permissions: None,
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 8443)
             .into(),
         name: None,
@@ -220,6 +226,7 @@ fn create_test_server_config_vmess() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        path_permissions: None,
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)), 10086)
             .into(),
         protocol: ServerProxyConfig::Vmess {
@@ -239,6 +246,7 @@ fn create_test_server_config_websocket() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        path_permissions: None,
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080)
             .into(),
         protocol: ServerProxyConfig::Websocket {
@@ -267,6 +275,7 @@ fn create_test_server_config_port_forward() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        path_permissions: None,
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 9090)
             .into(),
         protocol: ServerProxyConfig::PortForward {
@@ -287,6 +296,7 @@ fn create_test_server_config_hysteria2() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        path_permissions: None,
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 443)
             .into(),
         protocol: ServerProxyConfig::Hysteria2 {
@@ -315,6 +325,7 @@ fn create_test_server_config_tuic() -> ServerConfig {
     ServerConfig {
         name: None,
         sniff: false,
+        path_permissions: None,
         bind_location: NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8443)
             .into(),
         protocol: ServerProxyConfig::TuicV5 {
@@ -659,12 +670,6 @@ protocol:
     );
 }
 
-// Note: This test was for reject unknown fields in Shadowsocks config.
-// After adding udp_enabled with #[serde(flatten)] for ShadowsocksConfig,
-// serde can no longer enforce deny_unknown_fields due to a serde limitation.
-// See: https://github.com/serde-rs/serde/issues/1547
-//
-// The test is kept here but modified to verify that the known fields work correctly.
 #[test]
 fn test_shadowsocks_with_udp_enabled() {
     let yaml = r#"
@@ -841,7 +846,7 @@ misspelled: true
 
 #[test]
 fn test_shadowtls_remote_handshake_defaults_to_direct() {
-    // When no client_chain or client_proxies is specified, should default to direct
+    // When no client_chain is specified, should default to direct
     let yaml = r#"
 address: "example.com:443"
 "#;
@@ -876,41 +881,24 @@ client_chain:
 }
 
 #[test]
-fn test_shadowtls_remote_handshake_with_deprecated_client_proxies() {
-    // Should still work with deprecated client_proxies field
-    let yaml = r#"
-address: "example.com:443"
-client_proxies:
-  - address: "proxy.example.com:1080"
-    protocol:
-      type: socks
-"#;
-    let result: Result<ShadowTlsRemoteHandshake, _> = serde_yaml::from_str(yaml);
-    assert!(result.is_ok(), "Should parse: {:?}", result.err());
-    let handshake = result.unwrap();
-    assert_eq!(handshake.client_chain.len(), 1);
+fn test_shadowtls_remote_handshake_with_alternatives() {
+    let handshake: ShadowTlsRemoteHandshake =
+        serde_yaml::from_str("address: 'example.com:443'\nclient_chain: [{pool: [a, b]}]").unwrap();
+    let OneOrSome::One(ClientChainHop::Pool(pool)) = handshake.client_chain else {
+        panic!()
+    };
+    assert_eq!(pool.len(), 2);
 }
 
 #[test]
-fn test_shadowtls_remote_handshake_rejects_both_client_proxies_and_chain() {
-    let yaml = r#"
-address: "example.com:443"
-client_proxies:
-  - address: "proxy1.example.com:1080"
-    protocol:
-      type: socks
-client_chain:
-  - address: "proxy2.example.com:1080"
-    protocol:
-      type: socks
-"#;
-    let result: Result<ShadowTlsRemoteHandshake, _> = serde_yaml::from_str(yaml);
-    assert!(result.is_err());
-    let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("cannot specify both"),
-        "Error should mention cannot specify both: {err}"
-    );
+fn shadowtls_remote_handshake_rejects_removed_proxy_fields() {
+    for (key, value) in [("client_proxy", "direct"), ("client_proxies", "[direct]")] {
+        let yaml = format!("address: 'example.com:443'\n{key}: {value}");
+        serde_yaml::from_str::<ShadowTlsRemoteHandshake>(&yaml.replace(key, "client_chain"))
+            .unwrap();
+        let error = serde_yaml::from_str::<ShadowTlsRemoteHandshake>(&yaml).unwrap_err();
+        assert!(error.to_string().contains(key), "{error}");
+    }
 }
 
 #[test]
@@ -927,4 +915,157 @@ client_chain:
     println!("Serialized:\n{serialized}");
     let deserialized: ShadowTlsRemoteHandshake = serde_yaml::from_str(&serialized).unwrap();
     assert_eq!(deserialized.client_chain.len(), original.client_chain.len());
+}
+
+#[cfg(unix)]
+#[test]
+fn path_permissions_round_trip_and_resolve() {
+    use crate::config::{Config, ResolvedConfig, create_server_configs};
+
+    let config = |fields: &str| -> ServerConfig {
+        serde_yaml::from_str(&format!(
+            "path: listener.sock\nprotocol: {{type: socks}}\npath_permissions: {fields}"
+        ))
+        .unwrap()
+    };
+    assert!(config("{}").path_permissions.is_none());
+    for mode in ["'660'", "'0660'", "0660"] {
+        let source = config(&format!("{{user: root, group: '123', mode: {mode}}}"));
+        let yaml = serde_yaml::to_string(&source).unwrap();
+        let parsed: ServerConfig = serde_yaml::from_str(&yaml).unwrap();
+        let value = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(
+            value["path_permissions"],
+            serde_json::json!({"user":"root","group":"123","mode":"0660"})
+        );
+        let validated = create_server_configs(vec![Config::Server(parsed)]).unwrap();
+        let ResolvedConfig::Server(server) = &validated.configs[0] else {
+            panic!()
+        };
+        let permissions = server.path_permissions.unwrap();
+        assert_eq!(permissions.user, Some(0));
+        assert_eq!(permissions.group, Some(123));
+        assert_eq!(permissions.mode.unwrap().0, 0o660);
+    }
+    for fields in ["{mode: '600'}", "{user: 0}", "{group: 0}"] {
+        create_server_configs(vec![Config::Server(config(fields))]).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn path_permissions_reject_invalid_values_and_contexts() {
+    use crate::config::{Config, create_server_configs};
+
+    for fields in [
+        "null",
+        "[]",
+        "{extra: 1}",
+        "{user: null}",
+        "{group: -1}",
+        "{mode: null}",
+        "{mode: '888'}",
+        "{mode: '7777'}",
+        "{mode: '00'}",
+        "{mode: '-01'}",
+        "{mode: 660}",
+        "{mode: 0o660}",
+        "{mode: false}",
+        "{user: 4294967296}",
+    ] {
+        let yaml = format!("path: a.sock\nprotocol: {{type: socks}}\npath_permissions: {fields}");
+        assert!(serde_yaml::from_str::<Config>(&yaml).is_err(), "{fields}");
+    }
+    for field in ["user", "group"] {
+        for bad in [
+            "4294967295",
+            "'4294967295'",
+            "'99999999999999999'",
+            "''",
+            "'-1'",
+            "'shoes:no-such-account'",
+        ] {
+            let yaml = format!(
+                "path: a.sock\nprotocol: {{type: socks}}\npath_permissions: {{{field}: {bad}}}"
+            );
+            let config: Config = serde_yaml::from_str(&yaml).unwrap();
+            let error = create_server_configs(vec![config]).err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("path_permissions.{field}")),
+                "{error}"
+            );
+        }
+    }
+    for server in [
+        "address: '127.0.0.1:0'\nprotocol: {type: socks}",
+        "path: a.sock\ntransport: quic\nprotocol: {type: socks}",
+        "path: a.sock\ntransport: udp\nprotocol: {type: socks}",
+        "path: a.sock\nprotocol: {type: wireguard, private_key: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=', addresses: [], peers: []}",
+        "clash_api_path: /run/controller.sock\nsecret: hidden",
+    ] {
+        let yaml = format!("{server}\npath_permissions: {{mode: '0600'}}");
+        assert!(serde_yaml::from_str::<Config>(&yaml).is_err(), "{server}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn path_permissions_validate_programmatic_servers() {
+    use super::super::path_permissions::Mode;
+    use crate::config::{Config, ResolvedConfig, create_server_configs};
+
+    let validate = |server| create_server_configs(vec![Config::Server(server)]);
+    let mut server = create_test_server_config_http();
+    server.path_permissions = Some(PathPermissions {
+        user: None,
+        group: None,
+        mode: None,
+    });
+    let rejected = |server| {
+        let error = validate(server).err().unwrap();
+        assert!(error.to_string().contains("path_permissions"), "{error}");
+    };
+    rejected(server.clone());
+    server.bind_location = BindLocation::Path("listener.sock".into());
+    let validated = validate(server.clone()).unwrap();
+    let ResolvedConfig::Server(resolved) = &validated.configs[0] else {
+        panic!()
+    };
+    assert!(resolved.path_permissions.is_none());
+    server.path_permissions.as_mut().unwrap().mode = Some(Mode(0o4755));
+    rejected(server.clone());
+    server.path_permissions.as_mut().unwrap().mode = Some(Mode(0o600));
+    server.transport = Transport::Quic;
+    rejected(server.clone());
+    server.transport = Transport::Tcp;
+    server.protocol = serde_yaml::from_str("type: wireguard\nprivate_key: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='\naddresses: []\npeers: []").unwrap();
+    rejected(server);
+}
+
+#[cfg(unix)]
+#[test]
+fn path_permissions_validate_paths_and_principals() {
+    for path in ["", "\0abstract", "/", ".", ".."] {
+        let data = serde_json::json!({"path":path, "protocol":{"type":"socks"},
+            "path_permissions":{"mode":"0600"}});
+        assert!(
+            serde_json::from_value::<ServerConfig>(data).is_err(),
+            "{path:?}"
+        );
+    }
+    let bad = PathPermissions {
+        user: Some(Principal::Name("root\0".into())),
+        group: None,
+        mode: None,
+    };
+    assert!(bad.resolve().is_err());
+}
+
+#[cfg(not(unix))]
+#[test]
+fn path_permissions_require_unix() {
+    let config = "path: a.sock\nprotocol: {type: socks}\npath_permissions: {mode: '0600'}";
+    assert!(serde_yaml::from_str::<ServerConfig>(config).is_err());
 }

@@ -93,6 +93,46 @@ async fn test_snell_multiple_requests() -> Result<(), Box<dyn std::error::Error>
 
 // UDP Tests (SOCKS5 UDP ASSOCIATE -> Snell chain -> UDP echo server)
 
+/// SOCKS5 UDP listener, the Snell client it dials and the Snell server behind it
+fn snell_udp_config(
+    socks5_ip: &str,
+    socks5_port: u16,
+    snell_ip: &str,
+    snell_port: u16,
+    cipher: ShadowsocksCipher,
+) -> String {
+    format!(
+        r#"
+- address: "{socks5_ip}:{socks5_port}"
+  protocol:
+    type: socks
+    udp_enabled: true
+  rules:
+    - mask: 0.0.0.0/0
+      action: allow
+      client_chain:
+        address: "{snell_ip}:{snell_port}"
+        protocol:
+          type: snell
+          cipher: {cipher}
+          password: "{TEST_PASSWORD}"
+          udp_enabled: true
+
+- address: "{snell_ip}:{snell_port}"
+  protocol:
+    type: snell
+    cipher: {cipher}
+    password: "{TEST_PASSWORD}"
+"#,
+        socks5_ip = socks5_ip,
+        socks5_port = socks5_port,
+        snell_ip = snell_ip,
+        snell_port = snell_port,
+        cipher = cipher.as_str(),
+        TEST_PASSWORD = TEST_PASSWORD
+    )
+}
+
 /// Test basic UDP through Snell chain
 #[tokio::test]
 async fn test_snell_udp_basic() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -105,34 +145,12 @@ async fn test_snell_udp_basic() -> Result<(), Box<dyn std::error::Error + Send +
     let _echo_server = start_udp_echo_server(&echo_ip, echo_port).await?;
 
     // shoes config: SOCKS5 server -> Snell client -> Snell server
-    let config = format!(
-        r#"
-- address: "{socks5_ip}:{socks5_port}"
-  protocol:
-    type: socks
-    udp_enabled: true
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: "{snell_ip}:{snell_port}"
-        protocol:
-          type: snell
-          cipher: aes-256-gcm
-          password: "{TEST_PASSWORD}"
-          udp_enabled: true
-
-- address: "{snell_ip}:{snell_port}"
-  protocol:
-    type: snell
-    cipher: aes-256-gcm
-    password: "{TEST_PASSWORD}"
-"#,
-        socks5_ip = socks5_ip,
-        socks5_port = socks5_port,
-        snell_ip = snell_ip,
-        snell_port = snell_port,
-        TEST_PASSWORD = TEST_PASSWORD
+    let config = snell_udp_config(
+        &socks5_ip,
+        socks5_port,
+        &snell_ip,
+        snell_port,
+        ShadowsocksCipher::Aes256Gcm,
     );
 
     let _shoes = start_shoes_server(&config)?;
@@ -170,34 +188,12 @@ async fn test_snell_udp_multiple_packets() -> Result<(), Box<dyn std::error::Err
 
     let _echo_server = start_udp_echo_server(&echo_ip, echo_port).await?;
 
-    let config = format!(
-        r#"
-- address: "{socks5_ip}:{socks5_port}"
-  protocol:
-    type: socks
-    udp_enabled: true
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: "{snell_ip}:{snell_port}"
-        protocol:
-          type: snell
-          cipher: aes-256-gcm
-          password: "{TEST_PASSWORD}"
-          udp_enabled: true
-
-- address: "{snell_ip}:{snell_port}"
-  protocol:
-    type: snell
-    cipher: aes-256-gcm
-    password: "{TEST_PASSWORD}"
-"#,
-        socks5_ip = socks5_ip,
-        socks5_port = socks5_port,
-        snell_ip = snell_ip,
-        snell_port = snell_port,
-        TEST_PASSWORD = TEST_PASSWORD
+    let config = snell_udp_config(
+        &socks5_ip,
+        socks5_port,
+        &snell_ip,
+        snell_port,
+        ShadowsocksCipher::Aes256Gcm,
     );
 
     let _shoes = start_shoes_server(&config)?;
@@ -235,34 +231,12 @@ async fn test_snell_udp_chacha20() -> Result<(), Box<dyn std::error::Error + Sen
 
     let _echo_server = start_udp_echo_server(&echo_ip, echo_port).await?;
 
-    let config = format!(
-        r#"
-- address: "{socks5_ip}:{socks5_port}"
-  protocol:
-    type: socks
-    udp_enabled: true
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: "{snell_ip}:{snell_port}"
-        protocol:
-          type: snell
-          cipher: chacha20-ietf-poly1305
-          password: "{TEST_PASSWORD}"
-          udp_enabled: true
-
-- address: "{snell_ip}:{snell_port}"
-  protocol:
-    type: snell
-    cipher: chacha20-ietf-poly1305
-    password: "{TEST_PASSWORD}"
-"#,
-        socks5_ip = socks5_ip,
-        socks5_port = socks5_port,
-        snell_ip = snell_ip,
-        snell_port = snell_port,
-        TEST_PASSWORD = TEST_PASSWORD
+    let config = snell_udp_config(
+        &socks5_ip,
+        socks5_port,
+        &snell_ip,
+        snell_port,
+        ShadowsocksCipher::ChaCha20IetfPoly1305,
     );
 
     let _shoes = start_shoes_server(&config)?;
@@ -294,34 +268,12 @@ async fn test_snell_udp_various_sizes() -> Result<(), Box<dyn std::error::Error 
 
     let _echo_server = start_udp_echo_server(&echo_ip, echo_port).await?;
 
-    let config = format!(
-        r#"
-- address: "{socks5_ip}:{socks5_port}"
-  protocol:
-    type: socks
-    udp_enabled: true
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: "{snell_ip}:{snell_port}"
-        protocol:
-          type: snell
-          cipher: aes-256-gcm
-          password: "{TEST_PASSWORD}"
-          udp_enabled: true
-
-- address: "{snell_ip}:{snell_port}"
-  protocol:
-    type: snell
-    cipher: aes-256-gcm
-    password: "{TEST_PASSWORD}"
-"#,
-        socks5_ip = socks5_ip,
-        socks5_port = socks5_port,
-        snell_ip = snell_ip,
-        snell_port = snell_port,
-        TEST_PASSWORD = TEST_PASSWORD
+    let config = snell_udp_config(
+        &socks5_ip,
+        socks5_port,
+        &snell_ip,
+        snell_port,
+        ShadowsocksCipher::Aes256Gcm,
     );
 
     let _shoes = start_shoes_server(&config)?;
@@ -377,34 +329,12 @@ async fn test_snell_udp_multi_destination() -> Result<(), Box<dyn std::error::Er
     let _echo_server2 = start_udp_echo_server(&echo2_ip, echo2_port).await?;
     let _echo_server3 = start_udp_echo_server(&echo3_ip, echo3_port).await?;
 
-    let config = format!(
-        r#"
-- address: "{socks5_ip}:{socks5_port}"
-  protocol:
-    type: socks
-    udp_enabled: true
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: "{snell_ip}:{snell_port}"
-        protocol:
-          type: snell
-          cipher: aes-256-gcm
-          password: "{TEST_PASSWORD}"
-          udp_enabled: true
-
-- address: "{snell_ip}:{snell_port}"
-  protocol:
-    type: snell
-    cipher: aes-256-gcm
-    password: "{TEST_PASSWORD}"
-"#,
-        socks5_ip = socks5_ip,
-        socks5_port = socks5_port,
-        snell_ip = snell_ip,
-        snell_port = snell_port,
-        TEST_PASSWORD = TEST_PASSWORD
+    let config = snell_udp_config(
+        &socks5_ip,
+        socks5_port,
+        &snell_ip,
+        snell_port,
+        ShadowsocksCipher::Aes256Gcm,
     );
 
     let _shoes = start_shoes_server(&config)?;
@@ -477,34 +407,12 @@ async fn test_snell_udp_rapid_destination_switching()
     let _echo_server1 = start_udp_echo_server(&echo1_ip, echo1_port).await?;
     let _echo_server2 = start_udp_echo_server(&echo2_ip, echo2_port).await?;
 
-    let config = format!(
-        r#"
-- address: "{socks5_ip}:{socks5_port}"
-  protocol:
-    type: socks
-    udp_enabled: true
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: "{snell_ip}:{snell_port}"
-        protocol:
-          type: snell
-          cipher: aes-256-gcm
-          password: "{TEST_PASSWORD}"
-          udp_enabled: true
-
-- address: "{snell_ip}:{snell_port}"
-  protocol:
-    type: snell
-    cipher: aes-256-gcm
-    password: "{TEST_PASSWORD}"
-"#,
-        socks5_ip = socks5_ip,
-        socks5_port = socks5_port,
-        snell_ip = snell_ip,
-        snell_port = snell_port,
-        TEST_PASSWORD = TEST_PASSWORD
+    let config = snell_udp_config(
+        &socks5_ip,
+        socks5_port,
+        &snell_ip,
+        snell_port,
+        ShadowsocksCipher::Aes256Gcm,
     );
 
     let _shoes = start_shoes_server(&config)?;
@@ -554,34 +462,12 @@ async fn test_snell_udp_hostname_destination()
     let _echo_server4 = start_udp_echo_server("127.0.0.1", echo_port).await?;
     let _echo_server6 = start_udp_echo_server("::1", echo_port).await?;
 
-    let config = format!(
-        r#"
-- address: "{socks5_ip}:{socks5_port}"
-  protocol:
-    type: socks
-    udp_enabled: true
-  rules:
-    - mask: 0.0.0.0/0
-      action: allow
-      client_proxy:
-        address: "{snell_ip}:{snell_port}"
-        protocol:
-          type: snell
-          cipher: aes-256-gcm
-          password: "{TEST_PASSWORD}"
-          udp_enabled: true
-
-- address: "{snell_ip}:{snell_port}"
-  protocol:
-    type: snell
-    cipher: aes-256-gcm
-    password: "{TEST_PASSWORD}"
-"#,
-        socks5_ip = socks5_ip,
-        socks5_port = socks5_port,
-        snell_ip = snell_ip,
-        snell_port = snell_port,
-        TEST_PASSWORD = TEST_PASSWORD
+    let config = snell_udp_config(
+        &socks5_ip,
+        socks5_port,
+        &snell_ip,
+        snell_port,
+        ShadowsocksCipher::Aes256Gcm,
     );
 
     let _shoes = start_shoes_server(&config)?;

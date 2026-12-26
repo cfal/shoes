@@ -1,5 +1,6 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value;
+use shoes_test_support::HANG_LIMIT;
 
 use super::{
     crypto::{Aead, Cipher, Ctr, MAX_NONCE},
@@ -191,7 +192,6 @@ pub(crate) fn fixture_pair(
 
 #[tokio::test]
 async fn fresh_and_resumed_handshakes_over_tiny_streams() {
-    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     for mode in ["native", "xorpub", "random"] {
@@ -223,7 +223,7 @@ async fn fresh_and_resumed_handshakes_over_tiny_streams() {
                             stream.write_all(&received).await.unwrap();
                             stream.flush().await.unwrap();
                         };
-                        tokio::time::timeout(Duration::from_secs(5), async {
+                        tokio::time::timeout(HANG_LIMIT, async {
                             tokio::join!(client_run, server_run);
                         })
                         .await

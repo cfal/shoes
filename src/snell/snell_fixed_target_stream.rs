@@ -78,3 +78,6 @@ impl<S: AsyncSourcedMessageStream> AsyncPing for SnellFixedTargetStream<S> {
 }
 
 impl<S: AsyncSourcedMessageStream> AsyncMessageStream for SnellFixedTargetStream<S> {}
+
+#[cfg(test)]
+include!("snell_fixed_target_stream_contract.rs");

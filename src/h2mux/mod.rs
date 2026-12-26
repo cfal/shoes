@@ -14,7 +14,7 @@
 //!
 //! As a client handler wrapper:
 //! ```ignore
-//! let mux_handler = H2MuxClientHandler::new(inner_handler, mux_options);
+//! let mux_handler = H2MuxClientHandler::new(inner_handler, mux_options, reuse_limits);
 //! ```
 //!
 //! As a server handler:
@@ -25,6 +25,7 @@
 mod activity_tracked_stream;
 mod activity_tracker;
 mod h2mux_client_handler;
+mod h2mux_client_pool;
 mod h2mux_client_session;
 mod h2mux_client_stream;
 mod h2mux_padding;
@@ -35,17 +36,14 @@ mod h2mux_stream;
 
 // Re-exports for external use
 pub use h2mux_client_handler::H2MuxClientHandler;
+pub(crate) use h2mux_server_session::h2mux_session;
+#[cfg(test)]
 pub use h2mux_server_session::handle_h2mux_session;
 
-// Reserved for future use (e.g., session pooling, direct stream access)
-#[allow(unused_imports)]
-pub use h2mux_client_session::H2MuxClientSession;
-#[allow(unused_imports)]
-pub use h2mux_padding::H2MuxPaddingStream;
-#[allow(unused_imports)]
-pub use h2mux_server_session::{H2MuxServerSession, InboundStream};
-#[allow(unused_imports)]
-pub use h2mux_stream::H2MuxStream;
+#[cfg(test)]
+pub(crate) use h2mux_client_session::H2MuxClientSession;
+#[cfg(test)]
+use h2mux_server_session::H2MuxServerSession;
 
 /// Magic destination used to identify mux connections
 pub const MUX_DESTINATION_HOST: &str = "sp.mux.sing-box.arpa";
@@ -69,45 +67,20 @@ impl MuxProtocol {
             _ => None,
         }
     }
-
-    #[allow(dead_code)]
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
-            "" | "h2mux" => Some(Self::H2Mux),
-            "smux" => Some(Self::Smux),
-            "yamux" => Some(Self::Yamux),
-            _ => None,
-        }
-    }
 }
 
 /// Configuration options for h2mux.
-/// Some fields are reserved for future connection pool management.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct H2MuxOptions {
-    /// Protocol to use (default: H2Mux)
-    pub protocol: MuxProtocol,
-    /// Maximum number of concurrent streams per connection
-    #[allow(dead_code)]
-    pub max_streams: u32,
-    /// Minimum number of streams before opening new connection
-    #[allow(dead_code)]
-    pub min_streams: u32,
-    /// Maximum number of connections
-    #[allow(dead_code)]
-    pub max_connections: u32,
     /// Enable padding
     pub padding: bool,
 }
 
-impl Default for H2MuxOptions {
-    fn default() -> Self {
-        Self {
-            protocol: MuxProtocol::H2Mux,
-            max_streams: 0, // unlimited
-            min_streams: 4,
-            max_connections: 4,
-            padding: false,
-        }
-    }
+/// Decides when a new client stream shares a connection and when it opens another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReuseLimits {
+    /// Opens another connection once all have `min_streams` streams, up to `max` connections.
+    Connections { max: usize, min_streams: usize },
+    /// Opens another connection once all have `max` streams.
+    Streams { max: usize },
 }

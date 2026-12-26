@@ -14,4 +14,4 @@ pub use shadowsocks_cipher::ShadowsocksCipher;
 pub use shadowsocks_key::ShadowsocksKey;
 pub use shadowsocks_stream::ShadowsocksStream;
 pub use shadowsocks_stream_type::ShadowsocksStreamType;
-pub use shadowsocks_tcp_handler::ShadowsocksTcpHandler;
+pub use shadowsocks_tcp_handler::{ShadowsocksTcpClientHandler, ShadowsocksTcpServerHandler};

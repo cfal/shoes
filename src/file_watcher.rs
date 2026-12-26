@@ -337,6 +337,8 @@ pub(crate) async fn debounce(changes: &mut mpsc::Receiver<()>, delay: Duration) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use shoes_test_support::HANG_LIMIT;
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
@@ -355,7 +357,7 @@ mod tests {
                     .is_err()
             );
             std::fs::write(&path, "config").unwrap();
-            tokio::time::timeout(Duration::from_secs(2), changes.recv())
+            tokio::time::timeout(HANG_LIMIT, changes.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -603,7 +605,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&missing, "created").unwrap();
-        tokio::time::timeout(Duration::from_secs(3), events.recv())
+        tokio::time::timeout(HANG_LIMIT, events.recv())
             .await
             .unwrap()
             .unwrap();

@@ -198,12 +198,12 @@ impl NetLocation {
         Self { address, port }
     }
 
-    pub fn components(&self) -> (&Address, u16) {
-        (&self.address, self.port)
-    }
-
-    pub fn unwrap_components(self) -> (Address, u16) {
-        (self.address, self.port)
+    /// Formats the location for a URI, with brackets around an IPv6 address.
+    pub(crate) fn authority(&self) -> String {
+        match &self.address {
+            Address::Ipv6(ip) => format!("[{ip}]:{}", self.port),
+            _ => self.to_string(),
+        }
     }
 
     pub fn address(&self) -> &Address {
@@ -260,10 +260,7 @@ impl ResolvedLocation {
     }
 
     /// Create a location with a pre-resolved address.
-    #[allow(
-        dead_code,
-        reason = "Retained for tests; production routing now resolves lazily"
-    )]
+    #[cfg(test)]
     pub fn with_resolved(location: NetLocation, addr: SocketAddr) -> Self {
         Self {
             location,
@@ -340,22 +337,35 @@ impl From<NetLocation> for NetLocationPortRange {
     }
 }
 
+pub(crate) fn listeners_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() == 0 || a.port() != b.port() {
+        return false;
+    }
+    let a = a.ip().to_canonical();
+    let b = b.ip().to_canonical();
+    match (a, b) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => a == b || a.is_unspecified() || b.is_unspecified(),
+        (IpAddr::V6(a), IpAddr::V6(b)) => a == b || a.is_unspecified() || b.is_unspecified(),
+        // IPv6 wildcard listeners may also accept IPv4 connections.
+        (IpAddr::V6(v6), _) | (_, IpAddr::V6(v6)) => v6.is_unspecified(),
+    }
+}
+
 impl NetLocationPortRange {
+    pub(crate) fn address(&self) -> &Address {
+        &self.address
+    }
+
     pub(crate) fn may_overlap_socket(&self, socket: SocketAddr) -> bool {
-        self.ports.contains(&socket.port())
-            && match &self.address {
-                Address::Ipv4(ip) => {
-                    ip.is_unspecified()
-                        || socket.ip().is_unspecified()
-                        || socket.ip() == IpAddr::V4(*ip)
-                }
-                Address::Ipv6(ip) => {
-                    ip.is_unspecified()
-                        || socket.ip().is_unspecified()
-                        || socket.ip() == IpAddr::V6(*ip)
-                }
-                Address::Hostname(_) => true,
-            }
+        if socket.port() == 0 || !self.ports.contains(&socket.port()) {
+            return false;
+        }
+        let ip = match &self.address {
+            Address::Ipv4(ip) => IpAddr::V4(*ip),
+            Address::Ipv6(ip) => IpAddr::V6(*ip),
+            Address::Hostname(_) => return true,
+        };
+        listeners_overlap(SocketAddr::new(ip, socket.port()), socket)
     }
 
     pub(crate) fn literal_socket_addr(&self) -> Option<SocketAddr> {
@@ -763,6 +773,42 @@ impl serde::ser::Serialize for NetLocationMask {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn authority_brackets_only_ipv6() {
+        for authority in ["192.168.1.1:8080", "[::1]:443", "example.com:443"] {
+            let location = NetLocation::from_str(authority, None).unwrap();
+            assert_eq!(location.authority(), authority);
+        }
+    }
+
+    #[test]
+    fn listener_overlap_respects_address_families_and_dual_stack_wildcards() {
+        for (a, b, expected) in [
+            ("127.0.0.1:9089-9091", "127.0.0.1:9090", true),
+            ("localhost:9090", "[::1]:9090", true),
+            ("example.org:9090", "192.0.2.1:9090", true),
+            ("example.org:9090", "192.0.2.1:9091", false),
+            ("127.0.0.1:9090", "127.0.0.2:9090", false),
+            ("0.0.0.0:9090", "[::1]:9090", false),
+            ("0.0.0.0:9090", "127.0.0.1:9090", true),
+            ("[::]:9090", "127.0.0.1:9090", true),
+            ("[::]:9090", "0.0.0.0:9090", true),
+            ("[::]:9090", "[::1]:9090", true),
+            ("127.0.0.1:9090", "[::ffff:127.0.0.1]:9090", true),
+            ("0.0.0.0:9090", "[::ffff:127.0.0.1]:9090", true),
+            ("127.0.0.1:9090", "[::1]:9090", false),
+            ("0.0.0.0:9090", "127.0.0.1:9091", false),
+            ("0.0.0.0:0", "0.0.0.0:0", false),
+        ] {
+            let location = NetLocationPortRange::from_str(a).unwrap();
+            let b = b.parse().unwrap();
+            assert_eq!(location.may_overlap_socket(b), expected, "{a}, {b}");
+            let Ok(a) = a.parse() else { continue };
+            assert_eq!(listeners_overlap(a, b), expected, "{a}, {b}");
+            assert_eq!(listeners_overlap(b, a), expected, "{b}, {a}");
+        }
+    }
 
     #[test]
     fn hostname_masks_serialize_without_cidr_bits() {

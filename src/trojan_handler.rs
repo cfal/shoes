@@ -2,20 +2,22 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use aws_lc_rs::digest::SHA224;
-use log::debug;
 use subtle::ConstantTimeEq;
 use tokio::io::AsyncWriteExt;
 
-use crate::address::{Address, ResolvedLocation};
+use crate::address::ResolvedLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::config::ShadowsocksConfig;
-use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, handle_h2mux_session};
+use crate::h2mux::h2mux_session;
 use crate::resolver::Resolver;
 use crate::shadowsocks::{
     DefaultKey, ShadowsocksCipher, ShadowsocksKey, ShadowsocksStream, ShadowsocksStreamType,
 };
 use crate::socks_handler::{CMD_CONNECT, CMD_UDP_ASSOCIATE, read_location, write_location_to_vec};
+use crate::special_destination::{
+    SpecialDestinationAction as Action, SpecialDestinationProtocol, special_destination_action,
+};
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{
     TcpClientHandler, TcpClientSetupResult, TcpServerHandler, TcpServerSetupResult,
@@ -75,7 +77,7 @@ mod client_handshake_tests {
     #[tokio::test]
     async fn client_submits_complete_handshake_in_one_write() {
         for address in ["example.com:443", "127.0.0.1:80", "[::1]:8080"] {
-            let handler = TrojanTcpHandler::new_client("password", &None);
+            let handler = TrojanTcpClientHandler::new_client("password", &None);
             let location = crate::address::NetLocation::from_str(address, None).unwrap();
             let stream = RecordingStream::default();
             let writes = stream.0.clone();
@@ -102,43 +104,28 @@ struct ShadowsocksData {
     key: Arc<Box<dyn ShadowsocksKey>>,
 }
 
-#[derive(Debug)]
-pub struct TrojanTcpHandler {
+/// The password and the optional inner Shadowsocks layer that both sides of a connection use.
+struct TrojanCredentials {
     password_hash: Box<[u8]>,
     shadowsocks_data: Option<ShadowsocksData>,
-    /// Proxy selector for server handler use. None when used as client handler.
-    proxy_selector: Option<Arc<ClientProxySelector>>,
-    /// DNS resolver for h2mux sessions. None when used as client handler.
-    resolver: Option<Arc<dyn Resolver>>,
 }
 
-impl TrojanTcpHandler {
-    /// Create a new handler for server use (with proxy_selector for routing)
-    pub fn new_server(
-        password: &str,
-        shadowsocks_config: &Option<ShadowsocksConfig>,
-        proxy_selector: Arc<ClientProxySelector>,
-        resolver: Arc<dyn Resolver>,
-    ) -> Self {
-        Self::new_inner(
-            password,
-            shadowsocks_config,
-            Some(proxy_selector),
-            Some(resolver),
-        )
+impl TrojanCredentials {
+    fn wrap_stream(&self, stream: Box<dyn AsyncStream>) -> Box<dyn AsyncStream> {
+        let Some(ShadowsocksData { cipher, key }) = &self.shadowsocks_data else {
+            return stream;
+        };
+        Box::new(ShadowsocksStream::new(
+            stream,
+            ShadowsocksStreamType::Aead,
+            cipher.algorithm(),
+            cipher.salt_len(),
+            key.clone(),
+            None,
+        ))
     }
 
-    /// Create a new handler for client use (no proxy_selector needed)
-    pub fn new_client(password: &str, shadowsocks_config: &Option<ShadowsocksConfig>) -> Self {
-        Self::new_inner(password, shadowsocks_config, None, None)
-    }
-
-    fn new_inner(
-        password: &str,
-        shadowsocks_config: &Option<ShadowsocksConfig>,
-        proxy_selector: Option<Arc<ClientProxySelector>>,
-        resolver: Option<Arc<dyn Resolver>>,
-    ) -> Self {
+    fn new(password: &str, shadowsocks_config: &Option<ShadowsocksConfig>) -> Self {
         let password_hash = create_password_hash(password);
         let shadowsocks_data = shadowsocks_config.as_ref().map(|config| match config {
             ShadowsocksConfig::Legacy {
@@ -162,32 +149,64 @@ impl TrojanTcpHandler {
         Self {
             password_hash,
             shadowsocks_data,
+        }
+    }
+}
+
+impl std::fmt::Debug for TrojanCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrojanCredentials")
+            .field("shadowsocks_data", &self.shadowsocks_data)
+            .field("password_hash", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+pub struct TrojanTcpServerHandler {
+    credentials: TrojanCredentials,
+    proxy_selector: Arc<ClientProxySelector>,
+    /// Resolves the destinations of H2MUX sessions.
+    resolver: Arc<dyn Resolver>,
+}
+
+impl TrojanTcpServerHandler {
+    /// Create a new handler for server use (with proxy_selector for routing)
+    pub fn new_server(
+        password: &str,
+        shadowsocks_config: &Option<ShadowsocksConfig>,
+        proxy_selector: Arc<ClientProxySelector>,
+        resolver: Arc<dyn Resolver>,
+    ) -> Self {
+        Self {
+            credentials: TrojanCredentials::new(password, shadowsocks_config),
             proxy_selector,
             resolver,
         }
     }
 }
 
+#[derive(Debug)]
+pub struct TrojanTcpClientHandler {
+    credentials: TrojanCredentials,
+}
+
+impl TrojanTcpClientHandler {
+    /// Create a new handler for client use (no proxy_selector needed)
+    pub fn new_client(password: &str, shadowsocks_config: &Option<ShadowsocksConfig>) -> Self {
+        Self {
+            credentials: TrojanCredentials::new(password, shadowsocks_config),
+        }
+    }
+}
+
 #[async_trait]
-impl TcpServerHandler for TrojanTcpHandler {
+impl TcpServerHandler for TrojanTcpServerHandler {
     async fn setup_server_stream(
         &self,
-        mut server_stream: Box<dyn AsyncStream>,
+        server_stream: Box<dyn AsyncStream>,
     ) -> std::io::Result<TcpServerSetupResult> {
-        if let Some(ShadowsocksData {
-            ref cipher,
-            ref key,
-        }) = self.shadowsocks_data
-        {
-            server_stream = Box::new(ShadowsocksStream::new(
-                server_stream,
-                ShadowsocksStreamType::Aead,
-                cipher.algorithm(),
-                cipher.salt_len(),
-                key.clone(),
-                None,
-            ));
-        }
+        let mut server_stream = self.credentials.wrap_stream(server_stream);
 
         let mut stream_reader = StreamReader::new_with_buffer_size(400);
 
@@ -195,16 +214,22 @@ impl TcpServerHandler for TrojanTcpHandler {
         // and handle the request as if it were a HTTP request.
         // TODO: implement http response
         let received_hash = stream_reader.read_line_bytes(&mut server_stream).await?;
-        if received_hash.len() != self.password_hash.len() {
+        if received_hash.len() != self.credentials.password_hash.len() {
             return Err(std::io::Error::other(format!(
                 "Invalid password hash length, expected {}, got {}",
-                self.password_hash.len(),
+                self.credentials.password_hash.len(),
                 received_hash.len()
             )));
         }
 
         // Use constant-time comparison to prevent timing attacks
-        if self.password_hash.ct_eq(received_hash).unwrap_u8() == 0 {
+        if self
+            .credentials
+            .password_hash
+            .ct_eq(received_hash)
+            .unwrap_u8()
+            == 0
+        {
             return Err(std::io::Error::other("Invalid password hash"));
         }
 
@@ -233,32 +258,18 @@ impl TcpServerHandler for TrojanTcpHandler {
             )));
         }
 
-        // Checks for h2mux magic destination
-        if let Address::Hostname(host) = remote_location.address()
-            && host == MUX_DESTINATION_HOST
-            && remote_location.port() == MUX_DESTINATION_PORT
+        if special_destination_action(SpecialDestinationProtocol::Trojan, &remote_location)
+            == Action::H2Mux
         {
-            let proxy_selector = self
-                .proxy_selector
-                .clone()
-                .expect("proxy_selector required for server handler");
-            let resolver = self.resolver.clone().expect("resolver required for h2mux");
-
-            let initial_data = stream_reader.unparsed_data_owned();
-
-            return Ok(TcpServerSetupResult::Session(Box::pin(async move {
-                if let Err(e) = handle_h2mux_session(
-                    server_stream,
-                    initial_data,
-                    false,
-                    proxy_selector,
-                    resolver,
-                )
-                .await
-                {
-                    debug!("Trojan h2mux session ended: {}", e);
-                }
-            })));
+            return Ok(h2mux_session(
+                server_stream,
+                stream_reader.unparsed_data_owned(),
+                false,
+                self.proxy_selector.clone(),
+                self.resolver.clone(),
+                module_path!(),
+                "Trojan h2mux",
+            ));
         }
 
         Ok(TcpServerSetupResult::TcpForward {
@@ -268,10 +279,7 @@ impl TcpServerHandler for TrojanTcpHandler {
             connection_success_response: None,
             connection_failure_response: None,
             initial_remote_data: stream_reader.unparsed_data_owned(),
-            proxy_selector: self
-                .proxy_selector
-                .clone()
-                .expect("proxy_selector required for server handler"),
+            proxy_selector: self.proxy_selector.clone(),
         })
     }
 }
@@ -279,31 +287,19 @@ impl TcpServerHandler for TrojanTcpHandler {
 const CRLF_BYTES: [u8; 2] = [0x0d, 0x0a];
 
 #[async_trait]
-impl TcpClientHandler for TrojanTcpHandler {
+impl TcpClientHandler for TrojanTcpClientHandler {
     async fn setup_client_tcp_stream(
         &self,
-        mut client_stream: Box<dyn AsyncStream>,
+        client_stream: Box<dyn AsyncStream>,
         remote_location: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
-        if let Some(ShadowsocksData {
-            ref cipher,
-            ref key,
-        }) = self.shadowsocks_data
-        {
-            client_stream = Box::new(ShadowsocksStream::new(
-                client_stream,
-                ShadowsocksStreamType::Aead,
-                cipher.algorithm(),
-                cipher.salt_len(),
-                key.clone(),
-                None,
-            ));
-        }
+        let mut client_stream = self.credentials.wrap_stream(client_stream);
 
         let location_bytes = write_location_to_vec(remote_location.location())?;
         // Xray's Trojan inbound requires the credentials in its first read.
-        let mut header = Vec::with_capacity(self.password_hash.len() + location_bytes.len() + 5);
-        header.extend_from_slice(&self.password_hash);
+        let mut header =
+            Vec::with_capacity(self.credentials.password_hash.len() + location_bytes.len() + 5);
+        header.extend_from_slice(&self.credentials.password_hash);
         header.extend_from_slice(&CRLF_BYTES);
         header.push(CMD_CONNECT);
         header.extend_from_slice(&location_bytes);
@@ -347,13 +343,14 @@ fn create_password_hash(password: &str) -> Box<[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::address::NetLocation;
+    use crate::address::{Address, NetLocation};
+    use crate::h2mux::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT};
     use crate::resolver::NativeResolver;
     use std::io::ErrorKind;
     use tokio::io::AsyncReadExt;
 
-    fn handler() -> TrojanTcpHandler {
-        TrojanTcpHandler::new_server(
+    fn handler() -> TrojanTcpServerHandler {
+        TrojanTcpServerHandler::new_server(
             "password",
             &None,
             Arc::new(ClientProxySelector::new(vec![])),
@@ -402,7 +399,7 @@ mod tests {
     async fn client_emits_hash_connect_address_and_suffix() {
         let location = NetLocation::from_str("example.com:443", None).unwrap();
         let (client, mut server) = tokio::io::duplex(1024);
-        let result = TrojanTcpHandler::new_client("password", &None)
+        let result = TrojanTcpClientHandler::new_client("password", &None)
             .setup_client_tcp_stream(Box::new(client), location.clone().into())
             .await
             .unwrap();

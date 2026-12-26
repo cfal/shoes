@@ -1,5 +1,6 @@
 use super::*;
 use crate::address::Address;
+use shoes_test_support::HANG_LIMIT;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Barrier;
 
@@ -51,40 +52,6 @@ impl Resolver for MockResolver {
             } else {
                 Ok(addrs)
             }
-        })
-    }
-}
-
-#[derive(Debug, Default)]
-struct PendingResolver {
-    active: Arc<AtomicUsize>,
-    calls: AtomicUsize,
-}
-
-struct PendingFuture {
-    active: Arc<AtomicUsize>,
-}
-
-impl Future for PendingFuture {
-    type Output = std::io::Result<Vec<SocketAddr>>;
-
-    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Poll::Pending
-    }
-}
-
-impl Drop for PendingFuture {
-    fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-impl Resolver for PendingResolver {
-    fn resolve_location(&self, _location: &NetLocation) -> ResolveFuture {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        self.active.fetch_add(1, Ordering::Relaxed);
-        Box::pin(PendingFuture {
-            active: self.active.clone(),
         })
     }
 }
@@ -364,10 +331,6 @@ async fn retained_setup_is_reused_until_a_confirmed_transport_failure() {
             assert_eq!(initial.calls.load(Ordering::Relaxed), 2);
         }
     }
-}
-
-fn unique_location(index: usize) -> NetLocation {
-    NetLocation::new(Address::Hostname(format!("host-{index}.example")), 443)
 }
 
 #[tokio::test]
@@ -753,7 +716,7 @@ async fn concurrent_queries_coalesce_lazy_reconstruction_after_failure() {
         } else {
             assert_eq!(first.await.unwrap(), Vec::<u8>::new());
         }
-        let reply = tokio::time::timeout(Duration::from_secs(1), second)
+        let reply = tokio::time::timeout(HANG_LIMIT, second)
             .await
             .expect("coalesced waiter stranded after rebuild owner cancellation")
             .unwrap();
@@ -769,57 +732,6 @@ async fn concurrent_queries_coalesce_lazy_reconstruction_after_failure() {
         );
         assert!(!resolver.refresh_state.lock().invalidated);
     }
-}
-
-#[tokio::test]
-async fn test_resolver_cache_is_bounded() {
-    let resolver: Arc<dyn Resolver> = Arc::new(MockResolver::with_addrs(test_addrs()));
-    let mut cache = ResolverCache::new(resolver);
-
-    for index in 0..RESOLVER_CACHE_CAPACITY + 1 {
-        cache
-            .resolve_location(&unique_location(index))
-            .await
-            .unwrap();
-    }
-
-    assert_eq!(cache.cache.len(), RESOLVER_CACHE_CAPACITY);
-    assert!(cache.cache.peek(&unique_location(0)).is_none());
-}
-
-#[test]
-fn test_resolver_cache_cancels_abandoned_pending_result() {
-    let resolver = Arc::new(PendingResolver::default());
-    let mut cache = ResolverCache::new(resolver.clone());
-    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    let first = unique_location(0);
-    let second = unique_location(1);
-
-    assert!(matches!(
-        cache.poll_resolve_location(&mut cx, &first),
-        Poll::Pending
-    ));
-    assert_eq!(resolver.active.load(Ordering::Relaxed), 1);
-
-    assert!(matches!(
-        cache.poll_resolve_location(&mut cx, &second),
-        Poll::Pending
-    ));
-    assert_eq!(resolver.active.load(Ordering::Relaxed), 1);
-    assert_eq!(resolver.calls.load(Ordering::Relaxed), 2);
-
-    assert!(matches!(
-        cache.poll_resolve_location(&mut cx, &second),
-        Poll::Pending
-    ));
-    assert_eq!(resolver.calls.load(Ordering::Relaxed), 2);
-
-    let literal = NetLocation::new(Address::Ipv4(std::net::Ipv4Addr::LOCALHOST), 443);
-    assert!(matches!(
-        cache.poll_resolve_location(&mut cx, &literal),
-        Poll::Ready(Ok(_))
-    ));
-    assert_eq!(resolver.active.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

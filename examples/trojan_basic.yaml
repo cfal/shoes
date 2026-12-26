@@ -4,7 +4,7 @@
 - address: "0.0.0.0:443"
   protocol:
     type: tls
-    sni_targets:
+    tls_targets:
       "trojan.example.com":
         cert: "cert.pem"
         key: "key.pem"
@@ -16,7 +16,7 @@
 - address: "0.0.0.0:8443"
   protocol:
     type: tls
-    default_target:
+    default_tls_target:
       cert: "cert.pem"
       key: "key.pem"
       protocol:
@@ -30,7 +30,7 @@
 - address: "0.0.0.0:443"
   protocol:
     type: tls
-    sni_targets:
+    tls_targets:
       "ws.example.com":
         cert: "cert.pem"
         key: "key.pem"

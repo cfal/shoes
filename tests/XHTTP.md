@@ -6,7 +6,7 @@ Xray-core, and Mihomo Alpha. CI builds and caches these peers from pinned source
 - Xray-core: `a4a3dff5b20c2faae567b742c172c7b95e75c083` (26.10.31).
 - Mihomo Alpha: `94b13aed49b8dc41973e4bb3f721c5fa2c5c5c1f`.
 
-Use Go 1.27.4, `GOMAXPROCS=1`, and `go build -p 1`. Build Xray's `./main` package.
+Use Go 1.27.5, `GOMAXPROCS=1`, and `go build -p 1`. Build Xray's `./main` package.
 Build Mihomo's root package with `CGO_ENABLED=0` and
 `-ldflags '-X github.com/metacubex/mihomo/constant.Version=alpha-94b13aed'`.
 The full peer setup is in `.github/workflows/test.yml`; the stable Mihomo peer
@@ -64,6 +64,15 @@ local-only coverage without external peers.
   Xray and Mihomo client `headers` satisfy Shoes `matching_headers` in all three modes
   on H2 and in H1/H3 packet-up; missing or wrong values fail the same way.
   Existing TLS/QUIC allowlist and REALITY ML-DSA verification cases remain enabled.
+- Shoes clients exercise Xray's request layout options on H1/H2/H3 packet-up
+  and H1/H2 stream modes. Cases cover session and sequence fields in the query,
+  headers and cookies, a custom session alphabet, all four padding placements,
+  both padding methods, maximum tokenish response padding, GET, PUT, HEAD and
+  OPTIONS uploads, and packets split across headers and cookies.
+  Inline packets use the client default size and the server's default header
+  limit. Each negative control changes just one session, sequence or padding
+  key. Wire tests check fields that Xray does not enforce, including the
+  method and session alphabet.
 - SOCKS -> XHTTP and QUIC XHTTP -> VLESS chains carry TCP/UDP and fail closed when
   a hop disappears.
 

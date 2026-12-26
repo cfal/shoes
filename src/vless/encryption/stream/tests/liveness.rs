@@ -1,5 +1,6 @@
 use super::*;
 use crate::vless::vision_stream::{VisionStream, VisionWriteErrorPolicy};
+use shoes_test_support::HANG_LIMIT;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::oneshot;
 
@@ -223,7 +224,7 @@ async fn native_vision_split_cancellation_preserves_readiness_and_deadline_wakes
 async fn write_only_native_vision_drains_fresh_padding_then_reads_direct() {
     let (io, mut peer) = tokio::io::duplex(16);
     let (mut stream, response) = pending_vision(io);
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let client = async {
             stream.write_all(&vec![42; 16384]).await.unwrap();
             stream.shutdown().await.unwrap();

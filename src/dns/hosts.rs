@@ -163,6 +163,10 @@ impl HostsResolver {
 }
 
 impl Resolver for HostsResolver {
+    fn is_private_name(&self, host: &str) -> io::Result<bool> {
+        self.inner.is_private_name(host)
+    }
+
     fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
         if let Some(addresses) = location
             .address()

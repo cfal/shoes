@@ -1,3 +1,7 @@
+mod global_limits;
+
+pub use global_limits::GlobalLimits;
+
 use crate::atomic::AtomicU64;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -5,8 +9,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 
 use parking_lot::{Mutex, RwLock};
-
-use crate::config::GlobalLimits;
 
 static LIMITS: LazyLock<RwLock<GlobalLimits>> = LazyLock::new(Default::default);
 
@@ -181,6 +183,10 @@ pub(crate) fn try_connection(peer: Option<IpAddr>) -> Option<ConnectionPermit> {
 }
 
 pub(crate) fn try_stream() -> Option<BudgetPermit> {
+    #[cfg(test)]
+    if let Some(budget) = crate::relay_contract::stream_budget() {
+        return budget.acquire(1);
+    }
     STREAMS.acquire(1)
 }
 
@@ -465,7 +471,7 @@ mod tests {
         drop((connections, streams, memory));
 
         let configs = serde_yaml::from_str(
-            r#"- global_limits:
+            r#"- global_settings:
     max_connections: 2
     max_connections_per_ip: 1
     max_streams: 1

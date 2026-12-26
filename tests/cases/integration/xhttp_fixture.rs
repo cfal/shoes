@@ -114,6 +114,8 @@ pub struct Fixture {
     pub server_packet_timeout_secs: Option<u64>,
     pub h2_window_bytes: Option<usize>,
     pub matching_headers: Option<Value>,
+    /// Merged into Xray's XHTTP `extra`, on whichever side Xray runs.
+    pub xray_extra: Option<Value>,
     pub pressure: bool,
     cert: PathBuf,
     key: PathBuf,
@@ -250,7 +252,7 @@ impl Fixture {
             vec!["X25519MLKEM768"]
         };
         let config = serde_yaml::to_string(&json!([
-            {"address":format!("0.0.0.0:{destination}"),"protocol":{"type":"tls","default_target":{
+            {"address":format!("0.0.0.0:{destination}"),"protocol":{"type":"tls","default_tls_target":{
                 "cert":cert,"key":key,"key_exchange_groups":groups,
                 "alpn_protocols":["h2","http/1.1"],"protocol":{"type":"http"}
             }}},
@@ -269,6 +271,7 @@ impl Fixture {
             server_packet_timeout_secs: None,
             h2_window_bytes: None,
             matching_headers: None,
+            xray_extra: None,
             pressure: false,
             cert,
             key,
@@ -331,7 +334,7 @@ impl Fixture {
             endpoint["protocol"] = if client {
                 json!({"type":"tls","verify":false,"sni_hostname":"localhost","protocol":xhttp})
             } else {
-                json!({"type":"tls","default_target":{"cert":self.cert,"key":self.key,"protocol":xhttp}})
+                json!({"type":"tls","default_tls_target":{"cert":self.cert,"key":self.key,"protocol":xhttp}})
             };
         }
         endpoint
@@ -428,6 +431,12 @@ impl Fixture {
                 "certificates":[{"certificateFile":self.cert,"keyFile":self.key}]
             }
         });
+        if let Some(Value::Object(extra)) = &self.xray_extra {
+            stream["xhttpSettings"]["extra"]
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.clone());
+        }
         if !shoes_client {
             stream["tlsSettings"]["pinnedPeerCertSha256"] = json!(self.pin);
         }
@@ -674,6 +683,7 @@ pub fn shoes_xhttp(endpoint: &mut Value) -> &mut Value {
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[test]
     fn reservation_holds_both_transports_until_handoff() -> Result {
@@ -702,7 +712,7 @@ mod startup_tests {
             tokio::net::TcpStream::connect(("127.0.0.1", fixture.destination_ready)).await?;
         readiness.write_all(&[5, 1, 0]).await?;
         let mut response = [0; 2];
-        tokio::time::timeout(Duration::from_secs(2), readiness.read_exact(&mut response)).await??;
+        tokio::time::timeout(HANG_LIMIT, readiness.read_exact(&mut response)).await??;
         assert_eq!(response, [5, 0]);
         Ok(())
     }

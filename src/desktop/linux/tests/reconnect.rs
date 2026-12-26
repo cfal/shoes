@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 pub(super) async fn policy_table_is_not_a_native_path() -> io::Result<()> {
@@ -87,7 +88,7 @@ async fn line(
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
     expected: &str,
 ) -> io::Result<()> {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut line = String::new();
         loop {
             line.clear();
@@ -111,7 +112,7 @@ async fn payload(sources: [&str; 2]) -> io::Result<()> {
         stream.write_all(b"ping").await?;
         let mut reader = tokio::io::BufReader::new(stream);
         let mut reply = String::new();
-        tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut reply)).await??;
+        tokio::time::timeout(HANG_LIMIT, reader.read_line(&mut reply)).await??;
         assert_eq!(reply.trim(), expected);
         let udp = tokio::net::UdpSocket::bind(if target.starts_with('[') {
             "[::]:0"
@@ -121,7 +122,7 @@ async fn payload(sources: [&str; 2]) -> io::Result<()> {
         .await?;
         udp.send_to(b"ping", target).await?;
         let mut bytes = [0; 128];
-        let length = tokio::time::timeout(Duration::from_secs(3), udp.recv(&mut bytes)).await??;
+        let length = tokio::time::timeout(HANG_LIMIT, udp.recv(&mut bytes)).await??;
         assert_eq!(std::str::from_utf8(&bytes[..length]).unwrap(), expected);
     }
     Ok(())
@@ -225,7 +226,7 @@ pub(super) async fn handover(redirect: bool) -> io::Result<()> {
     tokio::time::sleep(Duration::from_secs(2)).await;
     stale.write_all(b"ping").await?;
     reply.clear();
-    tokio::time::timeout(Duration::from_secs(3), stale.read_line(&mut reply)).await??;
+    tokio::time::timeout(HANG_LIMIT, stale.read_line(&mut reply)).await??;
     assert_eq!(
         reply.trim(),
         "192.0.2.1",
@@ -240,7 +241,7 @@ pub(super) async fn handover(redirect: bool) -> io::Result<()> {
     )?;
     line(&mut stdout, "Network reconnected").await?;
     assert_eq!(identity()?, original);
-    let result = tokio::time::timeout(Duration::from_secs(3), stale.read(&mut [0])).await?;
+    let result = tokio::time::timeout(HANG_LIMIT, stale.read(&mut [0])).await?;
     assert!(matches!(result, Ok(0)) || result.is_err(), "{result:?}");
     payload(["192.0.3.1", "fd00:3::1"]).await?;
 
@@ -282,7 +283,7 @@ pub(super) async fn handover(redirect: bool) -> io::Result<()> {
     let mut socks = tokio::net::TcpStream::connect("127.0.0.1:19124").await?;
     socks.write_all(&[5, 1, 0]).await?;
     let mut greeting = [0; 2];
-    tokio::time::timeout(Duration::from_secs(3), socks.read_exact(&mut greeting)).await??;
+    tokio::time::timeout(HANG_LIMIT, socks.read_exact(&mut greeting)).await??;
     assert_eq!(greeting, [5, 0]);
     drop(socks);
     payload(["192.0.3.1", "fd00:3::1"]).await?;

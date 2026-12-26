@@ -30,7 +30,7 @@ protocol:
 ```
 
 For an inbound, use the same mask options around the usual server protocol
-configuration, for example `sudoku_mask -> tls` with a TLS `default_target`
+configuration, for example `sudoku_mask -> tls` with a TLS `default_tls_target`
 containing VLESS. Default TLS/REALITY SNI still comes from the outbound address.
 The client writes classic encoding and reads packed encoding; the server uses
 the inverse. There is no negotiation, header, symmetric mode, or automatic

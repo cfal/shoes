@@ -1,18 +1,12 @@
 use aws_lc_rs::digest::{Context, SHA256};
 
-trait VmessHash: std::fmt::Debug {
+trait VmessHash {
     fn setup_new(&self) -> Box<dyn VmessHash>;
     fn update(&mut self, data: &[u8]);
     fn finalize(&mut self) -> [u8; 32];
 }
 
 struct Sha256Hash(Context);
-
-impl std::fmt::Debug for Sha256Hash {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Sha256Hash").field(&"Context").finish()
-    }
-}
 
 impl Sha256Hash {
     fn create() -> Self {
@@ -36,7 +30,6 @@ impl VmessHash for Sha256Hash {
     }
 }
 
-#[derive(Debug)]
 struct RecursiveHash {
     inner: Box<dyn VmessHash>,
     outer: Box<dyn VmessHash>,

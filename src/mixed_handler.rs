@@ -25,7 +25,6 @@ use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
 ///
 /// Auto-detects the protocol from the first byte and delegates to the
 /// appropriate handler implementation.
-#[derive(Debug)]
 pub struct MixedTcpServerHandler {
     /// Authentication for both HTTP and SOCKS5
     auth_info: Option<(String, String)>,
@@ -39,6 +38,17 @@ pub struct MixedTcpServerHandler {
     proxy_selector: Arc<ClientProxySelector>,
     /// DNS resolver
     resolver: Arc<dyn Resolver>,
+}
+
+impl std::fmt::Debug for MixedTcpServerHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MixedTcpServerHandler")
+            .field("udp_enabled", &self.udp_enabled)
+            .field("bind_ip", &self.bind_ip)
+            .field("auth_info", &"<redacted>")
+            .field("http_auth_token", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl MixedTcpServerHandler {

@@ -54,6 +54,8 @@ TUN 协议栈中的每个 TCP 连接有四个缓冲区，默认缓冲区容量�
 
 UDP 响应会等待有界响应队列和 TUN 输出队列中的可用容量，而不是在突发流量短暂填满队列时丢包。上传队列在每个阶段（TUN 入口、源会话和目标）最多容纳 128 个数据包；队列饱和时仍会丢包，避免慢速目标阻塞其他流量。内核 UDP 缓冲区和 TUN 设备队列在过载时也可能丢包。`max_udp_queued_bytes` 仅限制排队的上传载荷，不代表全部 UDP 内存；`tcp_buffer_size` 不会改变 UDP 队列容量。
 
+TUN 和 WireGuard 共用不可配置的 UDP 连接建立上限，每个套接字最多同时建立 129 个连接，整个进程最多 258 个；即使达到进程上限，每个套接字仍可建立一个连接并发送其首包。可通过 `max_udp_sessions` 限制享有此例外的套接字数量。建立连接期间，后续数据包的排队上限为每个套接字 256 包或 8 MiB，整个进程 512 包或 16 MiB，以先达到的限制为准。
+
 `segmentation_offload` 控制 shoes 创建的 Linux 设备上的 TCPv4 发送分段卸载。省略时会自动尝试启用；如果初始化失败，则回退到普通数据包。`false` 禁用卸载，`true` 则要求启动时必须启用。提供 `device_fd`、使用数据包信息头或在非 Linux 设备上显式启用时，配置会被拒绝。IPv6 仍使用普通的 MTU 大小数据包。
 
 shoes 在 iOS 和 macOS 上创建的设备始终使用四字节数据包信息头，且无法关闭。对于外部提供的 `device_fd`，`packet_information` 在 iOS/macOS 上默认为 `true`，在其他平台上默认为 `false`。如果 iOS 或 macOS 应用提供不含此头的 FD，包括从 packet-flow API 桥接的 FD，必须显式设置 `packet_information: false`。该设置不会配置主机 VPN 服务中的路由。

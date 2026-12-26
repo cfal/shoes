@@ -1,8 +1,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde_json::{Value, json};
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -11,8 +11,8 @@ use crate::async_stream::AsyncStream;
 use crate::client_proxy_chain::{ClientProxyChain, InitialHopEntry};
 use crate::config::{ResolvedClientConfig, ResolvedConfig, ResolvedRuleActionConfig};
 use crate::resolver::{NativeResolver, Resolver};
-use crate::tcp::proxy_connector_impl::create_proxy_connector;
-use crate::tcp::socket_connector_impl::SocketConnectorImpl;
+use crate::tcp_factory::proxy_connector_impl::create_proxy_connector;
+use crate::tcp_factory::socket_connector_impl::SocketConnectorImpl;
 
 struct Prefix {
     config: Value,
@@ -37,7 +37,7 @@ async fn prefix(tag: u8, tls: bool) -> Prefix {
     let tls = tls.then(|| {
         let cert = rcgen::generate_simple_self_signed(vec!["naive.invalid".into()]).unwrap();
         Arc::new(
-            rustls::ServerConfig::builder()
+            shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![cert.cert.der().clone()],
@@ -199,7 +199,7 @@ async fn echo(stream: &mut Box<dyn AsyncStream>) {
 
 #[tokio::test]
 async fn flat_round_robin_keeps_naive_prefixes_isolated() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for tls in [false, true] {
             let a = prefix(b'A', tls).await;
             let b = prefix(b'B', tls).await;
@@ -241,7 +241,7 @@ async fn flat_round_robin_keeps_naive_prefixes_isolated() {
 
 #[tokio::test]
 async fn composed_naive_prefix_selection_preserves_live_tunnels() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for kind in ["round-robin", "selector"] {
             let a = prefix(b'A', true).await;
             let b = prefix(b'B', true).await;
@@ -257,7 +257,7 @@ async fn composed_naive_prefix_selection_preserves_live_tunnels() {
             let ResolvedConfig::Server(server) = validated.configs.remove(0) else { panic!() };
             let ResolvedRuleActionConfig::Allow { client_chains, .. } =
                 server.rules.into_vec().remove(0).action else { panic!() };
-            let chain = crate::tcp::chain_builder::try_build_client_proxy_chain(
+            let chain = crate::tcp_factory::chain_builder::try_build_client_proxy_chain(
                 client_chains.into_vec().remove(0).hops, resolver(),
             ).unwrap();
             let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();

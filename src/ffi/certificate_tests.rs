@@ -1,4 +1,5 @@
 use super::start_from_config;
+use shoes_test_support::HANG_LIMIT;
 use std::{os::fd::AsRawFd, os::unix::net::UnixDatagram, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -18,7 +19,7 @@ fn managed_sources_release_listeners_and_storage_on_stop_and_rollback() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let directory = tempfile::tempdir().unwrap();
             let (_wire, tun) = UnixDatagram::pair().unwrap();
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -85,7 +86,7 @@ fn file_watches_rotate_embedded_tls_without_restarting_the_instance() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let directory = tempfile::tempdir().unwrap();
             let cert_path = directory.path().join("cert.pem");
             let key_path = directory.path().join("key.pem");
@@ -140,7 +141,7 @@ fn file_watches_rotate_embedded_tls_without_restarting_the_instance() {
             );
             std::fs::write(&cert_path, second.cert.pem()).unwrap();
             std::fs::write(&key_path, second.signing_key.serialize_pem()).unwrap();
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 loop {
                     let stream = connect().await;
                     if stream.get_ref().1.peer_certificates().unwrap()[0] == *second.cert.der() {
@@ -164,4 +165,54 @@ fn file_watches_rotate_embedded_tls_without_restarting_the_instance() {
         .await
         .unwrap();
     });
+}
+
+#[tokio::test]
+async fn private_dns_reaches_acme_and_socks_on_mobile_startup() {
+    const CHILD: &str = "SHOES_FFI_PRIVATE_DNS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        shoes_test_support::isolated::run_isolated(
+            "ffi::common::certificate_tests::private_dns_reaches_acme_and_socks_on_mobile_startup",
+            CHILD,
+            "1",
+        );
+        return;
+    }
+    use shoes_test_support::socks5::{SocksDestination, connect};
+    use tokio::net::TcpListener;
+    tokio::time::timeout(HANG_LIMIT, async {
+        let directory = tempfile::tempdir().unwrap();
+        let (_wire, tun) = UnixDatagram::pair().unwrap();
+        let acme = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0).await.unwrap();
+        let mut ports = shoes_test_support::port_helper::PortHelper::new();
+        let (_, proxy) = ports.get_localhost_listener_port();
+        let (_, challenge) = ports.get_localhost_listener_port();
+        let host = "7f000001.hex.test";
+        let config = serde_json::json!([
+            {"global_settings":{"tendns":{"hex_zones":["hex.test"]}}},
+            {"certificate_source":"managed","type":"acme","domains":["proxy.test"],
+             "directory_url":format!("https://{host}:{}/directory", acme.local_addr().unwrap().port()),
+             "state_dir":directory.path().join("state"),
+             "challenge":{"type":"http01","listen":[format!("127.0.0.1:{challenge}")]}},
+            {"device_fd":tun.as_raw_fd(),"packet_information":false,"rules":["block-all"]},
+            {"address":format!("127.0.0.1:{proxy}"),"protocol":{"type":"socks"}}
+        ]).to_string();
+        let (shutdown, rx) = tokio::sync::oneshot::channel();
+        let mut service = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            start_from_config(&config, rx).await
+        }));
+        let (mut tls, _) = tokio::select! {
+            result = acme.accept() => result.unwrap(),
+            result = &mut service => panic!("startup exited: {result:?}"),
+        };
+        assert_eq!(tls.read_u8().await.unwrap(), 22);
+        let target = SocksDestination::Hostname(host.into(), echo.local_addr().port());
+        let mut stream = connect(proxy, target).await.unwrap();
+        stream.write_all(b"test").await.unwrap();
+        assert_eq!(stream.read_u32().await.unwrap(), u32::from_be_bytes(*b"test"));
+        drop(stream);
+        shutdown.send(()).unwrap();
+        service.await.unwrap().unwrap();
+    }).await.unwrap();
 }

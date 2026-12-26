@@ -2,6 +2,7 @@ use std::{io, path::PathBuf, time::Duration};
 
 use serde_json::json;
 use shoes_test_support::{
+    HANG_LIMIT,
     certs::generate_test_cert_files,
     port_helper::PortHelper,
     process::{start_mihomo_server, start_singbox_server_with_binary},
@@ -69,7 +70,7 @@ async fn singbox_h2_both_directions_without_fallback() -> Result<(), Box<dyn std
 
 #[tokio::test]
 async fn mihomo_h1_http_remains_compatible_with_dual_alpn_listener() -> io::Result<()> {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
         let mut ports = PortHelper::new();

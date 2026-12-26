@@ -201,7 +201,7 @@ async fn samples() {
     }
     echo_task.stop().await;
 
-    let (target, connector, mut target_task) = tls_echo(false).await;
+    let (target, connector, mut target_task) = tls_echo(false, Transport::Tls).await;
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert_pem = cert.cert.pem();
     let key_pem = cert.signing_key.serialize_pem();

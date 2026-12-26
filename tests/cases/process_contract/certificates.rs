@@ -1,5 +1,6 @@
 use crate::{Process, available_address, reserve_address};
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 use std::{process::Command, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -8,7 +9,7 @@ use tokio::time::timeout;
 #[tokio::test]
 async fn persisted_acme_retry_is_reported_once_without_contacting_the_ca() {
     use std::os::unix::fs::PermissionsExt;
-    timeout(Duration::from_secs(10), async {
+    timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let state = directory.path().join("state");
         std::fs::create_dir(&state).unwrap();
@@ -55,7 +56,7 @@ async fn persisted_acme_retry_is_reported_once_without_contacting_the_ca() {
 
 #[tokio::test]
 async fn certificate_failures_are_visible_with_default_logging() {
-    timeout(Duration::from_secs(12), async {
+    timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let pair = rcgen::generate_simple_self_signed(vec!["proxy.test".into()]).unwrap();
         let cert = directory.path().join("cert.pem");
@@ -113,7 +114,7 @@ async fn legacy_file_references_rotate_without_triggering_config_reload() {
 }
 
 async fn rotation_roundtrip(named: bool, no_reload: bool) {
-    timeout(Duration::from_secs(20), async {
+    timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
         let cert_path = directory.path().join("cert.pem");
@@ -170,7 +171,7 @@ async fn rotation_roundtrip(named: bool, no_reload: bool) {
         assert_eq!(unchanged.get_ref().1.peer_certificates().unwrap()[0], *first.cert.der());
         std::fs::write(directory.path().join("new.key"), second.signing_key.serialize_pem()).unwrap();
         std::fs::rename(directory.path().join("new.key"), &key_path).unwrap();
-        let mut new_tls = timeout(Duration::from_secs(5), async {
+        let mut new_tls = timeout(HANG_LIMIT, async {
             loop {
                 let stream = connect_tls().await;
                 if stream.get_ref().1.peer_certificates().unwrap()[0] == *second.cert.der() { break stream; }
@@ -282,7 +283,7 @@ async fn rejected_inbound_identities_recover_without_yaml_edits() {
             let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
             std::fs::write(&cert_path, second.cert.pem()).unwrap();
             std::fs::write(&key_path, second.signing_key.serialize_pem()).unwrap();
-            timeout(Duration::from_secs(3), async {
+            timeout(HANG_LIMIT, async {
                 loop {
                     let stream = connector.connect("proxy.test".try_into().unwrap(), TcpStream::connect(address).await.unwrap()).await.unwrap();
                     if stream.get_ref().1.peer_certificates().unwrap()[0] == *second.cert.der() { break; }
@@ -298,7 +299,7 @@ async fn rejected_inbound_identities_recover_without_yaml_edits() {
 
 #[tokio::test]
 async fn reload_releases_retired_http01_ports_before_starting_proxy_listeners() {
-    timeout(Duration::from_secs(20), async {
+    timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
         let (challenge_listener, challenge) = reserve_address();
@@ -375,7 +376,7 @@ async fn reload_releases_retired_http01_ports_before_starting_proxy_listeners() 
 
 #[tokio::test]
 async fn unused_named_pem_rejection_recovers_from_file_creation() {
-    timeout(Duration::from_secs(20), async {
+    timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
         let pem = directory.path().join("new/unused.pem");

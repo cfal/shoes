@@ -2,10 +2,14 @@
 """Tests the packaged-binary smoke gate, including failure propagation."""
 
 import importlib.util
+import io
 import os
 from pathlib import Path
 import subprocess
+import tarfile
+import tempfile
 import tomllib
+import zipfile
 import unittest
 from unittest import mock
 
@@ -50,6 +54,46 @@ class ReleaseSmokeTests(unittest.TestCase):
                     mock.call([*command, "generate-reality-keypair"],
                               cwd=SMOKE.ROOT, check=True, timeout=60, stdout=subprocess.DEVNULL),
                 ])
+
+    def test_tar_and_zip_archives_select_their_binary(self):
+        for suffix, binary_name in [(".tar.gz", "shoes"), (".zip", "shoes.exe")]:
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
+                artifact = Path(tmp) / ("release" + suffix)
+                contents = b"packaged binary"
+                if suffix == ".zip":
+                    with zipfile.ZipFile(artifact, "w") as archive:
+                        archive.writestr(binary_name, contents)
+                else:
+                    with tarfile.open(artifact, "w:gz") as archive:
+                        info = tarfile.TarInfo(binary_name)
+                        info.mode = 0o755
+                        info.size = len(contents)
+                        archive.addfile(info, io.BytesIO(contents))
+                def check_smoke(command):
+                    extracted = SMOKE.ROOT / command[1]
+                    self.assertEqual(extracted.read_bytes(), contents)
+                    if suffix == ".tar.gz" and os.name == "posix":
+                        self.assertEqual(extracted.stat().st_mode & 0o777, 0o755)
+
+                with mock.patch.object(SMOKE, "smoke", side_effect=check_smoke) as smoke:
+                    SMOKE.smoke_archive(artifact, ["runner"])
+                command = smoke.call_args.args[0]
+                self.assertEqual(command[0], "runner")
+                self.assertEqual(Path(command[1]).name, binary_name)
+                self.assertFalse(Path(command[1]).is_absolute())
+                extracted = SMOKE.ROOT / command[1]
+                self.assertFalse(extracted.parent.exists())
+
+    def test_tar_rejects_non_executable_binary(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(SMOKE, "smoke") as smoke:
+            artifact = Path(tmp) / "release.tar.gz"
+            with tarfile.open(artifact, "w:gz") as archive:
+                info = tarfile.TarInfo("shoes")
+                info.mode = 0o644
+                archive.addfile(info)
+            with self.assertRaisesRegex(ValueError, "not executable"):
+                SMOKE.smoke_archive(artifact, [])
+            smoke.assert_not_called()
 
     def test_wrong_version_stops_before_other_checks(self):
         with mock.patch.object(SMOKE.subprocess, "check_output", return_value=b"shoes 0.0.0\n"), \

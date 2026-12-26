@@ -1,13 +1,11 @@
 pub(crate) mod hop;
-mod hysteria2;
 #[cfg(all(test, feature = "optional-peer-tests"))]
 mod interop;
 #[cfg(test)]
 mod lifecycle_tests;
 pub(crate) mod salamander;
-mod session;
-mod tuic;
-mod udp;
+pub(crate) mod session;
+pub(crate) mod udp;
 
 use std::{io, sync::Arc};
 
@@ -19,10 +17,12 @@ use crate::{
     config::{
         ClientConfig, ClientProxyConfig, ResolvedClientConfig, ResolvedClientProxyConfig, Transport,
     },
+    hysteria2::client as hysteria2,
     tcp::{
         carrier_dialer::CarrierDialer, proxy_connector::ProxyConnector,
         tcp_handler::TcpClientSetupResult,
     },
+    tuic::client as tuic,
 };
 
 pub(crate) fn validate(config: &ClientConfig, first: bool) -> io::Result<()> {
@@ -54,7 +54,7 @@ pub(crate) fn validate_resolved(config: &ResolvedClientConfig, first: bool) -> i
     }
     match &config.protocol {
         ResolvedClientProxyConfig::Hysteria2(settings) => settings.validate(),
-        ResolvedClientProxyConfig::Tuic(settings) => settings.validate(),
+        ResolvedClientProxyConfig::Tuic(settings) => settings.validate_heartbeat(),
         _ => unreachable!(),
     }
 }
@@ -62,7 +62,7 @@ pub(crate) fn validate_resolved(config: &ResolvedClientConfig, first: bool) -> i
 #[derive(Clone, Debug)]
 enum Protocol {
     Hysteria2(crate::config::quic_client::Hysteria2ClientConfig),
-    Tuic(crate::config::quic_client::TuicClientConfig),
+    Tuic(crate::config::quic_client::ResolvedTuicClientConfig),
 }
 
 impl Protocol {
@@ -189,7 +189,7 @@ impl ProxyConnector for Client {
 }
 
 #[cfg(test)]
-async fn test_connection_pair(
+pub(crate) async fn test_connection_pair(
     server: &quinn::Endpoint,
     client: &quinn::Endpoint,
 ) -> (quinn::Connection, quinn::Connection) {

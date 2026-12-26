@@ -234,6 +234,7 @@ pub unsafe extern "C" fn shoes_set_log_file(path: *const c_char) -> c_int {
 mod tests {
     use super::*;
     use crate::tun::SocketProtector;
+    use shoes_test_support::HANG_LIMIT;
 
     // Logger installation is process-global, so these cases need isolated children.
     fn run_in_subprocess(test_name: &str, marker: &str) -> bool {
@@ -368,7 +369,7 @@ mod tests {
         );
         *LOG_FILE.get().unwrap().lock() = Some(writer.clone());
         info!("blocked write");
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(HANG_LIMIT).unwrap();
         for _ in 0..2 {
             let started = Instant::now();
             assert_eq!(setup_log_file(path.to_str().unwrap()), -1);

@@ -8,6 +8,8 @@ mod fake_dns;
 mod h2mux;
 #[path = "cases/integration/h2mux_backpressure.rs"]
 mod h2mux_backpressure;
+#[path = "cases/integration/h2mux_connection_reuse.rs"]
+mod h2mux_connection_reuse;
 #[path = "cases/integration/h2mux_singbox.rs"]
 mod h2mux_singbox;
 #[path = "cases/integration/hostname_sniffing.rs"]

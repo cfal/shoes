@@ -108,7 +108,7 @@ async fn connect(
             "rule download destination overlaps a synthetic endpoint",
         ));
     }
-    let mut chain = crate::tcp::chain_builder::build_client_proxy_chain_with_limits(
+    let mut chain = crate::tcp_factory::chain_builder::build_client_proxy_chain_with_limits(
         download.client_chain.hops.clone(),
         resolver.clone(),
         global,
@@ -118,12 +118,13 @@ async fn connect(
     }
     let attempt = DownloadAttempt { chain, state };
     let chain = &attempt.chain;
-    let connected = crate::tcp::socket_connector_impl::connect_tcp_candidates(targets, |target| {
-        let target = crate::address::NetLocation::from_ip_addr(target.ip(), target.port());
-        Ok(chain.connect_tcp_pinned(target.into(), &resolver))
-    })
-    .await
-    .map_err(|_| invalid("configured rule download chain failed"))?;
+    let connected =
+        crate::tcp_factory::socket_connector_impl::connect_tcp_candidates(targets, |target| {
+            let target = crate::address::NetLocation::from_ip_addr(target.ip(), target.port());
+            Ok(chain.connect_tcp_pinned(target.into(), &resolver))
+        })
+        .await
+        .map_err(|_| invalid("configured rule download chain failed"))?;
     let tcp = crate::prepend_stream::PrependStream::new(
         connected.client_stream,
         connected.early_data.map(Vec::into_boxed_slice),

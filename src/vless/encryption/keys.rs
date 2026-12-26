@@ -215,6 +215,18 @@ mod tests {
     }
 
     #[test]
+    fn mlkem_public_key_checks_the_last_coefficient_before_the_seed() {
+        let mut public = [0; MLKEM_PUBLIC_LEN];
+        // The final 12-bit coefficient precedes the unrestricted 32-byte seed.
+        let end = MLKEM_PUBLIC_LEN - 32;
+        public[end..].fill(0xff);
+        public[end - 1] = 0xd0; // 3328
+        assert!(import_mlkem_public(&public).is_ok());
+        public[end - 2] = 0x10; // 3329
+        assert!(import_mlkem_public(&public).is_err());
+    }
+
+    #[test]
     fn malformed_keys_are_rejected() {
         assert!(ClientKey::new(&[0xff; MLKEM_PUBLIC_LEN]).is_err());
         assert!(ClientKey::new(&[0; 31]).is_err());

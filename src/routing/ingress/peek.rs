@@ -210,3 +210,12 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::messages(
+        |s| PeekMessageStream::new(crate::vless::VlessMessageStream::new(s)),
+        65535
+    )
+);

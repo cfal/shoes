@@ -1,5 +1,6 @@
 use super::*;
 use crate::resources::Budget;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::AsyncReadExt;
 
 #[tokio::test(start_paused = true)]
@@ -110,7 +111,7 @@ async fn h2_receive_guard_returns_polled_and_queued_credit_before_admission() {
                 .store(self.flow.used_capacity(), Ordering::SeqCst);
         }
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (client, peer) = tokio::io::duplex(4096);
         let tasks = Tasks::new();
         tasks.spawn(async move {
@@ -158,7 +159,7 @@ async fn h2_receive_guard_returns_polled_and_queued_credit_before_admission() {
 #[tokio::test]
 async fn h2_readiness_and_established_receive_preserve_transport_causes() {
     use crate::http2::transport::tests::{cases, peer};
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for ready in [false, true] {
             for (make_error, local) in cases() {
                 let (client, fault, mut sends, driver) = peer(make_error);
@@ -202,7 +203,7 @@ async fn h2_readiness_and_established_receive_preserve_transport_causes() {
 #[tokio::test]
 async fn h2_cancelled_upload_preserves_terminal_cause_behind_full_download() {
     use crate::http2::transport::tests::{Fault, cases};
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut failures = cases();
         failures.push((
             || io::Error::new(io::ErrorKind::TimedOut, "PONG timeout"),
@@ -327,7 +328,7 @@ async fn h2_peer() -> (
 
 #[tokio::test]
 async fn h2_early_response_drains_after_no_error_reset() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for blocked_upload in [false, true] {
             for response_len in [0, 48 * 1024] {
                 let (carrier, mut requests, _server) = h2_peer().await;
@@ -412,7 +413,7 @@ async fn h2_upload_failures_and_truncated_responses_are_not_eof() {
         Cancel,
         Disconnect,
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for failure in [
             Failure::Reset(h2::Reason::NO_ERROR),
             Failure::Reset(h2::Reason::CANCEL),
@@ -473,7 +474,7 @@ async fn h2_no_error_goaway_does_not_complete_a_truncated_response() {
         frame.freeze()
     }
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (client, mut peer) = tokio::io::duplex(4096);
         let server = Tasks::new();
         let shutdown = CancellationToken::new();
@@ -553,7 +554,7 @@ async fn h2_no_error_goaway_does_not_complete_a_truncated_response() {
 
 #[tokio::test]
 async fn h2_early_response_does_not_acknowledge_incomplete_packet() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (carrier, mut requests, _server) = h2_peer().await;
         let tasks = Tasks::new();
         let budget = Arc::new(Budget::new(Some(16 * 1024)));
@@ -591,7 +592,7 @@ async fn h2_early_response_does_not_acknowledge_incomplete_packet() {
 
 #[tokio::test]
 async fn h2_no_error_does_not_hide_body_errors_or_finish_server_sends() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (carrier, mut requests, _server) = h2_peer().await;
         let Sender::H2 { sender, errors, .. } = &carrier.sender else {
             unreachable!()

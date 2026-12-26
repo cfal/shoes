@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::{Value, json};
+use shoes_test_support::HANG_LIMIT;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::UdpSocket;
@@ -241,7 +242,7 @@ async fn ntp_failure_is_bounded_and_shutdown_interrupts_startup_and_reload_sync(
     config[0]["global_settings"]["ntp"]["timeout_secs"] = 30.into();
     write(&path, &config);
     let mut child = Process::start(&path, &["--no-reload"]);
-    timeout(Duration::from_secs(4), async {
+    timeout(HANG_LIMIT, async {
         while ntp.requests() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -264,7 +265,7 @@ async fn ntp_failure_is_bounded_and_shutdown_interrupts_startup_and_reload_sync(
     config[0]["global_settings"]["ntp"]["timeout_secs"] = 30.into();
     write(&path, &config);
     child.signal(libc::SIGHUP);
-    timeout(Duration::from_secs(4), async {
+    timeout(HANG_LIMIT, async {
         while ntp.requests() < 3 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

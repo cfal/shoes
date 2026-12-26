@@ -110,3 +110,10 @@ DNS 上游自身的主机名及其代理链使用独立的 `bootstrap_url` 策�
 
 重新加载配置后，新请求使用新映射；已有连接及应用 DNS 缓存可能继续使用旧地址。
 删除 `hosts` 并重新加载即可恢复正常解析，无需修改系统 hosts 文件或 Hickory 依赖。
+
+<a id="private-names"></a>
+## 私有名称
+
+`global_settings.tendns` 适用于每个组和解析器，没有按组的 `dns` 开关。`url` 中的 DNS 服务器主机名可以是私有名称，通过 `bootstrap_url` 或默认引导解析。`bootstrap_url` 自身仍需要 IP 字面量 URL、`system` 或无循环的命名组。不要把 `dns_servers` 或 `bootstrap_url` 指向同一私有域的另一台 tendns 服务器或 Shoes 实例，因为它会隐藏 `td1.` TXT 值，使私有名称显得不存在。
+
+参见[私有名称（tendns）](/zh-cn/dns/tendns/)。

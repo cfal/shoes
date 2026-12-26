@@ -1,4 +1,5 @@
 use super::*;
+use crate::HANG_LIMIT;
 use futures::FutureExt;
 use std::panic::AssertUnwindSafe;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,7 +25,7 @@ fn fixture(port: u16) -> BuiltFixture {
 
 #[tokio::test]
 async fn local_success_helpers_reject_http_errors_with_nonempty_bodies() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for streaming in [false, true] {
             for (status, succeeds) in [("200 OK", true), ("502 Bad Gateway", false)] {
                 let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();

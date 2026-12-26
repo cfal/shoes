@@ -13,15 +13,14 @@ use crate::crypto::tls_deframer::TlsDeframer;
 use crate::crypto::{CryptoTlsStream, TlsReadMode};
 use crate::prepend_stream::PrependStream;
 use crate::resolver::Resolver;
-use crate::shadow_tls::{ParsedClientHello, parse_server_hello};
 use crate::tcp::tcp_handler::{TcpClientSetupResult, TcpServerSetupResult};
+use crate::tls::wire::{ParsedClientHello, parse_server_hello};
 use crate::tls_server_handler::InnerProtocol;
 use crate::util::{allocate_vec, write_all};
 
 use super::RealityServerConfig;
 use super::reality_hello::validate_server_key_share;
 
-#[derive(Debug)]
 pub struct RealityServerTarget {
     pub mldsa65_key: Option<Arc<aws_lc_rs::signature::PqdsaKeyPair>>,
     pub private_key: [u8; 32],
@@ -39,6 +38,20 @@ pub struct RealityServerTarget {
     pub inner_protocol: InnerProtocol,
     /// Client chain for connecting to dest server (for fallback connections).
     pub dest_client_chain: ClientProxyChain,
+}
+
+impl std::fmt::Debug for RealityServerTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RealityServerTarget")
+            .field("dest", &self.dest)
+            .field("max_time_diff", &self.max_time_diff)
+            .field("cipher_suites", &self.cipher_suites)
+            .field("inner_protocol", &self.inner_protocol)
+            .field("mldsa65_key", &"<redacted>")
+            .field("private_key", &"<redacted>")
+            .field("short_ids", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Set up REALITY server stream with real-time mirroring for anti-probing.
@@ -120,7 +133,7 @@ pub async fn setup_reality_server_stream(
     };
 
     let auth_result =
-        reality_config.authenticate_client_hello(&parsed_client_hello.client_hello_record);
+        reality_config.authenticate_client_hello(parsed_client_hello.client_hello_record());
 
     let TargetFlight {
         records: dest_records,
@@ -432,22 +445,13 @@ fn start_forward_to_dest(
             remaining_data.len()
         );
 
-        let result = crate::copy_bidirectional::copy_bidirectional(
-            &mut client_stream,
-            &mut dest_stream,
-            !remaining_data.is_empty(), // flush the client if we wrote remaining data
-            false,
+        crate::fallback::copy_connected(
+            client_stream,
+            dest_stream,
+            !remaining_data.is_empty(),
+            "REALITY",
         )
         .await;
-
-        futures::join!(
-            crate::util::shutdown_stream(&mut client_stream),
-            crate::util::shutdown_stream(&mut dest_stream),
-        );
-
-        if let Err(e) = result {
-            log::debug!("REALITY FALLBACK: Connection ended with error: {}", e);
-        }
     }))
 }
 

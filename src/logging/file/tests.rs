@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use std::sync::mpsc;
 
 #[derive(Clone, Default)]
@@ -77,7 +78,7 @@ fn emit(writer: &FileLogWriter, text: &str) {
 fn stalled_storage_does_not_block_current_thread_relay_and_drops_newest_in_order() {
     let (writer, entered, release, output) = stalled(false);
     emit(&writer, "first");
-    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    entered.recv_timeout(HANG_LIMIT).unwrap();
     let producer = writer.clone();
     let (done_tx, done_rx) = mpsc::channel();
     let relay = std::thread::spawn(move || {
@@ -104,7 +105,7 @@ fn stalled_storage_does_not_block_current_thread_relay_and_drops_newest_in_order
             });
         done_tx.send(()).unwrap();
     });
-    let completed = done_rx.recv_timeout(Duration::from_secs(2));
+    let completed = done_rx.recv_timeout(HANG_LIMIT);
     if completed.is_err() {
         drop(release);
         relay.join().unwrap();
@@ -131,7 +132,7 @@ fn byte_limit_includes_inflight_record_and_escaping_expansion() {
     let (writer, entered, release, _) = stalled(false);
     let large = "\u{202e}".repeat(MAX_RECORD_BYTES);
     emit(&writer, &large);
-    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    entered.recv_timeout(HANG_LIMIT).unwrap();
     let escaped_len = escaped_record(&large).0.len();
     assert_eq!(writer.stats().pending_records, 1);
     assert_eq!(writer.stats().pending_bytes, escaped_len);
@@ -167,7 +168,7 @@ fn escaped_records_are_bounded_valid_unicode_and_single_line() {
 fn shutdown_deadline_discards_backlog_and_does_not_wait_again_on_drop() {
     let (writer, entered, release, _) = stalled(false);
     emit(&writer, "blocked");
-    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    entered.recv_timeout(HANG_LIMIT).unwrap();
     emit(&writer, "queued");
     let started = Instant::now();
     assert_eq!(
@@ -204,7 +205,7 @@ fn stalled_flush_is_bounded_and_recoverable() {
             .kind(),
         io::ErrorKind::TimedOut
     );
-    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    entered.recv_timeout(HANG_LIMIT).unwrap();
     emit(&writer, "after flush timeout");
     drop(release);
     writer.shutdown_timeout(Duration::from_secs(2)).unwrap();
@@ -238,7 +239,7 @@ fn write_and_flush_errors_close_sink_without_recursive_logging() {
         let writer = FileLogWriter::with_writer(FailingWriter { fail_on_flush }).unwrap();
         emit(&writer, "test");
         if fail_on_flush {
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + HANG_LIMIT;
             let mut state = writer.shared.state.lock();
             while state.stats.written_records != 1 {
                 assert!(Instant::now() < deadline);
@@ -317,14 +318,14 @@ fn earlier_flush_completes_before_later_flush_or_shutdown_target() {
             .unwrap(),
         );
         emit(&writer, "A");
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(HANG_LIMIT).unwrap();
         let first_writer = writer.clone();
         let (first_tx, first_rx) = mpsc::channel();
         let first = std::thread::spawn(move || {
             let result = first_writer.flush_timeout(Duration::from_secs(2));
             let _ = first_tx.send(result);
         });
-        let request_deadline = Instant::now() + Duration::from_secs(1);
+        let request_deadline = Instant::now() + HANG_LIMIT;
         let mut state = writer.shared.state.lock();
         while state.flush_target != Some(1) {
             assert!(Instant::now() < request_deadline);
@@ -349,10 +350,7 @@ fn earlier_flush_completes_before_later_flush_or_shutdown_target() {
             };
             let _ = second_tx.send(result);
         });
-        let notified = writer
-            .shared
-            .changed
-            .wait_for(&mut state, Duration::from_secs(1));
+        let notified = writer.shared.changed.wait_for(&mut state, HANG_LIMIT);
         assert!(!notified.timed_out());
         assert_eq!(state.flush_target, Some(2));
         drop(state);
@@ -362,7 +360,7 @@ fn earlier_flush_completes_before_later_flush_or_shutdown_target() {
         ));
 
         release_tx.send(()).unwrap();
-        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        entered_rx.recv_timeout(HANG_LIMIT).unwrap();
         let first_result = first_rx.recv_timeout(Duration::from_secs(1));
         let first_output = output.0.lock().clone();
         let second_pending = matches!(second_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
@@ -388,7 +386,7 @@ fn earlier_flush_completes_before_later_flush_or_shutdown_target() {
 fn finished_sink_flush_returns_immediately_after_timeout_discards_records() {
     let (writer, entered, release, _) = stalled(false);
     emit(&writer, "A");
-    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    entered.recv_timeout(HANG_LIMIT).unwrap();
     emit(&writer, "B");
     assert_eq!(
         writer.shutdown_timeout(Duration::ZERO).unwrap_err().kind(),
@@ -441,7 +439,7 @@ fn concurrent_producers_preserve_bounds_and_each_producers_order() {
     for large in [false, true] {
         let (writer, entered, release, output) = stalled(false);
         emit(&writer, "prime");
-        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered.recv_timeout(HANG_LIMIT).unwrap();
         let start = Arc::new(std::sync::Barrier::new(4));
         let mut producers = Vec::new();
         for producer in 0..4 {
