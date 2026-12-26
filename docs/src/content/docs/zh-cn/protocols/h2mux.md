@@ -10,7 +10,7 @@ description: "shoes h2mux 配置。"
 
 H2MUX 通过少量到代理服务器的连接承载多个 TCP 和 UDP 流，省去每个流单独握手的开销。它与 sing-box 兼容，适用于 VMess、VLESS 和 Trojan 客户端协议。
 
-使用 `h2mux: {}` 按默认设置启用 H2MUX。省略该字段或将 `h2mux:` 留空时，H2MUX 保持关闭。
+使用 `h2mux: true` 按默认设置启用 H2MUX，或使用映射来修改这些设置；空映射 `h2mux: {}` 与 `true` 含义相同。省略该字段、不填写值或设置为 `false` 时，H2MUX 保持关闭。
 
 ```yaml
 h2mux:
