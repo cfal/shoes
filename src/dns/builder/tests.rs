@@ -1488,7 +1488,7 @@ mod cache_lifetime {
         .unwrap()
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn silent_default_server_hits_caller_deadline() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let plan = test_plan(&format!("udp://{}", socket.local_addr().unwrap())).await;
@@ -1505,7 +1505,7 @@ mod cache_lifetime {
         assert_eq!(resolver.refresh_status(), (0, false));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn silent_default_server_raw_exchange() {
         use hickory_resolver::proto::{
             op::Query,
@@ -1598,6 +1598,10 @@ mod cache_lifetime {
         let resolver = plan.build().await.unwrap();
         resolver.resolve_location(&target()).await.unwrap();
         let gap = Duration::from_secs(90);
+        plan.cache
+            .set_previous_clocks(Instant::now() - gap, SystemTime::now() - gap);
+        resolver.resolve_location(&target()).await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
         plan.cache
             .set_previous_clocks(Instant::now(), SystemTime::now() + gap);
         resolver.resolve_location(&target()).await.unwrap();
