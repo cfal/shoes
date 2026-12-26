@@ -165,7 +165,7 @@ impl<T: TlsConnect> TcpClientHandler for VisionVlessClientHandler<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tcp::tcp_handler::TcpTransport;
+    use crate::tcp::tcp_handler::ClientTransport;
 
     enum IdentityPath {
         Tcp,
@@ -428,7 +428,7 @@ mod tests {
 
         async fn connect_client_tcp(
             &self,
-            _: TcpTransport<'_>,
+            _: ClientTransport<'_>,
             _: ResolvedLocation,
         ) -> std::io::Result<TcpClientSetupResult> {
             Err(std::io::Error::other("CONNECT rejected"))
@@ -478,7 +478,7 @@ mod tests {
             assert_eq!(
                 handler
                     .connect_client_tcp(
-                        crate::http_handler::h2_tests::transport(1, None).into(),
+                        crate::http_handler::h2_tests::transport(1, None),
                         target.clone()
                     )
                     .await

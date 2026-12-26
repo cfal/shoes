@@ -659,30 +659,30 @@ impl SelectedRoute {
             })
     }
 
-    fn prefix_identities(&self) -> impl Iterator<Item = usize> {
-        let (initial, subsequent) = match self.subsequent.split_last() {
-            Some((_, prefix)) => (self.initial.as_ref(), prefix),
-            None => (None, &[][..]),
-        };
-        std::iter::once(Arc::as_ptr(&self.socket) as *const () as usize)
-            .chain(initial.map(|entry| Arc::as_ptr(entry) as usize))
-            .chain(
-                subsequent
-                    .iter()
-                    .map(|proxy| Arc::as_ptr(proxy) as *const () as usize),
-            )
-    }
-
     fn prefix(&self, target: ResolvedLocation) -> Arc<dyn CarrierDialer> {
         let mut route = self.clone();
         if route.subsequent.pop().is_none() {
             // A pooled prefix must not retain the connector that owns its pool.
             route.initial = None;
         }
+        let key = std::iter::once(Arc::as_ptr(&route.socket) as *const () as usize)
+            .chain(
+                route
+                    .initial
+                    .iter()
+                    .map(|entry| Arc::as_ptr(entry) as usize),
+            )
+            .chain(
+                route
+                    .subsequent
+                    .iter()
+                    .map(|proxy| Arc::as_ptr(proxy) as *const () as usize),
+            )
+            .collect();
         Arc::new(PrefixDialer {
             route,
             target,
-            key: RouteKey(self.prefix_identities().collect()),
+            key: RouteKey(key),
         })
     }
 
@@ -691,11 +691,7 @@ impl SelectedRoute {
             Some(proxy) => {
                 let target = proxy.prepare_target(target, &self.resolver).await?;
                 proxy
-                    .connect_tcp_with_prefix(
-                        &|key| self.prefix_identities().eq(key.iter().copied()),
-                        &|| self.prefix(proxy.proxy_location().into()),
-                        &target,
-                    )
+                    .connect_tcp_with_dialer(self.prefix(proxy.proxy_location().into()), &target)
                     .await
             }
             None => Ok(TcpClientSetupResult {
