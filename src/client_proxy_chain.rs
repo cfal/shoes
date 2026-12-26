@@ -23,7 +23,6 @@ use crate::async_stream::{AsyncMessageStream, AsyncStream};
 use crate::control::catalog::{MemberOrigin, RuleDescription};
 use crate::control::connection_notes::{self, Phase};
 use crate::control::flows::{FlowContext, FlowGuard, FlowInfo};
-use crate::prepend_stream::PrependStream;
 use crate::resolver::Resolver;
 use crate::tcp::carrier_dialer::{CarrierDialer, QuicCarrier, RouteKey};
 use crate::tcp::proxy_connector::ProxyConnector;
@@ -360,17 +359,6 @@ async fn local_target(
     Ok(target)
 }
 
-/// Replays bytes read ahead with a hop's reply so the next hop reads them before the stream.
-fn into_next_hop_stream(result: TcpClientSetupResult) -> Box<dyn AsyncStream> {
-    match result.early_data {
-        Some(data) if !data.is_empty() => Box::new(PrependStream::new(
-            result.client_stream,
-            Some(data.into_boxed_slice()),
-        )) as Box<dyn AsyncStream>,
-        _ => result.client_stream,
-    }
-}
-
 impl SelectedPath {
     async fn final_target(
         &self,
@@ -525,9 +513,7 @@ impl SelectedPath {
                 proxy.proxy_location(),
                 next.location()
             );
-            result = proxy
-                .setup_tcp_stream(into_next_hop_stream(result), &next)
-                .await?;
+            result = proxy.setup_tcp_stream(result.into_stream(), &next).await?;
         }
         debug!(
             "Chain TCP complete: {} total hop(s) to {}",
@@ -606,7 +592,7 @@ impl SelectedPath {
                     .connect(resolver, &proxy.proxy_location().into())
                     .await?;
                 let result = proxy.setup_tcp_stream(stream, &first_target).await?;
-                into_next_hop_stream(result)
+                result.into_stream()
             }
         };
         for (index, (proxy, next)) in intermediate.iter().zip(hops).enumerate() {
@@ -619,7 +605,7 @@ impl SelectedPath {
                 next.location()
             );
             let result = proxy.setup_tcp_stream(stream, &next).await?;
-            stream = into_next_hop_stream(result);
+            stream = result.into_stream();
         }
         debug!(
             "Chain UDP final hop: {} (UDP)",
@@ -739,7 +725,7 @@ impl CarrierDialer for PrefixDialer {
             let target = local_target(self.target.clone(), &self.route.resolver).await?;
             self.route.connect(target).await?
         };
-        Ok(into_next_hop_stream(result))
+        Ok(result.into_stream())
     }
 
     async fn open_quic(&self) -> std::io::Result<QuicCarrier> {

@@ -15,6 +15,7 @@
 - On Windows, UDP relays and QUIC connections now survive ICMP reports of closed ports or expired packet lifetimes.
 - VMess now reports connections that close in the middle of a frame as errors instead of a normal end. Complete data before the cut is still delivered.
 - Proxy chains now pass bytes that arrive together with an intermediate proxy's reply on to the next hop. They used to be dropped or to fail the connection.
+- ShadowTLS and REALITY servers that reach their handshake server through a proxy chain no longer drop data that arrives together with the proxy's reply.
 - HTTP/2 CONNECT sessions are now also reused behind ShadowTLS and WebSocket, and after XHTTP, NaiveProxy, AnyTLS, Hysteria2 and TUIC hops. Different routes never share a session.
 - VLESS and AnyTLS fallback now tries every address of the destination.
 - SOCKS5 and Hysteria2 clients are no longer told that a rule blocked a connection when the dial was refused for another reason, such as a rejected upstream login or a local firewall.
