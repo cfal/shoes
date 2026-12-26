@@ -1,3 +1,5 @@
+mod dns;
+
 use std::{future::poll_fn, pin::Pin, sync::Arc, time::Duration};
 
 use crate::async_stream::{AsyncReadMessage, AsyncWriteMessage};
@@ -381,7 +383,7 @@ async fn ipv6_only_dns_uses_aaaa_and_expires_zero_ttl() {
     };
     let (_client, _server, conn, peer) = pair().await;
     let assigned = ["2001:db8::1".parse().unwrap()];
-    let stack = stack::start(stack::Tunnel::H3(conn), &assigned, 1280).unwrap();
+    let stack = Arc::new(stack::start(stack::Tunnel::H3(conn), &assigned, 1280).unwrap());
     let cache = super::dns::Cache::default();
     let servers = ["192.0.2.2".parse().unwrap(), "2001:db8::2".parse().unwrap()];
     for suffix in [3, 4] {
