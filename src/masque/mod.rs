@@ -212,12 +212,12 @@ impl Connector {
         Ok(stack)
     }
 
-    async fn l4_client(&self) -> io::Result<l4::Client> {
+    async fn l4_client(&self) -> io::Result<(l4::Client, bool)> {
         let mut session = self.session.lock().await;
         if let Some(client) = &session.l4
             && !client.closed()
         {
-            return Ok(client.clone());
+            return Ok((client.clone(), true));
         }
         session.l4 = None;
         let client = self
@@ -226,7 +226,7 @@ impl Connector {
             })
             .await?;
         session.l4 = Some(client.clone());
-        Ok(client)
+        Ok((client, false))
     }
 
     async fn stack(&self) -> io::Result<Arc<stack::Stack>> {
@@ -332,18 +332,30 @@ impl SocketConnector for Connector {
             // Release the session lock before opening a stream. A slow CONNECT
             // must not delay other destinations on this connection.
             let deadline = Instant::now() + self.setup_timeout();
-            let client = self.l4_client().await?;
-            return tokio::time::timeout_at(deadline, async {
-                let mut last = io::Error::other("no MASQUE destination");
-                for addr in addresses {
-                    match client.clone().connect(addr.to_string()).await {
+            let (mut client, mut cached) = self.l4_client().await?;
+            let mut last = io::Error::other("no MASQUE destination");
+            for addr in addresses {
+                loop {
+                    match tokio::time::timeout_at(
+                        deadline,
+                        client.clone().connect(addr.to_string()),
+                    )
+                    .await?
+                    {
                         Ok(stream) => return Ok(stream),
-                        Err(err) => last = err,
+                        Err(_) if cached && client.closed() => {
+                            // Recheck under the lock in case another flow already replaced it.
+                            (client, _) = self.l4_client().await?;
+                            cached = false;
+                        }
+                        Err(err) => {
+                            last = err;
+                            break;
+                        }
                     }
                 }
-                Err(last)
-            })
-            .await?;
+            }
+            return Err(last);
         }
         let addresses = self.destinations(resolver, target).await?;
         let stack = self.stack().await?;

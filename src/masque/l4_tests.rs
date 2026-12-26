@@ -106,19 +106,31 @@ async fn shared_connect_rejection_half_close_and_reconnect() {
                 .kind(),
             io::ErrorKind::Unsupported
         );
-        let ((peer, _driver), (), (), ()) = tokio::join!(
+        let ((peer, mut driver), (), (), ()) = tokio::join!(
             requests(&server, 3),
             exchange(&client, "192.0.2.1:80"),
             exchange(&client, "[2001:db8::1]:443"),
             exchange(&client, "192.0.2.9:443"),
         );
         let session = client.session.lock().await.l4.clone().unwrap();
-        peer.close(0u32.into(), b"reconnect");
-        while !session.closed() {
-            tokio::task::yield_now().await;
-        }
-        let ((_peer, mut again), ()) =
-            tokio::join!(requests(&server, 1), exchange(&client, "192.0.2.2:443"));
+        // Lose the pooled connection after CONNECT was sent but before its response.
+        let interrupt = async {
+            let (_req, _stream) = driver
+                .accept()
+                .await
+                .unwrap()
+                .unwrap()
+                .resolve_request()
+                .await
+                .unwrap();
+            peer.close(0u32.into(), b"reconnect");
+        };
+        let ((), (_peer, mut again), ()) = tokio::join!(
+            interrupt,
+            requests(&server, 1),
+            exchange(&client, "192.0.2.2:443")
+        );
+        assert!(session.closed());
         // A hostname must reach the proxy as an address.
         let host = NetLocation::from_str("localhost:443", None).unwrap().into();
         let opened = client.connect(&client.outer, &host);

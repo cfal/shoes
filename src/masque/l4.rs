@@ -63,7 +63,7 @@ impl Client {
         let request = http::Request::connect(authority)
             .body(())
             .map_err(io::Error::other)?;
-        let mut stream = self.sender.send_request(request).await.map_err(|e| {
+        let request_error = |e| {
             if matches!(
                 e,
                 h3::error::StreamError::RemoteClosing | h3::error::StreamError::ConnectionError(_)
@@ -71,12 +71,17 @@ impl Client {
                 self.retired.store(true, Ordering::Release);
             }
             io::Error::other(e)
-        })?;
+        };
+        let mut stream = self
+            .sender
+            .send_request(request)
+            .await
+            .map_err(request_error)?;
         loop {
             let status = stream
                 .recv_response()
                 .await
-                .map_err(io::Error::other)?
+                .map_err(request_error)?
                 .status();
             if status.is_informational() {
                 continue;
