@@ -109,7 +109,7 @@ CLI 可以公开 Clash API 的记录子集。除非配置了监听器，否则�
 
 所有数字都来自同一个一致性样本，同时计入打开和已关闭的连接，包括在两次请求之间打开并关闭的连接。每个 scope 的 `inbound` 和 `scope` 是 `/rules` 中 `shoes` 下报告的那一对。没有流量的 scope 会被省略。已关闭连接的 scope 表最多保留 16,384 对；无法保留的流量计入 `other`，因此 `scopes` 与 `other` 之和始终等于 `uploadTotal` 和 `downloadTotal`。
 
-总计随进程从零开始，在重新加载后继续累计，不会持久化，也不会在入站被移除时重置。未命名监听器称为 `inbound-<位置>`，WebSocket 目标按位置计数，例如 `root/websocket/0`。因此，要在重新加载前后对应账目，必须显式命名监听器并保持目标顺序不变。继承监听器规则的目标计入监听器；设置 `override_rules` 的目标使用单独的 scope。
+总计随进程从零开始，在重新加载后继续累计，不会持久化，也不会在入站被移除时重置。未命名监听器称为 `inbound-<position>`，WebSocket 目标按位置计数，例如 `root/websocket/0`。因此，要在重新加载前后对应账目，必须显式命名监听器并保持目标顺序不变。继承监听器规则的目标计入监听器；设置 `override_rules` 的目标使用单独的 scope。
 
 Clash API 条目（`clash_api_address` 或 `clash_api_path`）上的可选 `connection_notes: true` 通过 HTTP 和 WebSocket 将设置注释添加到活动 `/connections` 对象。默认为 false；更改它需要重新启动。如果任何控制器启用它，所有控制器都会公开注释。在 zashboard 中，打开连接的详细信息并选择 **Raw** 以检查 `notes`（`elapsedUs`、`phase`、`text`）及其现有的生成、目标、选定的链和规则元数据。
 
