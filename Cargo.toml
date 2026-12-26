@@ -135,6 +135,7 @@ bytes = "1"
 chrono = "0.4"
 dashmap = "6"
 digest = "0.11"
+etherparse = "0.21"
 futures = "0.3"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 ruzstd = "0.9.1"
@@ -181,6 +182,7 @@ serde = { version = "1", features = ["derive", "std"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
 shake = "0.1"
+smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-icmp", "auto-icmp-echo-reply", "socket-udp", "socket-tcp", "socket-tcp-cubic", "assembler-max-segment-count-32", "segmentation-offload"] }
 socket2 = { version = "0.6", features = ["all"] }
 sntpc = { version = "=0.11.0", default-features = false }
 subtle = "2"
@@ -213,8 +215,7 @@ tempfile = "3"
 tokio-rustls = "0.26"
 
 [target.'cfg(unix)'.dependencies]
-etherparse = "0.21"
-smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-icmp", "auto-icmp-echo-reply", "socket-udp", "socket-tcp", "socket-tcp-cubic", "phy-tuntap_interface", "assembler-max-segment-count-32", "segmentation-offload"] }
+smoltcp = { version = "0.14", default-features = false, features = ["phy-tuntap_interface"] }
 tun = { version = "0.8", features = ["async"] }
 gotatun = { version = "0.10", default-features = false, features = ["device", "aws-lc-rs"] }
 
