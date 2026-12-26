@@ -35,18 +35,31 @@ fn location(addr: SocketAddr) -> NetLocation {
 }
 
 impl Proxy {
-    async fn new(network: &str, mut server: Value, mut client: Value) -> Self {
+    async fn new(network: &str, server: Value, client: Value) -> Self {
+        Self::with_client_ca(network, server, client, None).await
+    }
+
+    async fn with_client_ca(
+        network: &str,
+        mut server: Value,
+        mut client: Value,
+        client_ca_pem: Option<&str>,
+    ) -> Self {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let (selector, resolver) = routing();
         // Each listener accepts exactly one connection. Concurrent flows must reuse it.
         let (address, task) = if network.starts_with("h2") {
             server["type"] = json!("masque");
+            let mut target = json!({
+                "cert": cert.cert.pem(), "key": cert.signing_key.serialize_pem(),
+                "alpn_protocols": ["h2"], "protocol": server,
+            });
+            if let Some(ca) = client_ca_pem {
+                target["client_ca_certs"] = json!([ca]);
+            }
             let config = compile(json!({
                 "address": "127.0.0.1:443",
-                "protocol": {"type":"tls", "default_tls_target":{
-                    "cert": cert.cert.pem(), "key": cert.signing_key.serialize_pem(),
-                    "alpn_protocols": ["h2"], "protocol": server,
-                }},
+                "protocol": {"type":"tls", "default_tls_target": target},
             }))
             .unwrap();
             let handler =
@@ -55,12 +68,11 @@ impl Proxy {
             let address = listener.local_addr().unwrap();
             let task = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();
-                let TcpServerSetupResult::Session(session) =
-                    handler.setup_server_stream(Box::new(tcp)).await.unwrap()
-                else {
-                    panic!("expected an H2 session")
-                };
-                session.await;
+                if let Ok(TcpServerSetupResult::Session(session)) =
+                    handler.setup_server_stream(Box::new(tcp)).await
+                {
+                    session.await;
+                }
             });
             (address, task)
         } else {
@@ -70,10 +82,13 @@ impl Proxy {
                 resolver.clone(),
             )
             .unwrap();
+            let client_cas = client_ca_pem
+                .map(|ca| vec![ca.as_bytes().to_vec()])
+                .unwrap_or_default();
             let tls = crate::rustls_config_util::try_create_server_config(
                 cert.cert.pem().as_bytes(),
                 cert.signing_key.serialize_pem().as_bytes(),
-                vec![],
+                client_cas,
                 &["h3".into()],
                 &[],
                 &Default::default(),
@@ -86,10 +101,11 @@ impl Proxy {
             let endpoint = QuicEndpoint::new(Some(config), socket, memory).unwrap();
             let address = endpoint.local_addr().unwrap();
             let task = tokio::spawn(async move {
-                server
-                    .prepare(endpoint.accept().await.unwrap())
-                    .unwrap()
-                    .await;
+                if let Some(incoming) = endpoint.accept().await
+                    && let Some(fut) = server.prepare(incoming)
+                {
+                    fut.await;
+                }
             });
             (address, task)
         };
@@ -232,6 +248,98 @@ async fn tcp_and_udp_share_one_connection() {
         timeout(HANG_LIMIT, async {
             let proxy = Proxy::new(network, json!({}), json!({})).await;
             tokio::join!(proxy.tcp(false), proxy.udp(1));
+        })
+        .await
+        .expect(network);
+    }
+}
+
+#[tokio::test]
+async fn rejects_invalid_credentials() {
+    let target = location(tcp_echo("127.0.0.1:0").await);
+    let cases = [
+        (
+            "connect-tcp",
+            json!({"users":[{"username":"alice","password":"secret"}]}),
+            json!({"username":"alice","password":"wrong"}),
+        ),
+        (
+            "h2-connect-tcp",
+            json!({"users":[{"bearer_token":"expected-token"}]}),
+            json!({"bearer_token":"wrong-token"}),
+        ),
+        (
+            "h3",
+            json!({"connect_ip":true, "ip_pool":["10.202.0.0/24"], "users":[{"username":"alice","password":"secret"}]}),
+            json!({"username":"alice","password":"wrong"}),
+        ),
+        (
+            "h2",
+            json!({"connect_ip":true, "ip_pool":["10.203.0.0/24"], "users":[{"bearer_token":"expected-token"}]}),
+            json!({"bearer_token":"wrong-token"}),
+        ),
+    ];
+    for (network, server, client) in cases {
+        timeout(HANG_LIMIT, async {
+            let proxy = Proxy::new(network, server, client).await;
+            let err = proxy
+                .connect(target.clone().into())
+                .await
+                .err()
+                .expect("expected auth rejection");
+            assert!(
+                err.to_string().contains("407"),
+                "{network} expected 407 auth rejection, got: {err}"
+            );
+        })
+        .await
+        .expect(network);
+    }
+}
+
+#[tokio::test]
+async fn mutual_tls_client_auth_enforced() {
+    let mut ca_params = rcgen::CertificateParams::new(vec!["masque-ca.test".into()]).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+
+    let mut leaf_params = rcgen::CertificateParams::new(vec!["client.test".into()]).unwrap();
+    leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
+
+    let untrusted = rcgen::generate_simple_self_signed(vec!["untrusted.test".into()]).unwrap();
+    let ca_pem = ca_cert.pem();
+
+    for network in ["connect-tcp", "h2-connect-tcp"] {
+        timeout(HANG_LIMIT, async {
+            // Valid mTLS client cert succeeds.
+            let ok_proxy = Proxy::with_client_ca(
+                network,
+                json!({}),
+                json!({"cert": leaf_cert.pem(), "key": leaf_key.serialize_pem()}),
+                Some(&ca_pem),
+            )
+            .await;
+            ok_proxy.tcp(false).await;
+
+            // Missing client cert fails handshake.
+            let target = location(tcp_echo("127.0.0.1:0").await);
+            let missing_proxy =
+                Proxy::with_client_ca(network, json!({}), json!({}), Some(&ca_pem)).await;
+            assert!(missing_proxy.connect(target.clone().into()).await.is_err());
+
+            // Untrusted client cert fails handshake.
+            let bad_proxy = Proxy::with_client_ca(
+                network,
+                json!({}),
+                json!({"cert": untrusted.cert.pem(), "key": untrusted.signing_key.serialize_pem()}),
+                Some(&ca_pem),
+            )
+            .await;
+            assert!(bad_proxy.connect(target.into()).await.is_err());
         })
         .await
         .expect(network);
