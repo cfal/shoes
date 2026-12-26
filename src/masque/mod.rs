@@ -60,8 +60,14 @@ impl fmt::Debug for Connector {
     }
 }
 
-pub(crate) fn validate_keys(private_key: &str, peer_public_key: &str) -> io::Result<()> {
-    transport::tls_config(private_key, peer_public_key, b"h3").map(drop)
+pub(crate) fn validate_config(config: &crate::config::MasqueClientConfig) -> io::Result<()> {
+    transport::headers(config)?;
+    let alpn = if config.network == crate::config::MasqueNetwork::H2 {
+        "h2"
+    } else {
+        "h3"
+    };
+    transport::tls_config(config, alpn).map(drop)
 }
 
 // The HTTP/3 driver can retain a connection after the caller cancels a dial.

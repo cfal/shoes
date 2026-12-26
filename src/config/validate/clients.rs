@@ -96,8 +96,28 @@ pub(in crate::config) fn resolve_client_config(
                 "MASQUE address requires a hostname or unicast IP and nonzero port",
             ));
         }
-        if rustls::pki_types::DnsName::try_from(config.sni()).is_err() {
-            return Err(invalid("MASQUE sni must be a DNS name"));
+        if config.sni().is_empty() && config.sni.is_none() {
+            config.sni = Some(endpoint.address().to_string());
+        }
+        if rustls::pki_types::ServerName::try_from(config.sni()).is_err() {
+            return Err(invalid("invalid MASQUE sni"));
+        }
+        if config.cert.is_some() != config.key.is_some()
+            || (config.key.is_some() && config.private_key.is_some())
+        {
+            return Err(invalid(
+                "MASQUE cert and key must be paired and cannot be used with private_key",
+            ));
+        }
+        if config.username.is_some() != config.password.is_some()
+            || (config.username.is_some() && config.bearer_token.is_some())
+        {
+            return Err(invalid(
+                "MASQUE requires username and password together or bearer_token",
+            ));
+        }
+        if config.connection_rotation_secs == Some(0) {
+            return Err(invalid("MASQUE connection_rotation_secs must be positive"));
         }
         if config.network == crate::config::MasqueNetwork::H2
             && (config.congestion_controller.is_some() || config.cwnd.is_some())
@@ -106,7 +126,7 @@ pub(in crate::config) fn resolve_client_config(
                 "MASQUE congestion_controller and cwnd require HTTP/3",
             ));
         }
-        if config.uri.is_some() {
+        if config.uri.is_some() || config.network != crate::config::MasqueNetwork::H3L4Proxy {
             if config.network == crate::config::MasqueNetwork::H3L4Proxy {
                 return Err(invalid("h3-l4proxy does not use uri"));
             }
@@ -138,15 +158,17 @@ pub(in crate::config) fn resolve_client_config(
                 && (servers
                     .iter()
                     .any(|ip| ip.is_unspecified() || ip.is_multicast())
-                    || !servers
-                        .iter()
-                        .any(|ip| addresses.iter().any(|a| a.is_ipv4() == ip.is_ipv4())))
+                    || servers.is_empty()
+                    || (!addresses.is_empty()
+                        && !servers
+                            .iter()
+                            .any(|ip| addresses.iter().any(|a| a.is_ipv4() == ip.is_ipv4()))))
             {
                 return Err(invalid(
                     "MASQUE dns requires unicast IPs including at least one reachable address family",
                 ));
             }
-            if addresses.is_empty()
+            if (addresses.is_empty() && (config.is_warp() || config.addresses.is_some()))
                 || addresses.iter().enumerate().any(|(i, ip)| {
                     ip.is_unspecified()
                         || ip.is_multicast()
@@ -171,9 +193,20 @@ pub(in crate::config) fn resolve_client_config(
                 )));
             }
         }
-        embed_pem_from_map(&mut config.peer_public_key, named_pems);
+        for pem in config
+            .peer_public_key
+            .iter_mut()
+            .chain(config.cert.iter_mut())
+            .chain(config.key.iter_mut())
+            .chain(config.ca_certs.iter_mut())
+        {
+            if let Some(data) = named_pems.get(pem) {
+                *pem = data.clone();
+            }
+        }
+        normalize_fingerprints(&mut config.server_fingerprints, "Server")?;
         #[cfg(unix)]
-        crate::masque::validate_keys(&config.private_key, &config.peer_public_key)?;
+        crate::masque::validate_config(config)?;
     }
     let mut resolved_carrier = None;
     if let ClientProxyConfig::Wireguard(config) = &mut client_config.protocol {
@@ -384,4 +417,94 @@ fn validate_client_certificates(
         )?;
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod masque_client_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn compile(
+        mut protocol: Value,
+        pems: &HashMap<String, String>,
+    ) -> std::io::Result<ResolvedClientConfig> {
+        protocol["type"] = json!("masque");
+        let source =
+            serde_json::from_value(json!({"address":"edge.test:443", "protocol":protocol}))
+                .unwrap();
+        crate::config::compiler::compile_client(
+            source,
+            &Default::default(),
+            pems,
+            Default::default(),
+        )
+    }
+
+    #[test]
+    fn generic_defaults_and_named_identity() {
+        let identity = rcgen::generate_simple_self_signed(vec!["edge.test".into()]).unwrap();
+        let pems = HashMap::from([
+            ("cert".into(), identity.cert.pem()),
+            ("key".into(), identity.signing_key.serialize_pem()),
+        ]);
+        let result = compile(
+            json!({"network":"h2","ca_certs":"cert","cert":"cert","key":"key",
+            "username":"test","password":"secret","keepalive_secs":0,"dns":["1.1.1.1"]}),
+            &pems,
+        )
+        .unwrap();
+        let ResolvedClientProxyConfig::Masque(c) = result.protocol else {
+            panic!()
+        };
+        assert!(c.verify && !c.is_warp() && c.include_context_id());
+        assert_eq!(c.sni(), "edge.test");
+        assert_eq!(
+            c.connect_uri().unwrap(),
+            "https://edge.test/.well-known/masque/ip/*/*/"
+        );
+        assert_eq!(c.keepalive(), None);
+        assert_eq!(c.cert.as_deref(), Some(pems["cert"].as_str()));
+        assert_eq!(c.key.as_deref(), Some(pems["key"].as_str()));
+        assert_eq!(c.ca_certs.iter().next(), Some(&pems["cert"]));
+        assert!(!format!("{c:?}").contains("secret"));
+        let result = compile(
+            json!({"network":"h2", "uri":"https://proxy.test/ip/{target}/{ipproto}/?key=1"}),
+            &pems,
+        )
+        .unwrap();
+        let ResolvedClientProxyConfig::Masque(c) = result.protocol else {
+            panic!()
+        };
+        assert_eq!(c.connect_uri().unwrap(), "https://proxy.test/ip/*/*/?key=1");
+    }
+
+    #[test]
+    fn rejects_ambiguous_credentials_and_invalid_headers() {
+        for value in [
+            json!({"username":"test"}),
+            json!({"password":"p"}),
+            json!({"username":"test","password":"p","bearer_token":"t"}),
+            json!({"cert":"cert"}),
+            json!({"key":"key"}),
+            json!({"private_key":"key","cert":"cert","key":"key"}),
+            json!({"bearer_token":"token\r\nspoof: 1"}),
+            json!({"headers":{"x-invalid":"bad\nvalue"}}),
+            json!({"server_fingerprints":"not-hex"}),
+            json!({"protocol_mode":"cf-connect-ip"}),
+        ] {
+            assert!(compile(value, &Default::default()).is_err());
+        }
+        for name in [
+            ":method",
+            "Proxy-Authorization",
+            "capsule-protocol",
+            "connection",
+            "host",
+            "transfer-encoding",
+            "upgrade",
+            "bad name",
+        ] {
+            assert!(compile(json!({"headers":{(name):"bad"}}), &Default::default()).is_err());
+        }
+    }
 }

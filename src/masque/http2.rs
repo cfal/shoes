@@ -21,7 +21,7 @@ pub(super) async fn connect(
     bind_interface: Option<String>,
     carrier: Option<Box<dyn crate::async_stream::AsyncStream>>,
 ) -> io::Result<Tunnel> {
-    let tls = transport::tls_config(&config.private_key, &config.peer_public_key, b"h2")?;
+    let tls = transport::tls_config(config, "h2")?;
     let name = config
         .sni()
         .to_owned()
@@ -59,10 +59,14 @@ pub(super) async fn connect(
         .map_err(io::Error::other)?;
     let mut ping = connection.ping_pong().unwrap();
     // Keep ownership of the socket in the dial future until the stack takes over.
+    let interval = config.keepalive();
     let mut driver = Box::pin(async move {
         let keepalive = async {
+            let Some(interval) = interval else {
+                return std::future::pending().await;
+            };
             loop {
-                sleep(Duration::from_secs(15)).await;
+                sleep(interval).await;
                 if !matches!(
                     timeout(Duration::from_secs(15), ping.ping(h2::Ping::opaque())).await,
                     Ok(Ok(_))
@@ -86,12 +90,13 @@ pub(super) async fn connect(
         authority.host(),
         authority.port_u16().unwrap_or(443)
     );
-    let request = http::Request::connect(target)
+    let mut request = http::Request::connect(target)
         .header("cf-connect-proto", "cf-connect-ip")
         .header("pq-enabled", "false")
         .header("user-agent", "")
         .body(())
         .map_err(io::Error::other)?;
+    request.headers_mut().extend(transport::headers(config)?);
     let (response, send) = client
         .send_request(request, false)
         .map_err(io::Error::other)?;

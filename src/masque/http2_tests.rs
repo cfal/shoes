@@ -54,10 +54,25 @@ pub(super) async fn setup(alpn: bool) -> (Connector, Peer) {
         cache: Default::default(),
         config: super::MasqueClientConfig {
             handshake_timeout_secs: 15,
+            protocol_mode: Default::default(),
+            verify: true,
+            key_exchange_groups: Default::default(),
+            ca_certs: Default::default(),
+            server_fingerprints: Default::default(),
+            cert: None,
+            key: None,
+            disable_capsule_context_id: None,
+            username: None,
+            password: None,
+            bearer_token: None,
+            headers: None,
+            keepalive_secs: None,
+            idle_timeout_secs: None,
+            connection_rotation_secs: None,
             uri: None,
             network: MasqueNetwork::H2,
-            private_key: usque_key(),
-            peer_public_key: pair.public_key_pem(),
+            private_key: Some(usque_key()),
+            peer_public_key: Some(pair.public_key_pem()),
             sni: Some("client.test".into()),
             addresses: Some(vec!["192.0.2.1".parse().unwrap()]),
             mtu: Some(1280),
@@ -121,7 +136,7 @@ async fn rejects_wrong_pin_and_missing_alpn() {
             let (mut client, peer) = setup(alpn).await;
             if alpn {
                 client.config.peer_public_key =
-                    rcgen::KeyPair::generate().unwrap().public_key_pem();
+                    Some(rcgen::KeyPair::generate().unwrap().public_key_pem());
             }
             let (result, server) = tokio::join!(client.stack(), peer.accept());
             assert!(result.is_err());
