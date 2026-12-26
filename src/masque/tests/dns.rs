@@ -361,3 +361,33 @@ async fn late_family_warms_cache_after_grace() {
     .await;
     assert_eq!(queries, 2);
 }
+
+#[tokio::test]
+async fn positive_ttl_expires_after_one_day() {
+    let (_client, _server, conn, peer) = pair().await;
+    let assigned = ["192.0.2.1".parse().unwrap()];
+    let stack = Arc::new(stack::start(stack::Tunnel::H3(conn), &assigned, 1280).unwrap());
+    let servers = [IpAddr::from([192, 0, 2, 2])];
+    let cache = Cache::default();
+    let ips = serve_until(
+        &peer,
+        cache.lookup(&stack, &servers, &assigned, HOST),
+        |_, msg| {
+            address(msg);
+            msg.answers[0].ttl = 172_800;
+            Some(Duration::ZERO)
+        },
+    )
+    .await
+    .unwrap();
+
+    // No servers on the second and third lookups, so only cache hits succeed.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(86_399)).await;
+    assert_eq!(
+        cache.lookup(&stack, &[], &assigned, HOST).await.unwrap(),
+        ips
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(cache.lookup(&stack, &[], &assigned, HOST).await.is_err());
+}

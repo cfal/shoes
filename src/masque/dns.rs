@@ -25,6 +25,7 @@ use super::stack::Stack;
 use crate::async_stream::{AsyncReadMessage, AsyncWriteMessage};
 
 const FAMILY_GRACE: Duration = Duration::from_millis(50);
+const MAX_POSITIVE_TTL: u32 = 86_400;
 const MAX_NEGATIVE_TTL: u32 = 3600;
 
 struct Answer {
@@ -209,7 +210,7 @@ async fn query(
 fn answer(response: &Message, name: &Name, kind: RecordType) -> io::Result<Answer> {
     // Accept only answers belonging to the queried name or its CNAME chain.
     let mut owner = name;
-    let mut ttl = u32::MAX;
+    let mut ttl = MAX_POSITIVE_TTL;
     for depth in 0..=16 {
         let Some((alias, age)) = response.answers.iter().find_map(|r| match &r.data {
             RData::CNAME(alias) if r.name == *owner && r.dns_class == DNSClass::IN => {
