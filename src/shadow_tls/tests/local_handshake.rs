@@ -1,12 +1,9 @@
 use std::sync::Arc;
-use std::time::Duration;
 
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::AsyncWriteExt;
 
-use super::{
-    ShadowTlsServerTarget, ShadowTlsServerTargetHandshake, read_client_hello,
-    setup_shadowtls_server_stream,
-};
+use super::{ShadowTlsServerTarget, ShadowTlsServerTargetHandshake, setup_shadowtls_server_stream};
 use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::async_stream::test_streams::FlushGatedStream;
@@ -16,6 +13,7 @@ use crate::rustls_config_util::{try_create_client_config, try_create_server_conf
 use crate::shadow_tls::ShadowTlsClientHandler;
 use crate::socks_handler::{SocksTcpClientHandler, SocksTcpServerHandler};
 use crate::tcp::tcp_handler::{TcpClientHandler, TcpServerSetupResult};
+use crate::tls::wire::read_client_hello;
 
 const PASSWORD: &str = "test-password";
 
@@ -83,7 +81,7 @@ async fn socks_inside_local_handshake_completes_over_flush_gated_transport() {
             stream: mut tunnel,
             connection_success_response: Some(response),
             ..
-        } = tokio::time::timeout(Duration::from_secs(5), server)
+        } = tokio::time::timeout(HANG_LIMIT, server)
             .await
             .expect("handshake stalled")
             .unwrap()
@@ -95,7 +93,7 @@ async fn socks_inside_local_handshake_completes_over_flush_gated_transport() {
         // The TCP server sends the CONNECT reply once the upstream connection is set up.
         tunnel.write_all(&response).await.unwrap();
         tunnel.flush().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), client)
+        tokio::time::timeout(HANG_LIMIT, client)
             .await
             .expect("CONNECT reply stalled")
             .unwrap()

@@ -1,3 +1,4 @@
+use crate::HANG_LIMIT;
 use std::ffi::{OsStr, OsString};
 #[cfg(target_os = "linux")]
 use std::fs;
@@ -786,7 +787,7 @@ pub async fn start_mihomo_server_with_env(
         .stderr(Stdio::inherit())
         .spawn()?;
     let mut guard = ProcessGuard::new(child, "mihomo");
-    wait_for_mihomo_startup(guard.child_mut(), &ready_file, Duration::from_secs(10)).await?;
+    wait_for_mihomo_startup(guard.child_mut(), &ready_file, HANG_LIMIT).await?;
     Ok((guard, config_file))
 }
 
@@ -823,6 +824,7 @@ async fn wait_for_mihomo_startup(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::HANG_LIMIT;
     use std::io::BufRead;
     use std::os::unix::process::ExitStatusExt;
     use std::sync::mpsc;
@@ -837,7 +839,7 @@ mod tests {
             ))
             .current_dir(directory)
             .spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + HANG_LIMIT;
         while !directory.join("ready").exists() {
             assert!(
                 Instant::now() < deadline,
@@ -887,8 +889,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let ready_file = directory.path().join("ready");
         let mut guard = blocked_startup_process()?;
-        let startup =
-            wait_for_mihomo_startup(guard.child_mut(), &ready_file, Duration::from_secs(2));
+        let startup = wait_for_mihomo_startup(guard.child_mut(), &ready_file, HANG_LIMIT);
         tokio::pin!(startup);
 
         assert!(futures::poll!(startup.as_mut()).is_pending());
@@ -902,7 +903,7 @@ mod tests {
         let ready_file = directory.path().join("ready");
         let child = Command::new("sh").args(["-c", "exit 7"]).spawn()?;
         let mut guard = ProcessGuard::new(child, "startup-exit-test");
-        let error = wait_for_mihomo_startup(guard.child_mut(), &ready_file, Duration::from_secs(2))
+        let error = wait_for_mihomo_startup(guard.child_mut(), &ready_file, HANG_LIMIT)
             .await
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Other);
@@ -983,8 +984,8 @@ wait "$middle"
             Duration::from_secs(2),
         )?;
         publish_startup_acknowledgement(&acknowledgement_file, "continue")?;
-        wait_for_startup_marker(guard.child_mut(), &ready_file, Duration::from_secs(2))?;
-        let descendant_id = wait_for_pid_file(descendant_file.path(), Duration::from_secs(2))?;
+        wait_for_startup_marker(guard.child_mut(), &ready_file, HANG_LIMIT)?;
+        let descendant_id = wait_for_pid_file(descendant_file.path(), HANG_LIMIT)?;
         assert_eq!(unsafe { libc::getpgid(descendant_id) }, process_group_id);
 
         drop(guard);
@@ -1069,7 +1070,7 @@ wait "$middle"
             Duration::from_secs(2),
         )?;
         publish_startup_acknowledgement(&acknowledgement_file, "continue")?;
-        wait_for_startup_marker(guard.child_mut(), &ready_file, Duration::from_secs(2))?;
+        wait_for_startup_marker(guard.child_mut(), &ready_file, HANG_LIMIT)?;
         thread::sleep(Duration::from_millis(100));
 
         assert!(!child_exited_without_reaping(guard.child_mut().id() as i32)?);
@@ -1127,7 +1128,7 @@ wait "$middle"
         });
         publish_startup_acknowledgement(&acknowledgement_file, "continue")?;
         let readiness_error = stderr_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(HANG_LIMIT)
             .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))??;
         stderr_reader
             .join()
@@ -1184,8 +1185,8 @@ wait "$middle"
         thread::sleep(Duration::from_millis(100));
         assert!(process_group_exists(process_group_id, false)?);
         publish_startup_acknowledgement(&acknowledgement_file, "continue")?;
-        wait_for_startup_marker(guard.child_mut(), &ready_file, Duration::from_secs(2))?;
-        wait_for_nonempty_file(&service_marker, Duration::from_secs(2))?;
+        wait_for_startup_marker(guard.child_mut(), &ready_file, HANG_LIMIT)?;
+        wait_for_nonempty_file(&service_marker, HANG_LIMIT)?;
 
         drop(guard);
         assert!(!process_group_exists(process_group_id, false)?);
@@ -1286,8 +1287,8 @@ wait "$middle"
             Duration::from_secs(2),
         )?;
         publish_startup_acknowledgement(&acknowledgement_file, "continue")?;
-        wait_for_startup_marker(guard.child_mut(), &ready_file, Duration::from_secs(2))?;
-        let service_pid = wait_for_pid_file(&service_pid_file, Duration::from_secs(2))?;
+        wait_for_startup_marker(guard.child_mut(), &ready_file, HANG_LIMIT)?;
+        let service_pid = wait_for_pid_file(&service_pid_file, HANG_LIMIT)?;
 
         signal_process_group(process_group_id, libc::SIGTERM, false)?;
         wait_for_process_exit(service_pid, Duration::from_secs(2))?;

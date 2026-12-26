@@ -64,6 +64,15 @@ local-only coverage without external peers.
   Xray and Mihomo client `headers` satisfy Shoes `matching_headers` in all three modes
   on H2 and in H1/H3 packet-up; missing or wrong values fail the same way.
   Existing TLS/QUIC allowlist and REALITY ML-DSA verification cases remain enabled.
+- Shoes clients exercise Xray's request layout options on H1/H2/H3 packet-up
+  and H1/H2 stream modes. Cases cover session and sequence fields in the query,
+  headers and cookies, a custom session alphabet, all four padding placements,
+  both padding methods, maximum tokenish response padding, GET, PUT, HEAD and
+  OPTIONS uploads, and packets split across headers and cookies.
+  Inline packets use the client default size and the server's default header
+  limit. Each negative control changes just one session, sequence or padding
+  key. Wire tests check fields that Xray does not enforce, including the
+  method and session alphabet.
 - SOCKS -> XHTTP and QUIC XHTTP -> VLESS chains carry TCP/UDP and fail closed when
   a hop disappears.
 

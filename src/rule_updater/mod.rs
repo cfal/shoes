@@ -155,7 +155,6 @@ async fn validate_memory(
 }
 
 struct Scheduled {
-    identity: serde_json::Value,
     source: ResolvedRuleSource,
     due: Instant,
     failures: u32,
@@ -224,12 +223,11 @@ impl Refresh {
     ) -> io::Result<Self> {
         let mut scheduled = Vec::new();
         for source in sources {
-            let identity = serde_json::to_value(source)?;
             let prior = previous.and_then(|previous| {
                 previous
                     .scheduled
                     .iter()
-                    .find(|item| item.source.path == source.path && item.identity == identity)
+                    .find(|item| item.source == *source)
             });
             let interval = source.interval()?;
             let due = if let Some(prior) = prior {
@@ -240,7 +238,6 @@ impl Refresh {
                 return Err(invalid("remote rules unavailable in memory"));
             };
             scheduled.push(Scheduled {
-                identity,
                 source: source.clone(),
                 due,
                 failures: prior.map_or(0, |item| item.failures),

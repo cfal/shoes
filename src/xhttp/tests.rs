@@ -1,18 +1,21 @@
 use std::{sync::Arc, time::Duration};
 
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
     client_proxy_chain::{ClientProxyChain, InitialHopEntry},
     config::Config,
     resolver::{NativeResolver, Resolver},
-    tcp::{proxy_connector_impl::ProxyConnectorImpl, socket_connector_impl::SocketConnectorImpl},
+    tcp_factory::{
+        proxy_connector_impl::ProxyConnectorImpl, socket_connector_impl::SocketConnectorImpl,
+    },
 };
 
 #[tokio::test]
 async fn network_reset_retires_h2_and_h3_request_workers() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
         for version in ["h2", "h3"] {
@@ -142,7 +145,7 @@ async fn all_modes_and_carriers_exchange_data_before_upload_eof() {
                 )
             } else {
                 (
-                    json!({"address":format!("0.0.0.0:{port}"),"protocol":{"type":"tls","default_target":{"cert":certificate.cert.pem(),"key":certificate.signing_key.serialize_pem(),"protocol":server_protocol}}}),
+                    json!({"address":format!("0.0.0.0:{port}"),"protocol":{"type":"tls","default_tls_target":{"cert":certificate.cert.pem(),"key":certificate.signing_key.serialize_pem(),"protocol":server_protocol}}}),
                     json!({"address":address,"protocol":{"type":"tls","verify":false,"sni_hostname":"localhost","protocol":client_protocol}}),
                 )
             };
@@ -213,7 +216,7 @@ async fn all_modes_and_carriers_exchange_data_before_upload_eof() {
             } else {
                 (chain, vec![])
             };
-            tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 let connect = async |target: crate::address::ResolvedLocation| {
                     loop {
                         match chain.connect_tcp(target.clone(), &resolver).await {

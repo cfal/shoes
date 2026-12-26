@@ -11,7 +11,9 @@ use super::fake_ip::{FakeIpOptions, FakeIpPool};
 use super::hosts::HostsResolver;
 use super::real_only;
 use super::system::SystemResolver;
-use crate::config::{ExpandedDnsGroup, ExpandedDnsSpec, GlobalLimits, ResolvedDnsConfig};
+use crate::config::{
+    DnsGroups, ExpandedDnsGroup, ExpandedDnsSpec, GlobalLimits, PrivateDns, ResolvedDnsConfig,
+};
 use crate::dns::composite_resolver::CompositeResolver;
 use crate::dns::hickory_resolver::{HickoryResolver, HickoryResolverOptions};
 use crate::dns::parsed::{ParsedDnsServer, ParsedDnsServerEntry, ParsedDnsUrl};
@@ -20,7 +22,9 @@ use crate::resolver::{
     CachingNativeResolver, NativeResolver, RefreshPolicy, RefreshingResolver, Resolver,
     ResolverFactory, TimeoutResolver,
 };
-use crate::tcp::chain_builder::{build_client_chain_group_with_limits, build_direct_chain_group};
+use crate::tcp_factory::chain_builder::{
+    build_client_chain_group_with_limits, build_direct_chain_group,
+};
 
 pub(crate) async fn check_interception(
     configs: &[crate::config::ResolvedConfig],
@@ -87,6 +91,7 @@ impl PoolState {
 
 /// Registry of resolved DNS groups with lazy default resolver.
 pub struct DnsRegistry {
+    pub(crate) private: Option<Arc<PrivateDns>>,
     limits: GlobalLimits,
     groups: FxHashMap<String, Arc<dyn Resolver>>,
     system_groups: std::collections::HashMap<String, bool>,
@@ -110,12 +115,16 @@ impl DnsRegistry {
         limits: GlobalLimits,
     ) -> std::io::Result<Self> {
         let mut forbidden = retained_ranges.to_vec();
+        let mut private = None;
         for config in configs {
             let policy = match config {
-                crate::config::Config::GlobalSettings(settings) => settings
-                    .default_dns
-                    .as_ref()
-                    .and_then(|dns| dns.fake_ip.as_ref()),
+                crate::config::Config::GlobalSettings(settings) => {
+                    private = settings.tendns.as_ref().map(|s| s.compile()).transpose()?;
+                    settings
+                        .default_dns
+                        .as_ref()
+                        .and_then(|dns| dns.fake_ip.as_ref())
+                }
                 crate::config::Config::DnsConfigGroup(group) => group.fake_ip.as_ref(),
                 crate::config::Config::Server(server) => {
                     server.dns.as_ref().and_then(|dns| dns.fake_ip.as_ref())
@@ -142,12 +151,14 @@ impl DnsRegistry {
             );
         }
         Ok(Self {
+            private,
             limits,
             forbidden: forbidden.into(),
             ..Self::new()
         })
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) async fn rule_bootstrap(&self, url: &str) -> std::io::Result<Arc<dyn Resolver>> {
         if let Some(resolver) = self.get_by_name(url) {
             if self.system_groups.get(url) == Some(&true) {
@@ -185,12 +196,31 @@ impl DnsRegistry {
                 "rule bootstrap endpoint overlaps a synthetic endpoint",
             ));
         }
-        build_native_bootstrap(server, self.limits, &self.forbidden)
+        self.native_bootstrap(server)
+    }
+
+    fn native_bootstrap(&self, server: ParsedDnsServer) -> std::io::Result<Arc<dyn Resolver>> {
+        let native = real_only(Arc::new(NativeResolver::new()), self.forbidden.clone());
+        let entry = ParsedDnsServerEntry::new(
+            server,
+            Arc::new(build_direct_chain_group(native.clone())),
+            native,
+            super::IpStrategy::default(),
+            10, // Default timeout for bootstrap
+            5,  // Default connect timeout for bootstrap
+            2,  // Default attempts for bootstrap
+        );
+        let raw = build_resolver_with_limits(vec![entry], self.limits, self.forbidden.clone())?;
+        Ok(real_only(
+            adapt(raw, self.private.as_deref(), None),
+            self.forbidden.clone(),
+        ))
     }
 
     /// Creates a new empty registry.
     pub fn new() -> Self {
         Self {
+            private: None,
             limits: crate::resources::limits(),
             groups: FxHashMap::default(),
             system_groups: Default::default(),
@@ -221,11 +251,11 @@ impl DnsRegistry {
         self.default_resolver
             .get_or_insert_with(|| {
                 super::network::scoped(real_only(
-                    Arc::new(SystemResolver::new(
+                    system_resolver(
                         Arc::new(CachingNativeResolver::new()),
                         forbidden.clone(),
-                        Duration::from_secs(5),
-                    )),
+                        self.private.as_deref(),
+                    ),
                     forbidden,
                 ))
             })
@@ -296,25 +326,48 @@ impl DnsRegistry {
     }
 }
 
-fn build_native_bootstrap(
-    server: ParsedDnsServer,
-    limits: GlobalLimits,
-    forbidden: &Arc<[IpNetwork]>,
-) -> std::io::Result<Arc<dyn Resolver>> {
-    let native = real_only(Arc::new(NativeResolver::new()), forbidden.clone());
-    let entry = ParsedDnsServerEntry::new(
-        server,
-        Arc::new(build_direct_chain_group(native.clone())),
-        native,
-        super::IpStrategy::default(),
-        10, // Default timeout for bootstrap
-        5,  // Default connect timeout for bootstrap
-        2,  // Default attempts for bootstrap
-    );
-    Ok(real_only(
-        build_resolver_with_limits(vec![entry], limits, forbidden.clone())?,
-        forbidden.clone(),
+fn adapt(
+    raw: Arc<dyn Resolver>,
+    private: Option<&PrivateDns>,
+    strategy: Option<super::IpStrategy>,
+) -> Arc<dyn Resolver> {
+    let Some(private) = private else {
+        return raw;
+    };
+    Arc::new(super::tendns_resolver::TendnsResolver::new(
+        private.policy.clone(),
+        raw,
+        strategy,
     ))
+}
+
+pub(crate) fn direct_system_resolver(
+    forbidden: Arc<[IpNetwork]>,
+    private: Option<&PrivateDns>,
+) -> Arc<dyn Resolver> {
+    let native: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
+    let resolver = if private.is_some() {
+        system_resolver(native, forbidden.clone(), private)
+    } else {
+        native
+    };
+    real_only(resolver, forbidden)
+}
+
+fn system_resolver(
+    lookup: Arc<dyn Resolver>,
+    forbidden: Arc<[IpNetwork]>,
+    private: Option<&PrivateDns>,
+) -> Arc<dyn Resolver> {
+    adapt(
+        Arc::new(SystemResolver::new(
+            lookup,
+            forbidden,
+            Duration::from_secs(5),
+        )),
+        private,
+        None,
+    )
 }
 
 fn group_uses_system(
@@ -399,7 +452,7 @@ struct HickoryResolverPlan {
     parsed_url: ParsedDnsUrl,
     chain_group: Arc<crate::client_proxy_chain::ClientChainGroup>,
     bootstrap_resolver: Arc<dyn Resolver>,
-    chain_key: String,
+    chain_key: crate::config::DnsChainKey,
     bootstrap_key: Option<String>,
     options: HickoryResolverOptions,
     description: String,
@@ -513,12 +566,12 @@ impl HickoryResolverPlan {
             .to_parsed_server(resolved_ip)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-        build_hickory_from_server(
+        Ok(Arc::new(HickoryResolver::from_server(
             server,
             self.chain_group.clone(),
             self.bootstrap_resolver.clone(),
             self.options,
-        )
+        )?))
     }
 }
 
@@ -541,10 +594,6 @@ async fn try_build_hickory_pool_from_plans(
     let mut ns_pairs = Vec::new();
     for plan in plans {
         ns_pairs.extend(plan.resolved_name_server_pairs().await?);
-    }
-
-    if ns_pairs.len() < 2 {
-        return Ok(None);
     }
 
     let descriptions: Vec<String> = plans.iter().map(|plan| plan.description.clone()).collect();
@@ -584,60 +633,9 @@ async fn build_hickory_resolver_group(
     }
 }
 
-/// Construct a single HickoryResolver from a ParsedDnsServer.
-fn build_hickory_from_server(
-    server: ParsedDnsServer,
-    chain: Arc<crate::client_proxy_chain::ClientChainGroup>,
-    bootstrap: Arc<dyn Resolver>,
-    options: HickoryResolverOptions,
-) -> std::io::Result<Arc<dyn Resolver>> {
-    Ok(match server {
-        ParsedDnsServer::System => {
-            unreachable!("system resolver should not use hickory build path")
-        }
-        ParsedDnsServer::Udp { addr } => {
-            Arc::new(HickoryResolver::udp(addr, chain, bootstrap, options)?)
-        }
-        ParsedDnsServer::Tcp { addr } => {
-            Arc::new(HickoryResolver::tcp(addr, chain, bootstrap, options)?)
-        }
-        ParsedDnsServer::Tls { addr, server_name } => Arc::new(HickoryResolver::tls(
-            addr,
-            server_name,
-            chain,
-            bootstrap,
-            options,
-        )?),
-        ParsedDnsServer::Https {
-            addr,
-            server_name,
-            path,
-        } => Arc::new(HickoryResolver::https(
-            addr,
-            server_name,
-            path,
-            chain,
-            bootstrap,
-            options,
-        )?),
-        ParsedDnsServer::H3 {
-            addr,
-            server_name,
-            path,
-        } => Arc::new(HickoryResolver::h3(
-            addr,
-            server_name,
-            path,
-            chain,
-            bootstrap,
-            options,
-        )?),
-    })
-}
-
 /// Convert a ParsedDnsServer to (IpAddr, ConnectionConfig) for pooling.
 /// Returns None for System resolvers (cannot be pooled).
-fn server_to_ns_config(
+pub(super) fn server_to_ns_config(
     server: &ParsedDnsServer,
 ) -> Option<(std::net::IpAddr, hickory_resolver::config::ConnectionConfig)> {
     use hickory_resolver::config::{ConnectionConfig, ProtocolConfig};
@@ -673,6 +671,7 @@ fn server_to_ns_config(
             server_name,
             path,
         } => {
+            // Disables GREASE for Cloudflare compatibility (hyperium/h3#206).
             let protocol = ProtocolConfig::H3 {
                 server_name: server_name.clone(),
                 path: path.clone(),
@@ -685,14 +684,6 @@ fn server_to_ns_config(
     }
 }
 
-/// Build a resolver from parsed DNS server entries.
-/// When all entries are hickory-backed with compatible settings, pools them
-/// into a single hickory resolver instead of using CompositeResolver.
-#[cfg(test)]
-pub fn build_resolver(entries: Vec<ParsedDnsServerEntry>) -> std::io::Result<Arc<dyn Resolver>> {
-    build_resolver_with_limits(entries, crate::resources::limits(), Arc::from([]))
-}
-
 fn build_resolver_with_limits(
     entries: Vec<ParsedDnsServerEntry>,
     limits: GlobalLimits,
@@ -702,12 +693,6 @@ fn build_resolver_with_limits(
         return Err(std::io::Error::other("no DNS servers configured"));
     }
 
-    // Try to pool all hickory-backed entries into one resolver.
-    if let Some(pooled) = try_build_hickory_pool(&entries, limits)? {
-        return Ok(pooled);
-    }
-
-    // Fallback: build individual resolvers and composite them.
     let mut resolvers: Vec<Arc<dyn Resolver>> = Vec::with_capacity(entries.len());
 
     for entry in entries {
@@ -737,12 +722,12 @@ fn build_resolver_with_limits(
                 ),
                 timeout_secs,
             ),
-            server => build_hickory_from_server(
+            server => Arc::new(HickoryResolver::from_server(
                 server,
                 entry.client_chain,
                 entry.bootstrap_resolver,
                 options,
-            )?,
+            )?),
         };
 
         resolvers.push(resolver);
@@ -755,70 +740,6 @@ fn build_resolver_with_limits(
     }
 }
 
-/// Attempt to build a single pooled hickory resolver from all entries.
-/// Returns None if entries contain system resolvers, or if entries have
-/// heterogeneous settings (different chains, bootstraps, timeouts, etc.).
-/// Pooling is only safe when all entries share the same runtime config,
-/// since a single hickory resolver applies one set of options to all its
-/// nameservers.
-fn try_build_hickory_pool(
-    entries: &[ParsedDnsServerEntry],
-    limits: GlobalLimits,
-) -> std::io::Result<Option<Arc<dyn Resolver>>> {
-    if entries.is_empty() || entries.len() < 2 {
-        return Ok(None);
-    }
-
-    let first = &entries[0];
-
-    // All entries must be hickory-backed (no system resolvers) and share
-    // the same chain group, bootstrap, and tuning options.
-    let mut ns_pairs = Vec::with_capacity(entries.len());
-    for entry in entries {
-        match server_to_ns_config(&entry.server) {
-            Some(pair) => ns_pairs.push(pair),
-            None => return Ok(None),
-        }
-
-        if !Arc::ptr_eq(&entry.client_chain, &first.client_chain) {
-            return Ok(None);
-        }
-        if !Arc::ptr_eq(&entry.bootstrap_resolver, &first.bootstrap_resolver) {
-            return Ok(None);
-        }
-        if entry.timeout_secs != first.timeout_secs
-            || entry.connect_timeout_secs != first.connect_timeout_secs
-            || entry.attempts != first.attempts
-            || entry.ip_strategy != first.ip_strategy
-        {
-            return Ok(None);
-        }
-    }
-
-    let timeout_secs = first.timeout_secs;
-    let options = HickoryResolverOptions {
-        ip_strategy: first.ip_strategy,
-        request_timeout: (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs as u64)),
-        connect_timeout: Duration::from_secs(first.connect_timeout_secs as u64),
-        attempts: first.attempts,
-        quic_memory_bytes: limits.quic_dns_memory_bytes,
-        quic_socket_buffer: limits.quic_socket_buffer,
-    };
-
-    let descriptions: Vec<String> = entries.iter().map(|e| format!("{:?}", e.server)).collect();
-    let description = format!("pool[{}]", descriptions.join(", "));
-
-    let resolver = HickoryResolver::build_pooled(
-        ns_pairs,
-        first.client_chain.clone(),
-        first.bootstrap_resolver.clone(),
-        options,
-        description,
-    )?;
-
-    Ok(Some(Arc::new(resolver)))
-}
-
 /// Build DnsRegistry from expanded DNS groups.
 ///
 /// Groups must be in topological order (bootstrap dependencies first).
@@ -826,28 +747,12 @@ fn try_build_hickory_pool(
 /// - Builds client chain groups from expanded client chains
 /// - Resolves hostnames in DNS URLs using bootstrap resolvers
 /// - Creates HickoryResolver instances
-#[allow(dead_code)] // Public library entry point; the binary prepares with explicit limits.
-pub async fn build_dns_registry(groups: Vec<ExpandedDnsGroup>) -> std::io::Result<DnsRegistry> {
-    build_dns_registry_with_limits(groups, crate::resources::limits()).await
-}
-
-pub async fn build_dns_registry_with_limits(
-    groups: Vec<ExpandedDnsGroup>,
-    limits: GlobalLimits,
-) -> std::io::Result<DnsRegistry> {
-    build_dns_registry_reusing(groups, limits, None).await
-}
-
-pub async fn build_dns_registry_reusing(
-    groups: Vec<ExpandedDnsGroup>,
-    limits: GlobalLimits,
-    previous: Option<&DnsRegistry>,
-) -> std::io::Result<DnsRegistry> {
-    build_dns_registry_for_runtime(groups, limits, previous, &[], false).await
+pub async fn build_dns_registry(groups: DnsGroups) -> std::io::Result<DnsRegistry> {
+    build_dns_registry_for_runtime(groups, crate::resources::limits(), None, &[], false).await
 }
 
 pub async fn build_dns_registry_for_runtime(
-    groups: Vec<ExpandedDnsGroup>,
+    groups: DnsGroups,
     limits: GlobalLimits,
     previous: Option<&DnsRegistry>,
     synthetic_endpoints: &[std::net::IpAddr],
@@ -882,6 +787,7 @@ pub async fn build_dns_registry_for_runtime(
         }
     }
     let mut registry = DnsRegistry {
+        private: groups.private,
         limits,
         forbidden: forbidden.into(),
         pools: previous
@@ -891,7 +797,7 @@ pub async fn build_dns_registry_for_runtime(
     };
 
     let mut bootstraps = FxHashMap::default();
-    for mut group in groups {
+    for mut group in groups.groups {
         if group.hosts.addresses().any(|ip| {
             registry
                 .forbidden
@@ -1020,6 +926,9 @@ async fn build_resolver_from_specs(
         entries.push(entry);
     }
 
+    let strategy =
+        (!matches!(entries[0].server, ParsedDnsServer::System)).then_some(specs[0].ip_strategy);
+
     // Wrap in RefreshingResolver only if we have hickory-backed resolvers
     // and no system resolver (mixed groups stay as-is for simplicity).
     let resolver: Arc<dyn Resolver> = if !plans.is_empty() && !has_system {
@@ -1039,7 +948,7 @@ async fn build_resolver_from_specs(
     } else {
         build_resolver_with_limits(entries, registry.limits, registry.forbidden.clone())?
     };
-    Ok(resolver)
+    Ok(adapt(resolver, registry.private.as_deref(), strategy))
 }
 
 /// Build a ParsedDnsServerEntry and optionally a HickoryResolverPlan from an expanded spec.
@@ -1077,9 +986,12 @@ async fn build_entry_and_plan(
                     .to_parsed_server(None)
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-                build_native_bootstrap(bootstrap_server, registry.limits, &registry.forbidden)?
+                registry.native_bootstrap(bootstrap_server)?
             }
-            None => real_only(Arc::new(NativeResolver::new()), registry.forbidden.clone()),
+            None => super::direct_system_resolver(
+                registry.forbidden.clone(),
+                registry.private.as_deref(),
+            ),
         };
         bootstraps.insert(spec.bootstrap_url.clone(), resolver.clone());
         resolver
@@ -1116,13 +1028,7 @@ async fn build_entry_and_plan(
             parsed_url: parsed_url.clone(),
             chain_group: chain_group.clone(),
             bootstrap_resolver: bootstrap_resolver.clone(),
-            chain_key: serde_yaml::to_string(&(
-                &spec.client_chains,
-                crate::control::catalog::chain_selection_key(&spec.client_chains),
-            ))
-            .map_err(|e| {
-                std::io::Error::other(format!("failed to serialize client_chains: {e}"))
-            })?,
+            chain_key: crate::config::DnsChainKey::new(&spec.client_chains),
             bootstrap_key: spec.bootstrap_url.clone(),
             options,
             description: spec.url.clone(),

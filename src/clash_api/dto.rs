@@ -18,7 +18,7 @@ pub fn leaf_udp_support(catalog: &Catalog) -> io::Result<HashMap<String, bool>> 
         let chain = ResolvedClientChain {
             hops: OneOrSome::One(ResolvedClientHop::Single((**client).clone())),
         };
-        let udp = crate::tcp::chain_builder::supports_udp_offline(&chain)?;
+        let udp = crate::tcp_factory::chain_builder::supports_udp_offline(&chain)?;
         support.insert(name.clone(), udp);
     }
     Ok(support)

@@ -72,9 +72,10 @@ Omit `endpoint` for a peer that initiates toward a directly listening server:
       action: allow
 ```
 
-Peer hostnames are resolved through native
-bootstrap DNS during preparation and refreshed on reload. Direct mode selects
-the first resolved address compatible with the bound socket at startup.
+Peer hostnames are resolved through native bootstrap DNS during preparation and
+refreshed on reload; with `tendns` configured, see below for private-name
+resolution. Direct mode selects the first resolved address compatible with the
+bound socket at startup.
 Authenticated WireGuard roaming can update the active peer address without a reload in direct mode.
 Direct mode also re-resolves a peer's configured hostname when its handshake is
 stale: none completed during the first minute, or at least 180 seconds have
@@ -84,6 +85,17 @@ back off from 60 to 300 seconds while the peer stays stale. A changed compatible
 address replaces the active endpoint without a reload or socket rebind. Healthy
 peers within that window are never re-resolved, so roamed addresses are
 preserved.
+
+With `global_settings.tendns` configured, peer hostnames from client `address`
+or server `endpoint` can be private names, resolved independently of listener
+`dns` and `default_dns`. Direct-mode stale-handshake checks use tendns, so a
+changed private peer address is found without reload. If a peer's publication
+cannot be read, startup fails or a reload is rejected while keeping the previous
+configuration. On Android and iOS, peer names in `discovery` domains do not
+work, but hex-zone names do.
+
+See [private names (tendns)](/dns/tendns/).
+
 Overlapping allowed prefixes between different peers, duplicate keys, and
 self-peering are rejected. Assign each client distinct tunnel addresses.
 
@@ -172,9 +184,12 @@ outbound inner flow needs one.
 
 Detoured destinations are fixed for the configuration generation. Their message
 streams do not expose source addresses, so arbitrary peer address roaming is not
-supported. Unlike direct mode, detoured peer hostname changes require reload. Peer and outer-proxy bootstrap
-use native DNS independently of routed DNS and the server's `dns`. Ensure host DNS and
-host routes do not themselves require the tunnel being established.
+supported. Unlike direct mode, detoured peer hostname changes require reload.
+Without `tendns`, peer and outer-proxy bootstrap use native DNS independently of
+routed DNS and the server's `dns`. With `tendns` configured, outer proxy hostnames
+in `peer_client_chain` can be private names too and are resolved with the same
+private-name policy as peer hostnames. Ensure host DNS and host routes do not
+themselves require the tunnel being established.
 
 Outer connect and blocked-write attempts time out after 10 seconds. Failed streams
 retry with backoff from 250 ms to 10 seconds, never falling back to direct UDP.
@@ -211,8 +226,8 @@ does not tunnel the application's default native DNS. Explicit TCP DNS,
 DoT, and DoH client chains may use WireGuard with a literal upstream IP.
 Use `server_name` for TLS authentication where needed. UDP DNS, HTTP/3 DNS,
 hostname upstreams on WireGuard chains, and bootstrap dependencies on
-WireGuard-routed DNS groups are rejected. Endpoint bootstrap itself is native
-DNS, not DNS through the not-yet-active tunnel.
+WireGuard-routed DNS groups are rejected. Endpoint bootstrap uses the peer
+resolver above, not DNS through the not-yet-active tunnel.
 
 This is TCP/UDP proxying, not arbitrary IP routing. Remote destinations see
 the gateway's outgoing proxy connection, not the original client's source
@@ -306,7 +321,8 @@ or stack events to those outcomes would double-count some requests.
 Preparation failures retain the old configuration. On automatic reloads, direct
 outbound clients retain their sockets, sessions and active tunnel flows when
 device settings, resolved peer addresses, global limits and bootstrap DNS
-guards match. Inbound and detoured devices restart with the new policy.
+guards match; a device with a peer hostname also requires an unchanged
+private-name policy. Inbound and detoured devices restart with the new policy.
 Changed and removed devices close their flows. Underlay resets and explicit
 SIGHUP reloads restart all devices, including clients with stale sessions.
 Bind failures during activation trigger rollback to the previous configuration,

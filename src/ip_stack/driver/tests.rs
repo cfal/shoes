@@ -1,5 +1,6 @@
 use super::super::test_gate::{GateControl, TestGate};
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use smoltcp::wire::TcpControl;
 use std::time::Duration;
 
@@ -99,7 +100,7 @@ fn port_offset(port: u16) -> usize {
 
 #[tokio::test]
 async fn canceled_commands_still_advance_the_local_port_cursor() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let stack = PacketStack::new(
             vec!["10.77.0.1".parse().unwrap()],
             1408,
@@ -169,7 +170,7 @@ fn tcp_segment_with_data(
 async fn inbound_publication_waits_for_handshake_and_preserves_final_ack_data_and_fin() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for (source, target) in [
             ("10.77.0.2:40000", "198.18.0.1:443"),
             ("[fd77::2]:40000", "[fd77::1]:443"),
@@ -250,7 +251,7 @@ async fn inbound_publication_waits_for_handshake_and_preserves_final_ack_data_an
 
 #[tokio::test]
 async fn unknown_tcp_segments_receive_resets_without_admitting_flows() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for inbound in [false, true] {
             for (local, source, transparent) in [
                 ("10.77.0.1", "10.77.0.2:40000", "198.18.0.1"),
@@ -306,7 +307,7 @@ async fn unknown_tcp_segments_receive_resets_without_admitting_flows() {
 
 #[tokio::test]
 async fn inbound_rejects_mapped_ipv4_packet_addresses() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut stack = PacketStack::new(
             vec!["fd77::1".parse().unwrap()],
             1408,
@@ -363,7 +364,7 @@ async fn inbound_rejects_mapped_ipv4_packet_addresses() {
 
 #[tokio::test]
 async fn full_accept_queue_drops_syn_before_sending_synack() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut stack = PacketStack::new(
             vec!["10.77.0.1".parse().unwrap()],
             1408,
@@ -452,7 +453,7 @@ async fn full_accept_queue_drops_syn_before_sending_synack() {
 
 #[tokio::test]
 async fn inbound_handshakes_use_the_configured_limit_not_the_packet_queue_limit() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut stack = PacketStack::new(
             vec!["10.77.0.1".parse().unwrap()],
             1408,
@@ -516,7 +517,7 @@ async fn inbound_handshakes_use_the_configured_limit_not_the_packet_queue_limit(
 
 #[tokio::test]
 async fn accept_receiver_dropped_during_handshake_resets_the_connection() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut stack = PacketStack::new(
             vec!["10.77.0.1".parse().unwrap()],
             1408,
@@ -692,7 +693,7 @@ fn orphaned_fin_wait_releases_admission_even_when_peer_keeps_sending_acks() {
 #[tokio::test]
 async fn reset_releases_half_open_and_established_flows_before_the_next_syn() {
     for established in [false, true] {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let mut stack = PacketStack::new(
                 vec!["10.77.0.1".parse().unwrap()],
                 1408,
@@ -987,7 +988,7 @@ async fn command_channel_waits_for_capacity_and_rejects_closed_stack() {
 
 #[tokio::test]
 async fn refused_outbound_handshakes_report_connection_refused() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for (local, target) in [("10.77.0.1", "10.77.0.2:443"), ("fd77::1", "[fd77::2]:443")] {
             let target: SocketAddr = target.parse().unwrap();
             let mut stack = PacketStack::new(
@@ -1047,7 +1048,7 @@ async fn tcp_connect_timeout_includes_waiting_for_command_capacity() {
 
 #[tokio::test]
 async fn udp_open_bursts_respect_flow_limits_not_queue_capacity() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let limit = COMMAND_QUEUE_CAPACITY * 4;
         let stack = PacketStack::new(
             vec!["10.77.0.1".parse().unwrap()],
@@ -1079,7 +1080,7 @@ async fn udp_open_bursts_respect_flow_limits_not_queue_capacity() {
 
 #[tokio::test]
 async fn malformed_syns_do_not_admit_flows_or_capture_later_peers() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut stack = PacketStack::new(
             vec!["10.77.0.1".parse().unwrap()],
             1408,
@@ -1286,7 +1287,7 @@ async fn write_datagram(connection: &mut UdpConnection, data: &[u8]) {
 }
 
 async fn wait_until(mut condition: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while !condition() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -1309,7 +1310,7 @@ fn is_udp(packet: &[u8]) -> bool {
 
 #[tokio::test]
 async fn fq_codel_prioritizes_new_tcp_connect_over_saturated_output_queue() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut stack = PacketStack::new(
             vec!["10.77.0.1".parse().unwrap()],
             1408,
@@ -1383,7 +1384,7 @@ async fn fq_codel_prioritizes_new_tcp_connect_over_saturated_output_queue() {
 async fn outbound_syn_includes_tcp_timestamp_and_echoes_peer_tsval() {
     use tokio::io::AsyncWriteExt;
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for peer_timestamps in [true, false] {
             let mut stack = PacketStack::new(
                 vec!["10.77.0.1".parse().unwrap()],
@@ -1522,7 +1523,7 @@ fn tcp_retransmit_uses_200ms_min_rto_after_rtt_sample() {
 
 #[tokio::test]
 async fn ephemeral_port_cursor_randomizes_across_stack_instances() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut ports = Vec::new();
         for _ in 0..8 {
             let stack = PacketStack::new(
@@ -1552,7 +1553,7 @@ async fn ephemeral_port_cursor_randomizes_across_stack_instances() {
 
 #[tokio::test]
 async fn drop_counters_distinguish_mtu_invalid_and_udp_drops() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut stack = PacketStack::new(
             vec!["10.77.0.1".parse().unwrap()],
             1408,
@@ -1604,7 +1605,7 @@ async fn drop_counters_distinguish_mtu_invalid_and_udp_drops() {
 
 #[tokio::test]
 async fn udp_inbound_channel_drops_distinguish_full_and_closed() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut stack = PacketStack::new(
             vec!["10.77.0.1".parse().unwrap()],
             1408,
@@ -1630,6 +1631,69 @@ async fn udp_inbound_channel_drops_distinguish_full_and_closed() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn pending_write_shutdown_counts_as_local_work() {
+    use super::super::tcp_conn::TcpSocketState;
+
+    let (mut device, mut packets) = queue_device();
+    let start = Instant::from_secs(1);
+    let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, start);
+    let source: SocketAddr = "10.77.0.2:40000".parse().unwrap();
+    let target: SocketAddr = "10.77.0.1:443".parse().unwrap();
+    iface.update_ip_addrs(|ips| ips.push(IpCidr::new(target.ip().into(), 24)).unwrap());
+    let mut socket = tcp_socket(4096);
+    socket.listen(target).unwrap();
+    let mut sockets = SocketSet::new(vec![]);
+    let handle = sockets.add(socket);
+    let control = Arc::new(TcpConnectionControl::new(4096, 4096));
+    let mut entries = TcpFlows::default();
+    entries.insert(
+        handle,
+        TcpEntry {
+            control: control.clone(),
+            remote: source,
+            local: target,
+            outbound: false,
+            established: false,
+            pending_connect: None,
+            pending_accept: None,
+        },
+    );
+    let counts = FlowCounts::default();
+    device.packet = Some(tcp_segment(source, target, 1000, TcpControl::Syn, None));
+    iface.poll(start, &mut device, &mut sockets);
+    let synack = packets.try_recv().unwrap();
+    let ip = Ipv4Packet::new_checked(&*synack).unwrap();
+    let ack = (TcpPacket::new_checked(ip.payload()).unwrap().seq_number() + 1).0 as u32;
+    device.packet = Some(tcp_segment(
+        source,
+        target,
+        1001,
+        TcpControl::None,
+        Some(ack),
+    ));
+    iface.poll(start, &mut device, &mut sockets);
+    assert_eq!(sockets.get::<TcpSocket>(handle).state(), State::Established);
+    control.set_send_state(TcpSocketState::Close);
+
+    // A shutdown observed after the pump must keep the loop awake until the pump closes the socket.
+    assert!(reconcile_tcp(
+        &mut entries,
+        &mut sockets,
+        &counts,
+        &iface,
+        start
+    ));
+    assert_eq!(sockets.get::<TcpSocket>(handle).state(), State::Established);
+    pump_entry(&mut entries, &mut sockets, handle, start);
+    assert_eq!(control.send_state(), TcpSocketState::Closing);
+    assert_eq!(sockets.get::<TcpSocket>(handle).state(), State::FinWait1);
+    iface.poll_egress(start, &mut device, &mut sockets);
+    let fin = packets.try_recv().unwrap();
+    let ip = Ipv4Packet::new_checked(&*fin).unwrap();
+    assert!(TcpPacket::new_checked(ip.payload()).unwrap().fin());
 }
 
 #[test]
@@ -1832,7 +1896,7 @@ async fn only_expired_outbound_handshakes_report_driver_timeout() {
 
 #[tokio::test]
 async fn shutdown_during_pending_connect_stays_not_connected() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut stack = PacketStack::new(
             vec!["10.77.0.1".parse().unwrap()],
             1408,
@@ -1892,7 +1956,7 @@ fn queue_tcp(
 #[tokio::test]
 async fn cancelled_connect_releases_capacity_for_the_fifo_head() {
     for delivered in [false, true] {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let mut stack = single_slot_stack();
             let target = "10.77.0.2:443".parse().unwrap();
             let mut output = stack.output.take().unwrap();
@@ -1973,7 +2037,7 @@ async fn cancelled_connect_releases_capacity_for_the_fifo_head() {
 
 #[tokio::test]
 async fn failed_reclamation_does_not_defer_the_rest_of_the_batch() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut stack = single_slot_stack();
         let target = "10.77.0.2:443".parse().unwrap();
         let original = queue_tcp(&stack, target);
@@ -2020,7 +2084,7 @@ async fn failed_reclamation_does_not_defer_the_rest_of_the_batch() {
 
 #[tokio::test]
 async fn synack_outcomes_require_matching_tuple_and_state_transition() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for (local, target) in [("10.77.0.1", "10.77.0.2:443"), ("fd77::1", "[fd77::2]:443")] {
             let mut stack = PacketStack::new(
                 vec![local.parse().unwrap()],

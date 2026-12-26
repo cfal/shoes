@@ -314,13 +314,17 @@ mod tests {
                 value["early_data_header_name"] = "Sec-WebSocket-Protocol".into();
             }
             let config: crate::config::ClientProxyConfig = serde_json::from_value(value).unwrap();
-            let serialized = serde_json::to_value(config).unwrap();
+            let mut serialized = serde_json::to_value(config).unwrap();
             assert_eq!(serialized.get("max_early_data").is_some(), enabled);
             assert_eq!(
                 serialized
                     .get("early_data_header_name")
                     .and_then(|v| v.as_str()),
                 enabled.then_some("Sec-WebSocket-Protocol")
+            );
+            assert_eq!(
+                serialized.as_object_mut().unwrap().remove("type"),
+                Some(serde_json::json!("websocket"))
             );
             let config: crate::config::WebsocketServerConfig =
                 serde_json::from_value(serialized).unwrap();

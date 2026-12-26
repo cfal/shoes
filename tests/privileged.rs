@@ -2,6 +2,9 @@
 mod naiveproxy_interop;
 #[path = "cases/privileged/naiveproxy_uot_integration.rs"]
 mod naiveproxy_uot;
+#[cfg(target_os = "linux")]
+#[path = "cases/privileged/tendns.rs"]
+mod tendns_leaks;
 #[path = "cases/privileged/tun_integration.rs"]
 mod tun;
 #[cfg(target_os = "linux")]

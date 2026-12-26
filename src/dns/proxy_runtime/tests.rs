@@ -2,9 +2,10 @@ use super::*;
 use crate::async_stream::AsyncMessageStream;
 use crate::client_proxy_chain::{ClientProxyChain, InitialHopEntry};
 use crate::resolver::NativeResolver;
-use crate::tcp::chain_builder::build_direct_chain_group;
 use crate::tcp::socket_connector::SocketConnector;
+use crate::tcp_factory::chain_builder::build_direct_chain_group;
 use async_trait::async_trait;
+use shoes_test_support::HANG_LIMIT;
 
 #[tokio::test]
 async fn dns_spawn_preserves_background_probe_context() {
@@ -40,7 +41,7 @@ async fn downstream_dns_proxy_names_remain_remote_for_forwarding() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let first = listener.local_addr().unwrap();
     let fixture = tokio::spawn(async move {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let (mut stream, _) = listener.accept().await.unwrap();
             for downstream in [true, false] {
                 let mut greeting = [0; 3];
@@ -79,7 +80,7 @@ async fn downstream_dns_proxy_names_remain_remote_for_forwarding() {
     ]))
     .unwrap();
     let chains = Arc::new(
-        crate::tcp::chain_builder::build_client_chain_group_with_limits(
+        crate::tcp_factory::chain_builder::build_client_chain_group_with_limits(
             crate::option_util::NoneOrSome::One(chain),
             resolver.clone(),
             Default::default(),
@@ -192,7 +193,7 @@ async fn new_dns_sockets_follow_direct_selector_changes() {
         .unwrap();
     let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
     let chains = validated.dns_groups.remove(0).specs.remove(0).client_chains;
-    let group = crate::tcp::chain_builder::try_build_client_chain_group(
+    let group = crate::tcp_factory::chain_builder::try_build_client_chain_group(
         crate::option_util::NoneOrSome::Some(chains),
         resolver.clone(),
     )
@@ -410,7 +411,7 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let mut tls = rustls::ServerConfig::builder()
+    let mut tls = shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.cert.der().clone()],
@@ -444,7 +445,7 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
         bootstrap,
         Duration::from_secs(5),
     );
-    let tls = rustls::ClientConfig::builder()
+    let tls = shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
         .with_root_certificates(roots)
         .with_no_client_auth();
     let resolver = hickory_resolver::Resolver::builder_with_config(config, provider)
@@ -498,13 +499,11 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
         );
         done_tx.send(()).unwrap();
     };
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(serve, lookup)
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(HANG_LIMIT, async { tokio::join!(serve, lookup) })
+        .await
+        .unwrap();
     drop((resolver, server));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while crate::resources::snapshot().quic_buffer_bytes.active != 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

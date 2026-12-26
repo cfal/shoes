@@ -10,7 +10,7 @@
 - address: "0.0.0.0:443"
   protocol:
     type: tls
-    sni_targets:
+    tls_targets:
       "vless.example.com":
         cert: "cert.pem"
         key: "key.pem"

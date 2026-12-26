@@ -9,13 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hickory_resolver::Resolver;
-use hickory_resolver::config::{
-    ConnectionConfig, NameServerConfig, ProtocolConfig, ResolverConfig,
-};
+use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig};
 
 use crate::address::NetLocation;
 use crate::client_proxy_chain::ClientChainGroup;
-use crate::dns::parsed::IpStrategy;
+use crate::dns::parsed::{IpStrategy, ParsedDnsServer};
 use crate::dns::proxy_runtime::ProxyRuntimeProvider;
 use crate::resolver::Resolver as ShoesResolver;
 
@@ -66,112 +64,24 @@ impl Debug for HickoryResolver {
 }
 
 impl HickoryResolver {
-    /// Create a UDP DNS resolver.
-    /// Note: UDP uses the chain_group but only works with direct chains.
-    pub fn udp(
-        addr: SocketAddr,
+    pub(super) fn from_server(
+        server: ParsedDnsServer,
         chain_group: Arc<ClientChainGroup>,
         bootstrap: Arc<dyn ShoesResolver>,
         options: HickoryResolverOptions,
     ) -> std::io::Result<Self> {
-        let mut conn_config = ConnectionConfig::udp();
-        conn_config.port = addr.port();
-        Self::build(
-            addr.ip(),
-            conn_config,
-            chain_group,
-            bootstrap,
-            options,
-            format!("udp://{}", addr),
-        )
-    }
-
-    /// Create a TCP DNS resolver.
-    pub fn tcp(
-        addr: SocketAddr,
-        chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn ShoesResolver>,
-        options: HickoryResolverOptions,
-    ) -> std::io::Result<Self> {
-        let mut conn_config = ConnectionConfig::tcp();
-        conn_config.port = addr.port();
-        Self::build(
-            addr.ip(),
-            conn_config,
-            chain_group,
-            bootstrap,
-            options,
-            format!("tcp://{}", addr),
-        )
-    }
-
-    /// Create a DNS-over-TLS resolver.
-    pub fn tls(
-        addr: SocketAddr,
-        server_name: Arc<str>,
-        chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn ShoesResolver>,
-        options: HickoryResolverOptions,
-    ) -> std::io::Result<Self> {
-        let mut conn_config = ConnectionConfig::tls(server_name.clone());
-        conn_config.port = addr.port();
-        Self::build(
-            addr.ip(),
-            conn_config,
-            chain_group,
-            bootstrap,
-            options,
-            format!("tls://{}#{}", addr, server_name),
-        )
-    }
-
-    /// Create a DNS-over-HTTPS resolver.
-    pub fn https(
-        addr: SocketAddr,
-        server_name: Arc<str>,
-        path: Arc<str>,
-        chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn ShoesResolver>,
-        options: HickoryResolverOptions,
-    ) -> std::io::Result<Self> {
-        let mut conn_config = ConnectionConfig::https(server_name.clone(), Some(path));
-        conn_config.port = addr.port();
-        Self::build(
-            addr.ip(),
-            conn_config,
-            chain_group,
-            bootstrap,
-            options,
-            format!("https://{}", server_name),
-        )
-    }
-
-    /// Create a DNS-over-HTTP/3 resolver.
-    pub fn h3(
-        addr: SocketAddr,
-        server_name: Arc<str>,
-        path: Arc<str>,
-        chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn ShoesResolver>,
-        options: HickoryResolverOptions,
-    ) -> std::io::Result<Self> {
-        // Cloudflare has a broken GREASE implementation.
-        // See: https://github.com/hyperium/h3/issues/206
-        let protocol = ProtocolConfig::H3 {
-            server_name: server_name.clone(),
-            path,
-            disable_grease: true,
+        let description = match &server {
+            ParsedDnsServer::System => {
+                unreachable!("system resolver should not use hickory build path")
+            }
+            ParsedDnsServer::Udp { addr } => format!("udp://{addr}"),
+            ParsedDnsServer::Tcp { addr } => format!("tcp://{addr}"),
+            ParsedDnsServer::Tls { addr, server_name } => format!("tls://{addr}#{server_name}"),
+            ParsedDnsServer::Https { server_name, .. } => format!("https://{server_name}"),
+            ParsedDnsServer::H3 { server_name, .. } => format!("h3://{server_name}"),
         };
-        let mut conn_config = ConnectionConfig::new(protocol);
-        conn_config.port = addr.port();
-        Self::build(
-            addr.ip(),
-            conn_config,
-            chain_group,
-            bootstrap,
-            options,
-            format!("h3://{}", server_name),
-        )
+        let pair = super::builder::server_to_ns_config(&server).expect("non-system DNS server");
+        Self::build_pooled(vec![pair], chain_group, bootstrap, options, description)
     }
 
     /// Create a resolver with multiple nameservers in a single hickory pool.
@@ -190,24 +100,6 @@ impl HickoryResolver {
             .collect();
 
         Self::build_with_ns_configs(ns_configs, chain_group, bootstrap, options, description)
-    }
-
-    fn build(
-        ip: std::net::IpAddr,
-        conn_config: ConnectionConfig,
-        chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn ShoesResolver>,
-        options: HickoryResolverOptions,
-        description: String,
-    ) -> std::io::Result<Self> {
-        let ns_config = NameServerConfig::new(ip, true, vec![conn_config]);
-        Self::build_with_ns_configs(
-            vec![ns_config],
-            chain_group,
-            bootstrap,
-            options,
-            description,
-        )
     }
 
     pub(super) fn build_with_ns_configs(
@@ -357,6 +249,7 @@ impl Drop for HickoryResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     async fn dot_response_after_unsolicited_burst(raw: bool) {
         use hickory_resolver::proto::{
@@ -369,7 +262,7 @@ mod tests {
             let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
             let mut roots = rustls::RootCertStore::empty();
             roots.add(cert.cert.der().clone()).unwrap();
-            let mut tls = rustls::ServerConfig::builder()
+            let mut tls = shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![cert.cert.der().clone()],
@@ -383,13 +276,15 @@ mod tests {
             let address = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
             let bootstrap: Arc<dyn ShoesResolver> =
                 Arc::new(crate::resolver::NativeResolver::new());
-            let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+            let chain = Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
                 bootstrap.clone(),
             ));
             let resolver = crate::rustls_config_util::with_test_roots(roots, || {
-                HickoryResolver::tls(
-                    address,
-                    "localhost".into(),
+                HickoryResolver::from_server(
+                    ParsedDnsServer::Tls {
+                        addr: address,
+                        server_name: "localhost".into(),
+                    },
                     chain,
                     bootstrap,
                     HickoryResolverOptions {
@@ -461,22 +356,16 @@ mod tests {
 
     #[tokio::test]
     async fn dot_hostname_lookup_drains_unsolicited_burst() {
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            dot_response_after_unsolicited_burst(false),
-        )
-        .await
-        .unwrap();
+        tokio::time::timeout(HANG_LIMIT, dot_response_after_unsolicited_burst(false))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
     async fn dot_raw_exchange_drains_unsolicited_burst() {
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            dot_response_after_unsolicited_burst(true),
-        )
-        .await
-        .unwrap();
+        tokio::time::timeout(HANG_LIMIT, dot_response_after_unsolicited_burst(true))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -538,9 +427,10 @@ mod tests {
                 Box::pin(async move {
                     let bootstrap: Arc<dyn ShoesResolver> =
                         Arc::new(crate::resolver::NativeResolver::new());
-                    let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
-                        bootstrap.clone(),
-                    ));
+                    let chain =
+                        Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
+                            bootstrap.clone(),
+                        ));
                     let options = HickoryResolverOptions {
                         ip_strategy: IpStrategy::Ipv4Only,
                         request_timeout: Some(Duration::from_millis(250)),
@@ -556,7 +446,12 @@ mod tests {
                             "empty test pool".into(),
                         )?
                     } else {
-                        HickoryResolver::tcp(address, chain, bootstrap, options)?
+                        HickoryResolver::from_server(
+                            ParsedDnsServer::Tcp { addr: address },
+                            chain,
+                            bootstrap,
+                            options,
+                        )?
                     };
                     Ok(Arc::new(resolver) as Arc<dyn ShoesResolver>)
                 })
@@ -570,10 +465,9 @@ mod tests {
             )
             .await
             .unwrap();
-            let result =
-                tokio::time::timeout(Duration::from_secs(3), resolver.resolve_location(&location))
-                    .await
-                    .unwrap();
+            let result = tokio::time::timeout(HANG_LIMIT, resolver.resolve_location(&location))
+                .await
+                .unwrap();
             match failure {
                 Failure::NxDomain => {
                     let error = result.unwrap_err();

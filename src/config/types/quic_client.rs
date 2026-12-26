@@ -2,9 +2,11 @@ use std::{fmt, io};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(PartialEq, Clone, Deserialize, Serialize)]
 #[serde(transparent)]
-pub struct Secret(pub String);
+pub struct Secret(
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")] pub String,
+);
 
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -12,7 +14,7 @@ impl fmt::Debug for Secret {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(PartialEq, Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hysteria2ClientConfig {
     pub password: Secret,
@@ -46,7 +48,7 @@ impl Hysteria2ClientConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(PartialEq, Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Obfuscation {
     Salamander { password: Secret },
@@ -60,7 +62,7 @@ impl Obfuscation {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(PartialEq, Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HoppingConfig {
     pub ports: String,
@@ -134,10 +136,10 @@ fn default_heartbeat() -> u64 {
     10
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(PartialEq, Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct TuicClientConfig {
-    pub uuid: Secret,
+pub struct TuicClientConfig<U = Secret> {
+    pub uuid: U,
     pub password: Secret,
     #[serde(default)]
     pub udp_relay_mode: TuicUdpMode,
@@ -147,7 +149,19 @@ pub struct TuicClientConfig {
     pub udp_enabled: bool,
 }
 
+pub type ResolvedTuicClientConfig = TuicClientConfig<crate::config::Compiled<[u8; 16]>>;
 impl TuicClientConfig {
+    pub(crate) fn resolve(self) -> io::Result<ResolvedTuicClientConfig> {
+        let uuid = self.uuid_bytes()?;
+        Ok(TuicClientConfig {
+            uuid: crate::config::Compiled::new(self.uuid.0, uuid),
+            password: self.password,
+            udp_relay_mode: self.udp_relay_mode,
+            heartbeat_interval_secs: self.heartbeat_interval_secs,
+            udp_enabled: self.udp_enabled,
+        })
+    }
+
     pub fn uuid_bytes(&self) -> io::Result<[u8; 16]> {
         if !matches!(self.uuid.0.len(), 32 | 36) {
             return Err(io::Error::new(
@@ -161,6 +175,11 @@ impl TuicClientConfig {
     }
     pub fn validate(&self) -> io::Result<()> {
         self.uuid_bytes()?;
+        self.validate_heartbeat()
+    }
+}
+impl<U> TuicClientConfig<U> {
+    pub(crate) fn validate_heartbeat(&self) -> io::Result<()> {
         if !(1..=30).contains(&self.heartbeat_interval_secs) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

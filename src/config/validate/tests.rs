@@ -5,7 +5,7 @@ use crate::dns::IpStrategy;
 
 #[test]
 fn websocket_early_data_validation_reaches_clients_and_every_server_target() {
-    use crate::tcp::{
+    use crate::tcp_factory::{
         tcp_client_handler_factory::create_tcp_client_handler,
         tcp_server_handler_factory::create_tcp_server_handler,
     };
@@ -129,7 +129,7 @@ async fn sudoku_mask_walkers_reach_certificates_rules_clients_and_fake_dns_targe
     std::fs::write(&key, certificate.signing_key.serialize_pem()).unwrap();
     let mut configs: Vec<Config> = serde_json::from_value(json!([{
         "address":"0.0.0.0:1080", "rules":"block-all",
-        "protocol":{"type":"sudoku_mask","protocol":{"type":"tls","default_target":{
+        "protocol":{"type":"sudoku_mask","protocol":{"type":"tls","default_tls_target":{
             "cert":cert, "key":key,
             "protocol":{"type":"socks"},
             "override_rules":[{"masks":"0.0.0.0/0","action":"allow",
@@ -253,7 +253,7 @@ fn sudoku_mask_rejects_non_tcp_transports_even_inside_xhttp() {
     let servers = [
         mask.clone(),
         json!({"type":"xhttp","protocol":mask}),
-        json!({"type":"tls","default_target":{"cert":"unused","key":"unused","protocol":mask}}),
+        json!({"type":"tls","default_tls_target":{"cert":"unused","key":"unused","protocol":mask}}),
         json!({"type":"websocket","targets":[{"protocol":mask}]}),
     ];
     for protocol in servers {
@@ -264,10 +264,12 @@ fn sudoku_mask_rejects_non_tcp_transports_even_inside_xhttp() {
             .unwrap();
             let error = resolve_server_config(
                 config,
-                &HashMap::new(),
-                &HashMap::new(),
-                &HashMap::new(),
-                GlobalLimits::default(),
+                Scope {
+                    clients: &HashMap::new(),
+                    rules: &HashMap::new(),
+                    pems: &HashMap::new(),
+                    limits: GlobalLimits::default(),
+                },
             )
             .unwrap_err();
             assert!(
@@ -287,7 +289,7 @@ fn sudoku_mask_preserves_sni_and_existing_immediate_child_constraints() {
     .unwrap();
     validate_client_proxy_config(&mut reality, &HashMap::new(), Some("origin.example")).unwrap();
     let resolver = std::sync::Arc::new(crate::resolver::NativeResolver::new());
-    crate::tcp::tcp_client_handler_factory::create_tcp_client_handler(
+    crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_handler(
         crate::config::test_support::Inline::inline(reality),
         &crate::address::NetLocation::from_str("origin.example:443", None).unwrap(),
         resolver,
@@ -312,10 +314,12 @@ fn sudoku_mask_preserves_sni_and_existing_immediate_child_constraints() {
     let protocol = serde_json::from_value(mask(naive.clone())).unwrap();
     let error = resolve_server_proxy_config(
         protocol,
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashMap::new(),
-        GlobalLimits::default(),
+        Scope {
+            clients: &HashMap::new(),
+            rules: &HashMap::new(),
+            pems: &HashMap::new(),
+            limits: GlobalLimits::default(),
+        },
         ServerProtocolContext::Tls,
     )
     .unwrap_err();
@@ -325,7 +329,7 @@ fn sudoku_mask_preserves_sni_and_existing_immediate_child_constraints() {
         "address": "0.0.0.0:1234",
         "protocol": mask(json!({
             "type": "tls",
-            "default_target": {
+            "default_tls_target": {
                 "cert": cert.cert.pem(),
                 "key": cert.signing_key.serialize_pem(),
                 "protocol": naive
@@ -375,7 +379,7 @@ fn sudoku_mask_rejects_inner_server_placements_in_every_target_branch() {
     for protocol in [
         json!({"type":"xhttp","protocol":inner}),
         json!({"type":"websocket","targets":[{"protocol":inner}]}),
-        json!({"type":"tls","default_target":tls_target}),
+        json!({"type":"tls","default_tls_target":tls_target}),
         json!({"type":"tls","tls_targets":{"localhost":tls_target}}),
         json!({"type":"tls","shadowtls_targets":{"localhost":{
             "password":"secret","handshake":{"address":"localhost:443"},"protocol":inner
@@ -383,7 +387,7 @@ fn sudoku_mask_rejects_inner_server_placements_in_every_target_branch() {
         json!({"type":"tls","reality_targets":{"localhost":{
             "private_key":"unused","dest":"localhost:443","protocol":inner
         }}}),
-        json!({"type":"tls","default_target":{
+        json!({"type":"tls","default_tls_target":{
             "protocol":{"type":"xhttp","protocol":inner}
         }}),
     ] {
@@ -394,10 +398,12 @@ fn sudoku_mask_rejects_inner_server_placements_in_every_target_branch() {
             .unwrap();
             let error = resolve_server_config(
                 config,
-                &HashMap::new(),
-                &HashMap::new(),
-                &HashMap::new(),
-                GlobalLimits::default(),
+                Scope {
+                    clients: &HashMap::new(),
+                    rules: &HashMap::new(),
+                    pems: &HashMap::new(),
+                    limits: GlobalLimits::default(),
+                },
             )
             .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
@@ -436,7 +442,7 @@ fn sudoku_mask_outer_prefix_preserves_tls_alpn_validation() {
     let xhttp = json!({"type":"xhttp","http_version":"h2","protocol":{"type":"socks"}});
     let mask = |protocol| json!({"type":"sudoku_mask","protocol":protocol});
     for (alpn, valid) in [(json!(["http/1.1"]), false), (json!(["h2"]), true)] {
-        let tls = json!({"type":"tls","default_target":{
+        let tls = json!({"type":"tls","default_tls_target":{
             "cert":"unused","key":"unused","alpn_protocols":alpn,"protocol":xhttp
         }});
         for protocol in [mask(tls.clone()), mask(mask(tls))] {
@@ -516,12 +522,12 @@ fn ffi_group_support_preserves_selectors_and_controller_error_precedence() {
             .validate_ffi_support()
     };
     validate(json!([{
-        "client_group": "manual", "type": "selector", "client_proxies": ["direct"]
+        "client_group": "manual", "type": "selector", "client_chains": [{"chain":["direct"]}]
     }]))
     .unwrap();
     let automatic = json!({
         "client_group": "auto", "type": "url-test",
-        "url": "http://192.0.2.2/", "client_proxies": ["direct"]
+        "url": "http://192.0.2.2/", "client_chains": [{"chain":["direct"]}]
     });
     let error = validate(json!([automatic.clone()])).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
@@ -570,10 +576,12 @@ fn native_vless_configuration_rejects_ambiguous_vision_and_secrets() {
         let config = serde_json::from_value(value).unwrap();
         let config = resolve_server_proxy_config(
             config,
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            GlobalLimits::default(),
+            Scope {
+                clients: &HashMap::new(),
+                rules: &HashMap::new(),
+                pems: &HashMap::new(),
+                limits: GlobalLimits::default(),
+            },
             ServerProtocolContext::Stream,
         )?;
         Ok::<_, std::io::Error>(config)
@@ -676,7 +684,7 @@ fn server_secrets_must_be_nonempty() {
     }
     let protocol = ServerProxyConfig::Shadowsocks {
         config: ShadowsocksConfig::Aead2022 {
-            cipher: "aes-128-gcm".try_into().unwrap(),
+            cipher: "aes-128-gcm".parse().unwrap(),
             key_bytes: vec![0; 1].into_boxed_slice(),
             identity_keys: Vec::new(),
         },
@@ -688,7 +696,7 @@ fn server_secrets_must_be_nonempty() {
 #[test]
 fn shadowsocks_identity_keys_validate_programmatic_clients_and_reject_servers() {
     for cipher in ["aes-128-gcm", "aes-256-gcm", "chacha20-poly1305"] {
-        let cipher: crate::shadowsocks::ShadowsocksCipher = cipher.try_into().unwrap();
+        let cipher: crate::shadowsocks::ShadowsocksCipher = cipher.parse().unwrap();
         let required = cipher.key_len();
         for (user_len, identity_len) in [
             (required, 0),
@@ -801,10 +809,12 @@ fn server_protocol_context_enforces_transport_and_termination() {
             let protocol = serde_json::from_value(value.clone()).unwrap();
             let result = resolve_server_proxy_config(
                 protocol,
-                &HashMap::new(),
-                &HashMap::new(),
-                &HashMap::new(),
-                GlobalLimits::default(),
+                Scope {
+                    clients: &HashMap::new(),
+                    rules: &HashMap::new(),
+                    pems: &HashMap::new(),
+                    limits: GlobalLimits::default(),
+                },
                 context,
             );
             assert_eq!(result.is_ok(), context == valid_context);
@@ -1028,10 +1038,12 @@ fn hybrid_only_rejects_vision_and_tuic_early_handshakes() {
         let server: ServerProxyConfig = serde_json::from_value(protocol).unwrap();
         let error = resolve_server_proxy_config(
             server,
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            GlobalLimits::default(),
+            Scope {
+                clients: &HashMap::new(),
+                rules: &HashMap::new(),
+                pems: &HashMap::new(),
+                limits: GlobalLimits::default(),
+            },
             ServerProtocolContext::Stream,
         )
         .unwrap_err();
@@ -1056,10 +1068,12 @@ fn hybrid_only_rejects_vision_and_tuic_early_handshakes() {
     assert!(
         resolve_server_config(
             server,
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            GlobalLimits::default(),
+            Scope {
+                clients: &HashMap::new(),
+                rules: &HashMap::new(),
+                pems: &HashMap::new(),
+                limits: GlobalLimits::default()
+            },
         )
         .unwrap_err()
         .to_string()
@@ -1403,16 +1417,16 @@ async fn test_recursive_certificate_embedding() {
 - address: "0.0.0.0:443"
   transport: quic
   quic_settings:
-    cert: "{}/quic.crt"
-    key: "{}/quic.key"
+    cert: '{}/quic.crt'
+    key: '{}/quic.key'
   protocol:
     type: tls
-    sni_targets:
+    tls_targets:
       "example.com":
-        cert: "{}/server.crt"
-        key: "{}/server.key"
+        cert: '{}/server.crt'
+        key: '{}/server.key'
         client_ca_certs:
-          - "{}/ca.crt"
+          - '{}/ca.crt'
         protocol:
           type: websocket
           targets:
@@ -1425,8 +1439,8 @@ async fn test_recursive_certificate_embedding() {
       "shadow.com":
         password: "shadowpass"
         handshake:
-          cert: "{}/shadow.crt"
-          key: "{}/shadow.key"
+          cert: '{}/shadow.crt'
+          key: '{}/shadow.key'
         protocol:
           type: socks
   rules:
@@ -1436,12 +1450,12 @@ async fn test_recursive_certificate_embedding() {
         - address: "proxy.example.com:443"
           transport: quic
           quic_settings:
-            cert: "{}/client-quic.crt"
-            key: "{}/client-quic.key"
+            cert: '{}/client-quic.crt'
+            key: '{}/client-quic.key'
           protocol:
             type: tls
-            cert: "{}/client.crt"
-            key: "{}/client.key"
+            cert: '{}/client.crt'
+            key: '{}/client.key'
             protocol:
               type: http
 "#,
@@ -2637,5 +2651,88 @@ async fn test_server_dns_unknown_group_ref() {
         err.contains("nonexistent-dns"),
         "error should mention group name: {}",
         err
+    );
+}
+
+#[test]
+fn tun_unknown_dns_group_error_names_tun_config() {
+    use serde_json::json;
+
+    let configs = serde_json::from_value(json!([{
+        "device_fd": 123,
+        "dns": { "servers": "missing-dns-group" }
+    }]))
+    .unwrap();
+    let error = match crate::config::create_server_configs(configs) {
+        Ok(_) => panic!("expected unknown dns_group error"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.to_string(),
+        "unknown dns_group in TUN config: 'missing-dns-group'"
+    );
+}
+
+#[test]
+fn empty_fingerprints_warning_goes_to_stderr() {
+    use serde_json::json;
+
+    const CHILD_ENV: &str = "SHOES_TEST_FINGERPRINT_WARNING_CHILD";
+    const TEST_NAME: &str = "config::validate::tests::empty_fingerprints_warning_goes_to_stderr";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let configs = serde_json::from_value(json!([{
+            "address": "127.0.0.1:0",
+            "protocol": { "type": "socks" },
+            "rules": [{
+                "masks": "0.0.0.0/0",
+                "action": "allow",
+                "client_chain": [{
+                    "address": "127.0.0.1:443",
+                    "protocol": {
+                        "type": "tls",
+                        "server_fingerprints": [],
+                        "protocol": { "type": "socks" }
+                    }
+                }]
+            }]
+        }]))
+        .unwrap();
+        crate::config::create_server_configs(configs).expect("config compiles");
+        return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([TEST_NAME, "--exact", "--nocapture"])
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains("WARNING:"), "warning on stdout: {stdout}");
+    assert!(
+        stderr.contains("WARNING: Server fingerprints provided but empty, defaulting to 'any'"),
+        "warning missing on stderr: {stderr}"
+    );
+}
+
+#[test]
+fn invalid_reality_key_fails_during_client_compilation() {
+    let protocol = serde_json::json!({"type": "reality", "public_key": "invalid", "sni_hostname": "example.com", "protocol": {"type": "socks"}});
+    let client =
+        serde_json::from_value(serde_json::json!({"address":"127.0.0.1:443","protocol":protocol}))
+            .unwrap();
+    let error =
+        resolve_client_config(client, None, &HashMap::new(), GlobalLimits::default()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        crate::reality::decode_public_key("invalid")
+            .unwrap_err()
+            .to_string()
     );
 }

@@ -38,10 +38,10 @@
 //! - 0x01: IPv6 (16 bytes)
 //! - 0x02: Domain (1 byte length + domain)
 
-mod socks_addr;
-pub mod uot_common;
+mod packet_address;
 mod uot_v1_server_stream;
 
+pub(crate) use packet_address::PacketAddress;
 pub use uot_v1_server_stream::{SocksPacketAddrStream, UotV1ServerStream};
 
 /// UoT V2 connect mode stream - identical format to VlessMessageStream (length-prefixed u16be + data)
@@ -52,3 +52,6 @@ pub const UOT_V1_MAGIC_ADDRESS: &str = "sp.udp-over-tcp.arpa";
 
 /// Magic address used to signal UoT V2 mode (optional connect mode)
 pub const UOT_V2_MAGIC_ADDRESS: &str = "sp.v2.udp-over-tcp.arpa";
+
+#[cfg(test)]
+mod wire_vectors;

@@ -42,7 +42,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 `licenses/dependencies.txt` reproduces the license texts and attributions for
 Shoes' production and build dependencies, including transitive dependencies
 across all target platforms. A given binary may link only a subset of them.
-The release tarballs include this bundle and the additional GotaTun and
+The release tarballs and Windows ZIP include this bundle and the additional GotaTun and
 anytls-rs notices below. Applications embedding Shoes' native libraries must
 also distribute these notices and corresponding source information.
 
@@ -63,8 +63,8 @@ clarifications, without replacing the existing bundle.
 `about.toml` records the license choices and verified clarifications. CI checks
 that regeneration is clean and that every production/build dependency appears.
 `scripts/check-release-notices.py <artifact>` checks the exact notice bytes in
-a release tarball. The binary release workflow (`.github/workflows/build.yml`)
-invokes it before uploading tarballs. Do not remove the bundle when redistributing.
+a release archive. The binary release workflow (`.github/workflows/build.yml`)
+invokes it before uploading archives. Do not remove the bundle when redistributing.
 
 ## Rust Standard Library
 
@@ -83,12 +83,13 @@ Source: https://github.com/rust-lang/rust/tree/1.100.1/library.
 
 ## MIPS C Runtime
 
-The static MIPS executables include musl 1.2.5 from the OpenWrt 25.12.6
-ath79 (big-endian) and ramips/mt7621 (little-endian) toolchains. `licenses/musl-1.2.5.txt` reproduces its `COPYRIGHT` and
+The static MIPS executables include musl 1.2.5 from the OpenWrt 25.12.7
+`ath79/generic` (big-endian) and `ramips/mt7621` (little-endian) toolchains.
+`licenses/musl-1.2.5.txt` reproduces its `COPYRIGHT` and
 copyright, permission, and redistribution notice blocks from the upstream
 source files, including third-party math and sorting code. The source is
 available at https://musl.libc.org/releases/musl-1.2.5.tar.gz; OpenWrt's
-patches are at https://github.com/openwrt/openwrt/tree/v25.12.6/toolchain/musl/patches.
+patches are at https://github.com/openwrt/openwrt/tree/v25.12.7/toolchain/musl/patches.
 
 Each also links GCC 14.3.0 runtime and unwinder code under
 GPL-3.0-or-later WITH GCC-exception-3.1. The GCC Runtime Library Exception

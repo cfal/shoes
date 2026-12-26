@@ -60,17 +60,21 @@ impl AnyTlsClientHandler {
         &self,
         transport: ClientTransport<'_>,
         destination: NetLocation,
-    ) -> std::io::Result<(OpeningSession, AnyTlsStream)> {
+    ) -> std::io::Result<(
+        OpeningSession,
+        AnyTlsStream,
+        Arc<dyn crate::tcp::carrier_dialer::CarrierDialer>,
+    )> {
         if let Some(session) = self.pool.take(transport.route.route_key()) {
             let opening = OpeningSession::new(session);
             // Errors may follow queued frames; only None permits a fresh transport.
             if let Some(stream) = opening.session.try_open_stream(destination.clone()).await? {
-                return Ok((opening, stream));
+                return Ok((opening, stream, transport.route));
             }
         }
         let opening = self.create(transport.open.await?).await?;
         let stream = opening.session.open_stream(destination).await?;
-        Ok((opening, stream))
+        Ok((opening, stream, transport.route))
     }
 
     async fn create(&self, transport: Box<dyn AsyncStream>) -> std::io::Result<OpeningSession> {
@@ -117,8 +121,7 @@ impl TcpClientHandler for AnyTlsClientHandler {
         target: ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
         validate_destination(target.location())?;
-        let route = transport.route.clone();
-        let (opening, stream) = self.open_stream(transport, target.into_location()).await?;
+        let (opening, stream, route) = self.open_stream(transport, target.into_location()).await?;
         stream.attach_pool(&self.pool, route);
         opening.disarm();
         Ok(TcpClientSetupResult {
@@ -133,8 +136,8 @@ impl TcpClientHandler for AnyTlsClientHandler {
         target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
         self.validate_udp(&target)?;
-        let route = transport.route.clone();
-        let (opening, mut stream) = self.open_stream(transport, Self::udp_destination()).await?;
+        let (opening, mut stream, route) =
+            self.open_stream(transport, Self::udp_destination()).await?;
         Self::write_udp_request(&mut stream, &target).await?;
         stream.attach_pool(&self.pool, route);
         opening.disarm();

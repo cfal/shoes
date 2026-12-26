@@ -36,7 +36,7 @@ pub(super) fn wrap_xhttp(
                 } else if version == "reality" {
                     &mut protocol["reality_targets"]["localhost"]["protocol"]
                 } else {
-                    &mut protocol["default_target"]["protocol"]
+                    &mut protocol["default_tls_target"]["protocol"]
                 };
             } else if protocol["type"] == "reality" {
                 protocol = &mut protocol["protocol"];
@@ -106,7 +106,7 @@ async fn wrapped_case(
         ("none".into(), "none".into())
     };
     let (server_kind, client_kind) = peer_roles(peer, peer_client);
-    let (cover, connector, mut cover_task) = tls_echo(false).await;
+    let (cover, connector, mut cover_task) = tls_echo(false, transport).await;
     let (target, _, mut target_task) = echo().await;
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
@@ -152,7 +152,7 @@ async fn wrapped_case(
     let data: Vec<_> = (0..32769).map(|n| (n % 251) as u8).collect();
     for _ in 0..2 {
         if vision {
-            let result = timeout(LIMIT, async {
+            let result = timeout(HANG_LIMIT, async {
                 let socket = socks_connect(client_port, cover).await?;
                 let mut stream = connector
                     .connect("localhost".try_into().unwrap(), socket)
@@ -207,7 +207,7 @@ async fn wrapped_case(
     let destination = (std::net::Ipv4Addr::LOCALHOST, udp.local_addr().port()).into();
     for _ in 0..2 {
         let association = timeout(
-            LIMIT,
+            HANG_LIMIT,
             Socks5UdpAssociation::connect("127.0.0.1", client_port),
         )
         .await

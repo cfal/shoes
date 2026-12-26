@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 
 #[test]
 fn file_logging_check_drains_without_enabling_stderr_or_leaking_credentials() {
@@ -6,7 +7,7 @@ fn file_logging_check_drains_without_enabling_stderr_or_leaking_credentials() {
     let config = directory.path().join("config.yaml");
     let log = directory.path().join("check.log");
     let secret = "d55f24e6-5508-4fce-aeaf-858613a97e47";
-    std::fs::write(&config, format!("- address: '127.0.0.1:0'\n  protocol:\n    type: vmess\n    cipher: aes-128-gcm\n    user_id: {secret}\n    force_aead: true\n")).unwrap();
+    std::fs::write(&config, format!("- address: '127.0.0.1:0'\n  protocol:\n    type: vmess\n    cipher: aes-128-gcm\n    user_id: {secret}\n  rules:\n    - conditions: {{ip_cidr: [192.0.2.0/24]}}\n      no_resolve: true\n      action: block\n")).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
         .args(["check", "-t", "1", "-l"])
         .arg(&log)
@@ -21,7 +22,7 @@ fn file_logging_check_drains_without_enabling_stderr_or_leaking_credentials() {
     );
     assert!(output.stderr.is_empty());
     let contents = std::fs::read_to_string(log).unwrap();
-    assert!(contents.contains("force_aead"));
+    assert!(contents.contains("block rule with no_resolve"));
     assert!(!contents.contains(secret));
 }
 
@@ -60,7 +61,7 @@ async fn file_logging_flushes_both_sinks_on_sigterm() {
     std::thread::scope(|scope| {
         let pid = process.child.id();
         scope.spawn(|| tx.send(process.child.wait().unwrap()).unwrap());
-        let status = rx.recv_timeout(Duration::from_secs(8));
+        let status = rx.recv_timeout(HANG_LIMIT);
         if status.is_err() {
             unsafe {
                 libc::kill(pid as i32, libc::SIGKILL);

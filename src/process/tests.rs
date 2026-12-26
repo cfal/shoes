@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 
 #[cfg(unix)]
 use hickory_resolver::proto::{
@@ -108,7 +109,7 @@ async fn ntp_initial_sync_precedes_deferred_certificate_binds() {
     let error = running.start(&mut candidate).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
     assert!(error.to_string().contains("HTTP-01 bind"), "{error}");
-    tokio::time::timeout(Duration::from_secs(1), ntp.recv_from(&mut packet))
+    tokio::time::timeout(HANG_LIMIT, ntp.recv_from(&mut packet))
         .await
         .unwrap()
         .unwrap();
@@ -121,7 +122,7 @@ async fn network_reconciliation_does_not_cancel_inflight_refresh() {
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let cache = root.join("cache");
@@ -212,7 +213,7 @@ async fn reconnect_loop_defers_offline_reload_and_accepts_repairs_after_failed_s
     }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.json");
         let unix = directory.path().join("listener.sock");
@@ -435,7 +436,7 @@ async fn reconnect_restarts_certificate_workers_retired_by_a_rejected_candidate(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn challenge(address: std::net::SocketAddr) {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
             stream
                 .write_all(b"GET / HTTP/1.1\r\nHost: proxy.test\r\n\r\n")
@@ -506,7 +507,7 @@ async fn reconnect_restarts_certificate_workers_retired_by_a_rejected_candidate(
         .await
         .unwrap();
     let mut response = String::new();
-    tokio::time::timeout(Duration::from_secs(2), queued.read_to_string(&mut response))
+    tokio::time::timeout(HANG_LIMIT, queued.read_to_string(&mut response))
         .await
         .unwrap()
         .unwrap();
@@ -527,7 +528,7 @@ async fn recovery_retry_restores_runtime_before_dns_bootstrap() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_util::task::AbortOnDropHandle;
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let dns_address = dns.local_addr().unwrap();
         let (observed, mut observations) = mpsc::unbounded_channel();
@@ -727,7 +728,7 @@ async fn repair_reload_restores_runtime_and_checks_underlay_before_publication()
     use std::sync::{Arc, atomic::Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.json");
         let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -880,7 +881,7 @@ async fn reconnect_uses_memory_and_cancels_current_and_draining_connections() {
         return;
     }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0).await.unwrap();
         let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let listen = reserved.local_addr().unwrap();
@@ -1019,43 +1020,58 @@ async fn validation_errors_preserve_io_kind_and_file_context() {
 #[tokio::test]
 async fn unchanged_tcp_socket_queues_connections_between_generations() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
-        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = reservation.local_addr().unwrap();
-        drop(reservation);
-        std::fs::write(
-            &path,
-            format!("- address: '{address}'\n  protocol: {{type: socks}}\n"),
-        )
-        .unwrap();
-        let paths = [path.to_str().unwrap().to_owned()];
-        let mut previous = prepare(&paths, None).await.unwrap();
-        let mut running = RunningServers::default();
-        running.start(&mut previous).await.unwrap();
-        let mut next = prepare(&paths, Some(&previous.dns)).await.unwrap();
-        next.tcp = TcpListeners::prepare(&next.validated.configs, &previous.tcp, &[]).unwrap();
-        running.stop().await;
-        previous.tcp.retain_shared(&next.tcp);
-        let mut queued = tokio::net::TcpStream::connect(address).await.unwrap();
-        queued.write_all(&[5, 1, 0]).await.unwrap();
-        drop(previous);
-        assert!(std::net::TcpListener::bind(address).is_err());
-        running.start(&mut next).await.unwrap();
-        let mut response = [0; 2];
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), queued.read_exact(&mut response))
-                .await
-                .is_err()
-        );
-        next.tcp.activate();
-        queued.read_exact(&mut response).await.unwrap();
-        assert_eq!(response, [5, 0]);
-        drop(queued);
-        running.shutdown(&[&next]).await.unwrap();
-        drop(next);
-        crate::socket_util::new_tcp_listener(address, 128, None).unwrap();
+        let attempt = || async {
+            let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = reservation.local_addr().unwrap();
+            std::fs::write(
+                &path,
+                format!("- address: '{address}'\n  protocol: {{type: socks}}\n"),
+            )
+            .unwrap();
+            let paths = [path.to_str().unwrap().to_owned()];
+            let mut previous = prepare(&paths, None).await.unwrap();
+            let mut running = RunningServers::default();
+            drop(reservation);
+            if let Err(error) = running.start(&mut previous).await {
+                running.shutdown(&[&previous]).await.unwrap();
+                return Err(error);
+            }
+            let mut next = prepare(&paths, Some(&previous.dns)).await.unwrap();
+            next.tcp = TcpListeners::prepare(&next.validated.configs, &previous.tcp, &[]).unwrap();
+            running.stop().await;
+            previous.tcp.retain_shared(&next.tcp);
+            let mut queued = tokio::net::TcpStream::connect(address).await.unwrap();
+            queued.write_all(&[5, 1, 0]).await.unwrap();
+            drop(previous);
+            assert!(std::net::TcpListener::bind(address).is_err());
+            running.start(&mut next).await.unwrap();
+            let mut response = [0; 2];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), queued.read_exact(&mut response))
+                    .await
+                    .is_err()
+            );
+            next.tcp.activate();
+            queued.read_exact(&mut response).await.unwrap();
+            assert_eq!(response, [5, 0]);
+            drop(queued);
+            running.shutdown(&[&next]).await.unwrap();
+            drop(next);
+            crate::socket_util::new_tcp_listener(address, 128, None).map(drop)
+        };
+        let mut retries = 3;
+        loop {
+            match attempt().await {
+                Ok(()) => break,
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse && retries > 0 => {
+                    retries -= 1;
+                }
+                Err(error) => panic!("TCP listener bind failed: {error}"),
+            }
+        }
     })
     .await
     .unwrap();
@@ -1192,7 +1208,7 @@ async fn unix_listener_survives_handler_change_and_activation_rollback() -> io::
         Ok((metadata.dev(), metadata.ino(), metadata.mode()))
     }
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for reject in [false, true] {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("config.json");
@@ -1347,7 +1363,7 @@ async fn wireguard_region_rotation_preserves_live_flows_and_rolls_back() {
         );
         return;
     }
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         // Keep all three remote peers alive independently of the reloading client.
         let reservations = [(); 3].map(|_| std::net::UdpSocket::bind("0.0.0.0:0").unwrap());
         let ports = reservations
@@ -1481,7 +1497,7 @@ async fn wireguard_region_rotation_preserves_live_flows_and_rolls_back() {
 async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for shutdown in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("config.yaml");
@@ -1495,9 +1511,6 @@ async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
             let mut running = RunningServers::default();
             running.start(&mut previous).await.unwrap();
 
-            let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = reservation.local_addr().unwrap();
-            drop(reservation);
             let unix_path = directory.path().join("listener.sock");
             std::fs::write(
                 &path,
@@ -1505,7 +1518,7 @@ async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
                     {"dns_group":"candidate", "dns_servers":"udp://127.0.0.1:9", "fake_ip":{
                         "state_file":directory.path().join("state.json"), "max_entries":16
                     }},
-                    {"address":address.to_string(), "protocol":{"type":"socks"},
+                    {"address":"127.0.0.1:0", "protocol":{"type":"socks"},
                      "dns":{"servers":"candidate"}},
                     {"path":unix_path, "protocol":{"type":"socks"},
                      "dns":{"servers":"candidate"}}
@@ -1521,6 +1534,9 @@ async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
             running.stop().await;
             previous.tcp.retain_shared(&candidate.tcp);
             running.start(&mut candidate).await.unwrap();
+            let automatic = candidate.tcp.automatic_addresses();
+            assert_eq!(automatic.len(), 1);
+            let address = automatic[0];
             let mut tcp = tokio::net::TcpStream::connect(address).await.unwrap();
             let mut unix = tokio::net::UnixStream::connect(&unix_path).await.unwrap();
             // Pipelined negotiation would open a lease-owning DNS stream without the gate.
@@ -1576,7 +1592,7 @@ async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
 
 #[tokio::test]
 async fn activation_discards_candidate_identity_events_but_preserves_reload_events() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("config.yaml");
         let cert = directory.path().join("cert.pem");
@@ -1714,7 +1730,7 @@ async fn rejected_candidate_and_recovery_watches_exclude_managed_caches() {
         Some(&root),
     );
     // FSEvents can deliver fixture-creation events after watch registration.
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         std::fs::write(&config, "ready").unwrap();
         changes.recv().await.unwrap();
         while tokio::time::timeout(Duration::from_millis(100), watches.changed(&mut changes))
@@ -1731,7 +1747,7 @@ async fn rejected_candidate_and_recovery_watches_exclude_managed_caches() {
             .is_err()
     );
     std::fs::write(&config, "changed").unwrap();
-    tokio::time::timeout(Duration::from_secs(3), watches.changed(&mut changes))
+    tokio::time::timeout(HANG_LIMIT, watches.changed(&mut changes))
         .await
         .unwrap();
 }
@@ -1931,9 +1947,15 @@ async fn fake_dns_terminal_shutdown_closes_all_registries_after_checkpoint_error
         let _owned = owned;
         std::future::pending::<()>().await;
     }));
+    let candidate = registries.pop().unwrap();
+    let current = registries.pop().unwrap();
+    let mut live = LiveServers {
+        running,
+        current,
+        candidate: Some(candidate),
+    };
     assert!(
-        running
-            .shutdown(&[&registries[0], &registries[1]])
+        live.shutdown(&mut crate::desktop::NetworkSession::default())
             .await
             .is_err()
     );
@@ -1983,4 +2005,35 @@ async fn preparation_preserves_ipv6_scope_ids_and_port_ranges() {
             "[fe80::1%2]:8081".parse().unwrap()
         ]
     );
+}
+
+#[test]
+fn supervisor_preserves_shutdown_error_precedence() {
+    let failed = || Err(io::Error::other("cleanup"));
+    assert!(finish_supervision(Ok(()), Ok(())).is_ok());
+    assert_eq!(
+        finish_supervision(Ok(()), failed())
+            .unwrap_err()
+            .to_string(),
+        "cleanup"
+    );
+    for cleanup in [Ok(()), failed()] {
+        let error = io::Error::from(io::ErrorKind::Interrupted);
+        assert_eq!(
+            finish_supervision(Err(error.into()), cleanup)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+    for cleanup in [Ok(()), failed()] {
+        let expected = format!("controller activation failed: refused; shutdown: {cleanup:?}");
+        let reason = SupervisorError::WithCleanup("controller activation failed: refused".into());
+        assert_eq!(
+            finish_supervision(Err(reason), cleanup)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+    }
 }

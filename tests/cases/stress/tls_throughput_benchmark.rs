@@ -45,7 +45,7 @@ async fn tls_client(
     }
 
     let config = Arc::new(
-        rustls::ClientConfig::builder()
+        shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
             .with_root_certificates(root_store)
             .with_no_client_auth(),
     );

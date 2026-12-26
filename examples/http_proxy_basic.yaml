@@ -16,7 +16,7 @@
 - address: "0.0.0.0:8443"
   protocol:
     type: tls
-    default_target:
+    default_tls_target:
       cert: "cert.pem"
       key: "key.pem"
       protocol:
@@ -28,7 +28,7 @@
 - address: "0.0.0.0:9443"
   protocol:
     type: tls
-    default_target:
+    default_tls_target:
       cert: "server-cert.pem"
       key: "server-key.pem"
       client_ca_certs:

@@ -53,7 +53,7 @@ impl Transport {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(PartialEq, Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TcpConfig {
     #[serde(default = "default_true")]
@@ -66,7 +66,8 @@ impl Default for TcpConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerQuicConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate_source: Option<String>,
@@ -78,21 +79,37 @@ pub struct ServerQuicConfig {
     )]
     pub key_exchange_groups: super::tls::TlsKeyExchangeGroups,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub cert: String,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub key: String,
     #[serde(alias = "alpn_protocol", default)]
     pub alpn_protocols: NoneOrSome<String>,
     #[serde(alias = "client_ca_cert", default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub client_ca_certs: NoneOrSome<String>,
     #[serde(alias = "client_fingerprint", default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub client_fingerprints: NoneOrSome<String>,
     // num_endpoints of 0 will use the number of threads as the default value.
     #[serde(default)]
     pub num_endpoints: usize,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+impl std::fmt::Debug for ServerQuicConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerQuicConfig")
+            .field("num_endpoints", &self.num_endpoints)
+            .field("alpn_protocols", &self.alpn_protocols)
+            .field("key", &"<redacted>")
+            .field("cert", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ClientQuicConfig {
     #[serde(
         default,
@@ -102,15 +119,29 @@ pub struct ClientQuicConfig {
     #[serde(default = "default_true")]
     pub verify: bool,
     #[serde(alias = "server_fingerprint", default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub server_fingerprints: NoneOrSome<String>,
     #[serde(default)]
     pub sni_hostname: NoneOrOne<String>,
     #[serde(alias = "alpn_protocol", default)]
     pub alpn_protocols: NoneOrSome<String>,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub key: Option<String>,
     #[serde(default)]
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub cert: Option<String>,
+}
+
+impl std::fmt::Debug for ClientQuicConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientQuicConfig")
+            .field("verify", &self.verify)
+            .field("alpn_protocols", &self.alpn_protocols)
+            .field("key", &"<redacted>")
+            .field("cert", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ClientQuicConfig {

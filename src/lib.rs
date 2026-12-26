@@ -38,6 +38,7 @@
 // This module tree backs both the shoes binary, through `cli`, and FFI/mobile
 // integration.
 mod address;
+mod address_codec;
 mod anytls;
 mod async_stream;
 mod atomic;
@@ -53,11 +54,13 @@ mod copy_bidirectional_message;
 mod crypto;
 mod desktop;
 pub mod dns;
+mod drain;
+mod fallback;
 mod file_watcher;
 mod h2mux;
 mod http2;
 mod http_handler;
-mod hysteria2_server;
+mod hysteria2;
 mod listener_tasks;
 mod mixed_handler;
 mod naiveproxy;
@@ -66,6 +69,7 @@ mod ntp;
 mod option_util;
 mod port_forward_handler;
 mod prepend_stream;
+mod private_file;
 mod process;
 mod quic_client;
 mod quic_endpoint;
@@ -87,20 +91,34 @@ mod slide_buffer;
 mod snell;
 mod sniff;
 mod socket_policy;
+#[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
+#[cfg_attr(
+    all(feature = "ffi", not(any(target_os = "android", target_os = "ios"))),
+    allow(
+        dead_code,
+        reason = "Desktop FFI builds omit mobile socket protection callers"
+    )
+)]
+mod socket_protector;
 mod socket_util;
 mod socks5_udp_relay;
 mod socks_handler;
+mod special_destination;
 #[cfg(target_os = "linux")]
 mod splice;
+#[cfg(test)]
+mod stream_contract;
 mod stream_reader;
 mod sudoku_mask;
 mod sync_adapter;
 mod tcp;
+mod tcp_factory;
 mod thread_util;
+mod tls;
 mod tls_client_handler;
 mod tls_server_handler;
 mod trojan_handler;
-mod tuic_server;
+mod tuic;
 mod udp_fragments;
 mod uot;
 mod util;
@@ -115,6 +133,10 @@ pub mod cli;
 
 /// Configuration types.
 pub mod config;
+
+/// Invariant checks for the fuzz targets.
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
 
 /// Multi-output logging infrastructure.
 pub mod logging;
@@ -132,3 +154,9 @@ pub(crate) mod wireguard;
 #[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
 pub mod ffi;
 mod xhttp;
+
+#[cfg(test)]
+mod wire_vectors;
+
+#[cfg(test)]
+mod relay_contract;

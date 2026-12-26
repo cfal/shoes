@@ -34,7 +34,7 @@ use crate::async_stream::{
 };
 use crate::client_proxy_selector::{ClientProxySelector, IngressTarget};
 use crate::resolver::Resolver;
-use crate::util::allocate_vec;
+use crate::util::{SHUTDOWN_TIMEOUT, allocate_vec};
 
 /// Timeout for inactive sessions
 const SESSION_TIMEOUT_SECS: u64 = 200;
@@ -64,7 +64,6 @@ const MAX_STARTUP_PACKETS: usize = MAX_PENDING_CREATES * MAX_STARTUP_PACKETS_PER
 const MAX_STARTUP_BYTES: usize = MAX_PENDING_CREATES * MAX_UDP_PACKET_SIZE;
 const MAX_PENDING_SHUTDOWNS: usize = 16;
 const SESSION_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often to check if pings are needed
@@ -307,10 +306,11 @@ impl ServerStream {
             Self::Session(stream) => stream.peer_addr(),
         }
     }
-    fn supports_hostname_source(&self) -> bool {
+    fn requires_ip_reply(&self, fake_dns: bool) -> bool {
         match self {
-            Self::Targeted(stream) => stream.supports_hostname_source(),
-            Self::Session(_) => true,
+            Self::Targeted(stream) => !fake_dns || !stream.supports_hostname_source(),
+            // XUDP labels replies from its own route table.
+            Self::Session(_) => false,
         }
     }
 
@@ -1218,8 +1218,7 @@ impl<'a> UdpRouter<'a> {
 
         let selector = Arc::clone(&self.selector);
         let resolver = Arc::clone(&self.resolver);
-        let require_ip_reply =
-            !selector.fake_dns_enabled() || !self.server.supports_hostname_source();
+        let require_ip_reply = self.server.requires_ip_reply(selector.fake_dns_enabled());
 
         let source = self.server.peer_addr();
         let future: SessionCreateFuture = Box::pin(async move {

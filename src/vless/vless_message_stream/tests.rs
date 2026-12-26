@@ -1,7 +1,7 @@
 use super::*;
 use crate::async_stream::AsyncShutdownMessageExt;
 use futures::{future::poll_fn, poll};
-use std::time::Duration;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::time::timeout;
 
@@ -9,7 +9,7 @@ async fn read(stream: &mut VlessMessageStream<DuplexStream>, capacity: usize) ->
     let mut bytes = vec![0; capacity];
     let mut buffer = ReadBuf::new(&mut bytes);
     timeout(
-        Duration::from_secs(5),
+        HANG_LIMIT,
         poll_fn(|cx| Pin::new(&mut *stream).poll_read_message(cx, &mut buffer)),
     )
     .await
@@ -23,7 +23,7 @@ async fn write(stream: &mut VlessMessageStream<DuplexStream>, bytes: &[u8]) -> R
 
 #[tokio::test]
 async fn fragmented_header_and_body_preserve_coalesced_next_message() {
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         let wire = b"\x00\x03abc\x00\x02de";
         for split in 1..5 {
             let (io, mut peer) = duplex(32);
@@ -45,7 +45,7 @@ async fn fragmented_header_and_body_preserve_coalesced_next_message() {
 
 #[tokio::test]
 async fn truncated_header_or_body_reports_unexpected_eof() {
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         let wire = b"\x00\x03abc";
         for end in 1..wire.len() {
             let (io, mut peer) = duplex(32);
@@ -95,7 +95,7 @@ async fn initial_data_limit_rejects_without_overwriting_buffered_frame() {
 
 #[tokio::test]
 async fn oversized_write_does_not_poison_maximum_frame_or_following_message() {
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         let (io, mut peer) = duplex(7);
         let mut stream = VlessMessageStream::new(io);
         let payload: Vec<_> = (0..65535).map(|index| index as u8).collect();
@@ -129,7 +129,7 @@ async fn oversized_write_does_not_poison_maximum_frame_or_following_message() {
 
 #[tokio::test]
 async fn cancelled_backpressured_write_resumes_without_duplication_and_shutdown_flushes() {
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         let (io, mut peer) = duplex(1);
         let mut stream = VlessMessageStream::new(io);
         write(&mut stream, b"abc").await.unwrap();

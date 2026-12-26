@@ -66,7 +66,7 @@ fn prepare(source: &str) -> (crate::config::ValidatedConfigs, Vec<ClientProxyCha
             };
             for chain in client_chains.iter() {
                 chains.push(
-                    crate::tcp::chain_builder::try_build_client_proxy_chain(
+                    crate::tcp_factory::chain_builder::try_build_client_proxy_chain(
                         chain.hops.clone(),
                         resolver.clone(),
                     )

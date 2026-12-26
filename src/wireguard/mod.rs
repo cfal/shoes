@@ -40,7 +40,7 @@ use crate::{
     },
     dns::DnsRegistry,
     ip_stack::driver::{PacketStack, StackHandle},
-    resolver::{NativeResolver, Resolver, resolve_addresses},
+    resolver::{Resolver, resolve_addresses},
     tcp::socket_connector::SocketConnector,
 };
 
@@ -252,6 +252,7 @@ struct PreparedEndpoint {
     connector: Arc<Connector>,
     global_limits: crate::config::GlobalLimits,
     outer_resolver: Arc<dyn Resolver>,
+    private: Option<Arc<crate::config::PrivateDns>>,
     report_interval: Duration,
 }
 
@@ -294,7 +295,8 @@ impl Prepared {
         ranges.sort_unstable();
         ranges.dedup();
         let forbidden: Arc<[_]> = ranges.into();
-        let resolver = crate::dns::real_only(Arc::new(NativeResolver::new()), forbidden.clone());
+        let private = validated.dns_groups.private.clone();
+        let resolver = crate::dns::direct_system_resolver(forbidden.clone(), private.as_deref());
         for config in &validated.wireguard_endpoints {
             config.validate()?;
             let mut peers = Vec::new();
@@ -371,6 +373,7 @@ impl Prepared {
                 connector,
                 global_limits: validated.global_limits,
                 outer_resolver: resolver.clone(),
+                private: private.clone(),
                 report_interval: REPORT_INTERVAL,
             };
             endpoint.build_outer_chain()?;
@@ -394,6 +397,14 @@ impl Prepared {
     }
 
     pub(crate) async fn refresh_peers(&mut self) -> stdio::Result<()> {
+        // Publications cached on the previous network can outlive the peer address.
+        if let Some(private) = self.endpoints.first().and_then(|e| e.private.as_deref()) {
+            let resolver =
+                crate::dns::direct_system_resolver(self.forbidden.clone(), Some(private));
+            for endpoint in &mut self.endpoints {
+                endpoint.outer_resolver = resolver.clone();
+            }
+        }
         let mut failure = None;
         for endpoint in &mut self.endpoints {
             for (peer, current) in endpoint.config.peers.iter().zip(&mut endpoint.peers) {
@@ -564,6 +575,10 @@ impl PreparedEndpoint {
         private_key == &new.private_key
             && addresses == &new.addresses
             && peers == &new.peers
+            && (self.private == next.private
+                || !peers
+                    .iter()
+                    .any(|peer| hostname_endpoint(peer.endpoint.as_deref()).is_some()))
             && bind_interface == &new.bind_interface
             && *mtu == new.mtu
             && resource_limits == &new.resource_limits
@@ -608,7 +623,7 @@ impl PreparedEndpoint {
         let Some(config) = &self.config.peer_client_chain else {
             return Ok(None);
         };
-        let chain = crate::tcp::chain_builder::build_client_proxy_chain_with_limits(
+        let chain = crate::tcp_factory::chain_builder::build_client_proxy_chain_with_limits(
             config.hops.clone(),
             self.outer_resolver.clone(),
             self.global_limits,
@@ -628,7 +643,7 @@ impl PreparedEndpoint {
             let resolver = dns.get_for_server(inbound.dns.as_ref());
             let rules = inbound.rules.clone().into_vec();
             let selector = Arc::new(
-                crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector(
+                crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_proxy_selector(
                     rules,
                     resolver.clone(),
                 )?
@@ -816,6 +831,12 @@ struct EndpointUpdate {
     last_handshake_at: Option<Instant>,
 }
 
+fn hostname_endpoint(endpoint: Option<&str>) -> Option<NetLocation> {
+    let location = NetLocation::from_str(endpoint?, None).ok()?;
+    location.address().hostname()?;
+    Some(location)
+}
+
 impl StalePeerRefresh {
     fn new(endpoint: &PreparedEndpoint, local: SocketAddr) -> Option<Self> {
         let started = Instant::now();
@@ -824,8 +845,7 @@ impl StalePeerRefresh {
             .peers
             .iter()
             .filter_map(|peer| {
-                let location = NetLocation::from_str(peer.endpoint.as_deref()?, None).ok()?;
-                location.address().hostname()?;
+                let location = hostname_endpoint(peer.endpoint.as_deref())?;
                 Some(HostnamePeer {
                     public_key: PublicKey::from(peer.public_key.0),
                     location,

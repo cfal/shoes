@@ -46,6 +46,7 @@ mod tests {
     use super::*;
     use crate::crypto::tls_deframer::TlsDeframer;
     use crate::crypto::{TlsConnection, TlsReadMode};
+    use shoes_test_support::HANG_LIMIT;
     use std::sync::Arc;
 
     #[tokio::test]
@@ -55,20 +56,19 @@ mod tests {
         let cert = rcgen::generate_simple_self_signed(names).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let mut server_config =
-            rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![cert.cert.der().clone()],
-                    rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
-                        .into(),
-                )
-                .unwrap();
+        let mut server_config = shoes_test_support::tls::server_builder(&[&rustls::version::TLS13])
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
         server_config.max_fragment_size = Some(32);
         server_config.send_tls13_tickets = 0;
         let server_config = Arc::new(server_config);
         let client_config = Arc::new(
-            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            shoes_test_support::tls::client_builder(&[&rustls::version::TLS13])
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );
@@ -102,7 +102,7 @@ mod tests {
                 TlsReadMode::Stream
             };
             let stream = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
+                HANG_LIMIT,
                 CryptoTlsStream::handshake(io, client, mode, &[]),
             )
             .await

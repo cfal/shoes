@@ -6,7 +6,6 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use futures::future::FutureExt;
@@ -69,7 +68,6 @@ pub(crate) fn dns_caller_deadline(error: &std::io::Error) -> bool {
 
 const CACHING_NATIVE_RESOLVER_CACHE_CAPACITY: usize = 10_000;
 const CACHING_NATIVE_RESOLVER_MAX_PARTICIPANTS: usize = 1_024;
-const RESOLVER_CACHE_CAPACITY: usize = 1_024;
 
 /// Constructs a bounded LRU without eagerly reserving storage for every entry.
 fn bounded_lru<K: Hash + Eq, V>(capacity: usize) -> LruCache<K, V> {
@@ -80,6 +78,12 @@ fn bounded_lru<K: Hash + Eq, V>(capacity: usize) -> LruCache<K, V> {
 
 pub trait Resolver: Send + Sync + Debug {
     fn resolve_location(&self, location: &NetLocation) -> ResolveFuture;
+
+    /// Returns whether a hostname must be resolved locally instead of being sent to a proxy.
+    /// An error refuses the hostname altogether.
+    fn is_private_name(&self, _host: &str) -> std::io::Result<bool> {
+        Ok(false)
+    }
 
     /// Bounds a logical request, including transport attempts and lazy reconstruction.
     fn request_timeout(&self) -> Option<Duration> {
@@ -120,17 +124,6 @@ pub struct TimeoutResolver<T> {
 }
 
 impl<T: Resolver> TimeoutResolver<T> {
-    #[allow(dead_code)]
-    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
-
-    #[allow(dead_code)]
-    pub fn new(inner: T) -> Self {
-        Self {
-            inner,
-            timeout: Self::DEFAULT_TIMEOUT,
-        }
-    }
-
     pub fn with_timeout(inner: T, timeout: Duration) -> Self {
         Self { inner, timeout }
     }
@@ -775,119 +768,6 @@ impl Resolver for CachingNativeResolver {
 
 #[cfg(test)]
 mod native_tests;
-
-/// Poll-based resolver cache for use in Future/Stream implementations.
-/// Wraps any Resolver and provides poll_resolve_location for manual polling.
-pub struct ResolverCache {
-    resolver: Arc<dyn Resolver>,
-    /// Completed resolution results with timestamps
-    cache: LruCache<NetLocation, (Instant, SocketAddr)>,
-    /// The latest poll-based lookup. A changed target cancels the abandoned lookup.
-    pending: Option<(NetLocation, ResolveFuture)>,
-    result_timeout_secs: u64,
-}
-
-impl ResolverCache {
-    pub const DEFAULT_RESULT_TIMEOUT_SECS: u64 = 60 * 60;
-
-    pub fn new(resolver: Arc<dyn Resolver>) -> Self {
-        Self::new_with_timeout(resolver, Self::DEFAULT_RESULT_TIMEOUT_SECS)
-    }
-
-    pub fn new_with_timeout(resolver: Arc<dyn Resolver>, result_timeout_secs: u64) -> Self {
-        Self {
-            resolver,
-            cache: bounded_lru(RESOLVER_CACHE_CAPACITY),
-            pending: None,
-            result_timeout_secs,
-        }
-    }
-
-    /// Async resolve method for convenience.
-    #[allow(
-        dead_code,
-        reason = "Public library API; the binary uses poll_resolve_location"
-    )]
-    pub async fn resolve_location(&mut self, target: &NetLocation) -> std::io::Result<SocketAddr> {
-        self.pending = None;
-
-        // Fast path: IP address
-        if let Some(socket_addr) = target.to_socket_addr_nonblocking() {
-            return Ok(socket_addr);
-        }
-
-        // Check cache
-        if let Some((ts, addr)) = self.cache.get(target) {
-            if Instant::now().duration_since(*ts) <= Duration::from_secs(self.result_timeout_secs) {
-                return Ok(*addr);
-            }
-            self.cache.pop(target);
-        }
-
-        // Resolve
-        let addrs = self.resolver.resolve_location(target).await?;
-        if addrs.is_empty() {
-            return Err(std::io::Error::other(format!(
-                "DNS lookup returned no addresses for {target}"
-            )));
-        }
-        let addr = addrs[0];
-        self.cache.put(target.clone(), (Instant::now(), addr));
-        Ok(addr)
-    }
-
-    /// Poll-based resolve for use in Future/Stream poll methods.
-    pub fn poll_resolve_location(
-        &mut self,
-        cx: &mut Context<'_>,
-        target: &NetLocation,
-    ) -> Poll<std::io::Result<SocketAddr>> {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|(pending_target, _)| pending_target != target)
-        {
-            self.pending = None;
-        }
-
-        // Fast path: IP address
-        if let Some(socket_addr) = target.to_socket_addr_nonblocking() {
-            return Poll::Ready(Ok(socket_addr));
-        }
-
-        // Check completed cache
-        if let Some((ts, addr)) = self.cache.get(target) {
-            if Instant::now().duration_since(*ts) <= Duration::from_secs(self.result_timeout_secs) {
-                return Poll::Ready(Ok(*addr));
-            }
-            self.cache.pop(target);
-        }
-
-        if self.pending.is_none() {
-            self.pending = Some((target.clone(), self.resolver.resolve_location(target)));
-        }
-
-        let result = self.pending.as_mut().unwrap().1.as_mut().poll(cx);
-        match result {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(addrs)) => {
-                self.pending = None;
-                if addrs.is_empty() {
-                    return Poll::Ready(Err(std::io::Error::other(format!(
-                        "DNS lookup returned no addresses for {target}"
-                    ))));
-                }
-                let addr = addrs[0];
-                self.cache.put(target.clone(), (Instant::now(), addr));
-                Poll::Ready(Ok(addr))
-            }
-            Poll::Ready(Err(e)) => {
-                self.pending = None;
-                Poll::Ready(Err(e))
-            }
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,7 @@
+use crate::config::resolved::{ResolvedClientChain, ResolvedDnsConfig, ResolvedRuleConfig};
+#[cfg(unix)]
 use crate::config::resolved::{
-    ResolvedClientChain, ResolvedDnsConfig, ResolvedRuleConfig, ResolvedServerConfig,
-    ResolvedWireguardClientConfig, ResolvedWireguardServerConfig,
+    ResolvedServerConfig, ResolvedWireguardClientConfig, ResolvedWireguardServerConfig,
 };
 #[cfg(unix)]
 use std::collections::HashSet;
@@ -86,7 +87,7 @@ pub struct WireguardDeviceConfig {
     pub resource_limits: TunResourceLimits,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct WireguardClientRecord<C> {
     pub private_key: WireguardKey,
@@ -167,6 +168,7 @@ fn deserialize_resource_limits<'de, D: serde::Deserializer<'de>>(
         .map_err(serde::de::Error::custom)
 }
 
+#[cfg(unix)]
 impl ResolvedWireguardClientConfig {
     pub(crate) fn device(
         &self,
@@ -251,6 +253,7 @@ impl<C> WireguardServerRecord<C> {
         rules_empty: bool,
     ) -> io::Result<()> {
         DeviceValidation {
+            #[cfg(unix)]
             private_key: &self.private_key,
             addresses: &self.addresses,
             peers: &self.peers,
@@ -265,6 +268,7 @@ impl<C> WireguardServerRecord<C> {
     }
 }
 
+#[cfg(unix)]
 impl ResolvedWireguardServerConfig {
     pub(crate) fn device(
         &self,
@@ -311,6 +315,7 @@ impl WireguardDeviceConfig {
 
     pub fn validate(&self) -> io::Result<()> {
         DeviceValidation {
+            #[cfg(unix)]
             private_key: &self.private_key,
             addresses: &self.addresses,
             peers: &self.peers,
@@ -329,6 +334,7 @@ impl WireguardDeviceConfig {
 }
 
 struct DeviceValidation<'a> {
+    #[cfg(unix)]
     private_key: &'a WireguardKey,
     addresses: &'a [String],
     peers: &'a [WireguardPeer],
@@ -488,6 +494,7 @@ impl<C> WireguardClientRecord<C> {
             persistent_keepalive: self.persistent_keepalive,
         };
         DeviceValidation {
+            #[cfg(unix)]
             private_key: &self.private_key,
             addresses: &self.addresses,
             peers: &[peer],

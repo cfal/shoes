@@ -464,3 +464,12 @@ async fn drain_assists_padding_but_does_not_read_records_or_flush() {
     assert_eq!(stream.inner.input.len(), record.len());
     assert_eq!(stream.inner.flushes, 0);
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::byte_cases(
+        |a, b| (stream(a, true, false), stream(b, false, false)),
+        crate::stream_contract::Close::TruncatedHeader
+    )
+);

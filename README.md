@@ -94,7 +94,8 @@ See [dependency maintenance](DEPENDENCIES.md) for protected forks, update
 constraints and required integration checks.
 
 Precompiled binaries are available on [GitHub Releases](https://github.com/cfal/shoes/releases)
-for Linux x86_64/aarch64 and macOS Intel/Apple Silicon. Since v0.3.7, releases also include
+for Windows x86_64 (ZIP), Linux x86_64/aarch64 and macOS Intel/Apple Silicon.
+Since v0.3.7, releases also include
 Linux ARMv7 hard-float (`armv7-unknown-linux-gnueabihf` and
 `armv7-unknown-linux-musleabihf`), for CPUs that support 32-bit ARMv7 hard-float
 execution, not ARMv6 devices. GNU builds require a matching glibc userspace;
@@ -109,7 +110,7 @@ mode with a 24Kc CPU, not physical
 routers or an OpenWrt kernel; MIPS TUN and independent-peer WireGuard operation
 have not been validated. No MIPS shared library or container image is provided.
 The Tier 3 build uses Rust 1.100.1 with matching `rust-src`, `RUSTC_BOOTSTRAP=1`
-and `-Z build-std`, plus the pinned OpenWrt 25.12.6 GCC 14.3.0/musl 1.2.5
+and `-Z build-std`, plus the pinned OpenWrt 25.12.7 GCC 14.3.0/musl 1.2.5
 toolchain and GCC unwinder adapter in [the release workflow](.github/workflows/build.yml).
 
 Releases also include `mipsel-unknown-linux-musl`, the little-endian counterpart

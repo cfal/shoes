@@ -25,14 +25,11 @@ protocol:
   type: vless
   user_id: string
   h2mux:                         # Optional multiplexing
-    max_connections: 4
-    min_streams: 4
-    max_streams: 0
     padding: false
 ```
 
 ## Related settings
 
-- [H2MUX](/protocols/h2mux/) describes client connection pooling and multiplexing fields.
+- [H2MUX](/protocols/h2mux/) describes client multiplexing and padding.
 - [Vision](/protocols/vision/) describes encryption-disabled VLESS over TLS or REALITY.
 - [VLESS Encryption](/protocols/vless-encryption/) describes native client `encryption`, server `decryption`, protocol-level `vision`, and server `encryption_limits`.

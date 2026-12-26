@@ -18,4 +18,8 @@ dns:
 
 这是负载/新鲜度的权衡，**不是 DNS TTL 合规性**：操作系统查找 API 不提供记录 TTL。较短的窗口会增加操作系统查找次数；禁用 shoes 缓存无法绕过操作系统、NSS 模块或上游解析器中的缓存。保留本机主机文件/NSS 行为。新的流程过期后可以看到更新的答案；已建立的流保留其固定目的地。此设置控制本机主机名查找缓存，而不是每个与 DNS 相关的缓存。 Hickory 缓存和 Fake-IP 映射/TTL 未更改。
 
+配置了 `global_settings.tendns` 时，私有名称和 `hex_zones` 由 tendns 应答，不走 OS/NSS A/AAAA 查找。上面的本机结果缓存不保存它们，因此 `native_cache_secs` 和隐式 60 秒窗口都不作用于私有答案。tendns 缓存发布内容最多 60 秒且不超过到期时间。普通名称保持上述行为。
+
+参见[私有名称（tendns）](/zh-cn/dns/tendns/)。
+
 请参阅[DNS 调整示例](/zh-cn/examples/dns_tuning/)。

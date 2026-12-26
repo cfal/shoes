@@ -1,4 +1,5 @@
-use std::fs::{File, OpenOptions};
+use crate::private_file as private;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -87,7 +88,19 @@ pub(super) fn client_tls(ca: Option<&Path>) -> io::Result<Arc<rustls::ClientConf
 }
 
 #[derive(Clone)]
+pub(super) struct ResolverSlot(pub(super) Arc<Mutex<Arc<dyn crate::resolver::Resolver>>>);
+
+impl Default for ResolverSlot {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Arc::new(
+            crate::resolver::NativeResolver::new(),
+        ))))
+    }
+}
+
+#[derive(Clone)]
 struct HttpClient {
+    resolver: ResolverSlot,
     tls: Arc<rustls::ClientConfig>,
     directory: String,
     terms: Option<String>,
@@ -186,6 +199,7 @@ impl From<io::Error> for Failure {
 impl HttpClient {
     fn new(tls: Arc<rustls::ClientConfig>, config: &AcmeConfig) -> Self {
         Self {
+            resolver: Default::default(),
             tls,
             directory: config.directory_url.clone(),
             terms: config.terms_of_service.clone(),
@@ -246,11 +260,8 @@ impl instant_acme::HttpClient for HttpClient {
                     crate::address::Address::from(host)?,
                     url.port_or_known_default().unwrap(),
                 );
-                let addresses = crate::resolver::Resolver::resolve_location(
-                    &crate::resolver::NativeResolver::new(),
-                    &location,
-                )
-                .await?;
+                let resolver = client.resolver.0.lock().clone();
+                let addresses = resolver.resolve_location(&location).await?;
                 let mut stream = None;
                 for address in addresses.into_iter().take(8) {
                     let socket = crate::socket_util::new_tcp_socket(None, address.is_ipv6())?;
@@ -383,24 +394,18 @@ struct State {
 }
 
 fn open_private(path: &Path, new: bool) -> io::Result<File> {
-    let mut options = OpenOptions::new();
+    let mut options = private::options(false);
     options.read(true).write(true);
     if new {
         options.create_new(true);
     } else {
         options.create(true);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
     let file = options.open(path)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+        if private::check_access(&file.metadata()?, Some(private::effective_uid()), 0o077).is_err()
+        {
             return Err(invalid(
                 "ACME state files must be owner-only and owned by the current user",
             ));
@@ -420,9 +425,13 @@ pub(super) fn lock_state(config: &AcmeConfig) -> io::Result<File> {
     builder.create(&config.state_dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(&config.state_dir)?;
-        if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+        if private::check_access(
+            &std::fs::metadata(&config.state_dir)?,
+            Some(private::effective_uid()),
+            0o077,
+        )
+        .is_err()
+        {
             return Err(invalid(
                 "ACME state_dir must be owner-only and owned by the current user",
             ));
@@ -441,13 +450,8 @@ fn load(config: &AcmeConfig) -> io::Result<Option<State>> {
 
 #[cfg_attr(not(unix), allow(unused_variables))]
 fn load_state(config: &AcmeConfig, check_owner: bool) -> io::Result<Option<State>> {
-    let mut options = OpenOptions::new();
+    let mut options = private::options(false);
     options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
     let file = match options.open(config.state_dir.join("state.json")) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -455,9 +459,13 @@ fn load_state(config: &AcmeConfig, check_owner: bool) -> io::Result<Option<State
     };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        if meta.mode() & 0o077 != 0 || (check_owner && meta.uid() != unsafe { libc::geteuid() }) {
+        if private::check_access(
+            &file.metadata()?,
+            check_owner.then(private::effective_uid),
+            0o077,
+        )
+        .is_err()
+        {
             return Err(invalid(
                 "ACME state must be owner-only and owned by the current user",
             ));
@@ -676,6 +684,7 @@ struct Turn {
 }
 
 struct Scheduler {
+    resolver: ResolverSlot,
     client: Option<HttpClient>,
     account: Option<(Account, Instant)>,
     backoff: u64,
@@ -698,6 +707,7 @@ fn response_deadline(response: &Option<ResponseMetadata>) -> i64 {
 impl Scheduler {
     fn new() -> Self {
         Self {
+            resolver: Default::default(),
             client: None,
             account: None,
             backoff: 60,
@@ -852,10 +862,10 @@ impl Scheduler {
 
     fn client(&mut self, config: &AcmeConfig) -> io::Result<HttpClient> {
         if self.client.is_none() {
-            self.client = Some(HttpClient::new(
-                client_tls(config.ca_cert.as_deref())?,
-                config,
-            ));
+            self.client = Some(HttpClient {
+                resolver: self.resolver.clone(),
+                ..HttpClient::new(client_tls(config.ca_cert.as_deref())?, config)
+            });
         }
         Ok(self.client.as_ref().unwrap().clone())
     }
@@ -1101,7 +1111,7 @@ impl Scheduler {
             Self::defer_hint(config, state, response)?;
             let kind = match config.challenge {
                 ChallengeConfig::Http01 { .. } => ChallengeType::Http01,
-                ChallengeConfig::TlsAlpn01 => ChallengeType::TlsAlpn01,
+                ChallengeConfig::TlsAlpn01 {} => ChallengeType::TlsAlpn01,
             };
             let mut challenge =
                 authorization
@@ -1167,9 +1177,12 @@ impl Scheduler {
     }
 }
 
-pub(super) async fn run(source: Arc<Source>, config: &AcmeConfig) {
+pub(super) async fn run(source: Arc<Source>, config: &AcmeConfig, resolver: ResolverSlot) {
     let _cleanup = challenge::Cleanup(source.clone());
-    let mut scheduler = Scheduler::new();
+    let mut scheduler = Scheduler {
+        resolver,
+        ..Scheduler::new()
+    };
     let mut first_turn = true;
     loop {
         let turn = scheduler.turn(&source, config).await;

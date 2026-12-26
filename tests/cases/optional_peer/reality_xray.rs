@@ -12,6 +12,7 @@ use aws_lc_rs::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use shoes_test_support::{
+    HANG_LIMIT,
     curl::{CurlOptions, run_curl},
     process::ProcessGuard,
     test_servers::start_local_http_server,
@@ -79,7 +80,7 @@ async fn start_peer(xray: bool, port: u16, config: Value) -> Peer {
         _config: file,
         log,
     };
-    timeout(Duration::from_secs(10), async {
+    timeout(HANG_LIMIT, async {
         loop {
             if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
                 break;

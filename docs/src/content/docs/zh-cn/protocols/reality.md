@@ -12,6 +12,8 @@ description: "shoes reality 配置。"
 
 使用 `reality_targets` 配置 `type: tls` 服务器。有关目标选择、凭据和内部协议设置，请参阅 [TLS 服务器参考](/zh-cn/protocols/tls/#server)。
 
+选择能接受客户端首次发送的 `X25519MLKEM768` 或 `X25519` 密钥共享的 TLS 1.3 目标。如果客户端只发送 X25519 密钥共享，优先选择 P-384 的目标可能会返回 HelloRetryRequest。此时 shoes 会将连接转发给目标，REALITY 身份验证将失败。
+
 <a id="client"></a>
 ## 客户端
 

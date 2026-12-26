@@ -156,6 +156,10 @@ pub fn resolver(
 }
 
 impl Resolver for NotedResolver {
+    fn is_private_name(&self, host: &str) -> std::io::Result<bool> {
+        self.inner.is_private_name(host)
+    }
+
     fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
         let Some(notes) = self.notes.upgrade() else {
             return self.inner.resolve_location(location);

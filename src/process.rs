@@ -85,11 +85,10 @@ async fn load_candidate(
         }
         #[cfg(not(unix))]
         let _ = (cache_lease, retained_ranges);
-        let (mut configs, _) = config::convert_cert_paths(configs).await?;
-        let mut memory = crate::rule_set::MemorySources::new();
+        let (configs, _) = config::convert_cert_paths(configs).await?;
         #[cfg(unix)]
-        if for_runtime {
-            (configs, memory) = crate::rule_updater::bootstrap(
+        let (configs, memory) = if for_runtime {
+            crate::rule_updater::bootstrap(
                 configs,
                 retained_ranges,
                 previous_servers
@@ -97,8 +96,12 @@ async fn load_candidate(
                     .unwrap_or_default(),
                 cache_lease.clone(),
             )
-            .await?;
-        }
+            .await?
+        } else {
+            (configs, crate::rule_set::MemorySources::new())
+        };
+        #[cfg(not(unix))]
+        let memory = crate::rule_set::MemorySources::new();
         let snapshot = if memory.is_empty() {
             Vec::new()
         } else {
@@ -193,6 +196,8 @@ async fn prepare_tracking(
         previous.map_or(&[], DnsRegistry::forbidden_ranges),
     )
     .await?;
+    #[cfg(not(unix))]
+    let _ = (snapshot, memory);
     network.validate(&validated.configs)?;
     for config in &mut validated.configs {
         if let ResolvedConfig::TunServer(tun) = config
@@ -630,7 +635,7 @@ impl RunningServers {
             control.runtime.resume().await?;
         }
         // Workers can update durable ACME state, so activation starts them last.
-        prepared.certificates.start().await;
+        prepared.certificates.start(&prepared.dns).await;
         prepared.tcp.activate();
         Ok(())
     }
@@ -921,7 +926,6 @@ async fn run_inner(
     prepared.tcp =
         TcpListeners::prepare(&prepared.validated.configs, &TcpListeners::default(), &[])?;
     watches.activated(&prepared.validated.reload_files);
-    let mut running = RunningServers::default();
     if let (Some(control), Some(generation)) = (control.as_ref(), prepared.generation.as_ref()) {
         control.runtime.begin_activation(generation).await?;
         control.runtime.publish(generation.clone()).await?;
@@ -929,368 +933,417 @@ async fn run_inner(
             *api = Some(crate::clash_api::ApiService::start(control.runtime.clone()).await?);
         }
     }
-    tokio::select! {
-        biased;
-        _ = shutdown.recv() => return running.shutdown_network(&[&prepared], network).await,
-        result = lifetime.scope(running.start(&mut prepared)) => if let Err(error) = result {
-            let _ = running.shutdown_network(&[&prepared], network).await;
-            return Err(error);
-        },
+    let mut live = LiveServers {
+        candidate: None,
+        running: RunningServers::default(),
+        current: prepared,
+    };
+    let result = Supervisor {
+        paths: &paths,
+        control,
+        network,
+        shutdown,
+        reload,
+        lifetime: &mut lifetime,
+        watches: &mut watches,
+        changes: &mut changes,
     }
-    tokio::select! {
-        biased;
-        _ = shutdown.recv() => return running.shutdown_network(&[&prepared], network).await,
-        result = lifetime.scope(running.activate(&mut prepared, control.as_ref(), Activation::Resume)) => if let Err(error) = result {
-            let cleanup = running.shutdown_network(&[&prepared], network).await;
-            return Err(io::Error::other(format!(
-                "controller activation failed: {error}; shutdown: {cleanup:?}"
-            )));
-        },
+    .run(&mut live)
+    .await;
+    finish_supervision(result, live.shutdown(network).await)
+}
+
+struct LiveServers {
+    // Preserves the original drop order after explicit shutdown.
+    candidate: Option<PreparedServers>,
+    running: RunningServers,
+    current: PreparedServers,
+}
+
+impl LiveServers {
+    async fn shutdown(&mut self, network: &mut crate::desktop::NetworkSession) -> io::Result<()> {
+        let mut generations = vec![&self.current];
+        generations.extend(self.candidate.as_ref());
+        self.running.shutdown_network(&generations, network).await
     }
-    if let Err(error) = network.activate().await {
-        let cleanup = running.shutdown_network(&[&prepared], network).await;
-        return Err(io::Error::other(format!(
-            "managed network activation failed: {error}; shutdown: {cleanup:?}"
-        )));
+}
+
+enum SupervisorError {
+    Original(io::Error),
+    WithCleanup(String),
+}
+
+impl From<io::Error> for SupervisorError {
+    fn from(error: io::Error) -> Self {
+        Self::Original(error)
     }
-    println!("Servers ready");
-    let mut reconnecting = false;
-    let mut pending_reload = false;
-    let mut force_network_reset = false;
-    let mut retry_at = tokio::time::Instant::now();
-    loop {
-        let can_retry = reconnecting && network.available();
-        enum ReloadCause {
-            Signal,
-            Recovery,
-            Files,
-            Rules,
-        }
-        enum Change {
-            Shutdown,
-            TunFailure(io::Error),
-            Reload(ReloadCause),
-            Reconnect,
-        }
-        let change = wait_with_reconciliation(
-            async {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.recv() => Change::Shutdown,
-                    error = running.tun_failure() => Change::TunFailure(error),
-                    _ = std::future::ready(()), if force_network_reset => Change::Reconnect,
-                    _ = reload.recv() => Change::Reload(ReloadCause::Signal),
-                    _ = lifetime.scope(remote_rule_change(&mut prepared)), if !reconnecting => Change::Reload(ReloadCause::Rules),
-                    _ = watches.changed(&mut changes) => Change::Reload(ReloadCause::Files),
-                    _ = tokio::time::sleep_until(retry_at), if can_retry => Change::Reconnect,
-                }
-            },
+}
+
+fn finish_supervision(
+    result: Result<(), SupervisorError>,
+    cleanup: io::Result<()>,
+) -> io::Result<()> {
+    match result {
+        Ok(()) => cleanup,
+        Err(SupervisorError::Original(error)) => Err(error),
+        Err(SupervisorError::WithCleanup(message)) => Err(io::Error::other(format!(
+            "{message}; shutdown: {cleanup:?}"
+        ))),
+    }
+}
+
+struct Supervisor<'a> {
+    paths: &'a [String],
+    control: &'a mut Option<crate::control::runtime::ControlService>,
+    network: &'a mut crate::desktop::NetworkSession,
+    shutdown: &'a mut ShutdownSignals,
+    reload: &'a mut ReloadSignal,
+    lifetime: &'a mut crate::network_tasks::NetworkLifetime,
+    watches: &'a mut ConfigWatches,
+    changes: &'a mut mpsc::Receiver<()>,
+}
+
+impl Supervisor<'_> {
+    async fn run(self, live: &mut LiveServers) -> Result<(), SupervisorError> {
+        let Self {
+            paths,
+            control,
             network,
-        )
-        .await;
-        let mut cause = match change {
-            Ok(Some(Change::Shutdown)) => {
-                return running.shutdown_network(&[&prepared], network).await;
-            }
-            Ok(Some(Change::TunFailure(error))) => {
-                let _ = running.shutdown_network(&[&prepared], network).await;
-                return Err(error);
-            }
-            Ok(Some(Change::Reload(cause))) => {
-                if reconnecting {
-                    pending_reload = true;
-                    force_network_reset = network.available();
-                    continue;
-                }
-                cause
-            }
-            Ok(None) | Ok(Some(Change::Reconnect)) => {
-                force_network_reset = false;
-                if !reconnecting {
-                    log::info!("Underlay changed; retiring network workers");
-                }
-                // Rejected repair preparation can leave work in the current lifetime.
-                if let Err(error) = running
-                    .pause_network(&mut prepared, control.as_ref(), &lifetime)
-                    .await
-                {
-                    let _ = running.shutdown_network(&[&prepared], network).await;
-                    return Err(error);
-                }
-                if !reconnecting && !network.available() {
-                    println!("Network unavailable; waiting for underlay");
-                }
-                reconnecting = true;
-                if !network.available() {
-                    continue;
-                }
-                lifetime = crate::network_tasks::NetworkLifetime::default();
-                let mut result = tokio::select! {
-                    biased;
-                    _ = shutdown.recv() => return running.shutdown_network(&[&prepared], network).await,
-                    result = lifetime.scope(async {
-                        if pending_reload {
-                            // Repair must not depend on the accepted DNS configuration recovering.
-                            running.configure_runtime(&prepared).await?;
-                            network.refresh_bootstrap()
-                        } else {
-                            running.refresh_network(&mut prepared, network).await?;
-                            running.start_retry(&mut prepared).await
-                        }
-                    }) => result,
-                };
-                // Ownership failures remain terminal, unlike transient worker startup errors.
-                match network.reconcile().await {
-                    Err(error) => {
-                        let _ = running.shutdown_network(&[&prepared], network).await;
-                        return Err(error);
-                    }
-                    Ok(changed) if changed || !network.available() => {
-                        result = Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "underlay changed during recovery",
-                        ));
-                    }
-                    Ok(_) => {}
-                }
-                match result {
-                    Ok(()) if pending_reload => {
-                        pending_reload = false;
-                        ReloadCause::Recovery
-                    }
-                    Ok(()) => {
-                        tokio::select! {
-                            biased;
-                            _ = shutdown.recv() => return running.shutdown_network(&[&prepared], network).await,
-                            result = lifetime.scope(running.activate(&mut prepared, control.as_ref(), Activation::Resume)) => if let Err(error) = result {
-                                let _ = running.shutdown_network(&[&prepared], network).await;
-                                return Err(error);
-                            },
-                        }
-                        reconnecting = false;
-                        println!("Network reconnected");
-                        continue;
-                    }
-                    Err(error) => {
-                        log::warn!("Network recovery deferred: {error}");
-                        if let Err(error) = running
-                            .pause_network(&mut prepared, control.as_ref(), &lifetime)
-                            .await
-                        {
-                            let _ = running.shutdown_network(&[&prepared], network).await;
-                            return Err(error);
-                        }
-                        retry_at = tokio::time::Instant::now() + Duration::from_secs(2);
-                        continue;
-                    }
-                }
-            }
-            Err(error) => {
-                let cleanup = running.shutdown_network(&[&prepared], network).await;
-                return Err(io::Error::other(format!(
-                    "managed network changed: {error}; shutdown: {cleanup:?}"
+            shutdown,
+            reload,
+            lifetime,
+            watches,
+            changes,
+        } = self;
+        let LiveServers {
+            running,
+            current: prepared,
+            candidate: pending,
+        } = live;
+        tokio::select! {
+            biased;
+            _ = shutdown.recv() => return Ok(()),
+            result = lifetime.scope(running.start(prepared)) => result?,
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.recv() => return Ok(()),
+            result = lifetime.scope(running.activate(prepared, control.as_ref(), Activation::Resume)) => if let Err(error) = result {
+                return Err(SupervisorError::WithCleanup(format!(
+                    "controller activation failed: {error}"
                 )));
+            },
+        }
+        if let Err(error) = network.activate().await {
+            return Err(SupervisorError::WithCleanup(format!(
+                "managed network activation failed: {error}"
+            )));
+        }
+        println!("Servers ready");
+        let mut reconnecting = false;
+        let mut pending_reload = false;
+        let mut force_network_reset = false;
+        let mut retry_at = tokio::time::Instant::now();
+        loop {
+            let can_retry = reconnecting && network.available();
+            enum ReloadCause {
+                Signal,
+                Recovery,
+                Files,
+                Rules,
             }
-        };
-        if matches!(cause, ReloadCause::Files) {
-            let settled = tokio::select! {
-                biased;
-                _ = shutdown.recv() => return running.shutdown_network(&[&prepared], network).await,
-                error = running.tun_failure() => {
-                    let _ = running.shutdown_network(&[&prepared], network).await;
-                    return Err(error);
-                },
-                result = wait_with_reconciliation(async {
+            enum Change {
+                Shutdown,
+                TunFailure(io::Error),
+                Reload(ReloadCause),
+                Reconnect,
+            }
+            let change = wait_with_reconciliation(
+                async {
                     tokio::select! {
                         biased;
-                        _ = reload.recv() => ReloadCause::Signal,
-                        _ = watches.debounce(&mut changes) => ReloadCause::Files,
+                        _ = shutdown.recv() => Change::Shutdown,
+                        error = running.tun_failure() => Change::TunFailure(error),
+                        _ = std::future::ready(()), if force_network_reset => Change::Reconnect,
+                        _ = reload.recv() => Change::Reload(ReloadCause::Signal),
+                        _ = lifetime.scope(remote_rule_change(prepared)), if !reconnecting => Change::Reload(ReloadCause::Rules),
+                        _ = watches.changed(changes) => Change::Reload(ReloadCause::Files),
+                        _ = tokio::time::sleep_until(retry_at), if can_retry => Change::Reconnect,
                     }
+                },
+                network,
+            )
+            .await;
+            let mut cause = match change {
+                Ok(Some(Change::Shutdown)) => {
+                    return Ok(());
+                }
+                Ok(Some(Change::TunFailure(error))) => {
+                    return Err(error.into());
+                }
+                Ok(Some(Change::Reload(cause))) => {
+                    if reconnecting {
+                        pending_reload = true;
+                        force_network_reset = network.available();
+                        continue;
+                    }
+                    cause
+                }
+                Ok(None) | Ok(Some(Change::Reconnect)) => {
+                    force_network_reset = false;
+                    if !reconnecting {
+                        log::info!("Underlay changed; retiring network workers");
+                    }
+                    // Rejected repair preparation can leave work in the current lifetime.
+                    running
+                        .pause_network(prepared, control.as_ref(), lifetime)
+                        .await?;
+                    if !reconnecting && !network.available() {
+                        println!("Network unavailable; waiting for underlay");
+                    }
+                    reconnecting = true;
+                    if !network.available() {
+                        continue;
+                    }
+                    *lifetime = crate::network_tasks::NetworkLifetime::default();
+                    let mut result = tokio::select! {
+                        biased;
+                        _ = shutdown.recv() => return Ok(()),
+                        result = lifetime.scope(async {
+                            if pending_reload {
+                                // Repair must not depend on the accepted DNS configuration recovering.
+                                running.configure_runtime(prepared).await?;
+                                network.refresh_bootstrap()
+                            } else {
+                                running.refresh_network(prepared, network).await?;
+                                running.start_retry(prepared).await
+                            }
+                        }) => result,
+                    };
+                    // Ownership failures remain terminal, unlike transient worker startup errors.
+                    match network.reconcile().await {
+                        Err(error) => return Err(error.into()),
+                        Ok(changed) if changed || !network.available() => {
+                            result = Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "underlay changed during recovery",
+                            ));
+                        }
+                        Ok(_) => {}
+                    }
+                    match result {
+                        Ok(()) if pending_reload => {
+                            pending_reload = false;
+                            ReloadCause::Recovery
+                        }
+                        Ok(()) => {
+                            tokio::select! {
+                                biased;
+                                _ = shutdown.recv() => return Ok(()),
+                                result = lifetime.scope(running.activate(prepared, control.as_ref(), Activation::Resume)) => result?,
+                            }
+                            reconnecting = false;
+                            println!("Network reconnected");
+                            continue;
+                        }
+                        Err(error) => {
+                            log::warn!("Network recovery deferred: {error}");
+                            running
+                                .pause_network(prepared, control.as_ref(), lifetime)
+                                .await?;
+                            retry_at = tokio::time::Instant::now() + Duration::from_secs(2);
+                            continue;
+                        }
+                    }
+                }
+                Err(error) => {
+                    return Err(SupervisorError::WithCleanup(format!(
+                        "managed network changed: {error}"
+                    )));
+                }
+            };
+            if matches!(cause, ReloadCause::Files) {
+                let settled = tokio::select! {
+                    biased;
+                    _ = shutdown.recv() => return Ok(()),
+                    error = running.tun_failure() => {
+                        return Err(error.into());
+                    },
+                    result = wait_with_reconciliation(async {
+                        tokio::select! {
+                            biased;
+                            _ = reload.recv() => ReloadCause::Signal,
+                            _ = watches.debounce(changes) => ReloadCause::Files,
+                        }
+                    }, network) => result,
+                };
+                match settled {
+                    Ok(Some(settled)) => cause = settled,
+                    Ok(None) => {
+                        pending_reload = true;
+                        force_network_reset = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            while changes.try_recv().is_ok() {}
+            while watches.recovery_changes.try_recv().is_ok() {}
+            // Refresh symlink targets even when the candidate's YAML is invalid.
+            if let Err(error) = watches.refresh() {
+                log::warn!("Could not refresh config watches: {error}");
+            }
+            let mut discovered = |paths: &[PathBuf], recovery: &[PathBuf], root: Option<&Path>| {
+                watches.discovered(paths, recovery, root)
+            };
+            let topology = network.topology();
+            let candidate = tokio::select! {
+                biased;
+                _ = shutdown.recv() => return Ok(()),
+                error = running.tun_failure() => {
+                    return Err(error.into());
+                },
+                result = wait_with_reconciliation(async {
+                    let configs = config::load_config_files(paths).await?;
+                    lifetime.scope(prepare_tracking(paths, configs, Some(&prepared.dns), Some(prepared), &mut discovered, control, &topology)).await
                 }, network) => result,
             };
-            match settled {
-                Ok(Some(settled)) => cause = settled,
+            let mut candidate = match candidate {
+                Ok(Some(Ok(candidate))) => candidate,
+                Ok(Some(Err(error))) => {
+                    report_reload_rejection(&error, reconnecting);
+                    continue;
+                }
                 Ok(None) => {
                     pending_reload = true;
                     force_network_reset = true;
                     continue;
                 }
+                Err(error) => return Err(error.into()),
+            };
+            candidate.tcp = match TcpListeners::prepare(
+                &candidate.validated.configs,
+                &prepared.tcp,
+                &prepared.certificates.listener_addresses(),
+            ) {
+                Ok(listeners) => listeners,
                 Err(error) => {
-                    let _ = running.shutdown_network(&[&prepared], network).await;
-                    return Err(error);
+                    report_reload_rejection(&error, reconnecting);
+                    continue;
                 }
-            }
-        }
-        while changes.try_recv().is_ok() {}
-        while watches.recovery_changes.try_recv().is_ok() {}
-        // Refresh symlink targets even when the candidate's YAML is invalid.
-        if let Err(error) = watches.refresh() {
-            log::warn!("Could not refresh config watches: {error}");
-        }
-        let mut discovered = |paths: &[PathBuf], recovery: &[PathBuf], root: Option<&Path>| {
-            watches.discovered(paths, recovery, root)
-        };
-        let topology = network.topology();
-        let candidate = tokio::select! {
-            biased;
-            _ = shutdown.recv() => return running.shutdown_network(&[&prepared], network).await,
-            error = running.tun_failure() => {
-                let _ = running.shutdown_network(&[&prepared], network).await;
-                return Err(error);
-            },
-            result = wait_with_reconciliation(async {
-                let configs = config::load_config_files(&paths).await?;
-                lifetime.scope(prepare_tracking(&paths, configs, Some(&prepared.dns), Some(&prepared), &mut discovered, control, &topology)).await
-            }, network) => result,
-        };
-        let mut candidate = match candidate {
-            Ok(Some(Ok(candidate))) => candidate,
-            Ok(Some(Err(error))) => {
+            };
+            if let (Some(control), Some(generation)) =
+                (control.as_ref(), candidate.generation.as_ref())
+                && let Err(error) = control.runtime.begin_activation(generation).await
+            {
                 report_reload_rejection(&error, reconnecting);
                 continue;
             }
-            Ok(None) => {
-                pending_reload = true;
-                force_network_reset = true;
-                continue;
-            }
-            Err(error) => {
-                let _ = running.shutdown_network(&[&prepared], network).await;
-                return Err(error);
-            }
-        };
-        candidate.tcp = match TcpListeners::prepare(
-            &candidate.validated.configs,
-            &prepared.tcp,
-            &prepared.certificates.listener_addresses(),
-        ) {
-            Ok(listeners) => listeners,
-            Err(error) => {
-                report_reload_rejection(&error, reconnecting);
-                continue;
-            }
-        };
-        if let (Some(control), Some(generation)) = (control.as_ref(), candidate.generation.as_ref())
-            && let Err(error) = control.runtime.begin_activation(generation).await
-        {
-            report_reload_rejection(&error, reconnecting);
-            continue;
-        }
-        let retirement = async {
-            // SIGHUP is also the operator's way to force a fresh handshake after peer loss.
-            match cause {
-                ReloadCause::Signal | ReloadCause::Recovery => running.stop().await,
-                ReloadCause::Files | ReloadCause::Rules => {
-                    running.stop_for_reload(&prepared, &candidate).await;
+            let candidate = pending.insert(candidate);
+            let retirement = async {
+                // SIGHUP is also the operator's way to force a fresh handshake after peer loss.
+                match cause {
+                    ReloadCause::Signal | ReloadCause::Recovery => running.stop().await,
+                    ReloadCause::Files | ReloadCause::Rules => {
+                        running.stop_for_reload(prepared, candidate).await;
+                    }
                 }
-            }
-            prepared.tcp.retain_shared(&candidate.tcp);
-            prepared
-                .certificates
-                .retire_unused(&candidate.certificates)
-                .await;
-            if let Err(error) = prepared.dns.checkpoint().await {
-                log::warn!("Reload Fake DNS checkpoint failed; continuing reload: {error}");
-            }
-            running.quic_retirements.wait().await
-        };
-        tokio::select! {
-            biased;
-            _ = shutdown.recv() => return running.shutdown_network(&[&prepared, &candidate], network).await,
-            result = retirement => if let Err(error) = result {
-                let _ = running.shutdown_network(&[&prepared, &candidate], network).await;
-                return Err(error);
-            },
-        }
-        let mut result = tokio::select! {
-            biased;
-            _ = shutdown.recv() => return running.shutdown_network(&[&prepared, &candidate], network).await,
-            result = lifetime.scope(running.start_retry(&mut candidate)) => result,
-        };
-        if reconnecting {
-            // A repair candidate must not publish before ownership is checked again.
-            match network.reconcile().await {
-                Err(error) => {
-                    let _ = running
-                        .shutdown_network(&[&prepared, &candidate], network)
-                        .await;
-                    return Err(error);
-                }
-                Ok(changed) if changed || !network.available() => {
-                    pending_reload = true;
-                    result = Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "underlay changed during reload recovery",
-                    ));
-                }
-                Ok(_) => {}
-            }
-        }
-        if result.is_ok() {
-            result = tokio::select! {
-                biased;
-                _ = shutdown.recv() => return running.shutdown_network(&[&prepared, &candidate], network).await,
-                result = lifetime.scope(running.activate(&mut candidate, control.as_ref(), Activation::Publish)) => result,
-            };
-        }
-        if let Err(error) = result {
-            let fallback = async {
-                running
-                    .discard_candidate(&mut prepared, &mut candidate)
-                    .await?;
-                if reconnecting {
-                    running
-                        .pause_network(&mut prepared, control.as_ref(), &lifetime)
-                        .await
-                } else {
-                    running.start_retry(&mut prepared).await?;
-                    running
-                        .activate(&mut prepared, control.as_ref(), Activation::Publish)
-                        .await
-                }
-            };
-            let fallback_result = tokio::select! {
-                biased;
-                _ = shutdown.recv() => return running.shutdown_network(&[&prepared, &candidate], network).await,
-                result = lifetime.scope(fallback) => result,
-            };
-            if let Err(fallback_error) = fallback_result {
-                let operation = if reconnecting {
-                    "recovery cleanup"
-                } else {
-                    "rollback"
-                };
-                let cleanup = running
-                    .shutdown_network(&[&prepared, &candidate], network)
+                prepared.tcp.retain_shared(&candidate.tcp);
+                prepared
+                    .certificates
+                    .retire_unused(&candidate.certificates)
                     .await;
-                return Err(io::Error::other(format!(
-                    "Reload activation failed: {error}; {operation} failed: {fallback_error}; shutdown: {cleanup:?}"
-                )));
-            }
-            if reconnecting {
-                if pending_reload {
-                    eprintln!("Reload deferred until network recovery: {error}");
-                } else {
-                    eprintln!(
-                        "Reload rejected; recovery will retry previous configuration: {error}"
-                    );
+                if let Err(error) = prepared.dns.checkpoint().await {
+                    log::warn!("Reload Fake DNS checkpoint failed; continuing reload: {error}");
                 }
-                retry_at = tokio::time::Instant::now() + Duration::from_secs(2);
-            } else {
-                eprintln!("Reload rejected; previous servers restored: {error}");
+                running.quic_retirements.wait().await
+            };
+            tokio::select! {
+                biased;
+                _ = shutdown.recv() => return Ok(()),
+                result = retirement => result?,
             }
-            continue;
+            let mut result = tokio::select! {
+                biased;
+                _ = shutdown.recv() => return Ok(()),
+                result = lifetime.scope(running.start_retry(candidate)) => result,
+            };
+            if reconnecting {
+                // A repair candidate must not publish before ownership is checked again.
+                match network.reconcile().await {
+                    Err(error) => return Err(error.into()),
+                    Ok(changed) if changed || !network.available() => {
+                        pending_reload = true;
+                        result = Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "underlay changed during reload recovery",
+                        ));
+                    }
+                    Ok(_) => {}
+                }
+            }
+            if result.is_ok() {
+                result = tokio::select! {
+                    biased;
+                    _ = shutdown.recv() => return Ok(()),
+                    result = lifetime.scope(running.activate(candidate, control.as_ref(), Activation::Publish)) => result,
+                };
+            }
+            if let Err(error) = result {
+                let fallback = async {
+                    running.discard_candidate(prepared, candidate).await?;
+                    if reconnecting {
+                        running
+                            .pause_network(prepared, control.as_ref(), lifetime)
+                            .await
+                    } else {
+                        running.start_retry(prepared).await?;
+                        running
+                            .activate(prepared, control.as_ref(), Activation::Publish)
+                            .await
+                    }
+                };
+                let fallback_result = tokio::select! {
+                    biased;
+                    _ = shutdown.recv() => return Ok(()),
+                    result = lifetime.scope(fallback) => result,
+                };
+                if let Err(fallback_error) = fallback_result {
+                    let operation = if reconnecting {
+                        "recovery cleanup"
+                    } else {
+                        "rollback"
+                    };
+                    return Err(SupervisorError::WithCleanup(format!(
+                        "Reload activation failed: {error}; {operation} failed: {fallback_error}"
+                    )));
+                }
+                if reconnecting {
+                    if pending_reload {
+                        eprintln!("Reload deferred until network recovery: {error}");
+                    } else {
+                        eprintln!(
+                            "Reload rejected; recovery will retry previous configuration: {error}"
+                        );
+                    }
+                    retry_at = tokio::time::Instant::now() + Duration::from_secs(2);
+                } else {
+                    eprintln!("Reload rejected; previous servers restored: {error}");
+                }
+                *pending = None;
+                continue;
+            }
+            watches.activated(&candidate.validated.reload_files);
+            let mut retired = std::mem::replace(prepared, pending.take().unwrap());
+            retired.certificates.shutdown().await;
+            // Releases retired listener descriptors before announcing readiness.
+            drop(retired.tcp);
+            if reconnecting {
+                reconnecting = false;
+                println!("Network reconnected");
+            }
+            println!("Servers ready");
         }
-        watches.activated(&candidate.validated.reload_files);
-        let mut retired = std::mem::replace(&mut prepared, candidate);
-        retired.certificates.shutdown().await;
-        // Releases retired listener descriptors before announcing readiness.
-        drop(retired.tcp);
-        if reconnecting {
-            reconnecting = false;
-            println!("Network reconnected");
-        }
-        println!("Servers ready");
     }
 }
 
