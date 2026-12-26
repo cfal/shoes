@@ -30,7 +30,7 @@ h2mux:
 - A positive `max_streams` cannot be combined with `max_connections` or `min_streams`. `max_connections` must be at least 1.
 - Shoes opens connections beyond `max_connections` when the server accepts no more streams on the existing ones.
 - An idle connection closes after 25 seconds.
-- The limits apply separately to the connections of each rule and each DNS group that uses the client, even when they name the same client group, and to each path leading to it through a [proxy chain](/routing/chains/).
+- The limits apply to each client instance and to each [proxy chain](/routing/chains/) path that leads to it. Rules and DNS servers can have separate connections even when they name the same client group.
 - Streams on one connection share its bandwidth, and they all end if it fails. Raise `max_connections` to spread them further.
 
 **Server support:** H2MUX is auto-detected on servers. No configuration needed.

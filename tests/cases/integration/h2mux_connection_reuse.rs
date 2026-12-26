@@ -155,15 +155,17 @@ async fn check(mut ports: PortHelper, cases: Vec<Case>) -> Result<(), Box<dyn Er
     }
     let (_client, _config) = start_shoes_server(&json!(config).to_string())?;
     ports.wait_for_all_ports().await?;
+    let tcp_echo_addr = tcp_echo.local_addr();
 
     for (case, socks, relays) in running {
         let name = case.name;
-        let open = || async {
-            let mut stream = connect(socks, SocksDestination::Ip(tcp_echo.local_addr())).await?;
-            stream.write_all(b"request").await?;
-            let mut reply = [0; 7];
+        let open = |index: usize| async move {
+            let mut stream = connect(socks, SocksDestination::Ip(tcp_echo_addr)).await?;
+            let request = format!("stream {index:06}");
+            stream.write_all(request.as_bytes()).await?;
+            let mut reply = vec![0; request.len()];
             stream.read_exact(&mut reply).await?;
-            assert_eq!(&reply, b"request", "{name}");
+            assert_eq!(reply, request.as_bytes(), "{name}");
             Ok::<_, io::Error>(stream)
         };
         let check_connections = |step: &str| {
@@ -173,7 +175,7 @@ async fn check(mut ports: PortHelper, cases: Vec<Case>) -> Result<(), Box<dyn Er
             }
         };
 
-        let concurrent = try_join_all((0..case.streams).map(|_| open())).await?;
+        let concurrent = try_join_all((0..case.streams).map(&open)).await?;
         check_connections("concurrent TCP streams");
         if case.udp {
             let association = Socks5UdpAssociation::connect("127.0.0.1", socks).await?;
@@ -184,8 +186,8 @@ async fn check(mut ports: PortHelper, cases: Vec<Case>) -> Result<(), Box<dyn Er
             check_connections("UDP next to TCP");
         }
         drop(concurrent);
-        for _ in 0..5 {
-            open().await?;
+        for index in case.streams..case.streams + 5 {
+            open(index).await?;
         }
         check_connections("streams after the burst");
     }
