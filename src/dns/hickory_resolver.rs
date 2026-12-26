@@ -30,6 +30,8 @@ pub struct HickoryResolverOptions {
     pub connect_timeout: Duration,
     /// Number of retry attempts for failed queries.
     pub attempts: usize,
+    /// Minimum lifetime for successful upstream answers in seconds. 0 disables it.
+    pub cache_min_ttl_secs: u32,
 }
 
 impl Default for HickoryResolverOptions {
@@ -41,6 +43,7 @@ impl Default for HickoryResolverOptions {
             request_timeout: Some(Duration::from_secs(5)),
             connect_timeout: Duration::from_secs(5),
             attempts: 2,
+            cache_min_ttl_secs: 0,
         }
     }
 }
@@ -201,6 +204,8 @@ impl HickoryResolver {
             resolver_opts.timeout = timeout;
         }
         resolver_opts.attempts = options.attempts;
+        resolver_opts.positive_min_ttl =
+            Some(Duration::from_secs(options.cache_min_ttl_secs.into()));
         let responses = cache.responses.get_or_init(|| {
             hickory_resolver::ResponseCache::new(
                 resolver_opts.cache_size,
@@ -578,6 +583,35 @@ mod tests {
                 }
             }
             server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn test_dns_cache_min_ttl_reaches_hickory() {
+        let bootstrap: Arc<dyn ShoesResolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let chain = Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
+            bootstrap.clone(),
+        ));
+        for seconds in [0, 60, 3600] {
+            let resolver = HickoryResolver::from_server(
+                ParsedDnsServer::Tcp {
+                    addr: "192.0.2.1:53".parse().unwrap(),
+                },
+                chain.clone(),
+                bootstrap.clone(),
+                HickoryResolverOptions {
+                    cache_min_ttl_secs: seconds,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let options = resolver.inner.options();
+            assert_eq!(
+                options.positive_min_ttl,
+                Some(Duration::from_secs(seconds.into()))
+            );
+            assert_eq!(options.positive_max_ttl, None);
+            assert_eq!(options.negative_min_ttl, None);
         }
     }
 

@@ -4,6 +4,7 @@
 # - timeout_secs: overall lookup timeout inside hickory
 # - connect_timeout_secs: connection setup timeout for TCP/TLS/HTTPS/H3 upstreams
 # - attempts: retry count for failed queries
+# - cache_min_ttl_secs: minimum TTL for successful answers; keep it equal across a group
 #
 # Without a global default, omitting dns selects the OS resolver. An explicit dns
 # object with omitted or empty servers always does. shoes caches successful results
@@ -40,12 +41,14 @@
       timeout_secs: 3
       connect_timeout_secs: 1
       attempts: 1
+      cache_min_ttl_secs: 60
     - url: tls://8.8.8.8
       server_name: dns.google
       ip_strategy: ipv4_only
       timeout_secs: 4
       connect_timeout_secs: 2
       attempts: 1
+      cache_min_ttl_secs: 60
 
 # Inbounds without dns, like the HTTP proxy below, inherit this group.
 - global_settings:
