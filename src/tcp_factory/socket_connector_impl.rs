@@ -717,9 +717,8 @@ mod tests {
         tokio::time::timeout(HANG_LIMIT, async {
             let destination = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let target =
-                NetLocation::from_str(&destination.local_addr().unwrap().to_string(), None)
-                    .unwrap();
+            let address = destination.local_addr().unwrap();
+            let target = NetLocation::from_str(&address.to_string(), None).unwrap();
             let resolver: Arc<dyn Resolver> = Arc::new(FixedResolver(vec![]));
             let mut stream = SocketConnectorImpl::new_tcp(None, true)
                 .connect_udp_bidirectional(&resolver, target.into())
@@ -730,11 +729,14 @@ mod tests {
                 .await
                 .unwrap();
             let (_, client) = destination.recv_from(&mut [0; 8]).await.unwrap();
+            #[cfg(windows)]
+            let control = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             drop(destination);
             poll_fn(|cx| Pin::new(&mut *stream).poll_write_message(cx, b"probe"))
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            #[cfg(windows)]
+            crate::socket_util::tests::wait_for_port_unreachable(control, address).await;
 
             peer.send_to(b"reply", client).await.unwrap();
             let mut buf = [0; 8];

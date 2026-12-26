@@ -551,6 +551,7 @@ impl Drop for PreparationGate {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::isolated;
     use super::*;
     use shoes_test_support::HANG_LIMIT;
     use std::io::Write;
@@ -610,14 +611,8 @@ mod tests {
 
     #[test]
     fn group_writable_directories_support_leased_reads_and_installs() {
-        const CHILD: &str = "SHOES_RULE_DIRECTORY_ACCESS_TEST";
-        if std::env::var_os(CHILD).is_none() {
-            // Concurrent test subprocesses can otherwise inherit the update lock between installs.
-            shoes_test_support::isolated::run_isolated(
-                "rule_updater::install::tests::group_writable_directories_support_leased_reads_and_installs",
-                CHILD,
-                "1",
-            );
+        if !isolated("install::tests::group_writable_directories_support_leased_reads_and_installs")
+        {
             return;
         }
         unsafe { libc::umask(0o022) };
@@ -710,6 +705,9 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn execute_only_ancestors_allow_cache_reads_and_installs() {
+        if !isolated("install::tests::execute_only_ancestors_allow_cache_reads_and_installs") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let ancestor = dir.path().join("search-only");
         let parent = ancestor.join("private");
