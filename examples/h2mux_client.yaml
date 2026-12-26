@@ -20,7 +20,7 @@
             min_streams: 4         # Streams on each connection before opening another
             padding: true          # Enable padding for traffic obfuscation
 
-# DNS uses the same client group, and its connections, as the local SOCKS5 proxy.
+# DNS uses the same client group as the local SOCKS5 proxy.
 # timeout_secs controls the overall hickory lookup budget.
 # connect_timeout_secs caps TCP/TLS setup time to the upstream resolver.
 # attempts controls hickory retry count for failed lookups.

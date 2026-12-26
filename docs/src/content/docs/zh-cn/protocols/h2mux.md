@@ -25,13 +25,13 @@ h2mux:
 
 ```yaml
 h2mux:
-  max_streams: 8               # Maximum streams on each connection, 0 = unlimited (default: 0)
+  max_streams: 8               # Maximum streams on each connection, 0 = unset (default: 0)
 ```
 
-- `max_streams` 不能与 `max_connections` 或 `min_streams` 同时使用。`max_connections` 至少为 1。
+- 大于 0 的 `max_streams` 不能与 `max_connections` 或 `min_streams` 同时使用。`max_connections` 至少为 1。
 - 当服务器不再接受现有连接上的新流时，Shoes 会打开超出 `max_connections` 的连接。
 - 空闲连接在 25 秒后关闭。
-- 这些限制分别适用于每个客户端条目，以及经由[代理链](/zh-cn/routing/chains/)到达该条目的每条路径。
+- 这些限制分别适用于每个使用该客户端的规则和每个 DNS 组各自的连接，即使它们指定同一个客户端组，也适用于经由[代理链](/zh-cn/routing/chains/)到达该客户端的每条路径。
 - 同一连接上的流共享带宽，连接失败时这些流会全部中断。提高 `max_connections` 可使流更加分散。
 
 **服务器支持：** H2MUX 在服务器上自动检测。无需配置。

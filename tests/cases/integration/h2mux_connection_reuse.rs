@@ -106,8 +106,8 @@ fn cases(vless_tls: u16, vmess_plain: u16, trojan_tls: u16, trojan_udp: bool) ->
         },
         Case {
             name: "Trojan over TLS with a stream limit",
-            hops: vec![(trojan_tls, tls(trojan(json!({"max_streams": 3}))))],
-            streams: 7,
+            hops: vec![(trojan_tls, tls(trojan(json!({"max_streams": 8}))))],
+            streams: 17,
             connections: 3,
             udp: trojan_udp,
         },
@@ -115,7 +115,10 @@ fn cases(vless_tls: u16, vmess_plain: u16, trojan_tls: u16, trojan_udp: bool) ->
             name: "a chain that multiplexes at both hops",
             hops: vec![
                 (vless_tls, tls(vless(json!({"max_connections": 1})))),
-                (vmess_plain, vmess(json!({"max_connections": 1}))),
+                (
+                    vmess_plain,
+                    vmess(json!({"max_connections": 1, "padding": true})),
+                ),
             ],
             streams: 6,
             connections: 1,
@@ -184,7 +187,7 @@ async fn check(mut ports: PortHelper, cases: Vec<Case>) -> Result<(), Box<dyn Er
         for _ in 0..5 {
             open().await?;
         }
-        check_connections("streams on idle connections");
+        check_connections("streams after the burst");
     }
     Ok(())
 }
@@ -269,7 +272,8 @@ async fn shoes_client_shares_connections_to_sing_box() -> Result<(), Box<dyn Err
                 },
                 {
                     "type": "vmess", "listen": "127.0.0.1", "listen_port": vmess_plain,
-                    "users": [{"uuid": UUID}], "multiplex": {"enabled": true},
+                    "users": [{"uuid": UUID}],
+                    "multiplex": {"enabled": true, "padding": true},
                 },
                 {
                     "type": "trojan", "listen": "127.0.0.1", "listen_port": trojan_tls,

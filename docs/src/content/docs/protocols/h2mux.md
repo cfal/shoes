@@ -24,13 +24,13 @@ To limit the streams on each connection instead of the number of connections, se
 
 ```yaml
 h2mux:
-  max_streams: 8               # Maximum streams on each connection, 0 = unlimited (default: 0)
+  max_streams: 8               # Maximum streams on each connection, 0 = unset (default: 0)
 ```
 
-- `max_streams` cannot be combined with `max_connections` or `min_streams`. `max_connections` must be at least 1.
+- A positive `max_streams` cannot be combined with `max_connections` or `min_streams`. `max_connections` must be at least 1.
 - Shoes opens connections beyond `max_connections` when the server accepts no more streams on the existing ones.
 - An idle connection closes after 25 seconds.
-- The limits apply to each client entry separately, and to each path that leads to it through a [proxy chain](/routing/chains/).
+- The limits apply separately to the connections of each rule and each DNS group that uses the client, even when they name the same client group, and to each path leading to it through a [proxy chain](/routing/chains/).
 - Streams on one connection share its bandwidth, and they all end if it fails. Raise `max_connections` to spread them further.
 
 **Server support:** H2MUX is auto-detected on servers. No configuration needed.
