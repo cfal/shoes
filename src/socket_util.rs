@@ -98,7 +98,16 @@ fn bind_socket_interface(
 
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     {
-        socket.bind_device(Some(interface.as_bytes()))
+        socket.bind_device(Some(interface.as_bytes())).map_err(|error| {
+            if error.raw_os_error() == Some(libc::ENODEV) {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("interface not found: {interface}"),
+                )
+            } else {
+                error
+            }
+        })
     }
 
     #[cfg(target_os = "macos")]
