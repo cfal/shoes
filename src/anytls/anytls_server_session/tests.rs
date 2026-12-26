@@ -857,13 +857,13 @@ async fn cancelled_flows_release_reads_and_egress_before_bounded_fin() {
                 RuleDescription {
                     payload: "all".into(),
                     proxy: "DIRECT".into(),
-                    context: Some(Arc::new(FlowContext {
-                        registry: registry.clone(),
-                        generation: 1,
-                        inbound: "test".into(),
-                        scope: "root".into(),
-                        protocol: "AnyTLS".into(),
-                    })),
+                    context: Some(Arc::new(FlowContext::new(
+                        registry.clone(),
+                        1,
+                        "test",
+                        "root",
+                        "AnyTLS",
+                    ))),
                 },
             )));
             let selector = Arc::new(

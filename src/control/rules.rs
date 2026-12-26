@@ -40,13 +40,13 @@ impl Builder {
                     context: None,
                 });
             if let Some(registry) = &self.registry {
-                description.context = Some(Arc::new(FlowContext {
-                    registry: registry.clone(),
-                    generation: self.generation,
-                    inbound: inbound.into(),
-                    scope: scope.into(),
-                    protocol: protocol.into(),
-                }));
+                description.context = Some(Arc::new(FlowContext::new(
+                    registry.clone(),
+                    self.generation,
+                    inbound,
+                    scope,
+                    protocol,
+                )));
             }
             self.rules.push(serde_json::json!({
                 "index": self.rules.len(),
@@ -402,8 +402,8 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&context.registry, &registry));
         assert_eq!(context.generation, 7);
-        assert_eq!(context.inbound, "masked");
-        assert_eq!(context.scope.as_ref(), "root/sudoku_mask/tls/default");
+        assert_eq!(context.key.inbound, "masked");
+        assert_eq!(context.key.scope, "root/sudoku_mask/tls/default");
         assert_eq!(context.protocol, "Socks5");
     }
 

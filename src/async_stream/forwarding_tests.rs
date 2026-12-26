@@ -16,7 +16,7 @@ use crate::async_stream::{
     AsyncWriteSessionMessage, AsyncWriteSourcedMessage, AsyncWriteTargetedMessage,
     MessageSessionId,
 };
-use crate::control::flows::{FlowCounters, FlowEntry, FlowMetadata};
+use crate::control::flows::{FlowCounters, FlowEntry, FlowKey, FlowMetadata};
 
 type Calls = Arc<Mutex<Vec<&'static str>>>;
 
@@ -136,7 +136,7 @@ impl Recorder {
                 generation: 1,
                 start: String::new(),
                 metadata: FlowMetadata::default(),
-                scope: "".into(),
+                key: FlowKey::shared("", ""),
                 chains: vec![],
                 rule_payload: String::new(),
                 counters: FlowCounters::default(),

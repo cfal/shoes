@@ -186,6 +186,19 @@ fn segments(path: &str) -> Result<Vec<String>, ()> {
         .collect()
 }
 
+fn snapshot_response(result: std::io::Result<bytes::Bytes>, name: &str) -> Response<Body> {
+    match result {
+        Ok(bytes) => Response::builder()
+            .header("content-type", "application/json")
+            .body(full(bytes))
+            .unwrap(),
+        Err(_) => error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            &format!("{name} snapshot exceeds 32 MiB"),
+        ),
+    }
+}
+
 async fn route(
     method: &Method,
     parts: &[String],
@@ -295,21 +308,14 @@ async fn route(
             super::json(StatusCode::OK, &json!({"rules":generation.rules}))
         }
         (&Method::GET, ["shoes", "traffic"]) => {
-            super::json(StatusCode::OK, &state.runtime.flows.traffic_snapshot())
+            snapshot_response(streams::traffic(state).await, "traffic")
         }
         (&Method::GET, ["providers", "proxies" | "rules"]) => {
             super::json(StatusCode::OK, &json!({"providers":{}}))
         }
-        (&Method::GET, ["connections"]) => match streams::connections(state).await {
-            Ok(bytes) => Response::builder()
-                .header("content-type", "application/json")
-                .body(full(bytes))
-                .unwrap(),
-            Err(_) => error(
-                StatusCode::INSUFFICIENT_STORAGE,
-                "connection snapshot exceeds 32 MiB",
-            ),
-        },
+        (&Method::GET, ["connections"]) => {
+            snapshot_response(streams::connections(state).await, "connection")
+        }
         (&Method::DELETE, ["connections"]) => {
             state.runtime.flows.cancel_all();
             no_content()

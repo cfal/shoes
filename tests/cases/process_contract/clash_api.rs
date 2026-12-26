@@ -478,7 +478,6 @@ async fn traffic_totals_cover_inherited_overridden_and_reloaded_targets() {
         ],"other":{"upload":0,"download":0}})
     );
     let connections = api(fixture.api, "GET", "/connections", Value::Null).await.1;
-    assert!(connections.get("shoesScopeTotals").is_none());
     assert!(connections.get("scopes").is_none());
     assert!(connections.get("other").is_none());
     drop(inherited);

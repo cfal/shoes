@@ -492,13 +492,13 @@ async fn classified_udp_reaches_flow_metadata_and_notes() {
                     .with_description(Some(Arc::new(RuleDescription {
                         payload: "traffic".into(),
                         proxy: "DIRECT".into(),
-                        context: Some(Arc::new(FlowContext {
-                            registry: registry.clone(),
-                            generation: 1,
-                            inbound: "test".into(),
-                            scope: "root".into(),
-                            protocol: "Socks5".into(),
-                        })),
+                        context: Some(Arc::new(FlowContext::new(
+                            registry.clone(),
+                            1,
+                            "test",
+                            "root",
+                            "Socks5",
+                        ))),
                     })));
             let condition = if enabled {
                 Expression::Any(vec![

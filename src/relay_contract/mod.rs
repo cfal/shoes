@@ -199,13 +199,9 @@ fn selector(socket: Socket, registry: Arc<FlowRegistry>, sniff: bool) -> Arc<Cli
         .with_description(Some(Arc::new(RuleDescription {
             payload: "all".into(),
             proxy: "test".into(),
-            context: Some(Arc::new(FlowContext {
-                registry,
-                generation: 1,
-                inbound: "test".into(),
-                scope: "root".into(),
-                protocol: "test".into(),
-            })),
+            context: Some(Arc::new(FlowContext::new(
+                registry, 1, "test", "root", "test",
+            ))),
         })));
     let action = if case == Case::Block {
         ConnectAction::Block

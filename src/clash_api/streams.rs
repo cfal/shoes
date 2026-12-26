@@ -55,18 +55,36 @@ impl SerializedConnections {
     }
 }
 
+async fn run_blocking<T: Send + 'static>(
+    gate: Arc<tokio::sync::Semaphore>,
+    task: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
+    let permit = gate.acquire_owned().await.map_err(io::Error::other)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        task()
+    })
+    .await
+    .map_err(io::Error::other)
+}
+
 async fn snapshot(
     flows: Arc<crate::control::flows::FlowRegistry>,
     gate: Arc<tokio::sync::Semaphore>,
     rss: u64,
 ) -> io::Result<SerializedConnections> {
-    let permit = gate.acquire_owned().await.map_err(io::Error::other)?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    run_blocking(gate, move || {
         SerializedConnections::new(flows.snapshot(rss))
     })
     .await
-    .map_err(io::Error::other)
+}
+
+pub(super) async fn traffic(state: &ApiState) -> io::Result<Bytes> {
+    let flows = state.runtime.flows.clone();
+    run_blocking(state.snapshots.clone(), move || {
+        json_bytes(&flows.traffic_snapshot())
+    })
+    .await?
 }
 
 pub(super) async fn connections(state: &ApiState) -> io::Result<Bytes> {
@@ -411,13 +429,13 @@ mod tests {
                     cancel: CancellationToken::new(),
                     snapshots: Arc::new(tokio::sync::Semaphore::new(2)),
                 });
-                let context = FlowContext {
-                    registry: service.runtime.flows.clone(),
-                    generation: 1,
-                    inbound: "test".into(),
-                    scope: "root".into(),
-                    protocol: "Socks5".into(),
-                };
+                let context = FlowContext::new(
+                    service.runtime.flows.clone(),
+                    1,
+                    "test",
+                    "root",
+                    "Socks5",
+                );
                 let notes = context.registry.start_notes();
                 if let Some(notes) = &notes {
                     notes.event(Phase::Routing, format_args!("fixture route"));
@@ -684,22 +702,16 @@ mod tests {
             &state,
             Subscription::parse("connections", &HashMap::new()).unwrap(),
         );
-        let guard = FlowContext {
-            registry: state.runtime.flows.clone(),
-            generation: 1,
-            inbound: "test".into(),
-            scope: "root".into(),
-            protocol: "Socks5".into(),
-        }
-        .register(
-            "tcp",
-            &crate::address::NetLocation::from_str("example.com:80", None)
-                .unwrap()
-                .into(),
-            Vec::new(),
-            "all",
-            FlowInfo::default(),
-        );
+        let guard = FlowContext::new(state.runtime.flows.clone(), 1, "test", "root", "Socks5")
+            .register(
+                "tcp",
+                &crate::address::NetLocation::from_str("example.com:80", None)
+                    .unwrap()
+                    .into(),
+                Vec::new(),
+                "all",
+                FlowInfo::default(),
+            );
         guard.entry.counters.upload(10);
         let older = state.runtime.flows.snapshot(0);
         guard.entry.counters.upload(20);

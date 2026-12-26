@@ -366,14 +366,7 @@ async fn cancelled_expired_session_drops_blocked_shutdown() {
     use crate::control::tracked_stream::TrackedMessageStream;
     let registry = Arc::new(FlowRegistry::default());
     let destination = NetLocation::from_str("192.0.2.1:53", None).unwrap();
-    let guard = FlowContext {
-        registry: registry.clone(),
-        generation: 1,
-        inbound: "test".into(),
-        scope: "root".into(),
-        protocol: "Socks5".into(),
-    }
-    .register(
+    let guard = FlowContext::new(registry.clone(), 1, "test", "root", "Socks5").register(
         "udp",
         &destination.clone().into(),
         vec!["DIRECT".into()],
@@ -463,14 +456,7 @@ async fn new_session_cancellation_wakes_behind_a_blocked_sibling_response() {
 
         let destination = NetLocation::from_str("192.0.2.1:53", None).unwrap();
         let registry = Arc::new(FlowRegistry::default());
-        let guard = FlowContext {
-            registry: registry.clone(),
-            generation: 1,
-            inbound: "test".into(),
-            scope: "root".into(),
-            protocol: "Socks5".into(),
-        }
-        .register(
+        let guard = FlowContext::new(registry.clone(), 1, "test", "root", "Socks5").register(
             "udp",
             &destination.clone().into(),
             vec!["DIRECT".into()],

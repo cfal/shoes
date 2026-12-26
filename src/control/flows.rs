@@ -34,12 +34,26 @@ impl FlowCounters {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FlowKey {
+    pub inbound: String,
+    pub scope: String,
+}
+
+impl FlowKey {
+    pub fn shared(inbound: &str, scope: &str) -> Arc<Self> {
+        Arc::new(Self {
+            inbound: inbound.into(),
+            scope: scope.into(),
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FlowContext {
     pub registry: Arc<FlowRegistry>,
     pub generation: u64,
-    pub inbound: String,
-    pub scope: Arc<str>,
+    pub key: Arc<FlowKey>,
     pub protocol: String,
 }
 
@@ -83,7 +97,7 @@ pub struct FlowEntry {
     pub generation: u64,
     pub start: String,
     pub metadata: FlowMetadata,
-    pub scope: Arc<str>,
+    pub key: Arc<FlowKey>,
     pub chains: Vec<String>,
     pub rule_payload: String,
     pub counters: FlowCounters,
@@ -149,33 +163,24 @@ struct RegistryState {
     entries: BTreeMap<String, Arc<FlowEntry>>,
     closed_upload: u64,
     closed_download: u64,
-    // Inbound, then scope: a close looks its scope up without allocating.
-    closed_scopes: BTreeMap<String, BTreeMap<Arc<str>, (u64, u64)>>,
-    closed_scope_count: usize,
+    // A close looks up its shared key without allocating.
+    closed_scopes: BTreeMap<Arc<FlowKey>, (u64, u64)>,
 }
 
 impl RegistryState {
-    fn close_scope(&mut self, inbound: &str, scope: &Arc<str>, upload: u64, download: u64) {
+    fn close_scope(&mut self, key: &Arc<FlowKey>, upload: u64, download: u64) {
         if (upload, download) == (0, 0) {
             return;
         }
-        if let Some(totals) = self
-            .closed_scopes
-            .get_mut(inbound)
-            .and_then(|scopes| scopes.get_mut(scope.as_ref()))
-        {
+        if let Some(totals) = self.closed_scopes.get_mut(key) {
             totals.0 += upload;
             totals.1 += download;
             return;
         }
-        if self.closed_scope_count == MAX_SCOPE_TOTALS {
+        if self.closed_scopes.len() == MAX_SCOPE_TOTALS {
             return;
         }
-        self.closed_scopes
-            .entry(inbound.into())
-            .or_default()
-            .insert(scope.clone(), (upload, download));
-        self.closed_scope_count += 1;
+        self.closed_scopes.insert(key.clone(), (upload, download));
     }
 }
 
@@ -192,6 +197,21 @@ pub struct FlowGuard {
 }
 
 impl FlowContext {
+    pub fn new(
+        registry: Arc<FlowRegistry>,
+        generation: u64,
+        inbound: &str,
+        scope: &str,
+        protocol: &str,
+    ) -> Self {
+        Self {
+            registry,
+            generation,
+            key: FlowKey::shared(inbound, scope),
+            protocol: protocol.into(),
+        }
+    }
+
     pub fn register(
         &self,
         network: &str,
@@ -239,17 +259,20 @@ impl FlowContext {
                     .as_ref()
                     .map(ToString::to_string)
                     .unwrap_or_default(),
-                inbound_name: self.inbound.clone(),
+                inbound_name: self.key.inbound.clone(),
                 dns_mode: if info.fake_dns { "fake-ip" } else { "normal" }.into(),
                 ..Default::default()
             },
-            scope: self.scope.clone(),
+            key: self.key.clone(),
             chains: if chains.is_empty() {
                 vec!["DIRECT".into()]
             } else {
                 chains
             },
-            rule_payload: format!("{} ({}): {}", self.inbound, self.scope, rule_payload),
+            rule_payload: format!(
+                "{} ({}): {}",
+                self.key.inbound, self.key.scope, rule_payload
+            ),
             counters: FlowCounters::default(),
             cancel: CancellationToken::new(),
             notes: info.notes,
@@ -350,7 +373,7 @@ impl FlowRegistry {
     }
 
     pub fn traffic_snapshot(&self) -> TrafficSnapshot {
-        let (entries, mut upload_total, mut download_total, closed_scopes) = {
+        let (entries, mut upload_total, mut download_total, mut closed_scopes) = {
             let state = self.state.lock();
             (
                 state
@@ -366,34 +389,27 @@ impl FlowRegistry {
                 state.closed_scopes.clone(),
             )
         };
-        let mut scopes = closed_scopes
-            .into_iter()
-            .flat_map(|(inbound, scopes)| {
-                scopes
-                    .into_iter()
-                    .map(move |(scope, totals)| ((inbound.clone(), scope), totals))
-            })
-            .collect::<BTreeMap<_, _>>();
+        let table_full = closed_scopes.len() == MAX_SCOPE_TOTALS;
         for (entry, upload, download) in entries {
             upload_total += upload;
             download_total += download;
-            if (upload, download) != (0, 0) {
-                let totals = scopes
-                    .entry((entry.metadata.inbound_name.clone(), entry.scope.clone()))
-                    .or_default();
-                totals.0 += upload;
-                totals.1 += download;
+            if (upload, download) == (0, 0) || table_full && !closed_scopes.contains_key(&entry.key)
+            {
+                continue;
             }
+            let totals = closed_scopes.entry(entry.key.clone()).or_default();
+            totals.0 += upload;
+            totals.1 += download;
         }
         let mut listed = TrafficTotals::default();
-        let scopes = scopes
+        let scopes = closed_scopes
             .into_iter()
-            .map(|((inbound, scope), (upload, download))| {
+            .map(|(key, (upload, download))| {
                 listed.upload += upload;
                 listed.download += download;
                 ScopeTotals {
-                    inbound,
-                    scope: scope.to_string(),
+                    inbound: key.inbound.clone(),
+                    scope: key.scope.clone(),
                     upload,
                     download,
                 }
@@ -418,25 +434,20 @@ impl Drop for FlowGuard {
             let (upload, download) = self.entry.counters.totals();
             state.closed_upload += upload;
             state.closed_download += download;
-            state.close_scope(
-                &self.entry.metadata.inbound_name,
-                &self.entry.scope,
-                upload,
-                download,
-            );
+            state.close_scope(&self.entry.key, upload, download);
         }
     }
 }
 
 #[cfg(test)]
 pub(crate) fn test_guard() -> FlowGuard {
-    FlowContext {
-        registry: Arc::new(FlowRegistry::default()),
-        generation: 1,
-        inbound: "test".into(),
-        scope: "root".into(),
-        protocol: "Socks5".into(),
-    }
+    FlowContext::new(
+        Arc::new(FlowRegistry::default()),
+        1,
+        "test",
+        "root",
+        "Socks5",
+    )
     .register(
         "tcp",
         &NetLocation::from_str("test.example:443", None)
@@ -457,13 +468,7 @@ mod tests {
         use super::super::connection_notes::Phase;
         for enabled in [false, true] {
             let registry = Arc::new(FlowRegistry::new(enabled));
-            let context = FlowContext {
-                registry: registry.clone(),
-                generation: 7,
-                inbound: "test".into(),
-                scope: "root".into(),
-                protocol: "Socks5".into(),
-            };
+            let context = FlowContext::new(registry.clone(), 7, "test", "root", "Socks5");
             let notes = registry.start_notes();
             let weak = notes.as_ref().map(Arc::downgrade);
             if let Some(notes) = &notes {
@@ -508,13 +513,7 @@ mod tests {
     fn connection_notes_allow_concurrent_snapshots_and_close() {
         use super::super::connection_notes::Phase;
         let registry = Arc::new(FlowRegistry::new(true));
-        let context = FlowContext {
-            registry: registry.clone(),
-            generation: 1,
-            inbound: "test".into(),
-            scope: "root".into(),
-            protocol: "fixture".into(),
-        };
+        let context = FlowContext::new(registry.clone(), 1, "test", "root", "fixture");
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 for _ in 0..1000 {
@@ -543,13 +542,13 @@ mod tests {
     }
     #[test]
     fn sniffed_udp_protocol_is_separate_from_inbound_proxy_type() {
-        let context = FlowContext {
-            registry: Arc::new(FlowRegistry::default()),
-            generation: 1,
-            inbound: "local".into(),
-            scope: "default".into(),
-            protocol: "Socks5".into(),
-        };
+        let context = FlowContext::new(
+            Arc::new(FlowRegistry::default()),
+            1,
+            "local",
+            "default",
+            "Socks5",
+        );
         for protocol in [
             None,
             Some(crate::rules::Protocol::Stun),
@@ -577,13 +576,13 @@ mod tests {
 
     #[test]
     fn metadata_keeps_wire_restored_sniffed_and_effective_targets_separate() {
-        let context = FlowContext {
-            registry: Arc::new(FlowRegistry::default()),
-            generation: 1,
-            inbound: "local".into(),
-            scope: "tls/default".into(),
-            protocol: "Socks5".into(),
-        };
+        let context = FlowContext::new(
+            Arc::new(FlowRegistry::default()),
+            1,
+            "local",
+            "tls/default",
+            "Socks5",
+        );
         let guard = context.register(
             "tcp",
             &NetLocation::from_str("override.example:8443", None)
@@ -624,13 +623,7 @@ mod tests {
         let snapshot = registry.snapshot(0);
         assert_eq!((snapshot.upload_total, snapshot.download_total), (13, 27));
         assert!(snapshot.connections.is_empty());
-        let context = FlowContext {
-            registry,
-            generation: 2,
-            inbound: "new".into(),
-            scope: "root".into(),
-            protocol: "Socks5".into(),
-        };
+        let context = FlowContext::new(registry, 2, "new", "root", "Socks5");
         let new = context.register(
             "udp",
             &NetLocation::from_str("test.example:443", None)
@@ -649,14 +642,7 @@ mod tests {
         inbound: &str,
         scope: &str,
     ) -> FlowGuard {
-        FlowContext {
-            registry: registry.clone(),
-            generation,
-            inbound: inbound.into(),
-            scope: scope.into(),
-            protocol: "Vless".into(),
-        }
-        .register(
+        FlowContext::new(registry.clone(), generation, inbound, scope, "Vless").register(
             "tcp",
             &NetLocation::from_str("test.example:443", None)
                 .unwrap()
@@ -758,35 +744,41 @@ mod tests {
         assert_eq!(snapshot.other.upload, 2);
         assert_traffic_sums(&snapshot);
 
-        // A retained scope keeps counting, and an open flow of an unretained scope is
-        // reported while it lasts.
+        // A retained scope keeps counting. Unretained open flows stay in `other` so their
+        // rows cannot shrink as individual flows close.
         let retained = scoped(&registry, 1, "inbound-00000", "root");
         retained.entry.counters.upload(4);
         drop(retained);
-        let unretained = scoped(&registry, 1, "late", "root");
-        unretained.entry.counters.download(9);
-        let snapshot = registry.traffic_snapshot();
-        assert_eq!(snapshot.scopes.len(), MAX_SCOPE_TOTALS + 1);
+        let first = scoped(&registry, 1, "late", "root");
+        first.entry.counters.download(9);
+        let second = scoped(&registry, 1, "late", "root");
+        second.entry.counters.download(1);
+        assert_eq!(registry.snapshot(0).connections.len(), 2);
+        let before = registry.traffic_snapshot();
+        assert_eq!(before.scopes.len(), MAX_SCOPE_TOTALS);
         assert_eq!(
             (
-                snapshot.scopes[0].inbound.as_str(),
-                snapshot.scopes[0].scope.as_str(),
-                snapshot.scopes[0].upload
+                before.scopes[0].inbound.as_str(),
+                before.scopes[0].scope.as_str(),
+                before.scopes[0].upload
             ),
             ("inbound-00000", "root", 5)
         );
-        assert!(snapshot.scopes.iter().any(|totals| {
-            totals.inbound == "late" && totals.scope == "root" && totals.download == 9
-        }));
-        assert_eq!(snapshot.other.upload, 2);
-        assert_eq!(snapshot.other.download, 0);
-        assert_traffic_sums(&snapshot);
-        drop(unretained);
-        let snapshot = registry.traffic_snapshot();
-        assert_eq!(snapshot.scopes.len(), MAX_SCOPE_TOTALS);
-        assert_eq!(snapshot.download_total, 9);
-        assert_eq!(snapshot.other.upload, 2);
-        assert_eq!(snapshot.other.download, 9);
-        assert_traffic_sums(&snapshot);
+        assert!(!before.scopes.iter().any(|totals| totals.inbound == "late"));
+        assert_eq!(before.other.upload, 2);
+        assert_eq!(before.other.download, 10);
+        assert_traffic_sums(&before);
+
+        drop(first);
+        assert_eq!(registry.snapshot(0).connections.len(), 1);
+        let after = registry.traffic_snapshot();
+        assert_eq!(after.scopes, before.scopes);
+        assert_eq!(after.other, before.other);
+        assert_traffic_sums(&after);
+        drop(second);
+        let closed = registry.traffic_snapshot();
+        assert_eq!(closed.scopes, before.scopes);
+        assert_eq!(closed.other, before.other);
+        assert_traffic_sums(&closed);
     }
 }
