@@ -1552,12 +1552,13 @@ impl AsyncStream for TaggedStream {
 
 #[tokio::test]
 async fn transport_metadata_survives_upgrade_and_prefix_wrapping() {
-    use crate::control::flows::{FlowCounters, FlowEntry, FlowMetadata};
+    use crate::control::flows::{FlowCounters, FlowEntry, FlowKey, FlowMetadata};
     let flow = Arc::new(FlowEntry {
         id: "test".into(),
         generation: 1,
         start: String::new(),
         metadata: FlowMetadata::default(),
+        key: FlowKey::shared("", ""),
         chains: vec![],
         rule_payload: String::new(),
         counters: FlowCounters::default(),

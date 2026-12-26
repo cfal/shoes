@@ -71,13 +71,13 @@ fn notes_fixture(
     .with_description(Some(Arc::new(RuleDescription {
         payload: "all".into(),
         proxy: "DIRECT".into(),
-        context: Some(Arc::new(FlowContext {
-            registry: registry.clone(),
-            generation: 11,
-            inbound: "test".into(),
-            scope: "root".into(),
-            protocol: "fixture".into(),
-        })),
+        context: Some(Arc::new(FlowContext::new(
+            registry.clone(),
+            11,
+            "test",
+            "root",
+            "fixture",
+        ))),
     })));
     let mut rules = Vec::new();
     if mode == "blocked" {

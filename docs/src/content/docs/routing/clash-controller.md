@@ -208,13 +208,51 @@ and writes are limited to 1 MiB; remove obsolete entries only while shoes is sto
 
 Supported endpoints: `/version`, read-only `/configs`, `/proxies`, `/group`,
 selector PUTs, node/group `/delay`, read-only `/rules`, `/connections` snapshots
-and DELETE cancellation, plus WebSocket/NDJSON `/traffic`, `/memory`, and `/logs`.
+and DELETE cancellation, read-only HTTP `/shoes/traffic`, plus WebSocket/NDJSON
+`/traffic`, `/memory`, and `/logs`.
 Provider collections return `{"providers":{}}`. Traffic counters measure outbound
 application payload, not headers, padding, or retransmissions. Probes, internal
 DNS/carrier traffic, and unauthenticated camouflage/fallback forwarding are excluded;
 synthetic fake-DNS answers and ICMP are not represented as connections.
 Connection speeds are derived by the dashboard from successive byte counters.
 Process/GeoIP data is not fabricated.
+
+`GET /shoes/traffic` uses the same HTTP authentication and returns cumulative
+payload bytes per listener and target. It is not a WebSocket or NDJSON stream,
+and `/connections` does not contain per-scope totals.
+
+```json
+{
+  "uploadTotal": 1000,
+  "downloadTotal": 8000,
+  "scopes": [
+    {
+      "inbound": "local-socks",
+      "scope": "root/websocket/1",
+      "upload": 1000,
+      "download": 8000
+    }
+  ],
+  "other": {"upload": 0, "download": 0}
+}
+```
+
+All numbers come from one consistent sample and include open and closed
+connections, including connections that opened and closed between requests.
+Each scope's `inbound` and `scope` are the pair reported under `shoes` in
+`/rules`. Scopes without traffic are omitted. The closed-scope table retains at
+most 16,384 pairs. Once it is full, only retained scopes are listed, including
+for their open connections; all unretained traffic remains in `other`, so
+`scopes` plus `other` always add up to `uploadTotal` and `downloadTotal`.
+
+Totals start at zero with the process and continue across reloads. They are not
+persisted or reset when an inbound is removed. An unnamed listener is called
+`inbound-<position>`, and an unnamed TUN listener is called `tun-<position>`. A
+WebSocket target is counted by its position, such as `root/websocket/0`.
+Accounting across reloads therefore needs explicit listener names and an
+unchanged target order. A target without rules of its own is counted under the
+nearest enclosing target with `override_rules`, or under the listener if there
+is none.
 
 Optional `connection_notes: true` on a Clash API entry (`clash_api_address` or
 `clash_api_path`) adds setup notes to active `/connections` objects, over HTTP and
