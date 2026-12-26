@@ -10,6 +10,9 @@ mod l4;
 #[cfg(test)]
 mod l4_tests;
 mod stack;
+mod tcp_proxy;
+#[cfg(test)]
+mod tcp_proxy_tests;
 #[cfg(test)]
 mod tests;
 mod transport;
