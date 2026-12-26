@@ -30,6 +30,7 @@ h2mux:
 
 - 大于 0 的 `max_streams` 不能与 `max_connections` 或 `min_streams` 同时使用。`max_connections` 至少为 1。
 - 当服务器不再接受现有连接上的新流时，Shoes 会打开超出 `max_connections` 的连接。
+- 如果服务器每个连接允许的流少于 100 个（例如在其[全局设置](/zh-cn/config/global-settings/)中配置了 `max_streams_per_connection`），请将 `max_streams` 设置为不超过该上限的值。客户端在发送首批流之后才会得知该上限，而服务器会拒绝超出上限的流。
 - 空闲连接在 25 秒后关闭。
 - 这些限制适用于每个客户端实例，以及经由[代理链](/zh-cn/routing/chains/)通向该实例的每条路径。即使规则和 DNS 服务器指定同一个客户端组，它们也可能使用各自独立的连接。
 - 同一连接上的流共享带宽，连接失败时这些流会全部中断。提高 `max_connections` 可使流更加分散。
