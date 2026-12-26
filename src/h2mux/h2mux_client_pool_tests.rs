@@ -151,6 +151,7 @@ async fn streams_spread_over_connections_within_the_limits() {
             (connections(4, 4), vec![4, 4, 4, 4]),
             (connections(4, 4), vec![5, 5, 4, 4]),
             (connections(1, 4), vec![9]),
+            (connections(3, 0), vec![1]),
             (connections(3, 0), vec![2, 1, 1]),
             (ReuseLimits::Streams { max: 3 }, vec![3, 3, 1]),
         ] {
@@ -343,11 +344,11 @@ async fn only_idle_connections_expire() {
     echo(&mut stream).await;
     drop(stream);
 
-    tokio::time::sleep(IDLE_TIMEOUT - Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_secs(24)).await;
     echo(&mut open(&client, server.transport(1)).await.unwrap()).await;
     assert_eq!(server.dials(), 1);
 
-    tokio::time::sleep(IDLE_TIMEOUT - Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_secs(24)).await;
     assert!(route.upgrade().is_some());
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(route.upgrade().is_none());
@@ -362,16 +363,21 @@ async fn only_idle_connections_expire() {
 async fn routes_do_not_share_connections_or_limits() {
     timeout(HANG_GUARD, async {
         let server = Server::new();
-        let client = client(ONE_CONNECTION);
+        let client = client(ReuseLimits::Connections {
+            max: 2,
+            min_streams: 1,
+        });
         let mut opened = Vec::new();
         for route in [1, 2, 1, 2, 2] {
             opened.push(open(&client, server.transport(route)).await.unwrap());
         }
-        assert_eq!(server.dials(), 2);
-        assert_eq!(streams(&client), [2, 3]);
+        assert_eq!(server.dials(), 4);
+        assert_eq!(streams(&client), [1, 2, 1, 1]);
         let slots = client.pool.slots.lock().clone();
         assert_eq!(slots[0].route.route_key(), &RouteKey(vec![1]));
         assert_eq!(slots[1].route.route_key(), &RouteKey(vec![2]));
+        assert_eq!(slots[2].route.route_key(), &RouteKey(vec![1]));
+        assert_eq!(slots[3].route.route_key(), &RouteKey(vec![2]));
     })
     .await
     .unwrap();

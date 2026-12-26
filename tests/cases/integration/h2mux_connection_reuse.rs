@@ -61,11 +61,9 @@ impl Relay {
 
 struct Case {
     name: &'static str,
-    /// The server port and client protocol of each hop
-    hops: Vec<(u16, Value)>,
+    /// The server port, client protocol and expected connections of each hop
+    hops: Vec<(u16, Value, usize)>,
     streams: usize,
-    /// Expected at every hop
-    connections: usize,
     udp: bool,
 }
 
@@ -89,9 +87,8 @@ fn cases(vless_tls: u16, vmess_plain: u16, trojan_tls: u16, trojan_udp: bool) ->
     vec![
         Case {
             name: "VLESS over TLS with the default limits",
-            hops: vec![(vless_tls, tls(vless(json!({}))))],
+            hops: vec![(vless_tls, tls(vless(json!({}))), 4)],
             streams: 16,
-            connections: 4,
             udp: true,
         },
         Case {
@@ -99,43 +96,44 @@ fn cases(vless_tls: u16, vmess_plain: u16, trojan_tls: u16, trojan_udp: bool) ->
             hops: vec![(
                 vmess_plain,
                 vmess(json!({"max_connections": 1, "padding": true})),
+                1,
             )],
             streams: 20,
-            connections: 1,
             udp: true,
         },
         Case {
             name: "Trojan over TLS with a stream limit",
-            hops: vec![(trojan_tls, tls(trojan(json!({"max_streams": 8}))))],
+            hops: vec![(trojan_tls, tls(trojan(json!({"max_streams": 8}))), 3)],
             streams: 17,
-            connections: 3,
             udp: trojan_udp,
         },
         Case {
             name: "a chain that multiplexes at both hops",
             hops: vec![
-                (vless_tls, tls(vless(json!({"max_connections": 1})))),
+                (vless_tls, tls(vless(json!({"max_connections": 1}))), 1),
                 (
                     vmess_plain,
-                    vmess(json!({"max_connections": 1, "padding": true})),
+                    vmess(json!({"max_streams": 8, "padding": true})),
+                    2,
                 ),
             ],
-            streams: 6,
-            connections: 1,
+            streams: 9,
             udp: true,
         },
     ]
 }
 
 async fn check(mut ports: PortHelper, cases: Vec<Case>) -> Result<(), Box<dyn Error>> {
+    // A reserved port is free until its process binds it, so the relays start between the servers
+    // and the reservations for the client. They could take one of those ports otherwise.
+    ports.wait_for_all_ports().await?;
     let tcp_echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
     let udp_echo = start_udp_echo_server("127.0.0.1", 0).await?;
-    let mut config = Vec::new();
-    let mut running = Vec::new();
+    let mut relayed = Vec::new();
     for case in cases {
         let mut relays = Vec::new();
         let mut chain = Vec::new();
-        for (server, protocol) in &case.hops {
+        for (server, protocol, _) in &case.hops {
             let relay = Relay::start(*server).await?;
             chain.push(json!({
                 "address": format!("127.0.0.1:{}", relay.port),
@@ -143,6 +141,11 @@ async fn check(mut ports: PortHelper, cases: Vec<Case>) -> Result<(), Box<dyn Er
             }));
             relays.push(relay);
         }
+        relayed.push((case, relays, chain));
+    }
+    let mut config = Vec::new();
+    let mut running = Vec::new();
+    for (case, relays, chain) in relayed {
         let (_, socks) = ports.get_localhost_listener_port();
         config.push(json!({
             "address": format!("127.0.0.1:{socks}"),
@@ -169,9 +172,9 @@ async fn check(mut ports: PortHelper, cases: Vec<Case>) -> Result<(), Box<dyn Er
             Ok::<_, io::Error>(stream)
         };
         let check_connections = |step: &str| {
-            for relay in &relays {
+            for ((_, _, expected), relay) in case.hops.iter().zip(&relays) {
                 let opened = relay.connections.load(Ordering::SeqCst);
-                assert_eq!(opened, case.connections, "{name}: {step}");
+                assert_eq!(opened, *expected, "{name}: {step}");
             }
         };
 
@@ -241,9 +244,9 @@ async fn shoes_client_shares_connections_to_shoes() -> Result<(), Box<dyn Error>
                     "sni_hostname": "localhost",
                     "protocol": vless(json!({"max_connections": 2, "min_streams": 1})),
                 }),
+                2,
             )],
             streams: 6,
-            connections: 2,
             udp: true,
         });
         check(ports, cases).await
