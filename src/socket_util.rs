@@ -140,13 +140,46 @@ pub fn new_socket2_udp_socket_with_buffer_size(
     reuse_port: bool,
     buffer_size: Option<usize>,
 ) -> std::io::Result<socket2::Socket> {
-    new_socket2_udp_socket_with_buffers(
+    let socket = new_socket2_udp_socket_with_buffers(
         is_ipv6,
         bind_interface,
         bind_address,
         reuse_port,
         buffer_size.map(UdpBufferSizes::symmetric),
-    )
+    )?;
+    #[cfg(windows)]
+    disable_udp_connreset(&socket)?;
+    Ok(socket)
+}
+
+// Prevents ICMP for one destination from failing an unrelated receive.
+#[cfg(windows)]
+pub(crate) fn disable_udp_connreset(
+    socket: &impl std::os::windows::io::AsRawSocket,
+) -> std::io::Result<()> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, WSAGetLastError, WSAIoctl};
+
+    let disabled = 0u32;
+    let mut returned = 0;
+    // SAFETY: The synchronous call borrows a live socket and two DWORDs for its duration.
+    unsafe {
+        if WSAIoctl(
+            socket.as_raw_socket() as usize,
+            SIO_UDP_CONNRESET,
+            (&raw const disabled).cast(),
+            size_of::<u32>() as u32,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+            None,
+        ) != 0
+        {
+            return Err(std::io::Error::from_raw_os_error(WSAGetLastError()));
+        }
+    }
+    Ok(())
 }
 
 fn new_socket2_udp_socket_with_buffers(
@@ -379,9 +412,45 @@ pub(crate) fn assert_udp_buffers_match_reference(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use shoes_test_support::HANG_LIMIT;
+
+    pub(crate) fn udp_listener() -> std::io::Result<tokio::net::UdpSocket> {
+        into_tokio_udp_socket(new_socket2_udp_socket(
+            false,
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            false,
+        )?)
+    }
+
+    pub(crate) async fn send_to_closed_port(socket: &tokio::net::UdpSocket) {
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        socket.send_to(b"probe", closed).await.unwrap();
+        // Allows the loopback ICMP response to arrive before the valid packet.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn survives_port_unreachable() {
+        let socket = udp_listener().unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        send_to_closed_port(&socket).await;
+        peer.send_to(b"ok", socket.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut buf = [0; 8];
+        let (len, from) = tokio::time::timeout(HANG_LIMIT, socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, peer.local_addr().unwrap());
+        assert_eq!(&buf[..len], b"ok");
+    }
 
     #[test]
     fn udp_buffer_requests_match_os_supported_sizes() {

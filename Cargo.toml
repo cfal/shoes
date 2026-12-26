@@ -230,6 +230,9 @@ nftables = "0.6.3"
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 hickory-resolver = { version = "0.26", default-features = false, features = ["system-config"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
+
 # jemalloc for better memory performance (not supported on Windows, iOS, or Android)
 [target.'cfg(not(any(windows, target_os = "ios", target_os = "android")))'.dependencies]
 tikv-jemallocator = "0.8"
