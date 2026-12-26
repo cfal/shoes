@@ -12,6 +12,16 @@ Download the archive for your operating system and architecture from
 it directly from the extraction directory. Read that release's notes for
 supported platforms, checksums, and installation requirements.
 
+For 32-bit MIPS routers, releases also provide `mips-unknown-linux-musl`
+(big-endian, `ath79/generic`) and `mipsel-unknown-linux-musl` (little-endian,
+`ramips/mt7621`, for routers such as MediaTek MT7621 and MT7628). Both are
+static MIPS32r2, o32, soft-float executables requiring 4 KiB kernel pages and
+about 32 MiB of storage, validated under QEMU user mode with a 24Kc CPU rather
+than on physical routers or an OpenWrt kernel. They do not support MIPS64 or
+pre-R2 or R6 CPUs, and MIPS TUN and independent-peer WireGuard operation have
+not been validated. See [the README](https://github.com/cfal/shoes#installation) for
+toolchain details.
+
 ```sh
 shoes --version
 ```

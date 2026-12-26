@@ -7,6 +7,8 @@ description: "安装 shoes，并确认文档与配置所对应的版本。"
 
 从 [GitHub Releases](https://github.com/cfal/shoes/releases) 下载适合操作系统和架构的压缩包。Unix 压缩包包含 `shoes`；Windows 的 `shoes-x86_64-pc-windows-msvc.zip` 压缩包包含 `shoes.exe`。解压后将可执行文件放入 `PATH`，或直接从解压目录运行。请阅读对应版本的说明，确认支持的平台、校验和与安装要求。
 
+针对 32 位 MIPS 路由器，发行版还提供 `mips-unknown-linux-musl`（大端，`ath79/generic`）和 `mipsel-unknown-linux-musl`（小端，`ramips/mt7621`，适用于 MediaTek MT7621、MT7628 等路由器）。两者都是静态的 MIPS32r2、o32、软浮点可执行文件，需要 4 KiB 内核页和约 32 MiB 存储空间，仅通过 QEMU 用户模式（24Kc CPU）验证，而非在物理路由器或 OpenWrt 内核上测试。两者均不适用于 MIPS64 或 pre-R2/R6 CPU，MIPS TUN 与独立对端 WireGuard 运行也尚未验证。工具链详情见 [README](https://github.com/cfal/shoes#installation)。
+
 ```sh
 shoes --version
 ```

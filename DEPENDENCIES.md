@@ -476,9 +476,10 @@ ML-KEM and the other eligible direct Rust dependencies are already current.
 
 Release builds advance to Rust 1.100.0, with matching sysroot notices; the
 separate MSRV check remains 1.99.1. Docker retains Bookworm in both stages.
-OpenWrt 25.12.6 supplies GCC 14.3.0 and unchanged musl 1.2.5, big-endian MIPS32r2
-o32 soft-float ABI and static libraries. Preserve the existing GCC unwinder shim,
-ELF static-link assertions and 24Kc QEMU smoke check. Its Linux 6.12 headers do
+OpenWrt 25.12.7 supplies GCC 14.3.0 and unchanged musl 1.2.5 from `ath79/generic`
+and `ramips/mt7621` for big- and little-endian MIPS32r2 o32 soft-float ABIs and
+static libraries. Preserve the existing GCC unwinder shim, target-endian ELF
+static-link assertions and 24Kc QEMU smoke check. Its Linux 6.12 headers do
 not establish a Shoes runtime minimum. Go advances to 1.27.4 for active peer
 builds, not frozen fixture provenance. Node 26 resolves to 26.13.1. Cargo-about
 0.9.3, cargo-ndk 4.1.2, cbindgen 0.29.4, cargo-llvm-cov 0.9.1 and cross 0.2.5
@@ -636,7 +637,7 @@ consumers after re-resolution.
   All 11 packages from the six protected repositories retain their revisions
   and consumers. GotaTun still requires x25519-dalek 2 and thus curve25519-dalek 4.
 - cc 1.16 inherits x86 target features on MSVC and clang-cl. OpenWrt 25.12.7
-  keeps GCC 14.3.0 and musl 1.2.5 with a [regcomp overflow fix](https://github.com/openwrt/openwrt/commit/1684a761a3bb99f11bb87eb02f62894563e119c6).
+  toolchains keep GCC 14.3.0 and musl 1.2.5 with a [regcomp overflow fix](https://github.com/openwrt/openwrt/commit/1684a761a3bb99f11bb87eb02f62894563e119c6).
   [action-gh-release 3.1.1](https://github.com/softprops/action-gh-release/releases/tag/v3.1.1)
   checks uploaded assets and rejects ambiguous replacements. Keep the release
   compiler and sysroot notices on 1.100.1 until the official Rust 1.101.0

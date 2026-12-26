@@ -85,8 +85,8 @@ Source: https://github.com/rust-lang/rust/tree/1.100.1/library.
 
 The static MIPS executables include musl 1.2.5 from the OpenWrt 25.12.7
 `ath79/generic` (big-endian) and `ramips/mt7621` (little-endian) toolchains.
-`licenses/musl-1.2.5.txt` reproduces its `COPYRIGHT` and
-copyright, permission, and redistribution notice blocks from the upstream
+`licenses/musl-1.2.5.txt` reproduces its `COPYRIGHT` and copyright,
+permission, and redistribution notice blocks from the upstream
 source files, including third-party math and sorting code. The source is
 available at https://musl.libc.org/releases/musl-1.2.5.tar.gz; OpenWrt's
 patches are at https://github.com/openwrt/openwrt/tree/v25.12.7/toolchain/musl/patches.
