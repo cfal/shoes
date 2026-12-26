@@ -212,16 +212,24 @@ async fn check(mut ports: PortHelper, cases: Vec<Case>) -> Result<(), Box<dyn Er
                 }
             };
 
-            let concurrent = try_join_all((0..case.streams).map(&open)).await?;
-            check_connections("concurrent TCP streams");
-            if case.udp {
+            // Stays open so that UDP and TCP share connections.
+            let _association = if case.udp {
                 let association = Socks5UdpAssociation::connect("127.0.0.1", socks).await?;
                 let reply = association
                     .send_to(udp_echo.local_addr(), b"packet")
                     .await?;
                 assert_eq!(reply, b"packet [ECHO]", "{name}");
-                check_connections("UDP next to TCP");
-            }
+                // UDP that bypassed the proxy would leave this at zero.
+                for relay in &relays {
+                    let opened = relay.connections.load(Ordering::SeqCst);
+                    assert_eq!(opened, 1, "{name}: UDP before TCP");
+                }
+                Some(association)
+            } else {
+                None
+            };
+            let concurrent = try_join_all((0..case.streams).map(&open)).await?;
+            check_connections("concurrent TCP streams");
             drop(concurrent);
             for index in case.streams..case.streams + 5 {
                 open(index).await?;
