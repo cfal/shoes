@@ -395,31 +395,34 @@ mod tests {
     impl AsyncMessageStream for Messages {}
 
     #[test]
-    fn truncation_waits_for_the_last_message_to_flush() {
-        let mut reader = Messages {
-            incoming: [b"complete".to_vec()].into(),
-            read_error: Some(io::ErrorKind::UnexpectedEof),
-            ..Default::default()
-        };
-        let mut writer = Messages {
-            write_ready: true,
-            block_flush: true,
-            ..Default::default()
-        };
-        let mut buffer = CopyBuffer::new(false);
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        assert!(
-            buffer
-                .poll_copy(&mut cx, Pin::new(&mut reader), Pin::new(&mut writer))
-                .is_pending()
-        );
-        writer.block_flush = false;
-        assert!(
-            matches!(buffer.poll_copy(&mut cx, Pin::new(&mut reader), Pin::new(&mut writer)),
-            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
-        );
-        assert!(writer.flushed);
-        assert_eq!(writer.outgoing, [b"complete"]);
+    fn only_truncation_waits_for_the_last_message_to_flush() {
+        for kind in [
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            let mut reader = Messages {
+                incoming: [b"complete".to_vec()].into(),
+                read_error: Some(kind),
+                ..Default::default()
+            };
+            let mut writer = Messages {
+                write_ready: true,
+                block_flush: true,
+                ..Default::default()
+            };
+            let mut buffer = CopyBuffer::new(false);
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            let mut poll = |writer: &mut Messages| {
+                buffer.poll_copy(&mut cx, Pin::new(&mut reader), Pin::new(writer))
+            };
+            if kind == io::ErrorKind::UnexpectedEof {
+                assert!(poll(&mut writer).is_pending());
+                writer.block_flush = false;
+            }
+            assert!(matches!(poll(&mut writer), Poll::Ready(Err(e)) if e.kind() == kind));
+            assert_eq!(writer.flushed, kind == io::ErrorKind::UnexpectedEof);
+            assert_eq!(writer.outgoing, [b"complete"]);
+        }
     }
 
     #[tokio::test]
