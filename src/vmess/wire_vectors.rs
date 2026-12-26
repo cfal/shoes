@@ -347,31 +347,35 @@ async fn decode_body(case: &Case, wire: &[u8]) -> std::io::Result<Vec<u8>> {
 }
 
 async fn encode_frames(case: &Case, response: bool) -> (Vec<u8>, usize, Vec<usize>) {
-    let (io, mut peer) = tokio::io::duplex(4096);
-    let mut sender = make_stream(case, io, response);
-    let mut wire = if response {
-        hex(RESPONSES[0])
-    } else {
-        Vec::new()
-    };
-    let header = wire.len();
-    let mut ends = Vec::new();
-    for data in [PAYLOAD, b"next"] {
-        if case.udp {
-            send(&mut sender, data).await.unwrap();
-            flush(&mut sender).await.unwrap();
+    tokio::time::timeout(HANG_LIMIT, async {
+        let (io, mut peer) = tokio::io::duplex(4096);
+        let mut sender = make_stream(case, io, response);
+        let mut wire = if response {
+            hex(RESPONSES[0])
         } else {
-            sender.write_all(data).await.unwrap();
-            sender.flush().await.unwrap();
+            Vec::new()
+        };
+        let header = wire.len();
+        let mut ends = Vec::new();
+        for data in [PAYLOAD, b"next"] {
+            if case.udp {
+                send(&mut sender, data).await.unwrap();
+                flush(&mut sender).await.unwrap();
+            } else {
+                sender.write_all(data).await.unwrap();
+                sender.flush().await.unwrap();
+            }
+            let mut frame = [0; 256];
+            let n = peer.read(&mut frame).await.unwrap();
+            wire.extend_from_slice(&frame[..n]);
+            ends.push(wire.len());
         }
-        let mut frame = [0; 256];
-        let n = peer.read(&mut frame).await.unwrap();
-        wire.extend_from_slice(&frame[..n]);
-        ends.push(wire.len());
-    }
-    sender.shutdown().await.unwrap();
-    peer.read_to_end(&mut wire).await.unwrap();
-    (wire, header, ends)
+        sender.shutdown().await.unwrap();
+        peer.read_to_end(&mut wire).await.unwrap();
+        (wire, header, ends)
+    })
+    .await
+    .expect("VMess frame encoding stalled")
 }
 
 #[tokio::test]
