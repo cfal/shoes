@@ -22,7 +22,11 @@ pub(super) async fn connect(
     carrier: Option<Box<dyn crate::async_stream::AsyncStream>>,
 ) -> io::Result<Tunnel> {
     let tls = transport::tls_config(&config.private_key, &config.peer_public_key, b"h2")?;
-    let name = config.sni.clone().try_into().map_err(io::Error::other)?;
+    let name = config
+        .sni()
+        .to_owned()
+        .try_into()
+        .map_err(io::Error::other)?;
     let socket = match carrier {
         Some(socket) => socket,
         None => {

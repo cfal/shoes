@@ -6,6 +6,9 @@ mod dns;
 mod framing_tests;
 mod h3;
 mod http2;
+mod l4;
+#[cfg(test)]
+mod l4_tests;
 mod stack;
 #[cfg(test)]
 mod tests;
@@ -44,6 +47,7 @@ struct Connector {
 #[derive(Default)]
 struct Session {
     stack: Option<Arc<stack::Stack>>,
+    l4: Option<l4::Client>,
     retry_after: Option<Instant>,
 }
 
@@ -177,14 +181,30 @@ impl Connector {
                 None
             };
             let tunnel = http2::connect(endpoint, c, self.bind_interface.clone(), socket).await?;
-            return stack::start(tunnel, &c.addresses, c.mtu);
+            return stack::start(tunnel, c.addresses(), c.mtu());
         }
         let conn = self.quic(endpoint).await?;
         let mut pending = PendingTunnel(Some(conn.clone()));
         h3::handshake(&conn).await?;
-        let stack = stack::start(stack::Tunnel::H3(conn), &c.addresses, c.mtu)?;
+        let stack = stack::start(stack::Tunnel::H3(conn), c.addresses(), c.mtu())?;
         pending.0 = None;
         Ok(stack)
+    }
+
+    async fn l4_client(&self) -> io::Result<l4::Client> {
+        let mut session = self.session.lock().await;
+        if let Some(client) = &session.l4
+            && !client.closed()
+        {
+            return Ok(client.clone());
+        }
+        session.l4 = None;
+        let client = open_endpoint(&self.outer, &self.endpoint, |addr| async move {
+            l4::Client::new(self.quic(addr).await?).await
+        })
+        .await?;
+        session.l4 = Some(client.clone());
+        Ok(client)
     }
 
     async fn stack(&self) -> io::Result<Arc<stack::Stack>> {
@@ -238,7 +258,7 @@ impl Connector {
                 }
                 let stack = self.stack().await?;
                 self.cache
-                    .lookup(&stack, servers, &self.config.addresses, host)
+                    .lookup(&stack, servers, self.config.addresses(), host)
                     .await?
                     .into_iter()
                     .map(|ip| SocketAddr::new(ip, target.location().port()))
@@ -251,7 +271,7 @@ impl Connector {
         addresses.retain_mut(|addr| {
             addr.set_ip(addr.ip().to_canonical());
             self.config
-                .addresses
+                .addresses()
                 .iter()
                 .any(|ip| ip.is_ipv4() == addr.is_ipv4())
         });
@@ -267,11 +287,27 @@ impl Connector {
 
 #[async_trait]
 impl SocketConnector for Connector {
+    fn supports_udp(&self) -> bool {
+        self.config.network != crate::config::MasqueNetwork::H3L4Proxy
+    }
+
     async fn connect(
         &self,
         resolver: &Arc<dyn Resolver>,
         target: &ResolvedLocation,
     ) -> io::Result<Box<dyn AsyncStream>> {
+        if self.config.network == crate::config::MasqueNetwork::H3L4Proxy {
+            let target = crate::client_proxy_chain::local_target(target.clone(), resolver).await?;
+            // Release the session lock before opening a stream. A slow CONNECT
+            // must not delay other destinations on this connection.
+            return timeout(Duration::from_secs(15), async {
+                self.l4_client()
+                    .await?
+                    .connect(target.location().authority())
+                    .await
+            })
+            .await?;
+        }
         let addresses = self.destinations(resolver, target).await?;
         let stack = self.stack().await?;
         let mut last = None;
@@ -289,6 +325,12 @@ impl SocketConnector for Connector {
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
     ) -> io::Result<Box<dyn AsyncMessageStream>> {
+        if !self.supports_udp() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "h3-l4proxy supports TCP only",
+            ));
+        }
         let address = self.destinations(resolver, &target).await?[0];
         self.stack().await?.connect_udp(address).await
     }

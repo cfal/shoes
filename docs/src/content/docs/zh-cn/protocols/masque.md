@@ -3,7 +3,7 @@ title: "Cloudflare WARP MASQUE"
 description: 使用已注册的 WARP 设备通过 HTTP/3 或 HTTP/2 转发 TCP 和 UDP 流量。
 ---
 
-在 Unix 上，将 `masque` 客户端用作代理链的第一跳。Shoes 按需建立连接，多个流共享同一条隧道。它使用 Cloudflare 的 `cf-connect-ip` 协议和用户空间 IP 协议栈，无需系统 TUN 接口。
+在 Unix 上，将 `masque` 客户端用作代理链的第一跳。Shoes 按需建立连接，多个流共享同一条连接。默认模式使用 Cloudflare 的 `cf-connect-ip` 协议和用户空间 IP 协议栈，无需系统 TUN 接口。
 
 ## 客户端
 
@@ -27,7 +27,7 @@ protocol:
   dns: ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"]
 ```
 
-`network` 默认为 `h3`（QUIC，使用 UDP）。如需通过 TCP 和 TLS 1.3 连接，请设为 `h2`（HTTP/2）。两种模式都使用 `address` 指定的端口，不会自动切换协议。
+`network` 默认为 `h3`（QUIC，使用 UDP）。如需通过 TCP 和 TLS 1.3 连接，请设为 `h2`（HTTP/2）。所有模式都使用 `address` 指定的端口，不会自动切换协议。
 
 如果已有 [usque](https://github.com/Diniboy1123/usque) 注册信息，请将 `endpoint_v4` 或用方括号括起的 `endpoint_v6` 与所选协议的端口组合为 `address`。原样复制 `private_key`，将 `endpoint_pub_key` 解码后的多行 PEM 填入 `peer_public_key`，并在 `addresses` 中列出分配的 `ipv4` 和/或 `ipv6` 地址。Shoes 使用固定的公钥验证对端身份。上例中的 SNI 是默认值。
 
@@ -39,8 +39,14 @@ HTTP/3 的 `congestion_controller` 可选 `cubic`（Quinn 默认值）、`new_re
 
 如需通过其他代理连接 WARP，请将 MASQUE 放在主链首跳，并通过 `protocol.peer_client_chain` 指定前置代理。例如，`peer_client_chain: "relay"` 选择名为 `relay` 的客户端组。也支持内联链和代理池。HTTP/3 需要 UDP，HTTP/2 需要 TCP。使用 h3 时，前置代理必须支持至少 1350 字节的 UDP 载荷，且载荷上限不能低于隧道 MTU 加 52 字节。Shoes 拒绝循环引用，代理连接失败时不会回退到直连。使用此选项时，请在前置链的首跳设置 `bind_interface`。
 
-在 Linux、Android 和 Fuchsia 上，可以在与 `address` 同级的位置设置 `bind_interface`，将外层 UDP（h3）或 TCP（h2）套接字绑定到指定的网络接口。请勿选择托管的 TUN 接口。
+在 Linux、Android 和 Fuchsia 上，可以在与 `address` 同级的位置设置 `bind_interface`，将外层 UDP（两种 HTTP/3 模式）或 TCP（h2）套接字绑定到指定的网络接口。请勿选择托管的 TUN 接口。
 
 可选的 `protocol.dns` 是非空的 DNS 服务器 IP 列表，至少一个服务器的地址族必须与分配的地址匹配。Shoes 通过隧道向端口 53 发送 A 和/或 AAAA 查询，UDP 响应被截断时改用 TCP，失败时尝试下一台服务器。结果按 TTL 缓存。失败时不会回退到普通解析器。省略 `dns` 时使用 Shoes 配置的解析器。
 
 此设置只影响 MASQUE 直接连接的域名（包括下一跳）。按 IP 匹配的路由规则可能在选中客户端之前就在隧道外解析域名。要避免此类查询，请优先使用域名规则或直接匹配所有流量。纯 IP 目标不会触发查询。客户端不负责设备注册。
+
+## 仅代理 TCP
+
+将上例中的 `network` 改为 `h3-l4proxy`，并删除 `addresses`、`dns`、`mtu` 和示例中的 `sni`。此模式默认使用 `consumer-masque-proxy.cloudflareclient.com` 作为 SNI，仍需设备私钥和对端公钥。
+
+每条 TCP 连接在共享的 QUIC 连接上使用独立的 HTTP/3 CONNECT 流。Shoes 将目标主机名和端口交给代理，私有域名由本地解析。此模式不建立 IP 隧道，不支持 UDP 目标，也不接受隧道专用选项。若配置了 `peer_client_chain`，它仍须支持 UDP，且至少能传送 1200 字节的 UDP 载荷。

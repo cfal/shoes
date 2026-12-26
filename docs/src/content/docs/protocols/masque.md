@@ -4,7 +4,7 @@ description: Route TCP and UDP through an enrolled WARP device over HTTP/3 or HT
 ---
 
 On Unix, use a `masque` client as the first hop of a chain. Shoes opens a
-connection on demand and shares the tunnel across flows. It uses
+connection on demand and shares it across flows. By default, it uses
 Cloudflare's `cf-connect-ip` protocol and the userspace IP stack. No system
 TUN interface is needed.
 
@@ -32,7 +32,7 @@ protocol:
 ```
 
 `network` defaults to `h3` (QUIC over UDP). Set it to `h2` for HTTP/2 over TCP
-with TLS 1.3. Both modes use the port in `address`. Shoes never switches
+with TLS 1.3. All modes use the port in `address`. Shoes never switches
 transports automatically.
 
 For an existing [usque](https://github.com/Diniboy1123/usque) enrollment,
@@ -68,7 +68,7 @@ Shoes rejects cycles and never retries a failed carrier directly. Set
 `bind_interface` on the carrier's first hop when using this option.
 
 On Linux, Android and Fuchsia, set `bind_interface` alongside `address` to
-bind the outer UDP (h3) or TCP (h2) socket to a network interface. Choose an
+bind the outer UDP (both HTTP/3 modes) or TCP (h2) socket to a network interface. Choose an
 interface other than the managed TUN device.
 
 Optional `protocol.dns` takes a nonempty list of DNS server IPs. At least one
@@ -82,3 +82,15 @@ This applies to names dialed directly by MASQUE, including a next proxy hop.
 IP-based routing rules can trigger an earlier lookup outside the tunnel before
 client selection. Match by domain or use a catch-all rule first to avoid it.
 IP-only targets skip DNS. Shoes does not enroll devices.
+
+## TCP-only proxy
+
+Set `network: h3-l4proxy` and remove `addresses`, `dns`, `mtu` and the example
+`sni` above. The default SNI for this mode is
+`consumer-masque-proxy.cloudflareclient.com`. Keep both device keys.
+
+Each TCP connection uses its own HTTP/3 CONNECT stream on a shared QUIC
+connection. Shoes sends the destination hostname and port to the proxy and
+resolves private names locally. This mode has no IP tunnel, rejects tunnel
+options and cannot carry UDP destinations. A `peer_client_chain` still needs
+UDP for QUIC, with room for at least 1200 bytes per UDP payload.

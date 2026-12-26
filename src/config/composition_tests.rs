@@ -562,9 +562,34 @@ fn masque_requires_a_valid_first_hop() {
     let crate::config::ClientProxyConfig::Masque(settings) = parsed.protocol else {
         panic!("expected MASQUE");
     };
-    assert_eq!(settings.sni, "consumer-masque.cloudflareclient.com");
-    assert_eq!(settings.mtu, 1280);
+    assert_eq!(settings.sni(), "consumer-masque.cloudflareclient.com");
+    assert_eq!(settings.mtu(), 1280);
     assert_eq!(settings.network, crate::config::MasqueNetwork::H3);
+    let mut l4 = client.clone();
+    l4["protocol"]["network"] = json!("h3-l4proxy");
+    assert!(validate(json!([server(json!([l4]))])).is_err());
+    l4["protocol"].as_object_mut().unwrap().remove("addresses");
+    validate(json!([server(json!([l4]))])).unwrap();
+    let chain: crate::config::ResolvedClientChain =
+        crate::config::test_support::from_json(json!([l4])).unwrap();
+    assert!(!crate::tcp_factory::chain_builder::supports_udp_offline(&chain).unwrap());
+    let runtime = crate::tcp_factory::chain_builder::build_client_proxy_chain(
+        chain.hops,
+        std::sync::Arc::new(crate::resolver::NativeResolver),
+    );
+    assert!(!runtime.supports_udp());
+    for (field, value) in [
+        ("mtu", json!(1280)),
+        ("dns", json!(["1.1.1.1"])),
+        ("addresses", json!([])),
+    ] {
+        let mut bad = l4.clone();
+        bad["protocol"][field] = value;
+        assert!(validate(json!([server(json!([bad]))])).is_err());
+    }
+    let mut bad = client.clone();
+    bad["protocol"]["peer_client_chain"] = json!([l4]);
+    assert!(validate(json!([server(json!([bad]))])).is_err());
     let mut h2 = client.clone();
     h2["protocol"]["network"] = json!("h2");
     let parsed: crate::config::ClientConfig = serde_json::from_value(h2.clone()).unwrap();

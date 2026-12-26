@@ -172,7 +172,11 @@ pub(super) async fn connect(
 ) -> io::Result<quinn::Connection> {
     // Short header with a 20-byte CID, packet number, AEAD tag, Quinn's
     // DATAGRAM size bound and two zero IDs. Keep the original 1350 floor.
-    let outer = (settings.mtu as u16 + 52).max(1350);
+    let outer = if settings.network == crate::config::MasqueNetwork::H3L4Proxy {
+        1200
+    } else {
+        (settings.mtu() as u16 + 52).max(1350)
+    };
     let (config, memory) = client_config(settings, limits, outer, carrier.is_some())?;
     let bind = if endpoint.is_ipv4() {
         SocketAddr::from(([0; 4], 0))
@@ -207,7 +211,7 @@ pub(super) async fn connect(
     };
     client.set_default_client_config(config);
     client
-        .connect(endpoint, &settings.sni)?
+        .connect(endpoint, settings.sni())?
         .await
         .map_err(io::Error::other)
 }

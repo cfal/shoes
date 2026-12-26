@@ -66,7 +66,7 @@ async fn carrier_only_even_on_failure() {
                 let (server, key) = transport::tests::server();
                 client.config.network = crate::config::MasqueNetwork::H3;
                 client.config.peer_public_key = key;
-                client.config.mtu = 1400;
+                client.config.mtu = Some(1400);
                 tokio::select! {
                     _ = relay(&proxy,target,server.local_addr().unwrap(),true) => panic!("relay ended"),
                     _ = async {

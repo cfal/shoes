@@ -21,12 +21,14 @@ pub enum MasqueNetwork {
     #[default]
     H3,
     H2,
+    #[serde(rename = "h3-l4proxy")]
+    H3L4Proxy,
 }
 
 impl MasqueNetwork {
     pub(crate) fn transport(self) -> Transport {
         match self {
-            Self::H3 => Transport::Udp,
+            Self::H3 | Self::H3L4Proxy => Transport::Udp,
             Self::H2 => Transport::Tcp,
         }
     }
@@ -48,13 +50,26 @@ pub struct MasqueClientConfig<C = super::ClientChain> {
     pub network: MasqueNetwork,
     pub private_key: String,
     pub peer_public_key: String,
-    #[serde(default = "masque_sni")]
-    pub sni: String,
-    pub addresses: Vec<std::net::IpAddr>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sni: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub addresses: Option<Vec<std::net::IpAddr>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns: Option<Vec<std::net::IpAddr>>,
-    #[serde(default = "masque_mtu")]
-    pub mtu: usize,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mtu: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub congestion_controller: Option<MasqueCongestionController>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,12 +78,28 @@ pub struct MasqueClientConfig<C = super::ClientChain> {
     pub peer_client_chain: Option<C>,
 }
 
-fn masque_sni() -> String {
-    "consumer-masque.cloudflareclient.com".into()
+// An omitted option may depend on the network. Explicit null is still invalid.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
-fn masque_mtu() -> usize {
-    1280
+impl<C> MasqueClientConfig<C> {
+    pub fn sni(&self) -> &str {
+        self.sni.as_deref().unwrap_or(match self.network {
+            MasqueNetwork::H3L4Proxy => "consumer-masque-proxy.cloudflareclient.com",
+            _ => "consumer-masque.cloudflareclient.com",
+        })
+    }
+
+    pub fn mtu(&self) -> usize {
+        self.mtu.unwrap_or(1280)
+    }
+
+    pub fn addresses(&self) -> &[std::net::IpAddr] {
+        self.addresses.as_deref().unwrap_or_default()
+    }
 }
 
 /// Configuration for h2mux (HTTP/2 multiplexing) on protocols that support it.

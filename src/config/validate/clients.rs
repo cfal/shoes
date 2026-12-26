@@ -70,7 +70,7 @@ pub(in crate::config) fn resolve_client_config(
             || client_config.quic_settings.is_some()
         {
             return Err(invalid(
-                "MASQUE requires UDP for h3 or TCP for h2 without TCP/QUIC settings",
+                "MASQUE requires UDP for h3 or h3-l4proxy, or TCP for h2 without TCP/QUIC settings",
             ));
         }
         if let crate::option_util::NoneOrOne::One(name) = &client_config.bind_interface
@@ -96,34 +96,8 @@ pub(in crate::config) fn resolve_client_config(
                 "MASQUE address requires a hostname or unicast IP and nonzero port",
             ));
         }
-        if let Some(servers) = &config.dns
-            && (servers
-                .iter()
-                .any(|ip| ip.is_unspecified() || ip.is_multicast())
-                || !servers
-                    .iter()
-                    .any(|ip| config.addresses.iter().any(|a| a.is_ipv4() == ip.is_ipv4())))
-        {
-            return Err(invalid(
-                "MASQUE dns requires unicast IPs including at least one reachable address family",
-            ));
-        }
-        if rustls::pki_types::DnsName::try_from(config.sni.as_str()).is_err() {
+        if rustls::pki_types::DnsName::try_from(config.sni()).is_err() {
             return Err(invalid("MASQUE sni must be a DNS name"));
-        }
-        if config.addresses.is_empty()
-            || config.addresses.iter().enumerate().any(|(i, ip)| {
-                ip.is_unspecified()
-                    || ip.is_multicast()
-                    || ip.is_loopback()
-                    || config.addresses[..i]
-                        .iter()
-                        .any(|other| other.is_ipv4() == ip.is_ipv4())
-            })
-        {
-            return Err(invalid(
-                "MASQUE requires one assigned IPv4 and/or IPv6 address",
-            ));
         }
         if config.network == crate::config::MasqueNetwork::H2
             && (config.congestion_controller.is_some() || config.cwnd.is_some())
@@ -135,15 +109,50 @@ pub(in crate::config) fn resolve_client_config(
         if config.cwnd.is_some_and(|n| !(2..=1024).contains(&n)) {
             return Err(invalid("MASQUE cwnd must be between 2 and 1024 packets"));
         }
-        let max_mtu = if config.network == crate::config::MasqueNetwork::H2 {
-            1500
+        if config.network == crate::config::MasqueNetwork::H3L4Proxy {
+            if config.addresses.is_some() || config.dns.is_some() || config.mtu.is_some() {
+                return Err(invalid(
+                    "MASQUE h3-l4proxy does not use addresses, dns or mtu",
+                ));
+            }
         } else {
-            1400
-        };
-        if !(1280..=max_mtu).contains(&config.mtu) {
-            return Err(invalid(format!(
-                "MASQUE mtu must be between 1280 and {max_mtu}"
-            )));
+            let addresses = config.addresses();
+            if let Some(servers) = &config.dns
+                && (servers
+                    .iter()
+                    .any(|ip| ip.is_unspecified() || ip.is_multicast())
+                    || !servers
+                        .iter()
+                        .any(|ip| addresses.iter().any(|a| a.is_ipv4() == ip.is_ipv4())))
+            {
+                return Err(invalid(
+                    "MASQUE dns requires unicast IPs including at least one reachable address family",
+                ));
+            }
+            if addresses.is_empty()
+                || addresses.iter().enumerate().any(|(i, ip)| {
+                    ip.is_unspecified()
+                        || ip.is_multicast()
+                        || ip.is_loopback()
+                        || addresses[..i]
+                            .iter()
+                            .any(|other| other.is_ipv4() == ip.is_ipv4())
+                })
+            {
+                return Err(invalid(
+                    "MASQUE requires one assigned IPv4 and/or IPv6 address",
+                ));
+            }
+            let max_mtu = if config.network == crate::config::MasqueNetwork::H2 {
+                1500
+            } else {
+                1400
+            };
+            if !(1280..=max_mtu).contains(&config.mtu()) {
+                return Err(invalid(format!(
+                    "MASQUE mtu must be between 1280 and {max_mtu}"
+                )));
+            }
         }
         #[cfg(unix)]
         crate::masque::validate_keys(&config.private_key, &config.peer_public_key)?;

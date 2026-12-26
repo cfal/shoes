@@ -17,11 +17,11 @@ pub(crate) fn supports_udp_offline(
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     let mut supported = false;
     for config in crate::config::composition::final_clients(&chain.hops) {
+        if let crate::config::ResolvedClientProxyConfig::Masque(settings) = &config.protocol {
+            supported |= settings.network != crate::config::MasqueNetwork::H3L4Proxy;
+            continue;
+        }
         supported |= config.protocol.is_direct()
-            || matches!(
-                config.protocol,
-                crate::config::ResolvedClientProxyConfig::Masque(_)
-            )
             || config.protocol.is_wireguard()
             || create_proxy_connector(config.clone(), resolver.clone())?
                 .is_some_and(|proxy| proxy.supports_udp());

@@ -79,9 +79,8 @@ impl InitialHopEntry {
     /// Returns true if this entry supports UDP.
     pub fn supports_udp(&self) -> bool {
         match self {
-            InitialHopEntry::Direct(_)
-            | InitialHopEntry::Masque(_)
-            | InitialHopEntry::Wireguard(_) => true,
+            InitialHopEntry::Direct(_) | InitialHopEntry::Wireguard(_) => true,
+            InitialHopEntry::Masque(socket) => socket.supports_udp(),
             InitialHopEntry::Proxy { proxy, .. } => proxy.supports_udp(),
         }
     }
@@ -354,7 +353,7 @@ impl ClientProxyChain {
 }
 
 /// Replaces a private hostname with its address, so that a proxy never receives the name.
-async fn local_target(
+pub(crate) async fn local_target(
     mut target: ResolvedLocation,
     resolver: &Arc<dyn Resolver>,
 ) -> std::io::Result<ResolvedLocation> {

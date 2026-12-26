@@ -55,9 +55,9 @@ pub(super) async fn setup(alpn: bool) -> (Connector, Peer) {
             network: MasqueNetwork::H2,
             private_key: usque_key(),
             peer_public_key: pair.public_key_pem(),
-            sni: "client.test".into(),
-            addresses: vec!["192.0.2.1".parse().unwrap()],
-            mtu: 1280,
+            sni: Some("client.test".into()),
+            addresses: Some(vec!["192.0.2.1".parse().unwrap()]),
+            mtu: Some(1280),
             congestion_controller: None,
             cwnd: None,
             peer_client_chain: None,
@@ -156,7 +156,7 @@ async fn packet(stream: &mut H2MultiStream) -> Vec<u8> {
 async fn full_size_capsule() {
     timeout(Duration::from_secs(5), async {
         let (mut client, peer) = setup(true).await;
-        client.config.mtu = 1500;
+        client.config.mtu = Some(1500);
         tokio::join!(
             async {
                 let stack = client.stack().await.unwrap();

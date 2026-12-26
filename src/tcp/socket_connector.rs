@@ -34,6 +34,10 @@ use crate::resolver::Resolver;
     reason = "async-trait adds must_use to boxed futures"
 )]
 pub trait SocketConnector: Send + Sync + Debug {
+    fn supports_udp(&self) -> bool {
+        true
+    }
+
     /// Propagate new forwarding demand into a shared carrier without redialing it.
     fn record_demand(&self) {}
 
