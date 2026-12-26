@@ -202,12 +202,22 @@ impl Connector {
                 None
             };
             let tunnel = http2::connect(endpoint, c, self.bind_interface.clone(), socket).await?;
-            return stack::start(tunnel, c.addresses(), c.mtu());
+            return stack::start_with_limits(
+                tunnel,
+                c.addresses(),
+                c.mtu(),
+                c.resource_limits.clone().unwrap_or_default(),
+            );
         }
         let conn = self.quic(endpoint).await?;
         let mut pending = PendingTunnel(Some(conn.clone()));
         h3::handshake(&conn, &c.connect_uri()?).await?;
-        let stack = stack::start(stack::Tunnel::H3(conn), c.addresses(), c.mtu())?;
+        let stack = stack::start_with_limits(
+            stack::Tunnel::H3(conn),
+            c.addresses(),
+            c.mtu(),
+            c.resource_limits.clone().unwrap_or_default(),
+        )?;
         pending.0 = None;
         Ok(stack)
     }
