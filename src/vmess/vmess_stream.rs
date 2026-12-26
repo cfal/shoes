@@ -92,6 +92,7 @@ pub struct VmessStream {
     unprocessed_pending_len: Option<(usize, usize)>,
 
     processed_buf: SlideBuffer,
+    pending_read_error: Option<std::io::Error>,
 
     write_cache: Box<[u8]>,
     write_cache_size: usize,
@@ -217,6 +218,7 @@ impl VmessStream {
             unprocessed_end_offset: 0,
             unprocessed_pending_len: None,
             processed_buf,
+            pending_read_error: None,
             write_cache,
             write_cache_size: 0,
             write_packet,
@@ -416,11 +418,6 @@ impl VmessStream {
                     ));
                 }
 
-                if data_len - padding_len == self.tag_len {
-                    // TODO: should we bother to decrypt the eof packet?
-                    return Ok(DecryptState::ReceivedEof);
-                }
-
                 self.unprocessed_start_offset += 2;
 
                 if available_len - 2 < data_len {
@@ -476,6 +473,10 @@ impl VmessStream {
         }
 
         let processed_data_len = data_len - padding_len - self.tag_len;
+        if processed_data_len == 0 {
+            self.unprocessed_start_offset += data_len;
+            return Ok(DecryptState::ReceivedEof);
+        }
         self.processed_buf.extend_from_slice(
             &self.unprocessed_buf
                 [self.unprocessed_start_offset..self.unprocessed_start_offset + processed_data_len],
@@ -696,6 +697,14 @@ impl VmessStream {
             ready!(Pin::new(&mut self.stream).poll_read(cx, &mut read_buf))?;
             let len = read_buf.filled().len();
             if len == 0 {
+                if self.read_header_state != ReadHeaderState::ReadAeadLength
+                    || self.unprocessed_end_offset != 0
+                {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated VMess response header",
+                    )));
+                }
                 self.is_eof = true;
                 return Poll::Ready(Ok(()));
             }
@@ -719,6 +728,16 @@ impl VmessStream {
         ready!(Pin::new(&mut self.stream).poll_read(cx, &mut buf))?;
         let len = buf.filled().len();
         self.unprocessed_end_offset += len;
+        // Peers may close between chunks without sending an empty chunk.
+        if len == 0
+            && (self.unprocessed_pending_len.is_some()
+                || self.unprocessed_start_offset != self.unprocessed_end_offset)
+        {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated VMess chunk",
+            )));
+        }
         self.is_eof = len == 0;
         Poll::Ready(Ok(!self.is_eof))
     }
@@ -732,39 +751,32 @@ impl AsyncRead for VmessStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
 
-        if this.read_header_state != ReadHeaderState::Done && !this.is_eof {
-            ready!(this.poll_response_header(cx))?;
-            if !this.is_eof {
-                this.decrypt_available()?;
-            }
-        }
-        if this.processed_buf.len() > 0 {
-            this.read_processed(buf);
-            return Poll::Ready(Ok(()));
-        }
-        if this.is_eof {
-            return Poll::Ready(Ok(()));
-        }
-
         loop {
-            if !ready!(this.poll_fill(cx))? {
-                return Poll::Ready(Ok(()));
-            }
-            // Process some data to free up unprocessed_buf space.
-            this.decrypt_available()?;
-
             if this.processed_buf.len() > 0 {
-                // Return the data we just got.
                 this.read_processed(buf);
                 return Poll::Ready(Ok(()));
             }
-
+            if let Some(error) = this.pending_read_error.take() {
+                this.pending_read_error = Some(error.kind().into());
+                return Poll::Ready(Err(error));
+            }
             if this.is_eof {
                 return Poll::Ready(Ok(()));
             }
 
-            // We don't want to return zero bytes, and we haven't yet hit a Poll::Pending,
-            // so try to read again.
+            if this.read_header_state != ReadHeaderState::Done {
+                ready!(this.poll_response_header(cx))?;
+                if this.is_eof {
+                    return Poll::Ready(Ok(()));
+                }
+            } else if !ready!(this.poll_fill(cx))? {
+                return Poll::Ready(Ok(()));
+            }
+
+            // Defers the error until earlier frames drain without reusing a mask or nonce.
+            if let Err(error) = this.decrypt_available() {
+                this.pending_read_error = Some(error);
+            }
         }
     }
 }
@@ -914,7 +926,6 @@ impl AsyncReadMessage for VmessStream {
             this.read_processed(buf);
             return Poll::Ready(Ok(()));
         }
-        // The end marker stays in the input, where a second look would apply the next length mask.
         if this.is_eof {
             return Poll::Ready(Ok(()));
         }

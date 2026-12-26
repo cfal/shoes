@@ -208,6 +208,8 @@ fn wrap_quic_socket(
     buffer_size: usize,
     obfs: Option<&Obfuscation>,
 ) -> std::io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+    #[cfg(windows)]
+    crate::socket_util::disable_udp_icmp_errors(&socket)?;
     crate::socket_util::set_udp_socket_buffers(socket2::SockRef::from(&socket), buffer_size);
     let socket = quinn::TokioRuntime.wrap_udp_socket(socket)?;
     Ok(match obfs {
@@ -590,6 +592,9 @@ impl SocketConnector for SocketConnectorImpl {
         let remote_addr = resolve_location(&mut target, resolver).await?;
         let client_socket = new_udp_socket(remote_addr.is_ipv6(), self.bind_interface.clone())?;
 
+        #[cfg(windows)]
+        crate::socket_util::disable_udp_icmp_errors(&client_socket)?;
+
         // Don't use connect() - wrap in UnconnectedUdpSocket instead.
         // A connected UDP socket filters incoming packets by source address,
         // which breaks when bind_interface causes packets to arrive from
@@ -703,6 +708,46 @@ mod tests {
             let addresses = self.0.clone();
             Box::pin(async move { Ok(addresses) })
         }
+    }
+
+    #[tokio::test]
+    async fn unconnected_udp_survives_port_unreachable() {
+        use std::future::poll_fn;
+
+        tokio::time::timeout(HANG_LIMIT, async {
+            let destination = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = destination.local_addr().unwrap();
+            let target = NetLocation::from_str(&address.to_string(), None).unwrap();
+            let resolver: Arc<dyn Resolver> = Arc::new(FixedResolver(vec![]));
+            let mut stream = SocketConnectorImpl::new_tcp(None, true)
+                .connect_udp_bidirectional(&resolver, target.into())
+                .await
+                .unwrap();
+
+            poll_fn(|cx| Pin::new(&mut *stream).poll_write_message(cx, b"first"))
+                .await
+                .unwrap();
+            let (_, client) = destination.recv_from(&mut [0; 8]).await.unwrap();
+            #[cfg(windows)]
+            let control = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            drop(destination);
+            poll_fn(|cx| Pin::new(&mut *stream).poll_write_message(cx, b"probe"))
+                .await
+                .unwrap();
+            #[cfg(windows)]
+            crate::socket_util::tests::wait_for_port_unreachable(control, address).await;
+
+            peer.send_to(b"reply", client).await.unwrap();
+            let mut buf = [0; 8];
+            let mut output = ReadBuf::new(&mut buf);
+            poll_fn(|cx| Pin::new(&mut *stream).poll_read_message(cx, &mut output))
+                .await
+                .unwrap();
+            assert_eq!(output.filled(), b"reply");
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

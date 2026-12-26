@@ -12,6 +12,10 @@
 - Fixed H2MUX client uploads that could repeat data or stall when the peer's flow-control window was small, and connections to servers that speak first, such as mail servers, which used to hang.
 - TUN, WireGuard and Linux desktop capture now send WebSocket keepalives, close the upstream after an error, and no longer let one slow UDP destination block the others on the same socket. See [TUN limits](https://shoes-rs.github.io/config/tun/).
 - Fixed Snell UDP sessions that stopped for good in one direction when the peer read slowly, and VMess UDP datagrams that were joined when several arrived in one read.
+- On Windows, UDP relays and QUIC connections now survive ICMP reports of closed ports or expired packet lifetimes.
+- VMess now reports connections that close in the middle of a frame as errors instead of a normal end. Complete data before the cut is still delivered.
+- ShadowTLS and REALITY servers that reach their handshake server through a proxy chain no longer drop data that arrives together with the proxy's reply.
+- Fixed the Clash controller reporting an outer carrier such as TLS or WebSocket instead of the inner protocol that accepted a connection when the target inherited the listener's rules.
 - Proxy chains now pass bytes that arrive together with an intermediate proxy's reply on to the next hop. They used to be dropped or to fail the connection.
 - HTTP/2 CONNECT sessions are now also reused behind ShadowTLS and WebSocket, and after XHTTP, NaiveProxy, AnyTLS, Hysteria2 and TUIC hops. Different routes never share a session.
 - VLESS and AnyTLS fallback now tries every address of the destination.

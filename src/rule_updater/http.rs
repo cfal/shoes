@@ -125,10 +125,7 @@ async fn connect(
         })
         .await
         .map_err(|_| invalid("configured rule download chain failed"))?;
-    let tcp = crate::prepend_stream::PrependStream::new(
-        connected.client_stream,
-        connected.early_data.map(Vec::into_boxed_slice),
-    );
+    let tcp = connected.into_stream();
     let stream: Box<dyn AsyncStream> = if url.scheme() == "https" {
         let config = crate::rustls_config_util::create_dns_client_config();
         let name = rustls::pki_types::ServerName::try_from(host)
@@ -146,7 +143,7 @@ async fn connect(
             .map_err(|_| invalid("TLS certificate verification or handshake failed"))?,
         )
     } else {
-        Box::new(tcp)
+        tcp
     };
     Ok(stream)
 }

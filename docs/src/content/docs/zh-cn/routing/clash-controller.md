@@ -88,6 +88,7 @@ CLI 可以公开 Clash API 的记录子集。除非配置了监听器，否则�
 ## API行为
 
 支持的端点：`/version`、只读 `/configs`、`/proxies`、`/group`、选择器 PUT、节点/组 `/delay`、只读 `/rules`、`/connections` 快照和 DELETE 取消，以及 WebSocket/NDJSON `/traffic`、`/memory` 和 `/logs`。提供者集合返回`{"providers":{}}`。流量计数器测量出站应用程序负载，而不是标头、填充或重传。排除探针、内部DNS/承载层流量以及未经身份验证的伪装/后备转发；合成假 DNS 答案和 ICMP 不表示为连接。连接速度由仪表板从连续的字节计数器得出。过程/GeoIP 数据不是捏造的。
+在 `/connections` 中，`metadata.type` 表示在 TLS、REALITY、ShadowTLS、WebSocket、XHTTP 或 Sudoku 掩码层之后接受连接的协议；即使内部目标继承监听器的规则，该字段也不会报告外层承载协议。
 
 Clash API 条目（`clash_api_address` 或 `clash_api_path`）上的可选 `connection_notes: true` 通过 HTTP 和 WebSocket 将设置注释添加到活动 `/connections` 对象。默认为 false；更改它需要重新启动。如果任何控制器启用它，所有控制器都会公开注释。在 zashboard 中，打开连接的详细信息并选择 **Raw** 以检查 `notes`（`elapsedUs`、`phase`、`text`）及其现有的生成、目标、选定的链和规则元数据。
 

@@ -169,12 +169,7 @@ impl RuntimeProvider for ProxyRuntimeProvider {
                         server_addr,
                         started.elapsed()
                     );
-                    let stream: Box<dyn AsyncStream> =
-                        Box::new(crate::prepend_stream::PrependStream::new(
-                            result.client_stream,
-                            result.early_data.map(Vec::into_boxed_slice),
-                        ));
-                    Ok(AsyncIoTokioAsStd(stream))
+                    Ok(AsyncIoTokioAsStd(result.into_stream()))
                 }
                 Ok(Err(e)) => {
                     log::debug!(

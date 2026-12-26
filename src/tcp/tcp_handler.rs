@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream, AsyncTargetedMessageStream};
 use crate::client_proxy_selector::ClientProxySelector;
+use crate::prepend_stream::PrependStream;
 
 #[derive(Debug, Clone, Copy)]
 pub enum ConnectFailure {
@@ -106,6 +107,19 @@ pub struct TcpClientSetupResult {
     /// An intermediate hop's bytes belong to the next hop's handshake and are replayed to it;
     /// the final hop's bytes go to the client.
     pub early_data: Option<Vec<u8>>,
+}
+
+impl TcpClientSetupResult {
+    /// Replays bytes buffered during setup before reading from the stream.
+    pub(crate) fn into_stream(self) -> Box<dyn AsyncStream> {
+        match self.early_data {
+            Some(data) if !data.is_empty() => Box::new(PrependStream::new(
+                self.client_stream,
+                Some(data.into_boxed_slice()),
+            )),
+            _ => self.client_stream,
+        }
+    }
 }
 
 /// A selected route and the future that connects it. A handler with a pool polls the future only

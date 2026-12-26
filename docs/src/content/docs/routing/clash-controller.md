@@ -215,6 +215,9 @@ DNS/carrier traffic, and unauthenticated camouflage/fallback forwarding are excl
 synthetic fake-DNS answers and ICMP are not represented as connections.
 Connection speeds are derived by the dashboard from successive byte counters.
 Process/GeoIP data is not fabricated.
+In `/connections`, `metadata.type` names the protocol that accepted the connection
+after TLS, REALITY, ShadowTLS, WebSocket, XHTTP, or Sudoku mask layers, including
+when the inner target inherits the listener's rules; it does not name the outer carrier.
 
 Optional `connection_notes: true` on a Clash API entry (`clash_api_address` or
 `clash_api_path`) adds setup notes to active `/connections` objects, over HTTP and

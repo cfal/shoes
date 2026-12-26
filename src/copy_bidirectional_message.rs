@@ -15,6 +15,7 @@ pub const DEFAULT_ASSOCIATION_TIMEOUT_SECS: u32 = 200;
 
 struct CopyBuffer {
     read_done: bool,
+    truncation: Option<io::Error>,
     need_flush: bool,
     need_write_ping: bool,
     cache_length: Option<usize>,
@@ -26,6 +27,7 @@ impl CopyBuffer {
     pub fn new(need_flush: bool) -> Self {
         Self {
             read_done: false,
+            truncation: None,
             need_flush,
             need_write_ping: false,
             cache_length: None,
@@ -57,6 +59,10 @@ impl CopyBuffer {
                 let me = &mut *self;
                 let mut buf = ReadBuf::new(&mut me.buf);
                 match reader.as_mut().poll_read_message(cx, &mut buf) {
+                    Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                        self.read_done = true;
+                        self.truncation = Some(error);
+                    }
                     Poll::Ready(val) => {
                         val?;
                         let n = buf.filled().len();
@@ -122,7 +128,7 @@ impl CopyBuffer {
 
             // If we've written all the data and we've seen EOF, finish the transfer.
             if self.read_done && self.cache_length.is_none() {
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(self.truncation.take().map_or(Ok(()), Err));
             }
 
             // Return Pending to prevent task starvation
@@ -262,10 +268,9 @@ where
 ///
 /// # Errors
 ///
-/// The future will immediately return an error if any IO operation on `a`
-/// or `b` returns an error. Some data read from either stream may be lost (not
-/// written to the other stream) in this case. A shutdown that is still pending
-/// after `SHUTDOWN_TIMEOUT` fails with `TimedOut`, as in the stream copy.
+/// A read returning `UnexpectedEof` allows prior messages to flush before the error
+/// is returned. Other errors return immediately and may lose buffered messages.
+/// A shutdown that is still pending after `SHUTDOWN_TIMEOUT` fails with `TimedOut`, as in the stream copy.
 ///
 /// # Return value
 ///
@@ -315,6 +320,9 @@ mod tests {
         eof_on_empty: bool,
         write_ready: bool,
         shutdown_pending: bool,
+        read_error: Option<io::ErrorKind>,
+        block_flush: bool,
+        flushed: bool,
     }
 
     impl AsyncReadMessage for Messages {
@@ -328,6 +336,9 @@ mod tests {
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
             let Some(message) = self.incoming.pop_front() else {
+                if let Some(kind) = self.read_error {
+                    return Poll::Ready(Err(kind.into()));
+                }
                 return Poll::Pending;
             };
             buf.put_slice(&message);
@@ -351,7 +362,14 @@ mod tests {
     }
 
     impl AsyncFlushMessage for Messages {
-        fn poll_flush_message(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush_message(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.block_flush {
+                return Poll::Pending;
+            }
+            self.flushed = true;
             Poll::Ready(Ok(()))
         }
     }
@@ -375,6 +393,37 @@ mod tests {
         }
     }
     impl AsyncMessageStream for Messages {}
+
+    #[test]
+    fn only_truncation_waits_for_the_last_message_to_flush() {
+        for kind in [
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            let mut reader = Messages {
+                incoming: [b"complete".to_vec()].into(),
+                read_error: Some(kind),
+                ..Default::default()
+            };
+            let mut writer = Messages {
+                write_ready: true,
+                block_flush: true,
+                ..Default::default()
+            };
+            let mut buffer = CopyBuffer::new(false);
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            let mut poll = |writer: &mut Messages| {
+                buffer.poll_copy(&mut cx, Pin::new(&mut reader), Pin::new(writer))
+            };
+            if kind == io::ErrorKind::UnexpectedEof {
+                assert!(poll(&mut writer).is_pending());
+                writer.block_flush = false;
+            }
+            assert!(matches!(poll(&mut writer), Poll::Ready(Err(e)) if e.kind() == kind));
+            assert_eq!(writer.flushed, kind == io::ErrorKind::UnexpectedEof);
+            assert_eq!(writer.outgoing, [b"complete"]);
+        }
+    }
 
     #[tokio::test]
     async fn empty_datagrams_survive_pending_writes_and_count_as_activity() {
