@@ -44,7 +44,7 @@ async fn requests(
         streams.push((req.uri().authority().unwrap().to_string(), stream));
     }
     for (authority, mut stream) in streams {
-        let reject = authority == "reject.test:443";
+        let reject = authority == "192.0.2.9:443";
         let status = if reject { 403 } else { 200 };
         stream
             .send_response(http::Response::builder().status(status).body(()).unwrap())
@@ -67,7 +67,7 @@ async fn requests(
 async fn exchange(client: &Connector, authority: &str) {
     let target = NetLocation::from_authority(authority, None).unwrap().into();
     let result = client.connect(&client.outer, &target).await;
-    if authority == "reject.test:443" {
+    if authority == "192.0.2.9:443" {
         assert!(result.err().unwrap().to_string().contains("403"));
         return;
     }
@@ -108,16 +108,39 @@ async fn shared_connect_rejection_half_close_and_reconnect() {
         );
         let ((peer, _driver), (), (), ()) = tokio::join!(
             requests(&server, 3),
-            exchange(&client, "one.test:80"),
+            exchange(&client, "192.0.2.1:80"),
             exchange(&client, "[2001:db8::1]:443"),
-            exchange(&client, "reject.test:443"),
+            exchange(&client, "192.0.2.9:443"),
         );
         let session = client.session.lock().await.l4.clone().unwrap();
         peer.close(0u32.into(), b"reconnect");
         while !session.closed() {
             tokio::task::yield_now().await;
         }
-        let (_peer, ()) = tokio::join!(requests(&server, 1), exchange(&client, "again.test:443"));
+        let ((_peer, mut again), ()) =
+            tokio::join!(requests(&server, 1), exchange(&client, "192.0.2.2:443"));
+        // A hostname must reach the proxy as an address.
+        let host = NetLocation::from_str("localhost:443", None).unwrap().into();
+        let opened = client.connect(&client.outer, &host);
+        let served = async {
+            let (req, mut stream) = again
+                .accept()
+                .await
+                .unwrap()
+                .unwrap()
+                .resolve_request()
+                .await
+                .unwrap();
+            let authority = req.uri().authority().unwrap().to_string();
+            stream.send_response(http::Response::new(())).await.unwrap();
+            authority
+        };
+        let (opened, authority) = tokio::join!(opened, served);
+        opened.unwrap();
+        assert!(
+            authority.parse::<std::net::SocketAddr>().is_ok(),
+            "{authority}"
+        );
     })
     .await
     .unwrap();

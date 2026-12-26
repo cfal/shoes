@@ -307,14 +307,23 @@ impl SocketConnector for Connector {
         target: &ResolvedLocation,
     ) -> io::Result<Box<dyn AsyncStream>> {
         if self.config.network == crate::config::MasqueNetwork::H3L4Proxy {
-            let target = crate::client_proxy_chain::local_target(target.clone(), resolver).await?;
+            // Cloudflare answers 403 to CONNECT requests that name a host.
+            let addresses = match target.resolved_addr() {
+                Some(addr) => vec![addr],
+                None => resolve_addresses(resolver, target.location()).await?,
+            };
             // Release the session lock before opening a stream. A slow CONNECT
             // must not delay other destinations on this connection.
             return timeout(self.setup_timeout(), async {
-                self.l4_client()
-                    .await?
-                    .connect(target.location().authority())
-                    .await
+                let client = self.l4_client().await?;
+                let mut last = io::Error::other("no MASQUE destination");
+                for addr in addresses {
+                    match client.clone().connect(addr.to_string()).await {
+                        Ok(stream) => return Ok(stream),
+                        Err(err) => last = err,
+                    }
+                }
+                Err(last)
             })
             .await?;
         }

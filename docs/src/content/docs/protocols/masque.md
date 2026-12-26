@@ -101,7 +101,8 @@ Set `network: h3-l4proxy` and remove `addresses`, `dns`, `mtu`, `uri` and the ex
 `consumer-masque-proxy.cloudflareclient.com`. Keep the device private key and the pinned peer public key.
 
 Each TCP connection uses its own HTTP/3 CONNECT stream on a shared QUIC
-connection. Shoes sends the destination hostname and port to the proxy and
-resolves private names locally. This mode has no IP tunnel, rejects tunnel
+connection. Cloudflare rejects hostnames in these requests, so Shoes resolves
+the destination with its configured resolver, outside WARP, and sends the IP
+address and port. This mode has no IP tunnel, rejects tunnel
 options and cannot carry UDP destinations. A `peer_client_chain` still needs
 UDP for QUIC, with room for at least 1200 bytes per UDP payload.

@@ -31,6 +31,7 @@ pub(super) struct Socket {
 
 struct State {
     stream: Box<dyn AsyncMessageStream>,
+    scratch: Box<[u8]>,
     pending: VecDeque<Bytes>,
     flush: bool,
     reader: Option<Waker>,
@@ -57,6 +58,7 @@ impl Socket {
             remote,
             state: Mutex::new(State {
                 stream,
+                scratch: vec![0; 65535].into(),
                 pending: VecDeque::new(),
                 flush: true,
                 reader: None,
@@ -143,13 +145,24 @@ impl AsyncUdpSocket for Socket {
         if let Poll::Ready(result) = state.poll_send(cx) {
             result.map_err(carrier_error)?;
         }
-        let mut buf = ReadBuf::new(&mut bufs[0]);
-        ready!(Pin::new(&mut *state.stream).poll_read_message(cx, &mut buf))
-            .map_err(carrier_error)?;
-        let len = buf.filled().len();
-        if len == 0 && state.stream.read_message_eof_on_empty() {
-            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-        }
+        // Peers may probe above our advertised limit. A UDP socket would truncate
+        // that packet, but an error here would end the whole QUIC connection.
+        let State {
+            stream, scratch, ..
+        } = &mut *state;
+        let len = loop {
+            let mut buf = ReadBuf::new(scratch);
+            ready!(Pin::new(&mut **stream).poll_read_message(cx, &mut buf))
+                .map_err(carrier_error)?;
+            let packet = buf.filled();
+            if packet.is_empty() && stream.read_message_eof_on_empty() {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            if packet.len() <= bufs[0].len() {
+                bufs[0][..packet.len()].copy_from_slice(packet);
+                break packet.len();
+            }
+        };
         meta[0] = RecvMeta {
             addr: self.remote,
             len,
@@ -256,6 +269,25 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_packet_is_dropped() {
+        use tokio::io::AsyncWriteExt;
+        let (io, mut peer) = tokio::io::duplex(8192);
+        let remote = "127.0.0.1:443".parse().unwrap();
+        let socket = Socket::new(remote, Box::new(VlessMessageStream::new(io)), 1200).unwrap();
+        for len in [1400u16, 3] {
+            peer.write_u16(len).await.unwrap();
+            peer.write_all(&vec![7; len.into()]).await.unwrap();
+        }
+        let mut data = [0; 1200];
+        let mut meta = [RecvMeta::default()];
+        let count =
+            poll_fn(|cx| socket.poll_recv(cx, &mut [IoSliceMut::new(&mut data)], &mut meta))
+                .await
+                .unwrap();
+        assert_eq!((count, meta[0].len, &data[..3]), (1, 3, &[7; 3][..]));
     }
 
     #[tokio::test]

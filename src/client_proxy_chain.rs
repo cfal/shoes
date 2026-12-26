@@ -353,7 +353,7 @@ impl ClientProxyChain {
 }
 
 /// Replaces a private hostname with its address, so that a proxy never receives the name.
-pub(crate) async fn local_target(
+async fn local_target(
     mut target: ResolvedLocation,
     resolver: &Arc<dyn Resolver>,
 ) -> std::io::Result<ResolvedLocation> {

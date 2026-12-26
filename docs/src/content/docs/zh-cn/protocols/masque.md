@@ -55,4 +55,4 @@ HTTP/3 的 `congestion_controller` 可选 `cubic`（Quinn 默认值）、`new_re
 
 在上例中设置 `network: h3-l4proxy`，并删除 `addresses`、`dns`、`mtu`、`uri` 和示例中的 `sni`。此模式默认使用 `consumer-masque-proxy.cloudflareclient.com` 作为 SNI，仍需设备私钥和对端公钥。
 
-每条 TCP 连接在共享的 QUIC 连接上使用独立的 HTTP/3 CONNECT 流。Shoes 将目标主机名和端口交给代理，私有域名由本地解析。此模式不建立 IP 隧道，不支持 UDP 目标，也不接受隧道专用选项。若配置了 `peer_client_chain`，它仍须支持 UDP，且至少能传送 1200 字节的 UDP 载荷。
+每条 TCP 连接在共享的 QUIC 连接上使用独立的 HTTP/3 CONNECT 流。Cloudflare 会拒绝包含主机名的此类请求，因此 Shoes 使用配置的解析器在 WARP 之外解析目标，再将 IP 地址和端口交给代理。此模式不建立 IP 隧道，不支持 UDP 目标，也不接受隧道专用选项。若配置了 `peer_client_chain`，它仍须支持 UDP，且至少能传送 1200 字节的 UDP 载荷。
