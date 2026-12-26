@@ -11,7 +11,7 @@ description: "shoes 客户端配置参考。"
 address: string                # Proxy server address (e.g., "proxy.example.com:1080")
 protocol: ClientProxyConfig
 name: string?                 # Optional named group member
-transport: tcp | quic | udp    # WireGuard uses udp. MASQUE infers udp for HTTP/3 and tcp for HTTP/2.
+transport: tcp | quic | udp    # WireGuard 使用 udp。MASQUE 按 HTTP 版本自动选择 udp 或 tcp。
 bind_interface: string         # Optional, Linux/Android/Fuchsia only
 
 tcp_settings:
@@ -27,7 +27,7 @@ quic_settings:
   key_exchange_groups: [X25519MLKEM768] # Optional; see TLS key exchange
 ```
 
-如需通过 HTTP/3 或 HTTP/2 使用 Cloudflare WARP，请参阅 [MASQUE](/zh-cn/protocols/masque/)。
+[MASQUE](/zh-cn/protocols/masque/) 支持标准 IP 隧道、按目标代理 TCP 或 UDP，以及 Cloudflare WARP。将它放在代理链首跳，省略 `transport`、`tcp_settings` 和 `quic_settings`。在 `protocol.network` 中选择模式，HTTP/3 使用 UDP，HTTP/2 使用 TCP。
 
 WireGuard 客户端使用 `address` 作为其对等端点，并拒绝 TCP/QUIC 套接字设置。有关其协议字段，请参阅 [WireGuard](/zh-cn/protocols/wireguard/)。
 

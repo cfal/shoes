@@ -34,6 +34,7 @@ See the [first-configuration guide](https://shoes-rs.github.io/start/first-confi
 - **Trojan**
 - **Snell v3**
 - **Hysteria2**
+- **[MASQUE](https://shoes-rs.github.io/protocols/masque/)** (HTTP/3 and HTTP/2 client and server, Cloudflare WARP client)
 - **TUIC v5**
 - **AnyTLS**
 - **NaiveProxy**

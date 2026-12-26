@@ -7,6 +7,10 @@ WireGuard servers require one literal UDP address with a nonzero port, or omit
 the bind location when `peer_client_chain` is configured. They do not support
 port ranges, multiple bind addresses, or Unix socket paths. See [WireGuard](/protocols/wireguard/).
 
+For a [MASQUE server](/protocols/masque/#server), use `transport: quic` for
+HTTP/3 or nest MASQUE inside a TLS target on TCP for HTTP/2. Both use the
+listener's `rules`.
+
 This is a field sketch, not one runnable listener: choose one bind form and a
 concrete [server protocol](/protocols/socks5/). `name` optionally gives the
 listener a stable dashboard identity. Omitted `rules` allow direct forwarding;
