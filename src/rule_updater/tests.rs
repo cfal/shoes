@@ -13,6 +13,16 @@ use tokio::net::{TcpListener, TcpStream};
 const STAGE_SUFFIX: &str = ".shoes-update.tmp";
 const MAX_HEADERS: usize = 32 * 1024;
 
+// Prevents concurrent test subprocesses from inheriting the lock between installs.
+pub(super) fn isolated(test: &str) -> bool {
+    const CHILD: &str = "SHOES_RULE_INSTALL_TEST";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    shoes_test_support::isolated::run_isolated(&format!("rule_updater::{test}"), CHILD, "1");
+    false
+}
+
 fn stamp(m: &Metadata) -> (u64, u64, u64, i64, i64) {
     (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
 }
@@ -1079,6 +1089,11 @@ async fn cancelled_cache_save_does_not_lose_the_reload_notification() {
 
 #[tokio::test]
 async fn cache_save_failure_keeps_validated_rules_and_identical_download_retries_saving() {
+    if !isolated(
+        "tests::cache_save_failure_keeps_validated_rules_and_identical_download_retries_saving",
+    ) {
+        return;
+    }
     let dir = directory();
     let path = dir.path().join("rules.json");
     write_rule(&path, OLD);
@@ -1347,6 +1362,9 @@ fn assert_preserved(path: &Path, original: &Metadata) {
 
 #[tokio::test]
 async fn validated_fixture_replaces_atomically_and_unchanged_does_not_rename() {
+    if !isolated("tests::validated_fixture_replaces_atomically_and_unchanged_does_not_rename") {
+        return;
+    }
     let dir = directory();
     let path = dir.path().join("rules.json");
     write_rule(&path, OLD);
@@ -1513,6 +1531,9 @@ async fn future_mtime_is_not_freshness_and_offline_fetch_preserves_bytes() {
 
 #[test]
 fn ownership_lock_stale_stage_and_unsafe_paths() {
+    if !isolated("tests::ownership_lock_stale_stage_and_unsafe_paths") {
+        return;
+    }
     let dir = directory();
     let path = dir.path().join("rules.json");
     write_rule(&path, OLD);
@@ -1680,6 +1701,9 @@ async fn rejects_untrusted_tls_certificate() {
 
 #[test]
 fn installation_failure_and_concurrent_replacement_preserve_current_file() {
+    if !isolated("tests::installation_failure_and_concurrent_replacement_preserve_current_file") {
+        return;
+    }
     let dir = directory();
     let path = dir.path().join("rules.json");
     write_rule(&path, OLD);
@@ -2284,6 +2308,9 @@ async fn refresh_noop_remembers_check_time_and_removal_drops_download() {
 
 #[tokio::test]
 async fn refresh_routes_rotate_after_success_failure_and_generation_replacement() {
+    if !isolated("tests::refresh_routes_rotate_after_success_failure_and_generation_replacement") {
+        return;
+    }
     for outcome in ["success", "failure", "cancelled"] {
         for (replace_generation, whole_paths) in
             [(false, false), (false, true), (true, false), (true, true)]

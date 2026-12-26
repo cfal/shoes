@@ -259,6 +259,10 @@ mod fallback_tests;
 #[path = "tests/local_handshake.rs"]
 mod local_handshake_tests;
 
+#[cfg(test)]
+#[path = "tests/remote_handshake.rs"]
+mod remote_handshake_tests;
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 async fn setup_remote_handshake(
@@ -271,13 +275,8 @@ async fn setup_remote_handshake(
     client_chain: &ClientProxyChain,
     resolver: &Arc<dyn Resolver>,
 ) -> std::io::Result<ShadowTlsStream> {
-    use crate::tcp::tcp_handler::TcpClientSetupResult;
-
     // The TLS handshake server is called client_stream (we are a client to it).
-    let TcpClientSetupResult {
-        mut client_stream,
-        early_data: _,
-    } = client_chain
+    let mut client_stream = client_chain
         .connect_tcp(remote_addr.into(), resolver)
         .await
         .map_err(|e| {
@@ -285,7 +284,8 @@ async fn setup_remote_handshake(
                 std::io::ErrorKind::ConnectionRefused,
                 format!("failed to connect to remote handshake server: {e}"),
             )
-        })?;
+        })?
+        .into_stream();
 
     write_all(&mut client_stream, &client_hello_frame)
         .await

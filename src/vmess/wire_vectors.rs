@@ -346,16 +346,50 @@ async fn decode_body(case: &Case, wire: &[u8]) -> std::io::Result<Vec<u8>> {
     read_frame(case, &mut stream(case, transport)).await
 }
 
+async fn encode_frames(case: &Case, response: bool) -> (Vec<u8>, usize, Vec<usize>) {
+    tokio::time::timeout(HANG_LIMIT, async {
+        let (io, mut peer) = tokio::io::duplex(4096);
+        let mut sender = make_stream(case, io, response);
+        let mut wire = if response {
+            hex(RESPONSES[0])
+        } else {
+            Vec::new()
+        };
+        let header = wire.len();
+        let mut ends = Vec::new();
+        for data in [PAYLOAD, b"next"] {
+            if case.udp {
+                send(&mut sender, data).await.unwrap();
+                flush(&mut sender).await.unwrap();
+            } else {
+                sender.write_all(data).await.unwrap();
+                sender.flush().await.unwrap();
+            }
+            let mut frame = [0; 256];
+            let n = peer.read(&mut frame).await.unwrap();
+            wire.extend_from_slice(&frame[..n]);
+            ends.push(wire.len());
+        }
+        sender.shutdown().await.unwrap();
+        peer.read_to_end(&mut wire).await.unwrap();
+        (wire, header, ends)
+    })
+    .await
+    .expect("VMess frame encoding stalled")
+}
+
 #[tokio::test]
 async fn reference_body_vectors_match_encoders_and_decoders() {
     for case in CASES {
         let reference = hex(case.body);
-        for end in 0..reference.len() {
-            // sing-vmess reports unexpected EOF after a partial length or payload.
-            // Both Shoes decoders report clean EOF when the transport closes mid-frame.
+        assert!(decode_body(case, &[]).await.unwrap().is_empty());
+        for end in 1..reference.len() {
             assert_eq!(
-                decode_body(case, &reference[..end]).await.unwrap(),
-                b"",
+                decode_body(case, &reference[..end])
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::UnexpectedEof,
                 "{} at {end}",
                 case.name
             );
@@ -377,22 +411,12 @@ async fn reference_body_vectors_match_encoders_and_decoders() {
             );
         }
         wrong[1] ^= (size - 1) ^ (size + 1);
-        assert!(decode_body(case, &wrong).await.unwrap().is_empty());
+        assert_eq!(
+            decode_body(case, &wrong).await.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
 
-        let (io, mut peer) = tokio::io::duplex(4096);
-        let mut sender = stream(case, io);
-        for data in [PAYLOAD, b"next"] {
-            if case.udp {
-                send(&mut sender, data).await.unwrap();
-                flush(&mut sender).await.unwrap();
-            } else {
-                sender.write_all(data).await.unwrap();
-                sender.flush().await.unwrap();
-            }
-        }
-        sender.shutdown().await.unwrap();
-        let mut encoded = Vec::new();
-        peer.read_to_end(&mut encoded).await.unwrap();
+        let (encoded, _, _) = encode_frames(case, false).await;
         let mut offset = 0;
         let (io, mut peer) = tokio::io::duplex(4096);
         let mut receiver = stream(case, io);
@@ -418,6 +442,113 @@ async fn reference_body_vectors_match_encoders_and_decoders() {
             assert_eq!(got, data, "{}", case.name);
         }
         assert_eq!(encoded.len(), offset);
+
+        if tag > 0 {
+            let (io, mut peer) = tokio::io::duplex(4096);
+            stream(case, io).shutdown().await.unwrap();
+            let mut end = Vec::new();
+            peer.read_to_end(&mut end).await.unwrap();
+            end[2] ^= 1;
+            assert_eq!(
+                decode_body(case, &end).await.unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData,
+                "{}",
+                case.name
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn authenticated_frames_precede_coalesced_frame_errors() {
+    for case in CASES
+        .iter()
+        .filter(|case| !matches!(case.cipher, Cipher::None))
+    {
+        for bad_end in [false, true] {
+            let mut wire = hex(case.body);
+            if bad_end {
+                wire.extend(hex(case.next));
+            }
+            let mut bad = hex(if bad_end { case.close } else { case.next });
+            bad[2] ^= 1;
+            wire.extend(bad);
+
+            let (io, _) = tokio::io::duplex(4096);
+            assert_eq!(
+                stream(case, io)
+                    .feed_initial_read_data(&wire)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidData
+            );
+
+            let (io, mut peer) = tokio::io::duplex(4096);
+            peer.write_all(&wire).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut reader = stream(case, io);
+            if case.udp {
+                assert_eq!(receive(&mut reader).await.unwrap(), PAYLOAD);
+                if bad_end {
+                    assert_eq!(receive(&mut reader).await.unwrap(), b"next");
+                }
+            } else {
+                let expected = if bad_end { b"wire-vectornext" } else { PAYLOAD };
+                let mut bytes = vec![0; expected.len()];
+                reader.read_exact(&mut bytes[..1]).await.unwrap();
+                reader.read_exact(&mut bytes[1..]).await.unwrap();
+                assert_eq!(bytes, expected);
+            }
+            assert_eq!(
+                read_frame(case, &mut reader).await.unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData,
+                "{} bad_end={bad_end}",
+                case.name
+            );
+            if !case.udp {
+                assert_eq!(
+                    reader.read_u8().await.unwrap_err().kind(),
+                    std::io::ErrorKind::InvalidData
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_frame_boundaries_allow_transport_eof() {
+    for case in CASES {
+        for response in [false, true] {
+            let (wire, header, ends) = encode_frames(case, response).await;
+            for cut in 0..=wire.len() {
+                let (io, mut peer) = tokio::io::duplex(4096);
+                peer.write_all(&wire[..cut]).await.unwrap();
+                peer.shutdown().await.unwrap();
+                let mut reader = make_stream(case, io, response);
+                for (end, data) in ends.iter().zip([PAYLOAD, b"next"]) {
+                    if cut >= *end {
+                        if case.udp {
+                            assert_eq!(receive(&mut reader).await.unwrap(), data);
+                        } else {
+                            let mut bytes = vec![0; data.len()];
+                            reader.read_exact(&mut bytes).await.unwrap();
+                            assert_eq!(bytes, data);
+                        }
+                    }
+                }
+                let result = read_frame(case, &mut reader).await;
+                if cut == 0 || cut == header || ends.contains(&cut) || cut == wire.len() {
+                    assert!(result.unwrap().is_empty());
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().kind(),
+                        std::io::ErrorKind::UnexpectedEof,
+                        "{} response={response} cut={cut}",
+                        case.name
+                    );
+                }
+            }
+        }
     }
 }
 

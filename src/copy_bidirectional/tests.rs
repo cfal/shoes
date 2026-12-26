@@ -38,6 +38,8 @@ struct MemoryStream {
     input: std::io::Cursor<Vec<u8>>,
     output: Arc<Mutex<Capture>>,
     block_flush: bool,
+    block_write: bool,
+    read_error: Option<io::ErrorKind>,
     pending_at_eof: bool,
     write_limit: Option<usize>,
     write_flush_release: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -49,8 +51,13 @@ impl AsyncRead for MemoryStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.pending_at_eof && self.input.position() as usize == self.input.get_ref().len() {
-            return Poll::Pending;
+        if self.input.position() as usize == self.input.get_ref().len() {
+            if let Some(kind) = self.read_error {
+                return Poll::Ready(Err(kind.into()));
+            }
+            if self.pending_at_eof {
+                return Poll::Pending;
+            }
         }
         Pin::new(&mut self.input).poll_read(cx, buf)
     }
@@ -62,6 +69,9 @@ impl AsyncWrite for MemoryStream {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.block_write {
+            return Poll::Pending;
+        }
         let already_written = !self.output.lock().unwrap().data.is_empty();
         if already_written && let Some(release) = &mut self.write_flush_release {
             ready!(Pin::new(release).poll(cx)).unwrap();
@@ -114,6 +124,44 @@ impl AsyncPing for MemoryStream {
 }
 
 impl AsyncStream for MemoryStream {}
+
+#[test]
+fn only_truncation_drains_buffered_data_before_the_read_error() {
+    for kind in [
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::UnexpectedEof,
+    ] {
+        let mut reader = MemoryStream {
+            input: std::io::Cursor::new(b"complete".to_vec()),
+            read_error: Some(kind),
+            ..Default::default()
+        };
+        let mut writer = MemoryStream {
+            block_write: true,
+            block_flush: true,
+            ..Default::default()
+        };
+        let mut buffer = CopyBuffer::new(DEFAULT_BUF_SIZE, false);
+        let mut state = TransferState::Running(None);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut poll = |writer: &mut MemoryStream| {
+            transfer_one_direction(&mut cx, &mut state, &mut buffer, &mut reader, writer)
+        };
+        if kind == io::ErrorKind::UnexpectedEof {
+            assert!(poll(&mut writer).is_pending());
+            writer.block_write = false;
+            assert!(poll(&mut writer).is_pending());
+            assert_eq!(writer.output.lock().unwrap().data, b"complete");
+            writer.block_flush = false;
+        }
+        assert!(matches!(poll(&mut writer), Poll::Ready(Err(e)) if e.kind() == kind));
+        assert_eq!(
+            writer.output.lock().unwrap().flushes,
+            usize::from(kind == io::ErrorKind::UnexpectedEof)
+        );
+        assert!(matches!(state, TransferState::Running(_)));
+    }
+}
 
 struct WakeCount(AtomicUsize);
 
