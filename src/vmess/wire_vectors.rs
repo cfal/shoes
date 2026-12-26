@@ -486,6 +486,12 @@ async fn authenticated_frames_precede_coalesced_frame_errors() {
                 "{} bad_end={bad_end}",
                 case.name
             );
+            if !case.udp {
+                assert_eq!(
+                    reader.read_u8().await.unwrap_err().kind(),
+                    std::io::ErrorKind::InvalidData
+                );
+            }
         }
     }
 }

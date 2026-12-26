@@ -757,6 +757,7 @@ impl AsyncRead for VmessStream {
                 return Poll::Ready(Ok(()));
             }
             if let Some(error) = this.pending_read_error.take() {
+                this.pending_read_error = Some(error.kind().into());
                 return Poll::Ready(Err(error));
             }
             if this.is_eof {
@@ -775,7 +776,6 @@ impl AsyncRead for VmessStream {
             // Defers the error until earlier frames drain without reusing a mask or nonce.
             if let Err(error) = this.decrypt_available() {
                 this.pending_read_error = Some(error);
-                this.is_eof = true;
             }
         }
     }

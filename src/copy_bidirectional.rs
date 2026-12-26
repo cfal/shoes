@@ -362,7 +362,8 @@ where
 /// Copies in both directions until both have ended, and hands plain TCP sockets to the kernel.
 ///
 /// The end of input on one stream shuts down the other, while the opposite direction continues.
-/// Each shutdown is limited by `shutdown_timeout`; an open direction has no time limit.
+/// Both clean EOF and `UnexpectedEof` wait without a time limit for the writer to drain
+/// and flush. On clean EOF, `shutdown_timeout` starts only after the drain finishes.
 /// `flush_a` says that `a` still holds unflushed output.
 /// A read returning `UnexpectedEof` drains and flushes buffered bytes before returning
 /// the error. Other errors return immediately and may lose buffered bytes.
