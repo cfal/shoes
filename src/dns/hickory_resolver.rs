@@ -56,6 +56,11 @@ pub(super) struct LookupCache {
 
 impl LookupCache {
     #[cfg(test)]
+    pub(super) fn responses(&self) -> &hickory_resolver::ResponseCache {
+        self.responses.get().unwrap()
+    }
+
+    #[cfg(test)]
     pub(super) fn set_previous_clocks(&self, instant: Instant, wall: SystemTime) {
         *self.clocks.lock() = Some((instant, wall));
     }

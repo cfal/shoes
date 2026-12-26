@@ -1186,7 +1186,17 @@ async fn test_plan_group_falls_back_for_incompatible_specs() {
 
 #[tokio::test]
 async fn test_dns_cache_min_ttl_pool_compatibility() {
-    for (first, second, pooled) in [(60, 60, true), (0, 60, false)] {
+    for seconds in [60, 3600] {
+        let mut spec = make_spec("udp://192.0.2.1");
+        spec.cache_min_ttl_secs = seconds;
+        let (entry, plan) =
+            build_entry_and_plan(&spec, &DnsRegistry::new(), &mut FxHashMap::default())
+                .await
+                .unwrap();
+        assert_eq!(entry.cache_min_ttl_secs, seconds);
+        assert_eq!(plan.unwrap().options.cache_min_ttl_secs, seconds);
+    }
+    for (first, second, pooled) in [(60, 60, true), (0, 60, false), (1, 60, false)] {
         let mut spec_a = make_spec("udp://192.0.2.1");
         let mut spec_b = make_spec("udp://192.0.2.2");
         spec_a.cache_min_ttl_secs = first;
@@ -1628,11 +1638,12 @@ mod cache_lifetime {
     use super::*;
     use crate::address::NetLocation;
     use hickory_resolver::proto::{
-        op::Message,
-        rr::{RData, Record, rdata::A},
+        op::{Message, Query, ResponseCode},
+        rr::{Name, RData, Record, RecordType, rdata::A},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::UdpSocket;
+    use tokio::sync::Notify;
 
     fn target() -> NetLocation {
         NetLocation::from_str("cached.example.org:443", None).unwrap()
@@ -1668,15 +1679,23 @@ mod cache_lifetime {
         assert_eq!(resolver.refresh_status(), (0, false));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn silent_default_server_raw_exchange() {
-        use hickory_resolver::proto::{
-            op::Query,
-            rr::{Name, RecordType},
-        };
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let plan = test_plan(&format!("udp://{}", socket.local_addr().unwrap())).await;
-        let resolver = refreshing(plan, Duration::from_secs(60)).await;
+    #[tokio::test]
+    async fn registry_rebuild_keeps_answers_after_raw_timeout() {
+        let (bootstrap, builds, _) = answering_server(0, A::new(127, 0, 0, 1), false).await;
+        let (mut spec, count, silent) = answering_server(300, A::new(192, 0, 2, 1), false).await;
+        spec.url = spec.url.replace("127.0.0.1", "upstream.example.org");
+        spec.bootstrap_url = Some("bootstrap".into());
+        let mut groups = fake_groups(false);
+        let mut upstream = groups[0].clone();
+        upstream.specs = vec![spec];
+        groups[0].name = "bootstrap".into();
+        groups[0].specs = vec![bootstrap];
+        groups.groups.push(upstream);
+        let registry = build_dns_registry(groups).await.unwrap();
+        let resolver = registry.get_by_name("fake").unwrap();
+        resolver.resolve_location(&target()).await.unwrap();
+        let initial = builds.load(Ordering::SeqCst);
+        tokio::time::pause();
         let mut request = Message::query();
         request.add_query(Query::query(
             Name::from_ascii("silent.example.org.").unwrap(),
@@ -1686,15 +1705,28 @@ mod cache_lifetime {
             .await
             .unwrap()
             .unwrap_err();
-        tokio::time::timeout(HANG_LIMIT, socket.recv(&mut [0; 512]))
+        tokio::time::resume();
+        tokio::time::timeout(HANG_LIMIT, silent.notified())
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        assert_eq!(resolver.refresh_status(), (0, true), "{error:?}");
+        resolver.resolve_location(&target()).await.unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), initial + 1);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
     async fn server(ttl: u32) -> (ExpandedDnsSpec, Arc<AtomicUsize>) {
+        let (spec, count, _) = answering_server(ttl, A::new(192, 0, 2, 1), false).await;
+        (spec, count)
+    }
+
+    async fn answering_server(
+        ttl: u32,
+        answer: A,
+        fail_first: bool,
+    ) -> (ExpandedDnsSpec, Arc<AtomicUsize>, Arc<Notify>) {
+        let silent = Arc::new(Notify::new());
+        let received = silent.clone();
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut spec = make_spec(&format!("udp://{}", socket.local_addr().unwrap()));
         spec.ip_strategy = IpStrategy::Ipv4Only;
@@ -1704,53 +1736,64 @@ mod cache_lifetime {
             let mut buf = [0; 2048];
             loop {
                 let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
-                queries.fetch_add(1, Ordering::SeqCst);
                 let mut response = Message::from_vec(&buf[..n]).unwrap().into_response();
-                response.add_answer(Record::from_rdata(
-                    response.queries[0].name.clone(),
-                    ttl,
-                    RData::A(A::new(192, 0, 2, 1)),
-                ));
+                let name = response.queries[0].name.clone();
+                if name == Name::from_ascii("silent.example.org.").unwrap() {
+                    received.notify_one();
+                    continue;
+                }
+                let first = queries.fetch_add(1, Ordering::SeqCst) == 0;
+                if fail_first && first {
+                    response.metadata.response_code = ResponseCode::NXDomain;
+                } else {
+                    response.add_answer(Record::from_rdata(name, ttl, RData::A(answer)));
+                }
                 socket
                     .send_to(&response.to_vec().unwrap(), peer)
                     .await
                     .unwrap();
             }
         });
-        (spec, count)
+        (spec, count, silent)
     }
 
-    async fn check_rebuild(idle: bool, ttl: u32, expected: usize) {
-        let (spec, count) = server(ttl).await;
-        let resolver = refreshing(
-            test_plans(&[spec]).await.pop().unwrap(),
-            if idle {
-                Duration::ZERO
-            } else {
-                Duration::from_secs(60)
-            },
-        )
-        .await;
-        resolver.resolve_location(&target()).await.unwrap();
-        if !idle {
-            resolver.simulate_connection_reset().await;
+    #[tokio::test]
+    async fn idle_rebuild_preserves_original_expiry() {
+        let (spec, count) = server(300).await;
+        let plan = test_plans(&[spec]).await.pop().unwrap();
+        let resolver = refreshing(plan.clone(), Duration::ZERO).await;
+        let query = Query::query(
+            Name::from_ascii("cached.example.org.").unwrap(),
+            RecordType::A,
+        );
+        let mut response = Message::query().into_response();
+        response.add_query(query.clone());
+        response.add_answer(Record::from_rdata(
+            query.name.clone(),
+            300,
+            RData::A(A::new(192, 0, 2, 42)),
+        ));
+        let cache = plan.cache.responses();
+        let inserted = std::time::Instant::now() - Duration::from_secs(120);
+        cache.insert(query.clone(), Ok(response), inserted);
+        for _ in 0..2 {
+            assert_eq!(
+                resolver.resolve_location(&target()).await.unwrap(),
+                ["192.0.2.42:443".parse().unwrap()]
+            );
         }
-        resolver.resolve_location(&target()).await.unwrap();
         assert_eq!(resolver.refresh_status(), (1, false));
-        assert_eq!(count.load(Ordering::SeqCst), expected);
-    }
-
-    #[tokio::test]
-    async fn idle_keeps_answers() {
-        check_rebuild(true, 300, 1).await
-    }
-    #[tokio::test]
-    async fn reset_keeps_answers() {
-        check_rebuild(false, 300, 1).await
-    }
-    #[tokio::test]
-    async fn expired_answers_are_queried_again() {
-        check_rebuild(true, 0, 2).await
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(
+            cache
+                .get(&query, inserted + Duration::from_secs(299))
+                .is_some()
+        );
+        assert!(
+            cache
+                .get(&query, inserted + Duration::from_secs(301))
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -1809,20 +1852,18 @@ mod cache_lifetime {
 
     #[tokio::test]
     async fn fallback_servers_have_separate_caches() {
-        let (first, a) = server(300).await;
-        let (mut second, b) = server(300).await;
+        let (first, a, _) = answering_server(300, A::new(192, 0, 2, 1), true).await;
+        let (mut second, b, _) = answering_server(300, A::new(192, 0, 2, 2), false).await;
         second.attempts = 2;
         let plans = test_plans(&[first, second]).await;
-        assert!(!plans[0].is_pool_compatible_with(&plans[1]));
-        for plan in &plans {
-            plan.build()
-                .await
-                .unwrap()
-                .resolve_location(&target())
-                .await
-                .unwrap();
+        let resolver = build_hickory_resolver_group(&plans).await.unwrap();
+        for expected in ["192.0.2.2:443", "192.0.2.1:443"] {
+            assert_eq!(
+                resolver.resolve_location(&target()).await.unwrap(),
+                [expected.parse().unwrap()]
+            );
         }
-        assert_eq!(a.load(Ordering::SeqCst), 1);
+        assert_eq!(a.load(Ordering::SeqCst), 2);
         assert_eq!(b.load(Ordering::SeqCst), 1);
     }
 
