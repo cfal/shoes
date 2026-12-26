@@ -12,7 +12,7 @@ address: string                # Proxy server address (e.g., "proxy.example.com:
 protocol: ClientProxyConfig
 name: string?                 # Optional named group member
 transport: tcp | quic          # Default: tcp; WireGuard only: udp (default, required)
-bind_interface: string         # Optional, Linux/Android/Fuchsia only
+bind_interface: string         # Optional, Linux/Android/Fuchsia/macOS only
 
 tcp_settings:
   no_delay: true
@@ -26,6 +26,8 @@ quic_settings:
   key: string                  # Client key for mTLS
   key_exchange_groups: [X25519MLKEM768] # Optional; see TLS key exchange
 ```
+
+`bind_interface` 影响出站 TCP、UDP 和 QUIC 套接字，包括使用直连客户端链的 UDP 和 HTTP/3 DNS 上游。所选接口必须具有到目的地的路由；shoes 不会创建路由。在 macOS 上，它仅控制出站流量，不过滤接收的数据包。
 
 WireGuard 客户端使用 `address` 作为其对等端点，并拒绝 TCP/QUIC 套接字设置。有关其协议字段，请参阅 [WireGuard](/zh-cn/protocols/wireguard/)。
 
