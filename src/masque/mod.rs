@@ -307,6 +307,12 @@ impl Connector {
 
 #[async_trait]
 impl SocketConnector for Connector {
+    fn record_demand(&self) {
+        if let Some(carrier) = &self.carrier {
+            carrier.record_carrier_demand();
+        }
+    }
+
     fn supports_udp(&self) -> bool {
         self.config.network != crate::config::MasqueNetwork::H3L4Proxy
     }
