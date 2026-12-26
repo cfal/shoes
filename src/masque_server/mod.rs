@@ -2,11 +2,13 @@
 mod auth;
 mod capsules;
 mod h2;
+mod h3;
 mod ip_pool;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use h2::MasqueH2Server;
+pub(crate) use h3::MasqueH3Server;
 
 use bytes::Bytes;
 use futures::StreamExt;

@@ -382,3 +382,240 @@ async fn h2_ip_assign_request_udp_and_tcp() {
     .await
     .unwrap();
 }
+
+struct H3Client {
+    conn: quinn::Connection,
+    _endpoint: quinn::Endpoint,
+    _control: quinn::SendStream,
+    _peer: quinn::RecvStream,
+    _tasks: Vec<tokio_util::task::AbortOnDropHandle<()>>,
+}
+
+impl H3Client {
+    async fn new(datagrams: bool, config: Value) -> Self {
+        let (mut server, client) = listener(config, true);
+        let addr = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        server["address"] = json!(addr.to_string());
+        server["quic_settings"]["num_endpoints"] = json!(1);
+        let tasks = crate::quic_server::start_quic_servers(compile(server).unwrap(), routing().1)
+            .await
+            .unwrap();
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+        let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+        let mut control = conn.open_uni().await.unwrap();
+        let settings: &[u8] = if datagrams {
+            &[0, 4, 4, 8, 1, 0x33, 1]
+        } else {
+            &[0, 4, 2, 8, 1]
+        };
+        control.write_all(settings).await.unwrap();
+        let mut peer = conn.accept_uni().await.unwrap();
+        let mut received = [0; 7];
+        peer.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, [0, 4, 4, 8, 1, 0x33, 1]);
+        Self {
+            conn,
+            _endpoint: endpoint,
+            _control: control,
+            _peer: peer,
+            _tasks: tasks
+                .into_iter()
+                .map(tokio_util::task::AbortOnDropHandle::new)
+                .collect(),
+        }
+    }
+
+    async fn request(
+        &self,
+        protocol: Option<&str>,
+        target: &str,
+        auth: Option<&str>,
+        expected: u16,
+    ) -> (u8, super::h3::DataStream) {
+        use ::h3::qpack::{HeaderField, decode_stateless, encode_stateless};
+        let (mut send, mut recv) = self.conn.open_bi().await.unwrap();
+        let id = send.id().index() as u8;
+        let mut headers = vec![HeaderField::new(":method", "CONNECT")];
+        if let Some(protocol) = protocol {
+            headers.extend([
+                HeaderField::new(":authority", "localhost"),
+                HeaderField::new(":scheme", "https"),
+                HeaderField::new(":protocol", protocol),
+                HeaderField::new(":path", target),
+                HeaderField::new("capsule-protocol", "?1"),
+            ]);
+        } else {
+            headers.push(HeaderField::new(":authority", target));
+        }
+        if let Some(auth) = auth {
+            headers.push(HeaderField::new("proxy-authorization", auth));
+        }
+        let mut block = Vec::new();
+        encode_stateless(&mut block, &headers).unwrap();
+        let mut frame = vec![1];
+        capsules::put(&mut frame, block.len() as u64);
+        frame.extend(block);
+        send.write_all(&frame).await.unwrap();
+        let (kind, data) = capsules::read(&mut recv).await.unwrap().unwrap();
+        assert_eq!(kind, 1);
+        let fields = decode_stateless(&mut &data[..], 16384).unwrap().fields;
+        assert!(
+            fields.contains(&HeaderField::new(":status", expected.to_string())),
+            "{fields:?}"
+        );
+        if expected == 407 {
+            assert!(fields.contains(&HeaderField::new("proxy-authenticate", CHALLENGE)));
+        }
+        if expected == 200 && protocol.is_some() {
+            assert!(fields.contains(&HeaderField::new("capsule-protocol", "?1")));
+        }
+        (id, super::h3::DataStream::new(send, recv))
+    }
+}
+
+#[tokio::test]
+async fn h3_tcp_and_extended_ipv6_auth() {
+    timeout(HANG_LIMIT, async {
+        let client = H3Client::new(true, json!({"users":[{"bearer_token":"token"}]})).await;
+        let addr = tcp_echo("127.0.0.1:0").await;
+        client
+            .request(None, &addr.to_string(), Some("Bearer wrong"), 407)
+            .await;
+        let (_, plain) = client
+            .request(None, &addr.to_string(), Some("Bearer token"), 200)
+            .await;
+        // A mapped literal exercises IPv6 parsing even on hosts with ::1 disabled.
+        let path = format!(
+            "/.well-known/masque/tcp/%5B%3A%3Affff%3A127.0.0.1%5D/{}/",
+            addr.port()
+        );
+        let (_, extended) = client
+            .request(Some("connect-tcp"), &path, Some("Bearer token"), 200)
+            .await;
+        tokio::join!(tcp_roundtrip(plain), tcp_roundtrip(extended));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn h3_udp_datagrams_demux_and_oversize_fallback() {
+    timeout(HANG_LIMIT, async {
+        let client = H3Client::new(true, json!({})).await;
+        let addr = udp_echo().await;
+        let path = format!("/.well-known/masque/udp/127.0.0.1/{}/", addr.port());
+        let (a, mut first) = client.request(Some("connect-udp"), &path, None, 200).await;
+        let (b, mut second) = client.request(Some("connect-udp"), &path, None, 200).await;
+        assert_eq!((a, b), (0, 1));
+        client.conn.send_datagram(vec![a, 0, 42].into()).unwrap();
+        client.conn.send_datagram(vec![b, 0, 7].into()).unwrap();
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            replies.push(client.conn.read_datagram().await.unwrap().to_vec());
+        }
+        replies.sort();
+        assert_eq!(replies, [vec![a, 0, 42], vec![b, 0, 7]]);
+        // Interleave a datagram with a fragmented capsule on the same stream.
+        second.write_all(&[0, 2]).await.unwrap();
+        client.conn.send_datagram(vec![b, 0, 9].into()).unwrap();
+        assert_eq!(&client.conn.read_datagram().await.unwrap()[..], &[b, 0, 9]);
+        second.write_all(&[0, 12]).await.unwrap();
+        assert_eq!(&client.conn.read_datagram().await.unwrap()[..], &[b, 0, 12]);
+        capsule_echo(&mut first, &[5; 4096]).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn h3_capsule_only_udp() {
+    timeout(HANG_LIMIT, async {
+        let client = H3Client::new(false, json!({})).await;
+        let addr = udp_echo().await;
+        let path = format!("/.well-known/masque/udp/127.0.0.1/{}/", addr.port());
+        let (_, mut stream) = client.request(Some("connect-udp"), &path, None, 200).await;
+        capsule_echo(&mut stream, b"no SETTINGS_H3_DATAGRAM").await;
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn h3_connect_ip_udp_and_tcp() {
+    timeout(HANG_LIMIT, async {
+        let client =
+            H3Client::new(true, json!({"connect_ip":true,"ip_pool":"10.200.0.0/24"})).await;
+        let (id, mut stream) = client
+            .request(Some("connect-ip"), "/.well-known/masque/ip/*/*/", None, 200)
+            .await;
+        ip_negotiation(&mut stream).await;
+        ip_roundtrip(stream, Some((client.conn.clone(), id))).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn h3_cf_ip_capsule_fallback() {
+    timeout(HANG_LIMIT, async {
+        let client =
+            H3Client::new(false, json!({"connect_ip":true,"ip_pool":"10.200.0.0/24"})).await;
+        let (_, mut stream) = client.request(Some("cf-connect-ip"), "/", None, 200).await;
+        ip_negotiation(&mut stream).await;
+        ip_roundtrip(stream, None).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn h3_rejects_disabled_modes_and_malformed_targets() {
+    timeout(HANG_LIMIT, async {
+        let client = H3Client::new(true, json!({"connect_tcp":false})).await;
+        client.request(None, "localhost:80", None, 403).await;
+        client.request(Some("connect-ip"), "/", None, 403).await;
+        client
+            .request(
+                Some("connect-tcp"),
+                "/.well-known/masque/tcp/localhost/80/",
+                None,
+                403,
+            )
+            .await;
+        for target in [
+            "localhost/0/",
+            "host%2Fname/53/",
+            "[::1]/99999/",
+            "127.0.0.1/53/extra/",
+        ] {
+            client
+                .request(
+                    Some("connect-udp"),
+                    &format!("/.well-known/masque/udp/{target}"),
+                    None,
+                    400,
+                )
+                .await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn ipv6_uri_template_literals() {
+    for literal in ["%5B::1%5D", "::1", "%3A%3A1"] {
+        let path = format!("/tcp/{literal}/443/");
+        assert_eq!(
+            path_target(&path, "/tcp/"),
+            Some(NetLocation::from_ip_addr("::1".parse().unwrap(), 443))
+        );
+    }
+}
