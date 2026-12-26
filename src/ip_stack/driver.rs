@@ -13,7 +13,10 @@ use smoltcp::{
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     socket::tcp::{Socket as TcpSocket, State},
     time::Instant,
-    wire::{HardwareAddress, IpCidr, IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket},
+    wire::{
+        HardwareAddress, Icmpv4Packet, Icmpv6Packet, IpCidr, IpProtocol, Ipv4Packet, Ipv6Packet,
+        TcpPacket, UdpPacket,
+    },
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -587,6 +590,24 @@ fn packet_info(packet: &[u8]) -> Option<PacketInfo> {
         return None;
     }
     let (sport, dport, syn, synack, length) = match protocol {
+        IpProtocol::Icmp if src.is_ipv4() && payload.starts_with(&[8, 0]) => {
+            if !Icmpv4Packet::new_checked(payload).ok()?.verify_checksum() {
+                return None;
+            }
+            (0, 0, false, false, payload.len())
+        }
+        IpProtocol::Icmpv6 if payload.starts_with(&[128, 0]) => {
+            let (IpAddr::V6(source), IpAddr::V6(target)) = (src, dst) else {
+                return None;
+            };
+            if !Icmpv6Packet::new_checked(payload)
+                .ok()?
+                .verify_checksum(&source, &target)
+            {
+                return None;
+            }
+            (0, 0, false, false, payload.len())
+        }
         IpProtocol::Tcp => {
             let tcp = TcpPacket::new_checked(payload).ok()?;
             if !tcp.verify_checksum(&src.into(), &dst.into()) {
@@ -836,6 +857,14 @@ fn run(
                 continue;
             }
             packet.retain_range(0..info.length);
+            if matches!(info.protocol, IpProtocol::Icmp | IpProtocol::Icmpv6) {
+                // Transparent TCP acceptance must not turn every target into a ping responder.
+                if addresses.contains(&info.target.ip()) {
+                    device.packet = Some(packet);
+                    iface.poll_ingress_single(now(), &mut device, &mut sockets);
+                }
+                continue;
+            }
             if info.protocol == IpProtocol::Udp {
                 if let Some(entry) = udp.get(&info.target) {
                     let mut control = entry.0.lock();

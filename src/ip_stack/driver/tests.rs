@@ -2143,3 +2143,91 @@ async fn synack_outcomes_require_matching_tuple_and_state_transition() {
     .await
     .unwrap();
 }
+
+fn echo(source: IpAddr, target: IpAddr) -> PacketBuffer {
+    let mut bytes = Vec::new();
+    match (source, target) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            etherparse::PacketBuilder::ipv4(src.octets(), dst.octets(), 64)
+                .icmpv4_echo_request(123, 456)
+                .write(&mut bytes, b"hello")
+                .unwrap()
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            etherparse::PacketBuilder::ipv6(src.octets(), dst.octets(), 64)
+                .icmpv6_echo_request(123, 456)
+                .write(&mut bytes, b"hello")
+                .unwrap()
+        }
+        _ => unreachable!(),
+    }
+    PacketBuffer::copy_from_slice(&bytes)
+}
+
+#[tokio::test]
+async fn echo_only_answers_valid_local_unicast_requests() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        for [local, remote, other, multicast, unspecified] in [
+            [
+                "10.77.0.1",
+                "10.77.0.2",
+                "10.77.0.3",
+                "224.0.0.1",
+                "0.0.0.0",
+            ],
+            ["fd77::1", "fd77::2", "fd77::3", "ff02::1", "::"],
+        ]
+        .map(|row| row.map(|ip| ip.parse::<IpAddr>().unwrap()))
+        {
+            let mut stack =
+                PacketStack::new(vec![local], 1408, true, TunResourceLimits::default()).unwrap();
+            let mut output = stack.output.take().unwrap();
+            for (src, dst) in [
+                (remote, other),
+                (remote, multicast),
+                (remote, unspecified),
+                (multicast, local),
+                (unspecified, local),
+            ] {
+                stack.input.send(echo(src, dst)).await.unwrap();
+            }
+            let mut corrupt = echo(remote, local);
+            *corrupt.last_mut().unwrap() ^= 1;
+            stack.input.send(corrupt).await.unwrap();
+            stack.input.send(echo(remote, local)).await.unwrap();
+            stack.handle.wake.notify();
+            let reply = output.recv().await.unwrap();
+            let body = match (local, remote) {
+                (IpAddr::V4(src), IpAddr::V4(dst)) => {
+                    let ip = Ipv4Packet::new_checked(&*reply).unwrap();
+                    assert_eq!((ip.src_addr(), ip.dst_addr()), (src, dst));
+                    assert!(ip.verify_checksum());
+                    assert!(
+                        Icmpv4Packet::new_checked(ip.payload())
+                            .unwrap()
+                            .verify_checksum()
+                    );
+                    assert_eq!(ip.payload()[0], 0);
+                    ip.payload()
+                }
+                (IpAddr::V6(src), IpAddr::V6(dst)) => {
+                    let ip = Ipv6Packet::new_checked(&*reply).unwrap();
+                    assert_eq!((ip.src_addr(), ip.dst_addr()), (src, dst));
+                    assert!(
+                        Icmpv6Packet::new_checked(ip.payload())
+                            .unwrap()
+                            .verify_checksum(&src, &dst)
+                    );
+                    assert_eq!(ip.payload()[0], 129);
+                    ip.payload()
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(body[1], 0);
+            assert_eq!(&body[4..], &echo(remote, local)[reply.len() - 9..]);
+            assert!(output.try_recv().is_none());
+        }
+    })
+    .await
+    .unwrap();
+}
