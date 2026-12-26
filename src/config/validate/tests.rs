@@ -713,6 +713,7 @@ fn shadowsocks_identity_keys_validate_programmatic_clients_and_reject_servers() 
             let mut client = ClientProxyConfig::Shadowsocks {
                 config: config.clone(),
                 udp_enabled: true,
+                h2mux: None,
             };
             assert_eq!(
                 validate_client_proxy_config(&mut client, &HashMap::new(), None).is_ok(),

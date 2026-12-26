@@ -95,6 +95,23 @@ fn credential_records() {
 #[test]
 fn protocols() {
     let secrets = &[PASSWORD.as_bytes()];
+    let ss_config = || ShadowsocksConfig::from_fields("aes-128-gcm", PASSWORD).unwrap();
+    check(
+        &ClientProxyConfig::Shadowsocks {
+            config: ss_config(),
+            udp_enabled: true,
+            h2mux: Some(H2MuxConfig::default()),
+        },
+        secrets,
+    );
+    check(
+        &client::ResolvedClientProxyConfig::Shadowsocks {
+            config: ss_config(),
+            udp_enabled: true,
+            h2mux: Some(H2MuxConfig::default()),
+        },
+        secrets,
+    );
     check(
         &ClientProxyConfig::Trojan {
             password: PASSWORD.into(),

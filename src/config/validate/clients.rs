@@ -146,7 +146,12 @@ pub(in crate::config) fn validate_client_layer(
         ClientProxyConfig::SudokuMask(config) => {
             config.prepare()?;
         }
-        ClientProxyConfig::Shadowsocks { config, .. } => config.validate_keys()?,
+        ClientProxyConfig::Shadowsocks { config, h2mux, .. } => {
+            config.validate_keys()?;
+            if let Some(h2mux) = h2mux {
+                h2mux.reuse_limits()?;
+            }
+        }
         ClientProxyConfig::Snell {
             config: crate::config::types::ShadowsocksConfig::Aead2022 { .. },
             ..

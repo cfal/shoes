@@ -63,7 +63,7 @@ impl H2MuxConfig {
 }
 
 /// Accepts `true` for the default settings and `false` or null for no H2MUX, besides a settings map.
-fn deserialize_h2mux<'de, D>(deserializer: D) -> Result<Option<H2MuxConfig>, D::Error>
+pub(super) fn deserialize_h2mux<'de, D>(deserializer: D) -> Result<Option<H2MuxConfig>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -86,6 +86,7 @@ where
 fn serialize_shadowsocks_client<S>(
     config: &ShadowsocksConfig,
     udp_enabled: &bool,
+    h2mux: &Option<H2MuxConfig>,
     serializer: S,
 ) -> Result<S::Ok, S::Error>
 where
@@ -94,11 +95,17 @@ where
     use serde::ser::SerializeStruct;
 
     // Only serialize udp_enabled if it's not the default (true)
-    let field_count = if *udp_enabled { 2 } else { 3 };
+    let mut field_count = if *udp_enabled { 2 } else { 3 };
+    if h2mux.is_some() {
+        field_count += 1;
+    }
     let mut state = serializer.serialize_struct("Shadowsocks", field_count)?;
     config.serialize_fields(&mut state)?;
     if !*udp_enabled {
         state.serialize_field("udp_enabled", udp_enabled)?;
+    }
+    if let Some(h2mux) = h2mux {
+        state.serialize_field("h2mux", h2mux)?;
     }
     state.end()
 }
@@ -290,6 +297,7 @@ pub enum ClientProxyConfig {
     Shadowsocks {
         config: ShadowsocksConfig,
         udp_enabled: bool,
+        h2mux: Option<H2MuxConfig>,
     },
     #[serde(
         deserialize_with = "super::shadowsocks::deserialize_shared",
@@ -614,6 +622,7 @@ pub enum ResolvedClientProxyConfig {
     Shadowsocks {
         config: ShadowsocksConfig,
         udp_enabled: bool,
+        h2mux: Option<H2MuxConfig>,
     },
     #[serde(serialize_with = "serialize_snell_client")]
     Snell {
@@ -905,6 +914,7 @@ protocol:
             "vless" => "user_id: b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4",
             "vmess" => "cipher: aes-128-gcm\nuser_id: b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4",
             "trojan" => "password: secret",
+            "shadowsocks" => "cipher: aes-128-gcm\npassword: secret",
             _ => unreachable!(),
         };
         format!("type: {protocol}\n{credentials}\nh2mux: {h2mux}")
@@ -914,14 +924,15 @@ protocol:
         match config {
             ClientProxyConfig::Vless { h2mux, .. }
             | ClientProxyConfig::Vmess { h2mux, .. }
-            | ClientProxyConfig::Trojan { h2mux, .. } => h2mux,
+            | ClientProxyConfig::Trojan { h2mux, .. }
+            | ClientProxyConfig::Shadowsocks { h2mux, .. } => h2mux,
             _ => panic!("expected an H2MUX-capable client"),
         }
     }
 
     #[test]
     fn h2mux_accepts_a_flag_or_a_map() {
-        for protocol in ["vless", "vmess", "trojan"] {
+        for protocol in ["vless", "vmess", "trojan", "shadowsocks"] {
             let parse = |value| {
                 serde_yaml::from_str::<ClientProxyConfig>(&protocol_with_h2mux(protocol, value))
             };
@@ -964,7 +975,7 @@ protocol:
                 Err("h2mux max_connections must be at least 1"),
             ),
         ] {
-            for protocol in ["vless", "vmess", "trojan"] {
+            for protocol in ["vless", "vmess", "trojan", "shadowsocks"] {
                 let protocol: serde_yaml::Value =
                     serde_yaml::from_str(&protocol_with_h2mux(protocol, value)).unwrap();
                 let config = serde_yaml::from_value(protocol.clone()).unwrap();

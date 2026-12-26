@@ -124,7 +124,11 @@ pub(crate) fn create_with_hop_context(
         ResolvedClientProxyConfig::Shadowsocks {
             config,
             udp_enabled,
-        } => create_shadowsocks_handler(config, udp_enabled),
+            h2mux,
+        } => {
+            let handler = create_shadowsocks_handler(config, udp_enabled)?;
+            with_h2mux(handler, h2mux)
+        }
         ResolvedClientProxyConfig::Snell {
             config,
             udp_enabled,
