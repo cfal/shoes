@@ -16,6 +16,9 @@ mod tcp_proxy_tests;
 #[cfg(test)]
 mod tests;
 mod transport;
+mod udp_proxy;
+#[cfg(test)]
+mod udp_proxy_tests;
 
 use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
 
