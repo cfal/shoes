@@ -145,3 +145,20 @@ async fn shared_connect_rejection_half_close_and_reconnect() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn stalled_l4_setup_backs_off() {
+    let (mut client, _peer) = http2_tests::setup(true).await;
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = socket.local_addr().unwrap();
+    client.endpoint = NetLocation::from_ip_addr(endpoint.ip(), endpoint.port());
+    client.config.network = MasqueNetwork::H3L4Proxy;
+    client.config.handshake_timeout_secs = 1;
+    let target = NetLocation::from_authority("192.0.2.1:443", None)
+        .unwrap()
+        .into();
+    for expected in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+        let err = client.connect(&client.outer, &target).await.err().unwrap();
+        assert_eq!(err.kind(), expected);
+    }
+}

@@ -221,7 +221,9 @@ impl Connector {
         }
         session.l4 = None;
         let client = self
-            .dial_endpoint(|addr| async move { l4::Client::new(self.quic(addr).await?).await })
+            .establish(&mut session, |addr| async move {
+                l4::Client::new(self.quic(addr).await?).await
+            })
             .await?;
         session.l4 = Some(client.clone());
         Ok(client)
@@ -236,31 +238,30 @@ impl Connector {
             return Ok(stack.clone());
         }
         session.stack = None;
+        let stack = Arc::new(self.establish(&mut session, |addr| self.open(addr)).await?);
+        session.stack = Some(stack.clone());
+        Ok(stack)
+    }
+
+    async fn establish<T, F: Future<Output = io::Result<T>>>(
+        &self,
+        session: &mut Session,
+        dial: impl Fn(SocketAddr) -> F,
+    ) -> io::Result<T> {
         if session.retry_after.is_some_and(|t| t > Instant::now()) {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "MASQUE tunnel reconnect delayed after failure",
             ));
         }
-        match timeout(
-            self.setup_timeout(),
-            self.dial_endpoint(|addr| self.open(addr)),
-        )
-        .await
-        .map_err(io::Error::from)
-        .and_then(|r| r)
-        {
-            Ok(stack) => {
-                let stack = Arc::new(stack);
-                session.stack = Some(stack.clone());
-                session.retry_after = None;
-                Ok(stack)
-            }
-            Err(err) => {
-                session.retry_after = Some(Instant::now() + Duration::from_secs(1));
-                Err(err)
-            }
-        }
+        let result = timeout(self.setup_timeout(), self.dial_endpoint(dial))
+            .await
+            .map_err(io::Error::from)
+            .and_then(|r| r);
+        session.retry_after = result
+            .is_err()
+            .then(|| Instant::now() + Duration::from_secs(1));
+        result
     }
 
     async fn destinations(
@@ -330,8 +331,9 @@ impl SocketConnector for Connector {
             };
             // Release the session lock before opening a stream. A slow CONNECT
             // must not delay other destinations on this connection.
-            return timeout(self.setup_timeout(), async {
-                let client = self.l4_client().await?;
+            let deadline = Instant::now() + self.setup_timeout();
+            let client = self.l4_client().await?;
+            return tokio::time::timeout_at(deadline, async {
                 let mut last = io::Error::other("no MASQUE destination");
                 for addr in addresses {
                     match client.clone().connect(addr.to_string()).await {
