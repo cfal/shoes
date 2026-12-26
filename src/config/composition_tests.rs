@@ -567,8 +567,19 @@ fn masque_requires_a_valid_first_hop() {
     validate(json!([server(json!([client]))])).unwrap();
     validate(json!([server(json!([client, proxy("next")]))])).unwrap();
     assert!(validate(json!([server(json!([proxy("first"), client]))])).is_err());
+    let mut named = client.clone();
+    named["address"] = json!("example.net:443");
+    named["protocol"]["addresses"] = json!(["10.0.0.1"]);
+    named["protocol"]["dns"] = json!(["1.1.1.1", "2606:4700:4700::1111"]);
+    validate(json!([server(json!([named]))])).unwrap();
+    named["protocol"]["dns"] = json!(["bad"]);
+    assert!(serde_json::from_value::<crate::config::ClientConfig>(named.clone()).is_err());
+    for dns in [json!([]), json!(["0.0.0.0"]), json!(["::1"])] {
+        named["protocol"]["dns"] = dns;
+        assert!(validate(json!([server(json!([named]))])).is_err());
+    }
     for (field, value) in [
-        ("/address", json!("example.net:443")),
+        ("/address", json!("bad..name:443")),
         ("/address", json!("192.0.2.1:0")),
         ("/protocol/addresses", json!([])),
         ("/protocol/addresses", json!(["10.0.0.1", "10.0.0.2"])),

@@ -27,6 +27,7 @@ protocol:
     - "2001:db8::20"
   sni: consumer-masque.cloudflareclient.com
   mtu: 1280
+  dns: ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"]
 ```
 
 For an existing [usque](https://github.com/Diniboy1123/usque) enrollment,
@@ -36,7 +37,19 @@ from `endpoint_pub_key` in `peer_public_key`, and list the assigned
 `ipv4` and/or `ipv6` in `addresses`. Shoes authenticates the peer by its
 pinned public key. The SNI shown above is the default. The only supported MTU is 1280.
 
-Shoes resolves destination names with its configured resolver before
-opening the flow. Only destinations with an assigned address family can
-be reached. A disconnected tunnel is reopened on the next dial. Existing
-flows must reconnect. Enrollment and HTTP/2 fallback are outside this client.
+`address` also accepts a hostname and port such as `warp.example.net:443`.
+On each new tunnel, including reconnects, Shoes resolves the endpoint outside
+the tunnel with its configured resolver and tries the returned addresses
+within a 15-second setup budget. Existing flows must reconnect.
+
+Optional `protocol.dns` takes a nonempty list of DNS server IPs. At least one
+must match an assigned address family. Shoes queries A and/or AAAA according
+to the assigned families over UDP port 53 inside the tunnel, retries truncated
+responses over TCP, tries the next server on failure and caches answers for
+their TTL. Failed lookups never fall back to the normal resolver. Omit `dns`
+to use the configured Shoes resolver.
+
+This applies to names dialed directly by MASQUE, including a next proxy hop.
+IP-based routing rules can trigger an earlier lookup outside the tunnel before
+client selection. Match by domain or use a catch-all rule first to avoid it.
+IP-only targets skip DNS. Enrollment and HTTP/2 fallback are outside this client.

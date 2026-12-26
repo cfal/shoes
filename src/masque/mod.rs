@@ -1,3 +1,4 @@
+mod dns;
 #[cfg(test)]
 mod framing_tests;
 mod h3;
@@ -15,7 +16,7 @@ use tokio::{
 };
 
 use crate::{
-    address::ResolvedLocation,
+    address::{NetLocation, ResolvedLocation},
     async_stream::{AsyncMessageStream, AsyncStream},
     config::MasqueClientConfig,
     resolver::{Resolver, resolve_addresses},
@@ -23,9 +24,11 @@ use crate::{
 };
 
 struct Connector {
-    endpoint: SocketAddr,
+    endpoint: NetLocation,
+    outer: Arc<dyn Resolver>,
     config: MasqueClientConfig,
     session: Mutex<Session>,
+    cache: dns::Cache,
 }
 
 #[derive(Default)]
@@ -58,21 +61,57 @@ impl Drop for PendingTunnel {
 }
 
 pub(crate) fn connector(
-    endpoint: SocketAddr,
+    endpoint: NetLocation,
+    outer: Arc<dyn Resolver>,
     config: MasqueClientConfig,
 ) -> io::Result<Arc<dyn SocketConnector>> {
     Ok(Arc::new(Connector {
         endpoint,
+        outer,
+        cache: Default::default(),
         config,
         session: Mutex::default(),
     }))
 }
 
+async fn open_endpoint<T, F: Future<Output = io::Result<T>>>(
+    outer: &Arc<dyn Resolver>,
+    endpoint: &NetLocation,
+    dial: impl Fn(SocketAddr) -> F,
+) -> io::Result<T> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let addresses = timeout(Duration::from_secs(5), resolve_addresses(outer, endpoint))
+        .await
+        .map_err(io::Error::from)
+        .and_then(|r| r)
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("MASQUE endpoint lookup for {endpoint} failed: {e}"),
+            )
+        })?;
+    let mut addresses = addresses.into_iter();
+    let mut last = io::Error::other("no MASQUE endpoint");
+    while let Some(addr) = addresses.next() {
+        // Divide the remaining budget so a black hole cannot starve later answers.
+        let budget =
+            deadline.saturating_duration_since(Instant::now()) / (addresses.len() as u32 + 1);
+        match timeout(budget, dial(addr))
+            .await
+            .map_err(io::Error::from)
+            .and_then(|r| r)
+        {
+            Ok(stack) => return Ok(stack),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 impl Connector {
-    async fn open(&self) -> io::Result<stack::Stack> {
+    async fn open(&self, endpoint: SocketAddr) -> io::Result<stack::Stack> {
         let c = &self.config;
-        let conn =
-            transport::connect(self.endpoint, &c.sni, &c.private_key, &c.peer_public_key).await?;
+        let conn = transport::connect(endpoint, &c.sni, &c.private_key, &c.peer_public_key).await?;
         let mut pending = PendingTunnel(Some(conn.clone()));
         h3::handshake(&conn).await?;
         let stack = stack::start(conn, &c.addresses, c.mtu)?;
@@ -95,10 +134,13 @@ impl Connector {
                 "MASQUE tunnel reconnect delayed after failure",
             ));
         }
-        match timeout(Duration::from_secs(15), self.open())
-            .await
-            .map_err(io::Error::from)
-            .and_then(|r| r)
+        match timeout(
+            Duration::from_secs(15),
+            open_endpoint(&self.outer, &self.endpoint, |addr| self.open(addr)),
+        )
+        .await
+        .map_err(io::Error::from)
+        .and_then(|r| r)
         {
             Ok(stack) => {
                 let stack = Arc::new(stack);
@@ -118,11 +160,26 @@ impl Connector {
         resolver: &Arc<dyn Resolver>,
         target: &ResolvedLocation,
     ) -> io::Result<Vec<SocketAddr>> {
-        let mut addresses = if let Some(addr) = target.resolved_addr() {
-            vec![addr]
-        } else {
-            resolve_addresses(resolver, target.location()).await?
-        };
+        let mut addresses =
+            if let (Some(servers), Some(host)) = (&self.config.dns, target.address().hostname()) {
+                // A routing rule may have attached an IP. The tunnel resolver owns this dial.
+                if resolver.is_private_name(host)? {
+                    return Err(io::Error::other(
+                        "MASQUE tunnel DNS cannot forward a private tendns name",
+                    ));
+                }
+                let stack = self.stack().await?;
+                self.cache
+                    .lookup(&stack, servers, &self.config.addresses, host)
+                    .await?
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, target.location().port()))
+                    .collect()
+            } else if let Some(addr) = target.resolved_addr() {
+                vec![addr]
+            } else {
+                resolve_addresses(resolver, target.location()).await?
+            };
         addresses.retain_mut(|addr| {
             addr.set_ip(addr.ip().to_canonical());
             self.config

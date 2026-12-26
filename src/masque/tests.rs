@@ -8,32 +8,7 @@ use super::{h3, stack};
 #[tokio::test]
 async fn connect_ip_udp_echo_and_tcp_handshake() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(cert.cert.der().clone()).unwrap();
-        let mut server_config = quinn::ServerConfig::with_single_cert(
-            vec![cert.cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-        )
-        .unwrap();
-        let mut client_config =
-            quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
-        let mut transport = quinn::TransportConfig::default();
-        transport.initial_mtu(1400);
-        let transport = Arc::new(transport);
-        server_config.transport_config(transport.clone());
-        client_config.transport_config(transport);
-        let bind = "127.0.0.1:0".parse().unwrap();
-        let server = quinn::Endpoint::server(server_config, bind).unwrap();
-        let mut client = quinn::Endpoint::client(bind).unwrap();
-        client.set_default_client_config(client_config);
-        let dial = client
-            .connect(server.local_addr().unwrap(), "localhost")
-            .unwrap();
-        let (client_conn, peer) =
-            tokio::join!(dial, async { server.accept().await.unwrap().await });
-        let (client_conn, peer) = (client_conn.unwrap(), peer.unwrap());
-
+        let (_client, _server, client_conn, peer) = pair().await;
         let mut control = peer.open_uni().await.unwrap();
         // HTTP/3 control stream, SETTINGS enabling extended CONNECT and datagrams.
         control.write_all(&[0, 4, 4, 8, 1, 0x33, 1]).await.unwrap();
@@ -129,4 +104,274 @@ async fn connect_ip_udp_echo_and_tcp_handshake() {
     })
     .await
     .expect("local CONNECT-IP exchange timed out");
+}
+
+async fn pair() -> (
+    quinn::Endpoint,
+    quinn::Endpoint,
+    quinn::Connection,
+    quinn::Connection,
+) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let mut server_config = quinn::ServerConfig::with_single_cert(
+        vec![cert.cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+    )
+    .unwrap();
+    let mut client_config = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+    let mut transport = quinn::TransportConfig::default();
+    transport.initial_mtu(1400);
+    let transport = Arc::new(transport);
+    server_config.transport_config(transport.clone());
+    client_config.transport_config(transport);
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let server = quinn::Endpoint::server(server_config, bind).unwrap();
+    let mut client = quinn::Endpoint::client(bind).unwrap();
+    client.set_default_client_config(client_config);
+    let dial = client
+        .connect(server.local_addr().unwrap(), "localhost")
+        .unwrap();
+    let (client_conn, peer) = tokio::join!(dial, async { server.accept().await.unwrap().await });
+    let (client_conn, peer) = (client_conn.unwrap(), peer.unwrap());
+
+    (client, server, client_conn, peer)
+}
+
+use crate::{
+    address::{NetLocation, ResolvedLocation},
+    resolver::{ResolveFuture, Resolver},
+};
+use std::net::SocketAddr;
+
+#[derive(Debug)]
+struct NoDns;
+impl Resolver for NoDns {
+    fn resolve_location(&self, _: &NetLocation) -> ResolveFuture {
+        panic!("unexpected external lookup")
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn endpoint_failover_refresh_and_errors() {
+    #[derive(Debug)]
+    struct Changing(std::sync::Mutex<std::vec::IntoIter<Vec<SocketAddr>>>);
+    impl Resolver for Changing {
+        fn resolve_location(&self, _: &NetLocation) -> ResolveFuture {
+            let answers = self.0.lock().unwrap().next().unwrap();
+            Box::pin(async move { Ok(answers) })
+        }
+    }
+    let dead = "192.0.2.1:443".parse().unwrap();
+    let live = "192.0.2.2:443".parse().unwrap();
+    let moved = "192.0.2.3:443".parse().unwrap();
+    let resolver: Arc<dyn Resolver> = Arc::new(Changing(std::sync::Mutex::new(
+        vec![vec![dead, live], vec![moved], vec![]].into_iter(),
+    )));
+    let name = NetLocation::from_str("peer.test:443", None).unwrap();
+    let dial = |addr| async move {
+        if addr == dead {
+            std::future::pending::<()>().await;
+        }
+        Ok(addr)
+    };
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        super::open_endpoint(&resolver, &name, dial).await.unwrap(),
+        live
+    );
+    assert!(start.elapsed() < Duration::from_secs(15));
+    assert_eq!(
+        super::open_endpoint(&resolver, &name, dial).await.unwrap(),
+        moved
+    );
+    assert!(
+        super::open_endpoint(&resolver, &name, dial)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("peer.test")
+    );
+    let ip = NetLocation::from_str("192.0.2.2:443", None).unwrap();
+    assert_eq!(
+        super::open_endpoint(&resolver, &ip, dial).await.unwrap(),
+        live
+    );
+}
+
+#[tokio::test]
+async fn tunnel_dns_timeout_tcp_retry_cache_and_no_leak() {
+    use crate::ip_stack::{driver::PacketStack, packet::PacketBuffer};
+    use hickory_resolver::proto::{
+        op::MessageType,
+        rr::{RData, Record, RecordType, rdata::A},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (_client, _server, conn, peer) = pair().await;
+    let assigned = vec!["192.0.2.1".parse().unwrap()];
+    let stack = stack::start(conn, &assigned, 1280).unwrap();
+    let resolver: Arc<dyn Resolver> = Arc::new(NoDns);
+    let mut connector = super::Connector {
+        outer: resolver.clone(),
+        endpoint: NetLocation::from_str("127.0.0.1:443", None).unwrap(),
+        session: tokio::sync::Mutex::new(super::Session {
+            stack: Some(Arc::new(stack)),
+            retry_after: None,
+        }),
+        cache: Default::default(),
+        config: super::MasqueClientConfig {
+            addresses: assigned,
+            mtu: 1280,
+            private_key: String::new(),
+            peer_public_key: String::new(),
+            sni: String::new(),
+            dns: Some(vec![
+                "::1".parse().unwrap(),
+                "192.0.2.3".parse().unwrap(),
+                "192.0.2.2".parse().unwrap(),
+            ]),
+        },
+    };
+    let target = ResolvedLocation::with_resolved(
+        NetLocation::from_str("inside.test:443", None).unwrap(),
+        "192.0.2.99:443".parse().unwrap(),
+    );
+    let serve = async {
+        let dropped = peer.read_datagram().await.unwrap();
+        assert_eq!(&dropped[18..22], &[192, 0, 2, 3]);
+        let frame = peer.read_datagram().await.unwrap();
+        let ip = h3::decode(&frame).unwrap();
+        assert_eq!(&ip[16..20], &[192, 0, 2, 2]);
+        assert_eq!(&ip[22..24], &53u16.to_be_bytes());
+        let mut msg = crate::dns::decode_message(&ip[28..]).unwrap();
+        assert_eq!(msg.queries[0].query_type, RecordType::A);
+        assert_eq!(msg.queries[0].name.to_string(), "inside.test.");
+        msg.metadata.message_type = MessageType::Response;
+        msg.metadata.truncation = true;
+        let mut reply = Vec::new();
+        etherparse::PacketBuilder::ipv4([192, 0, 2, 2], [192, 0, 2, 1], 64)
+            .udp(53, u16::from_be_bytes([ip[20], ip[21]]))
+            .write(&mut reply, &msg.to_vec().unwrap())
+            .unwrap();
+        peer.send_datagram(h3::encode(&reply)).unwrap();
+
+        let mut remote = PacketStack::new(
+            vec!["192.0.2.2".parse().unwrap()],
+            1280,
+            true,
+            Default::default(),
+        )
+        .unwrap();
+        let mut accepted = remote.tcp.take().unwrap();
+        let mut output = remote.output.take().unwrap();
+        let forward = async {
+            let mut batch = Vec::new();
+            loop {
+                tokio::select! {
+                    frame = peer.read_datagram() => {
+                        remote.input.send(PacketBuffer::copy_from_slice(h3::decode(&frame.unwrap()).unwrap())).await.unwrap();
+                        remote.handle.wake.notify();
+                    }
+                    _ = output.recv_batch(&mut batch,32) => {
+                        for packet in batch.drain(..) {peer.send_datagram(h3::encode(&packet)).unwrap();}
+                    }
+                }
+            }
+        };
+        let respond = async {
+            let flow = accepted.recv().await.unwrap();
+            assert_eq!(flow.target.port(), 53);
+            let mut tcp = flow.connection;
+            let mut bytes = vec![0; tcp.read_u16().await.unwrap() as usize];
+            tcp.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(bytes, &ip[28..]);
+            msg.metadata.truncation = false;
+            msg.add_answer(Record::from_rdata(
+                msg.queries[0].name.clone(),
+                60,
+                RData::A(A("192.0.2.4".parse().unwrap())),
+            ));
+            let bytes = msg.to_vec().unwrap();
+            tcp.write_u16(bytes.len() as u16).await.unwrap();
+            tcp.write_all(&bytes).await.unwrap();
+            tcp.flush().await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        tokio::join!(forward, respond);
+    };
+    let lookup = async {
+        for _ in 0..2 {
+            assert_eq!(
+                connector.destinations(&resolver, &target).await.unwrap(),
+                vec!["192.0.2.4:443".parse::<SocketAddr>().unwrap()]
+            );
+        }
+    };
+    tokio::select! {
+        _ = serve => panic!("server stopped"),
+        _ = lookup => {}
+        _ = tokio::time::sleep(Duration::from_secs(6)) => panic!("lookup timed out"),
+    }
+    connector.config.dns = Some(vec!["192.0.2.3".parse().unwrap()]);
+    let missing = NetLocation::from_str("missing.test:80", None)
+        .unwrap()
+        .into();
+    assert_eq!(
+        connector
+            .destinations(&resolver, &missing)
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::TimedOut
+    );
+}
+
+#[tokio::test]
+async fn ipv6_only_dns_uses_aaaa_and_expires_zero_ttl() {
+    use hickory_resolver::proto::{
+        op::MessageType,
+        rr::{RData, Record, RecordType, rdata::AAAA},
+    };
+    let (_client, _server, conn, peer) = pair().await;
+    let assigned = ["2001:db8::1".parse().unwrap()];
+    let stack = stack::start(conn, &assigned, 1280).unwrap();
+    let cache = super::dns::Cache::default();
+    let servers = ["192.0.2.2".parse().unwrap(), "2001:db8::2".parse().unwrap()];
+    for suffix in [3, 4] {
+        let address = format!("2001:db8::{suffix}").parse().unwrap();
+        let reply = async {
+            let frame = peer.read_datagram().await.unwrap();
+            let ip = h3::decode(&frame).unwrap();
+            assert_eq!(ip[0] >> 4, 6);
+            let mut msg = crate::dns::decode_message(&ip[48..]).unwrap();
+            assert_eq!(msg.queries[0].query_type, RecordType::AAAA);
+            msg.metadata.message_type = MessageType::Response;
+            msg.add_answer(Record::from_rdata(
+                msg.queries[0].name.clone(),
+                0,
+                RData::AAAA(AAAA(address)),
+            ));
+            let mut data = Vec::new();
+            etherparse::PacketBuilder::ipv6(
+                ip[24..40].try_into().unwrap(),
+                ip[8..24].try_into().unwrap(),
+                64,
+            )
+            .udp(53, u16::from_be_bytes([ip[40], ip[41]]))
+            .write(&mut data, &msg.to_vec().unwrap())
+            .unwrap();
+            peer.send_datagram(h3::encode(&data)).unwrap();
+        };
+        let (ips, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                cache.lookup(&stack, &servers, &assigned, "inside.test"),
+                reply
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(ips.unwrap(), vec![std::net::IpAddr::V6(address)]);
+    }
 }

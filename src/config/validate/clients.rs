@@ -74,15 +74,29 @@ pub(in crate::config) fn resolve_client_config(
                 "MASQUE requires UDP without TCP/QUIC settings or bind_interface",
             ));
         }
-        if !client_config
-            .address
-            .to_socket_addr_nonblocking()
-            .is_some_and(|addr| {
-                addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast()
-            })
+        let endpoint = &client_config.address;
+        if endpoint.port() == 0
+            || match endpoint.address().hostname() {
+                Some(host) => crate::dns::canonical_hostname(host).is_none(),
+                None => endpoint
+                    .to_socket_addr_nonblocking()
+                    .is_none_or(|a| a.ip().is_unspecified() || a.ip().is_multicast()),
+            }
         {
             return Err(invalid(
-                "MASQUE address requires a unicast IP and nonzero port",
+                "MASQUE address requires a hostname or unicast IP and nonzero port",
+            ));
+        }
+        if let Some(servers) = &config.dns
+            && (servers
+                .iter()
+                .any(|ip| ip.is_unspecified() || ip.is_multicast())
+                || !servers
+                    .iter()
+                    .any(|ip| config.addresses.iter().any(|a| a.is_ipv4() == ip.is_ipv4())))
+        {
+            return Err(invalid(
+                "MASQUE dns requires unicast IPs including at least one reachable address family",
             ));
         }
         if rustls::pki_types::DnsName::try_from(config.sni.as_str()).is_err() {

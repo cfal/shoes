@@ -23,6 +23,8 @@ pub struct MasqueClientConfig {
     #[serde(default = "masque_sni")]
     pub sni: String,
     pub addresses: Vec<std::net::IpAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns: Option<Vec<std::net::IpAddr>>,
     #[serde(default = "masque_mtu")]
     pub mtu: usize,
 }

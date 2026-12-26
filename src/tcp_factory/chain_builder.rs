@@ -95,13 +95,11 @@ pub(crate) fn build_client_proxy_chain_with_limits(
     } else if let crate::config::ResolvedClientProxyConfig::Masque(settings) = &config.protocol {
         #[cfg(unix)]
         {
-            let endpoint = config.address.to_socket_addr_nonblocking().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "MASQUE requires an IP endpoint",
-                )
-            })?;
-            InitialHopEntry::Masque(crate::masque::connector(endpoint, (**settings).clone())?)
+            InitialHopEntry::Masque(crate::masque::connector(
+                config.address.clone(),
+                resolver.clone(),
+                (**settings).clone(),
+            )?)
         }
         #[cfg(not(unix))]
         {
