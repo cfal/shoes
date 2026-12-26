@@ -1,6 +1,5 @@
 use super::*;
 use shoes_test_support::HANG_LIMIT;
-use std::time::Duration;
 
 fn direct(factory: Factory) -> (Udp, UdpSender, UdpReceiver) {
     let (sender, receiver) = factory.0.unwrap();
@@ -283,7 +282,7 @@ async fn empty_and_truncated_datagrams_do_not_stall_or_fail_batched_receive() {
     peer.send_to(&[], local).unwrap();
     assert!(
         tokio::time::timeout(
-            Duration::from_millis(100),
+            std::time::Duration::from_millis(100),
             receiver.recv_many_from(&mut buffer, &mut pool, &mut Vec::new())
         )
         .await
