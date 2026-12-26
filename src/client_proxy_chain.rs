@@ -224,7 +224,9 @@ impl ClientProxyChain {
             ChainPlan::Composed(composition) => composition.record_demand(),
             ChainPlan::Fixed(path) => {
                 path.touch_automatic(false);
-                if let InitialHopEntry::Wireguard(socket) = path.initial.as_ref() {
+                if let InitialHopEntry::Wireguard(socket) | InitialHopEntry::Masque(socket) =
+                    path.initial.as_ref()
+                {
                     socket.record_demand();
                 }
             }
