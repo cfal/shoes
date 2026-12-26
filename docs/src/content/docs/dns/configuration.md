@@ -80,11 +80,6 @@ this cache and its minimum. All servers in a group should use the same value:
 different values prevent pooling, so both ordinary lookups and raw forwarding
 try servers one after another instead of in parallel.
 
-The minimum governs entries within the current cache. For DNS groups that
-contain only upstream resolvers, a successful rebuild after more than 60 seconds
-of inactivity or a refreshable transport failure starts with an empty cache. The
-new resolver retains the configured minimum.
-
 TCP and TLS keep processing buffered replies after discarding responses for
 inactive queries. This does not add retries or extend configured deadlines.
 
@@ -104,6 +99,14 @@ uses sequential hops, without a compatibility mode or warning. Use explicit
 chain wrappers or a named group to preserve alternative routes.
 
 ## Transport Recovery
+
+Rebuilding a Hickory resolver after 60 seconds of inactivity or a transport
+failure keeps cached hostname answers until their original expiry. Each pool
+or separate fallback server has its own cache. A successful configuration
+reload or network refresh starts with empty caches. A rejected reload leaves
+the running caches intact. If the wall clock advances more than a second
+beyond the monotonic clock, as can happen during sleep, the next hostname
+lookup clears that cache.
 
 DoH transport failures retire the failed connection, including active sockets and
 background drivers. Later queries can reconnect without restarting Shoes or

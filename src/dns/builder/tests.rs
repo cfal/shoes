@@ -1191,7 +1191,17 @@ async fn test_plan_group_falls_back_for_incompatible_specs() {
 
 #[tokio::test]
 async fn test_dns_cache_min_ttl_pool_compatibility() {
-    for (first, second, pooled) in [(60, 60, true), (0, 60, false)] {
+    for seconds in [60, 3600] {
+        let mut spec = make_spec("udp://192.0.2.1");
+        spec.cache_min_ttl_secs = seconds;
+        let (entry, plan) =
+            build_entry_and_plan(&spec, &DnsRegistry::new(), &mut FxHashMap::default())
+                .await
+                .unwrap();
+        assert_eq!(entry.cache_min_ttl_secs, seconds);
+        assert_eq!(plan.unwrap().options.cache_min_ttl_secs, seconds);
+    }
+    for (first, second, pooled) in [(60, 60, true), (0, 60, false), (1, 60, false)] {
         let mut spec_a = make_spec("udp://192.0.2.1");
         let mut spec_b = make_spec("udp://192.0.2.2");
         spec_a.cache_min_ttl_secs = first;
@@ -1627,4 +1637,364 @@ async fn websocket_headers_pool_by_value_regardless_of_order() {
             pooled
         );
     }
+}
+
+mod cache_lifetime {
+    use super::*;
+    use crate::address::NetLocation;
+    use hickory_resolver::proto::{
+        op::{Message, Query, ResponseCode},
+        rr::{Name, RData, Record, RecordType, rdata::A},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::UdpSocket;
+    use tokio::sync::Notify;
+
+    fn target() -> NetLocation {
+        NetLocation::from_str("cached.example.org:443", None).unwrap()
+    }
+
+    async fn refreshing(plan: HickoryResolverPlan, max_idle: Duration) -> RefreshingResolver {
+        RefreshingResolver::new(
+            Arc::new(move || {
+                let plan = plan.clone();
+                Box::pin(async move { plan.build().await })
+            }),
+            RefreshPolicy { max_idle },
+            "cache".into(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_default_server_hits_caller_deadline() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let plan = test_plan(&format!("udp://{}", socket.local_addr().unwrap())).await;
+        let resolver = refreshing(plan, Duration::from_secs(60)).await;
+        let error = tokio::time::timeout(HANG_LIMIT, resolver.resolve_location(&target()))
+            .await
+            .unwrap()
+            .unwrap_err();
+        tokio::time::timeout(HANG_LIMIT, socket.recv(&mut [0; 512]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(crate::resolver::dns_caller_deadline(&error), "{error:?}");
+        assert_eq!(resolver.refresh_status(), (0, false));
+    }
+
+    #[tokio::test]
+    async fn registry_rebuild_keeps_answers_after_raw_timeout() {
+        let (bootstrap, builds, _) = answering_server(0, A::new(127, 0, 0, 1), false).await;
+        let (mut spec, count, silent) = answering_server(300, A::new(192, 0, 2, 1), false).await;
+        spec.url = spec.url.replace("127.0.0.1", "upstream.example.org");
+        spec.bootstrap_url = Some("bootstrap".into());
+        let mut groups = fake_groups(false);
+        let mut upstream = groups[0].clone();
+        upstream.specs = vec![spec];
+        groups[0].name = "bootstrap".into();
+        groups[0].specs = vec![bootstrap];
+        groups.groups.push(upstream);
+        let registry = build_dns_registry(groups).await.unwrap();
+        let resolver = registry.get_by_name("fake").unwrap();
+        resolver.resolve_location(&target()).await.unwrap();
+        let initial = builds.load(Ordering::SeqCst);
+        let mut request = Message::query();
+        request.add_query(Query::query(
+            Name::from_ascii("silent.example.org.").unwrap(),
+            RecordType::A,
+        ));
+        let exchange = tokio::spawn(resolver.exchange(request.to_vec().unwrap()));
+        tokio::time::timeout(HANG_LIMIT, silent.notified())
+            .await
+            .unwrap();
+        tokio::time::pause();
+        let error = tokio::time::timeout(HANG_LIMIT, exchange)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        tokio::time::resume();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        resolver.resolve_location(&target()).await.unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), initial + 1);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    async fn server(ttl: u32) -> (ExpandedDnsSpec, Arc<AtomicUsize>) {
+        let (spec, count, _) = answering_server(ttl, A::new(192, 0, 2, 1), false).await;
+        (spec, count)
+    }
+
+    async fn answering_server(
+        ttl: u32,
+        answer: A,
+        fail_first: bool,
+    ) -> (ExpandedDnsSpec, Arc<AtomicUsize>, Arc<Notify>) {
+        let silent = Arc::new(Notify::new());
+        let received = silent.clone();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut spec = make_spec(&format!("udp://{}", socket.local_addr().unwrap()));
+        spec.ip_strategy = IpStrategy::Ipv4Only;
+        let count = Arc::new(AtomicUsize::new(0));
+        let queries = count.clone();
+        tokio::spawn(async move {
+            let mut buf = [0; 2048];
+            loop {
+                let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+                let mut response = Message::from_vec(&buf[..n]).unwrap().into_response();
+                let name = response.queries[0].name.clone();
+                if name == Name::from_ascii("silent.example.org.").unwrap() {
+                    received.notify_one();
+                    continue;
+                }
+                let first = queries.fetch_add(1, Ordering::SeqCst) == 0;
+                if fail_first && first {
+                    response.metadata.response_code = ResponseCode::NXDomain;
+                } else {
+                    response.add_answer(Record::from_rdata(name, ttl, RData::A(answer)));
+                }
+                socket
+                    .send_to(&response.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        (spec, count, silent)
+    }
+
+    async fn wait_for_idle() {
+        // A zero idle limit still requires positive elapsed time on coarse clocks.
+        let start = std::time::Instant::now();
+        while start.elapsed().is_zero() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_rebuild_preserves_original_expiry() {
+        let (spec, count) = server(300).await;
+        let plan = test_plans(&[spec]).await.pop().unwrap();
+        let resolver = refreshing(plan.clone(), Duration::ZERO).await;
+        let query = Query::query(
+            Name::from_ascii("cached.example.org.").unwrap(),
+            RecordType::A,
+        );
+        let mut response = Message::query().into_response();
+        response.add_query(query.clone());
+        response.add_answer(Record::from_rdata(
+            query.name.clone(),
+            300,
+            RData::A(A::new(192, 0, 2, 42)),
+        ));
+        let cache = plan.cache.responses();
+        let inserted = std::time::Instant::now() - Duration::from_secs(120);
+        cache.insert(query.clone(), Ok(response.clone()), inserted);
+        let cached = ["192.0.2.42:443".parse::<std::net::SocketAddr>().unwrap()];
+        assert_eq!(resolver.resolve_location(&target()).await.unwrap(), cached);
+        wait_for_idle().await;
+        assert_eq!(resolver.resolve_location(&target()).await.unwrap(), cached);
+        assert_eq!(resolver.refresh_status(), (1, false));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(
+            cache
+                .get(&query, inserted + Duration::from_secs(299))
+                .is_some()
+        );
+        assert!(
+            cache
+                .get(&query, inserted + Duration::from_secs(301))
+                .is_none()
+        );
+
+        cache.insert(
+            query,
+            Ok(response),
+            std::time::Instant::now() - Duration::from_secs(301),
+        );
+        wait_for_idle().await;
+        assert_eq!(
+            resolver.resolve_location(&target()).await.unwrap(),
+            ["192.0.2.1:443".parse().unwrap()]
+        );
+        assert_eq!(resolver.refresh_status(), (2, false));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn minimum_ttl_applies_across_rebuilds() {
+        let (mut spec, count) = server(0).await;
+        spec.cache_min_ttl_secs = 60;
+        let plan = test_plans(&[spec]).await.pop().unwrap();
+        let resolver = refreshing(plan, Duration::ZERO).await;
+        resolver.resolve_location(&target()).await.unwrap();
+        wait_for_idle().await;
+        resolver.resolve_location(&target()).await.unwrap();
+        assert_eq!(resolver.refresh_status(), (1, false));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn suspend_clears_a_warm_cache() {
+        use std::time::{Instant, SystemTime};
+        let (spec, count) = server(300).await;
+        let plan = test_plans(&[spec]).await.pop().unwrap();
+        let resolver = plan.build().await.unwrap();
+        resolver.resolve_location(&target()).await.unwrap();
+        let gap = Duration::from_secs(90);
+        plan.cache
+            .set_previous_clocks(Instant::now() - gap, SystemTime::now() - gap);
+        resolver.resolve_location(&target()).await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        plan.cache
+            .set_previous_clocks(Instant::now(), SystemTime::now() + gap);
+        resolver.resolve_location(&target()).await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        plan.cache
+            .set_previous_clocks(Instant::now(), SystemTime::now() - gap);
+        resolver.resolve_location(&target()).await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn compatible_pool_keeps_answers() {
+        let (first, count) = server(300).await;
+        let plans = test_plans(&[first.clone(), first]).await;
+        let lookup = || async {
+            build_hickory_resolver_group(&plans)
+                .await
+                .unwrap()
+                .resolve_location(&target())
+                .await
+                .unwrap();
+        };
+        lookup().await;
+        let initial = count.load(Ordering::SeqCst);
+        assert!(initial > 0);
+        lookup().await;
+        assert_eq!(count.load(Ordering::SeqCst), initial);
+    }
+
+    #[tokio::test]
+    async fn fallback_servers_have_separate_caches() {
+        let (first, a, _) = answering_server(300, A::new(192, 0, 2, 1), true).await;
+        let (mut second, b, _) = answering_server(300, A::new(192, 0, 2, 2), false).await;
+        second.attempts = 2;
+        let plans = test_plans(&[first, second]).await;
+        let resolver = build_hickory_resolver_group(&plans).await.unwrap();
+        for expected in ["192.0.2.2:443", "192.0.2.1:443"] {
+            assert_eq!(
+                resolver.resolve_location(&target()).await.unwrap(),
+                [expected.parse().unwrap()]
+            );
+        }
+        assert_eq!(a.load(Ordering::SeqCst), 2);
+        assert_eq!(b.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn registry_replacement_starts_empty() {
+        let (spec, count) = server(300).await;
+        let groups = || {
+            let mut groups = fake_groups(false);
+            groups[0].specs = vec![spec.clone()];
+            groups
+        };
+        async fn lookup(registry: &DnsRegistry) {
+            registry
+                .get_by_name("fake")
+                .unwrap()
+                .resolve_location(&target())
+                .await
+                .unwrap();
+        }
+
+        let registry = build_dns_registry(groups()).await.unwrap();
+        lookup(&registry).await;
+        let mut invalid = groups();
+        invalid[0].specs[0].url = "invalid://".into();
+        assert!(
+            test_registry(invalid, registry.limits, Some(&registry))
+                .await
+                .is_err()
+        );
+        lookup(&registry).await;
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        let mut reloaded = test_registry(groups(), registry.limits, Some(&registry))
+            .await
+            .unwrap();
+        lookup(&reloaded).await;
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+
+        reloaded.retire_network();
+        let refreshed = test_registry(groups(), reloaded.limits, Some(&reloaded))
+            .await
+            .unwrap();
+        lookup(&refreshed).await;
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+    }
+}
+
+#[tokio::test]
+async fn resolver_descriptions_omit_credentials_and_paths() {
+    #[derive(Debug)]
+    struct Bootstrap;
+    impl Resolver for Bootstrap {
+        fn resolve_location(
+            &self,
+            _: &crate::address::NetLocation,
+        ) -> crate::resolver::ResolveFuture {
+            Box::pin(async {
+                Ok(vec![
+                    "192.0.2.1:0".parse().unwrap(),
+                    "192.0.2.2:0".parse().unwrap(),
+                ])
+            })
+        }
+    }
+
+    let mut bootstraps: FxHashMap<Option<String>, Arc<dyn Resolver>> = FxHashMap::default();
+    bootstraps.insert(None, Arc::new(Bootstrap));
+    let mut plans = Vec::new();
+    for (scheme, host, override_name, expected) in [
+        ("https", "192.0.2.3", None, "https://192.0.2.3"),
+        (
+            "https",
+            "multi.example.org",
+            None,
+            "https://multi.example.org",
+        ),
+        ("udp", "dns.example.org:53", None, "udp://dns.example.org"),
+        (
+            "tls",
+            "dns.example.org:8853",
+            Some("secure.example.org"),
+            "tls://dns.example.org:8853#secure.example.org",
+        ),
+    ] {
+        let mut spec = make_spec(&format!(
+            "{scheme}://sentinel-user:sentinel-pass@{host}/sentinel-path?sentinel-query"
+        ));
+        spec.server_name = override_name.map(str::to_owned);
+        let (_, plan) = build_entry_and_plan(&spec, &DnsRegistry::new(), &mut bootstraps)
+            .await
+            .unwrap();
+        let plan = plan.unwrap();
+        let debug = format!("{:?}", plan.build().await.unwrap());
+        assert!(!debug.contains("sentinel"));
+        assert_eq!(plan.description, expected);
+        assert!(debug.contains(&plan.description));
+        plans.push(plan);
+    }
+    let debug = format!(
+        "{:?}",
+        try_build_hickory_pool_from_plans(&plans)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert!(!debug.contains("sentinel"));
+    assert!(debug.contains("pool[https://192.0.2.3, https://multi.example.org, udp://dns.example.org, tls://dns.example.org:8853#secure.example.org]"));
 }

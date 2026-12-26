@@ -53,6 +53,7 @@ pub(crate) fn controlled(endpoints: &[SocketAddr]) -> io::Result<Arc<dyn Resolve
             literal,
             Default::default(),
             "managed bootstrap".to_owned(),
+            Arc::default(),
         )?,
     )))
 }
