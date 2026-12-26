@@ -100,7 +100,10 @@ pub(super) fn start_with_limits(
         Tunnel::H3(conn) => Some(conn.clone()),
         Tunnel::H2(..) => None,
     };
+    // Guard before spawning so cancellation before the first poll is safe too.
+    let mut owner = StackOwner(Some(stack));
     let task = tokio::spawn(crate::network_tasks::inherit(async move {
+        let stack = owner.stack();
         match tunnel {
             Tunnel::H3(conn) => {
                 forward(stack, Half::H3(&conn), Half::H3(&conn), mtu).await;
@@ -118,13 +121,29 @@ pub(super) fn start_with_limits(
     Ok(Stack { handle, conn, task })
 }
 
+struct StackOwner(Option<PacketStack>);
+
+impl StackOwner {
+    fn stack(&mut self) -> &mut PacketStack {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl Drop for StackOwner {
+    fn drop(&mut self) {
+        // PacketStack joins its driver thread, even when forwarding was aborted.
+        let stack = self.0.take().unwrap();
+        tokio::task::spawn_blocking(move || drop(stack));
+    }
+}
+
 enum Half<'a, T> {
     H3(&'a quinn::Connection),
     H2(T),
 }
 
 async fn forward(
-    mut stack: PacketStack,
+    stack: &mut PacketStack,
     mut reader: Half<'_, tokio::io::ReadHalf<H2MultiStream>>,
     mut writer: Half<'_, tokio::io::WriteHalf<H2MultiStream>>,
     mtu: u16,
@@ -218,5 +237,44 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn cancellation_before_first_poll_defers_driver_join() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                // Occupy the blocking pool. Cancellation must complete while the driver is still alive.
+                let (release, wait) = tokio::sync::oneshot::channel::<()>();
+                let (ready, started) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    ready.send(()).unwrap();
+                    let _ = wait.blocking_recv();
+                });
+                started.await.unwrap();
+                let stack = PacketStack::new(
+                    vec!["192.0.2.1".parse().unwrap()],
+                    1280,
+                    false,
+                    Default::default(),
+                )
+                .unwrap();
+                let input = stack.input.clone();
+                let owner = StackOwner(Some(stack));
+                let task = tokio::spawn(async move {
+                    std::future::pending::<()>().await;
+                    drop(owner);
+                });
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+                assert!(!input.is_closed());
+                release.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), input.closed())
+                    .await
+                    .unwrap();
+            });
     }
 }
