@@ -1,6 +1,6 @@
 ---
 title: "全局设置"
-description: "默认 DNS、可选 NTP、准入限制、远程规则缓存、QUIC 缓冲区和重新加载宽限期。"
+description: "默认 DNS、可选 NTP、准入限制、远程规则缓存、QUIC 和 WireGuard 套接字缓冲区以及重新加载宽限期。"
 ---
 
 所有配置文件中最多使用一个 `global_settings` 条目。省略的准入上限不受限制；传输窗口和缓冲区具有有限的默认值。省略、空或空的 `global_settings` 条目使用这些默认值。
@@ -16,8 +16,6 @@ description: "默认 DNS、可选 NTP、准入限制、远程规则缓存、QUIC
 ```
 
 `rule_cache_dir` 是可选的。省略它或将其设置为 `null` 以仅在内存中保留远程规则。一个配置的目录为所有远程源提供服务；不接受每个源缓存目录和独立的 `rule_cache_dir` 条目。它的路径是相对于声明配置文件的。有关所有权、权限、引导和重新启动要求，请参阅[远程规则源](/zh-cn/routing/remote-sources/)。
-
-`global_limits` 仍然是兼容性别名，但会记录警告并将被弃用。将其重命名为 `global_settings`。两个名称均计入相同的单条目限制，即使对于空条目也是如此。序列化始终使用 `global_settings`。
 
 <a id="default-dns"></a>
 ## 默认 DNS
@@ -36,6 +34,13 @@ description: "默认 DNS、可选 NTP、准入限制、远程规则缓存、QUIC
 内联默认配置会创建一个共享的解析器组。如果启用 Fake IP，所有继承该配置的入站将共享一个映射池和状态文件，其所有者为 `global_settings`，不依赖监听器身份。
 
 独立的 DNS 引导、NTP、规则下载、ACME、WireGuard 对等端准备和控制器探测不会继承此设置。上游选项和引导要求参见[DNS 配置](/zh-cn/dns/configuration/)。
+
+<a id="private-names"></a>
+## 私有名称
+
+`global_settings.tendns` 用 `discovery` 域名/密钥对和 `hex_zones` 设置私有名称。它与 `default_dns` 并列，适用于每个解析器，即使监听器使用显式 `dns`。省略或设为 `null` 即关闭。
+
+参见[私有名称（tendns）](/zh-cn/dns/tendns/)和 [tendns.yaml](/zh-cn/examples/tendns/)。
 
 ## NTP
 
@@ -88,6 +93,8 @@ NTP 通过 shoes 的受保护、遵循路由策略的 UDP 套接字直接发送�
 
 准入预算并不是对总流程 RSS 的衡量。降低上限不会撤销现有的预订；新的工作将被阻止，直到使用允许为止。请参阅[重新加载行为](/zh-cn/operations/reload/)。
 
+HTTP/2 还会短暂记录已重置的流，以便丢弃迟到的帧。这些记录不占用活动流配额。Shoes 自己的 H2 传输最多记录 50 个重置，保留一秒。Naive HTTP/2 服务端和 Hickory DNS-over-HTTPS 使用上游库的五秒窗口：未通告并发上限时最多记录 8,192 个，否则为通告上限的两倍，最少 50 个。
+
 ## 缓冲区和重新加载
 
 下面的大小是整数字节，而不是 `2MiB` 等字符串。
@@ -99,8 +106,11 @@ NTP 通过 shoes 的受保护、遵循路由策略的 UDP 套接字直接发送�
 | `quic_stream_window` | 262,144 | 16,384-67,108,864 |
 | `quic_dns_memory_bytes` | 16,777,216 | 1,048,576-1,073,741,824 |
 | `quic_socket_buffer` | 8,388,608 | 65,536-16,777,216 |
+| `wireguard_socket_buffer` | 4,194,304 | 65,536-16,777,216 |
 | `reload_grace_secs` | 300秒 | 0-86,400 秒 |
 
 `quic_dns_memory_bytes` 是 DNS 库的私有 HTTP/3 传输的准入估计，而不是硬缓冲区限制。 `quic_socket_buffer` 请求操作系统套接字缓冲区大小；操作系统可以授予的权限更少。请参阅[QUIC 套接字缓冲区](/zh-cn/config/quic-sockets/)。
+
+`wireguard_socket_buffer` 为每个直连 WireGuard UDP 套接字请求接收缓冲区大小（字节），并将请求的发送缓冲区上限约束为 `min(wireguard_socket_buffer, 131072)`（128 KiB），以减少主机链路队列中的未限速突发并使出站拥塞控制生效。内存受限的路由器可以调低该值；操作系统实际授予的大小可能更小。绕行端点不会打开 WireGuard UDP 套接字。请参阅 [WireGuard](/zh-cn/protocols/wireguard/)。
 
 未知字段和重复的全局设置条目将被拒绝。每个协议的限制（包括 [XHTTP](/zh-cn/protocols/xhttp/)、[TUN](/zh-cn/config/tun/#resource-limits-and-device-framing) 和 [WireGuard](/zh-cn/protocols/wireguard/)）仍然是单独的设置。

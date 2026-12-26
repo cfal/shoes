@@ -14,51 +14,104 @@ The workspace patches in `Cargo.toml` are required by checkout/release builds:
 - `cfal/rustls`: REALITY/TLS integration; retain the matching exact rustls
   requirements in both workspace manifests.
 - `cfal/BLAKE3`: binary-context derivation for VLESS Encryption.
-- `cfal/h3`: empty-DATA handling and idle-stream cancellation, plus the
-  [bounded-frame backport](https://github.com/hyperium/h3/pull/366) that rejects
-  oversized buffered frames from their declared lengths and skips unknown-frame
-  payloads incrementally. The fork also defaults the local decoded-header limit
-  to 64 KiB. Used by both Shoes and Hickory through h3/h3-quinn.
+- `cfal/h3`: empty-DATA handling, a 64 KiB default decoded-header limit and
+  per-stream rejection of oversized HEADERS. Shoes and Hickory share both
+  h3 and h3-quinn.
 - `cfal/hickory-dns`: connection-close recovery, healthy-upstream failover and
   bounded TCP/DoT receive progress.
 - `cfal/smoltcp`: TUN/WireGuard TCP retransmission ACK sequencing.
+- `cfal/gotatun`: releases `handle_incoming` locks before I/O, keeps persistent
+  keepalive restarting handshakes after expiry, preserves handshake confirmation
+  and monotonic session ordering, and treats cookie reply send errors as
+  non-fatal.
 
 Preserve each repository and full revision unless explicitly updating that fork.
 Check every resolved consumer, especially Quinn, tokio-rustls, hyper-rustls,
 rustls-platform-verifier, Hickory and Shoes; absence of unused-patch warnings is
 not sufficient. Keep `publish = false` while workspace patches remain.
 
+### H3
+
+Shoes and Hickory share [h3 0.0.9](https://github.com/hyperium/h3/releases/tag/h3-v0.0.9)
+and [h3-quinn 0.0.12](https://github.com/hyperium/h3/releases/tag/h3-quinn-v0.0.12),
+the stable releases from December 10, 2026. Upstream
+[`059daa9`](https://github.com/hyperium/h3/commit/059daa9706a43fed7d2d940b5c64403d0a19eb03)
+matches both tagged crate trees. The unreleased changes are the fork patches
+on [`shoes/h3-20261214-b761`](https://github.com/cfal/h3/tree/0499e8647bf4d95d2658370feadeeea900638502).
+This series rebases `shoes/h3-20261204-c7b2` at
+[`0044d8a`](https://github.com/cfal/h3/tree/0044d8a618c6e85c6dc300fec0ddfaa655ac1bb7)
+from upstream `8485672`. The fork default branch lacks the full series.
+Preserve annotated `shoes-h3-<short SHA>` tags for deployed pins.
+
+Upstream now rejects [truncated DATA](https://github.com/hyperium/h3/pull/397)
+with H3_FRAME_ERROR, drains buffered DATA before polling QUIC, caches buffer
+lengths and handles header-map capacity errors. Its
+[frame decoder](https://github.com/hyperium/h3/pull/398) supersedes the
+incremental skip and length checks from [#366](https://github.com/hyperium/h3/pull/366).
+It checks SETTINGS first on the control stream, caps SETTINGS at 64 KiB and
+PUSH_PROMISE at 1 MiB, and limits ignored frames across the connection to
+4096 frames and 16 MiB of declared payload per one-second window. Empty DATA
+does not consume that budget. Upstream also rejects short fields in complete
+frames and tracks DATA lengths as `u64`. Keep the fork regressions for both.
+
+The fork still skips [empty DATA](https://github.com/hyperium/h3/pull/373)
+on body and direct trailer reads in either direction. These probes count
+toward the decoder’s 64 steps per poll, so a long run yields and resumes
+without signaling EOF. DATA after trailers is invalid. The local decoded
+limit defaults to 64 KiB to bound
+[QPACK expansion](https://github.com/hyperium/h3/issues/379). Omitted peer
+limits remain unlimited. The encoded HEADERS ceiling is the larger of 1 MiB
+and the local field limit, subject to addressable buffer size. This preserves
+larger XHTTP settings. Oversized HEADERS reject the affected request without
+closing sibling streams. Control and post-trailer violations remain fatal.
+
+Hickory 0.26.3 previously required h3 0.0.8 and h3-quinn 0.0.10, excluding
+both new versions. [`cfal/hickory-dns`](https://github.com/cfal/hickory-dns/tree/1d80934f6b203f6e620cabe3378a6923ad059973)
+on `shoes/h3-20261214-b761` updates just those requirements and the lockfile
+over `shoes-doh-recovery` at `93435e5`. Keep all three Hickory pins together.
+Check both inverse Cargo trees for a single fork source shared by Shoes and
+hickory-net. The new http 1.1 minimum is satisfied by 1.6.0. Backend traits,
+features, Rust 1.74 crate minimums, platform support and Quinn versions
+(0.11.12, quinn-proto 0.11.19, quinn-udp 0.5.16) are unchanged from the old pin.
+
+XHTTP resets unfinished frames rather than sending FIN, and drops pending
+receives to cancel an idle stream without waiting for traffic or closing its
+carrier. Empty DATA is a probe, not EOF, in either direction. The Quinn backend
+still flushes pending writes before FIN and copies from the frame into Quinn's
+send buffer. [#368](https://github.com/hyperium/h3/pull/368) would instead
+retain the original `Bytes`, and with it Shoes' shared byte permits, until QUIC
+acknowledgement or discard. Reassess future zero-copy changes against stalled
+uploads and concurrent downloads before changing this ownership boundary.
+
 ### BLAKE3
 
-The November 15 refresh retains package version **1.8.7**, also the latest
-non-yanked stable registry release at that date. The release is based on
-[`f3149ec5bb5449af877ba20377a11008ff499fa2`](https://github.com/BLAKE3-team/BLAKE3/releases/tag/1.8.7);
-the fork instead targets unreleased upstream master
-[`657284b1fa4c4378aa7422b4450dcb5c2c9052fc`](https://github.com/BLAKE3-team/BLAKE3/commit/657284b1fa4c4378aa7422b4450dcb5c2c9052fc).
+As of December 5, 2026, upstream `master` and the latest non-yanked stable
+release, [1.8.9](https://github.com/BLAKE3-team/BLAKE3/releases/tag/1.8.9),
+are the same commit, `3d2992d47ca48a023da9f20dd458d1dadc3ab895`. Shoes pins
+[`965662a46e25fbc2adaffe9891989c08e3d4930d`](https://github.com/cfal/BLAKE3/tree/965662a46e25fbc2adaffe9891989c08e3d4930d)
+on `derive-key-bytes-upstream-20261205-1796428800026000`. The previous 1.8.7
+pin, `5bd8a7ef060bac222502a449bb89b7bdcdb8ec09`, is retained on
+`derive-key-bytes-upstream-20261115-1794700800046000` and was based on
+`657284b1fa4c4378aa7422b4450dcb5c2c9052fc`. Both custom patches (byte-context
+API and allocation-free regression tests) rebased unchanged. A third, test-only
+patch checks Go-derived keys across material block, chunk and subtree boundaries.
+Discover the published series before updating; the fork's default `master`
+does not carry the API.
 
-The source series was `derive-key-bytes-upstream-20261021`, at the previous Shoes
-pin `cd98c1c4112ed3b2cf2140e1844f266b3d665b53`, based on upstream
-`f55849f89cd85083c1c9daa2c5de20766f309c00`. Its one custom API commit is retained
-unchanged by the rebase. A separate test-only fix replaces allocated vectors
-with fixed arrays so the binary-context regression also compiles without `std`.
-The published candidate is
-[`5bd8a7ef060bac222502a449bb89b7bdcdb8ec09`](https://github.com/cfal/BLAKE3/tree/5bd8a7ef060bac222502a449bb89b7bdcdb8ec09)
-on `derive-key-bytes-upstream-20261115-1794700800046000`. Existing branches and
-tags remain intact, retaining old pins. The fork's default `master` does not
-carry the API; discover the published patch series before future refreshes.
+1.8.9 fixes [overreads in AVX2 and AVX-512 assembly](https://github.com/BLAKE3-team/BLAKE3/pull/610)
+on Unix and Windows. The discarded bytes did not affect hashes, but reading an
+unmapped page could crash. The hidden `Platform::hash_many` API now rejects
+zero or non-block-multiple input lengths. [1.8.8](https://github.com/BLAKE3-team/BLAKE3/releases/tag/1.8.8)
+released the alignment and AVX-512 zero-output fixes already in the old pin and
+further hardened hexadecimal encoding and decoding. Invalid hex errors no
+longer identify the offending byte; constant-time execution is not guaranteed.
 
-The only new upstream change replaces secret-indexed hexadecimal lookup with
-nibble arithmetic in `Hash::to_hex`, also used by `Display` and `Debug`.
-Lowercase output bytes are unchanged. Upstream describes this as
-"constant-ish" time, not a compiler-independent constant-time guarantee.
-Earlier stack-buffer alignment and AVX-512 zero-output soundness fixes remain
-included; neither is part of released 1.8.7. Release 1.8.7's removal of the
-compromised `arrayref` dependency was already included in the previous pin.
-Public APIs, features, dependencies, native build scripts, supported targets,
-SIMD dispatch and zeroization are unchanged. Upstream CI's Rust 1.85.1 build
-still works with a fresh MSRV-compatible dependency resolution; this does not
-make newer transitive releases compatible with that compiler. Shoes keeps its
-existing Rust floor and locked dependency versions.
+BLAKE3's public features, native build script, supported targets, SIMD dispatch
+and zeroization are unchanged. Hash equality now uses `constant_time_eq` 0.6.2,
+whose build script detects inline assembly support for the compiler and target;
+other locked consumers still need 0.4.2. The new guard-page regression uses
+`libc` and Windows memory APIs only in the fork's tests. No change to Shoes'
+Rust 1.99.1 minimum or protocol implementations.
 
 [Upstream PR #596](https://github.com/BLAKE3-team/BLAKE3/pull/596) remains unmerged.
 Retain the patch until a non-yanked registry release provides equivalent
@@ -84,14 +137,21 @@ Shadowsocks and NaiveProxy tests. Verify the final published full SHA with
 
 ### GotaTun
 
-Published 0.10.3 replaces the upstream git patch. Its archive identifies
-[`c541472b40ec489ba7bdfd048512e89e556c7a3c`](https://github.com/mullvad/gotatun/tree/c541472b40ec489ba7bdfd048512e89e556c7a3c),
-not the different main-branch commit also declaring 0.10.3. Both session and
-cookie counters retain [#221](https://github.com/mullvad/gotatun/pull/221)'s
-conditional portable-atomic fallback. The published crate folds the git-only
-`gotatun-crypto` and `gotatun-packet` packages back into the main crate; Shoes'
-packet, transport and X25519 APIs remain compatible. AWS-LC and device features
-are unchanged, as are Shoes' own conditional atomic imports.
+Shoes patches GotaTun 0.10.3 via `cfal/gotatun` branch `main` pinned at
+[`9e8358258197662ff328854369b881b0dd3c35ef`](https://github.com/cfal/gotatun/tree/9e8358258197662ff328854369b881b0dd3c35ef),
+based on upstream `main` commit
+[`3b14873e2c20ffa895312dc96b740488dd2c7950`](https://github.com/mullvad/gotatun/tree/3b14873e2c20ffa895312dc96b740488dd2c7950).
+Upstream `main` splits out workspace crates `gotatun-crypto` and
+`gotatun-packet` (re-exported through `gotatun`), hardens preshared keys via
+zeroizing `PresharedKey`, and advances `aead`/`blake2`/`chacha20poly1305`/`hmac`.
+The fork patch releases device and peer locks before async I/O in
+`handle_incoming`, keeps `persistent_keepalive` restarting handshakes after
+expiry, tracks per-session confirmation and monotonic generation ordering while
+preserving concurrent `InitSent` retransmissions, and treats `CookieReply` send
+errors as non-fatal. Both session and cookie counters retain
+[#221](https://github.com/mullvad/gotatun/pull/221)'s conditional
+portable-atomic fallback. Shoes' packet, transport and X25519 APIs, AWS-LC and
+device features, and conditional atomic imports remain compatible.
 
 The TAI64N base changes from `2^62 + 37` to wireguard-go's `2^62 + 10`.
 The same-key handoff regression keeps a reference responder alive across Shoes
@@ -114,7 +174,9 @@ archives identify that exact source commit. The release branch has newer,
 unreleased commits despite still declaring 0.26.3; main is 0.27.0-alpha.1.
 Neither is a published stable upgrade.
 
-The maintained series is pinned at
+The [current H3 pin](#h3) builds on the DoH recovery changes in
+[`93435e5`](https://github.com/cfal/hickory-dns/commit/93435e55f102ee637eadca89126be85931a804f3)
+and the earlier multiplexer fix in
 [`14df4ec4d6c501e23d7815cecd7f556b1cece4a1`](https://github.com/cfal/hickory-dns/commit/14df4ec4d6c501e23d7815cecd7f556b1cece4a1)
 on `shoes/0.26.3-multiplexer-wakeup-20261107-1794067200053000`.
 It retains both original commits from `fix/0.26-closed-transport-failover`,
@@ -171,14 +233,13 @@ The maintained TCP recovery series originates on published `cfal/smoltcp` main
 rebased it onto `24bda3b4f982625d8453d4360172557d24921c76`, producing the previous
 pin [`042e568bfa39d0f111a23a4718ec257e474fd1e7`](https://github.com/cfal/smoltcp/commit/042e568bfa39d0f111a23a4718ec257e474fd1e7).
 
-The November 2026 refresh retains all three October commits on upstream
+The November 7 refresh retained all three October commits on upstream
 [`8b0e5c8598647fe92e2a1b87932d1932354fee0b`](https://github.com/smoltcp-rs/smoltcp/commit/8b0e5c8598647fe92e2a1b87932d1932354fee0b).
-The series lives on `shoes/tcp-recovery-20261107-000034`, pinned at
+That series remains on `shoes/tcp-recovery-20261107-000034` at
 [`7ef43e497f575cb0340a43e4f414f0f0b8760bf6`](https://github.com/cfal/smoltcp/commit/7ef43e497f575cb0340a43e4f414f0f0b8760bf6);
 existing branches, tags and old pins remain intact.
 
-The package version and latest stable registry release remain **0.14.0**.
-The new upstream changes are unreleased: [#1242](https://github.com/smoltcp-rs/smoltcp/pull/1242)
+The upstream changes in that refresh are unreleased: [#1242](https://github.com/smoltcp-rs/smoltcp/pull/1242)
 cancels an armed idle keepalive deadline when `set_keep_alive(None)` is called,
 without cancelling retransmission, persist or closing timers. Shoes uses this
 when draining orphaned connections. [#1238](https://github.com/smoltcp-rs/smoltcp/pull/1238)
@@ -189,13 +250,27 @@ platform requirements are unchanged; no Shoes adapter changes are required.
 Earlier RTO bounds, zero-window timer recovery, failed-fast-retransmission retry,
 no-std CUBIC and full-window FIN clamping fixes remain included.
 
-The refresh also fixes upstream's optional-deadline combination: an exhausted
+The November 7 series also fixes upstream's optional-deadline combination: an exhausted
 SLAAC timer must not erase a pending socket deadline, and an idle socket set must
 not erase a pending solicitation. An interface regression exercises exhaustion,
 a pending TCP SYN, restarted solicitation scheduling and competing deadlines.
 The keepalive sequence regression adds an open-window case that distinguishes
 SND.UNA from the frontier, alongside the existing closed-window case. Both check
 that probes leave the retransmission cursor and send frontier unchanged.
+
+The November 27 pin is
+[`8b79b32f2f054b0b584cb5b1712f28cd295ec4f8`](https://github.com/cfal/smoltcp/commit/8b79b32f2f054b0b584cb5b1712f28cd295ec4f8),
+on `shoes/tcp-recovery-20261127-1795737600039000`. All six November 7 patches
+are unchanged on upstream main
+[`7de37764f793ad70c44096d746f9f8715496709b`](https://github.com/smoltcp-rs/smoltcp/commit/7de37764f793ad70c44096d746f9f8715496709b).
+The package still declares **0.14.0**, also the latest stable registry release.
+The only new runtime change, [#1255](https://github.com/smoltcp-rs/smoltcp/pull/1255),
+resets an empty payload ring before reserving contiguous space in
+`PacketBuffer::enqueue_with_infallible`. Previously, after dequeueing 15 bytes
+from a 16-byte ring, reserving all 16 could incorrectly return `Full`.
+This affects the closure-based datagram send APIs, not TCP's stream buffers
+or Shoes' own TUN and WireGuard packet queues. No API, feature, dependency,
+Rust minimum, offload or polling changes are needed in Shoes.
 
 Preserve the complete recovery patch, not only its persistent send frontier:
 
@@ -211,6 +286,9 @@ Preserve the complete recovery patch, not only its persistent send frontier:
 The exact lost-FIN allowance, FIN-only ACK frontier and RST cursor are retained
 fork policies, not universal RFC or OS behavior. Keepalive sequence placement
 does not establish timer reachability with outstanding data.
+Upstream [#1253](https://github.com/smoltcp-rs/smoltcp/pull/1253) concerns a
+different case: a data-bearing FIN whose payload crosses the receive window.
+It is not part of the November 27 target or the empty-segment allowance.
 
 Shoes retains explicit CUBIC, IPv4/IPv6, medium-IP and 32-segment assembly.
 Linux TUN transmit offload remains IPv4-only: the interface still does not
@@ -234,12 +312,14 @@ establish the historical macOS stall's cause or comprehensive Linux/BSD/XNU inte
 
 ### nix
 
-The `nix-rust/nix` patch is upstream, not a maintained fork. Published 0.31.3
-still lacks [#2821](https://github.com/nix-rust/nix/pull/2821), despite sharing
-the pinned commit's package version. With libc 0.2.191 and Shoes' iOS features
-(`fs,ioctl,net,socket,time,uio,user`), registry 0.31.3 fails to compile on
-`aarch64-apple-ios`; the pinned commit succeeds. Retain it until a published
-release passes that regression and the complete mobile builds.
+The former `nix-rust/nix` patch was upstream, not a maintained fork.
+[0.31.4](https://github.com/nix-rust/nix/tree/e9cde51b62589b375c4db3d2c706d2bcb0147472)
+contains [#2821](https://github.com/nix-rust/nix/pull/2821)'s macOS-only gates
+on `KextControl` and `UtunIfname`. With libc 0.2.191, GotaTun's resolved
+`fs,net,socket,time,uio,user` features compile for `aarch64-apple-ios` with
+0.31.4 and the former git pin; registry 0.31.3 fails on `SYSPROTO_CONTROL` and
+`UTUN_OPT_IFNAME`. GotaTun and Linux rtnetlink require 0.31; tun 0.8.15
+requires 0.32 with `ioctl`. Both are now registry dependencies.
 
 ## October 2026 Refresh
 
@@ -420,6 +500,159 @@ Its exact oxc-types 0.156 requirement explains that apparent downgrade too.
 Starlight retains satteri 0.10.5 alongside Astro's 0.11.7; newer incompatible
 transitives are not forced through overrides. i18next 27's changed defaults are
 mediated by Starlight's explicit fallback locale and filtered dictionaries.
+
+## November 26, 2026 Refresh
+
+All five maintained fork repositories and their consumers remain unchanged.
+Hickory's [0.26.4 security release](https://github.com/hickory-dns/hickory-dns/releases/tag/v0.26.4)
+is not part of the pinned fork. Prioritize its question parser allocation
+(GHSA-jwf5-j4q9-4jj8), UDP response handling (GHSA-pp6j-x65x-5wq5) and EDNS
+cache fixes (GHSA-926f-jw6j-vrhh) in a separate fork refresh. A registry-only
+audit does not clear the git sources. Check tendns' proto and all TLS/QUIC
+consumers after re-resolution.
+
+- [h2 0.4.21](https://github.com/hyperium/h2/blob/v0.4.21/CHANGELOG.md)
+  corrects sensitive-header indexing, SETTINGS window reductions, empty DATA
+  handling and reset eviction. Shoes' own H2 transports retain at most 50
+  recently reset streams for one second. Hickory DoH and Hyper's Naive server
+  use the upstream retention policy instead; neither exposes both controls.
+  This tracking is separate from live-stream admission. Hyper 1.13 also fixes
+  HTTP/1 shutdown and conflicting length metadata, and HTTP/2 CONNECT handling.
+- Notify stays on 8.2.2. [Notify 9](https://github.com/notify-rs/notify/blob/notify-9.0.0/docs/UPGRADING_V8_TO_V9.md)
+  limits FSEvents stream roots across the process: the old watch set can
+  prevent its replacement from registering, leaving new inputs unwatched.
+  A separate migration must cover this handoff and distinguish unrelated
+  kqueue directory writes from changes to missing or symlinked inputs.
+- Etherparse 0.21.1 and URL 2.5.9 fix [RUSTSEC-2026-0596](https://rustsec.org/advisories/RUSTSEC-2026-0596.html)
+  and [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592.html).
+  URL also percent-encodes literal carets in paths. Heapless 0.9.4 fixes
+  upstream memory-safety issues and still satisfies smoltcp. These advisories
+  do not establish reachability in Shoes. Chrono and unsafe-libyaml retain
+  unmaintained notices; replacing either is not a version bump.
+- Other updates include bytes (vectored order and truncation), regex (bounded
+  matching and match offsets), zeroize, zerocopy, crc32fast, lru, cc and
+  yaml-rust2. YAML's optional encoding feature remains off. Parking_lot 0.13
+  is still incompatible with supported 32-bit Android; older RustCrypto,
+  generic-array, prefix-trie, quinn-udp and OS bindings remain constrained by
+  their parents. AWS-LC, Quinn, Tokio, GotaTun, ML-KEM, instant-acme and rcgen
+  are already current. No peer or fixture pins changed.
+- Astro 7.4.13 requires rolldown 1.3; its Vite plugin and Vite still require
+  1.2. Both compatible native binding families are retained, with no override.
+  Starlight, linkedom and mdast-util-from-markdown are current. Coverage uses
+  cargo-llvm-cov 0.9.2 with the same Rust 1.99.1 compiler and LLVM tools.
+  Release toolchains, Action refs and mobile floors were already current or
+  deliberately pinned.
+
+## December 6, 2026 Refresh
+
+- [http 1.6](https://github.com/hyperium/http/blob/v1.6.0/CHANGELOG.md)
+  tightens header-name validation and distinguishes ASCII strings from opaque
+  field values. Hysteria2 clients and configured XHTTP/WebSocket headers retain
+  their existing UTF-8 bytes. Byte validation still rejects CR, LF and NUL;
+  it does not relax header-name, Host or framing rules.
+- rcgen 0.14.11 and instant-acme 0.8.6 change default key generation from
+  P-256 to P-384. Shoes supplies its own CSR and explicitly selects P-256 for
+  the ACME account (ES256), certificate orders and TLS-ALPN-01 challenges.
+  Existing keys need no conversion. REALITY already selects Ed25519 explicitly;
+  its TLS camouflage fixtures retain P-256. A P-384 CertificateVerify does not
+  fit the template's existing 128-byte record.
+- arrayvec fixes undefined behavior in iteration and panic cleanup. cc 1.13
+  honors CPPFLAGS and only inherits Rust flags for the Cargo target; validate
+  native crypto on the release and mobile matrices. tun 0.8.16 changes Windows
+  Wintun DLL lookup to search ancestor directories, not the Unix device code.
+  Shoes' TUN module is Unix-only. Wintun and tun account for the additional
+  windows-sys/link 0.101 family; async-task's cancellation and memory-safety
+  fixes are also on that Windows dependency path, not Shoes' Tokio scheduler.
+- All six cfal source revisions and consumer sets are unchanged. No nix patch
+  remains. Notify 9 and parking_lot 0.13 retain the macOS watcher and 32-bit
+  Android blockers described above. Other incompatible transitive families
+  remain parent-constrained. In particular, GotaTun requires x25519-dalek 2,
+  which requires curve25519-dalek 4. RustSec reports
+  [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+  on both lockfiles; the advisory excludes the x-only operation used by this
+  graph. This is not an upgrade to the fixed 5.1 family. Chrono and
+  unsafe-libyaml retain their unmaintained notices.
+- Release builds use Rust 1.100.1 with corresponding sysroot notices; the
+  library minimum stays at 1.99.1. The docs and release actions advance to
+  setup-node 7.2.0 and action-gh-release 3.0.5 without permission changes.
+  Draft release reruns explicitly retain the existing body instead of replacing
+  manual edits with generated notes. Coverage uses cargo-llvm-cov 0.9.3.
+  Go 1.27.4, cross, Bookworm,
+  the OpenWrt toolchain, Android API 21 and pinned test peers are unchanged.
+- Astro 7.4.14, Starlight 0.43.2 and Vite 8.4.1 now share one rolldown 1.3.4
+  and its native bindings. The docs check verifies both locales, copyable
+  examples, link targets and the sitemap.
+
+## December 16, 2026 Refresh
+
+- [AWS-LC RS 1.20](https://github.com/aws/aws-lc-rs/releases/tag/v1.20.0)
+  bundles AWS-LC 5.16, fixes AES key schedule setup and reduces unwiped key
+  copies. Its native build now follows cc-rs toolchain precedence.
+  [ML-KEM 0.3.8](https://github.com/RustCrypto/KEMs/blob/9bcd024f0d18641e967ce1e05e86acad31b4ddaf/ml-kem/CHANGELOG.md)
+  changes polynomial arithmetic and key decoding. Shoes uses RustCrypto for
+  seed expansion and public-key validation, then AWS-LC for encapsulation.
+  Disabling the default `alloc` feature avoids computing and caching a 4.5 KiB
+  matrix on each ML-KEM-768 public-key import. Keep `zeroize` enabled.
+- [Hyper 1.13.1](https://github.com/hyperium/hyper/releases/tag/v1.13.1)
+  fixes HTTP/1 upgrade cancellation and response ordering, and reports an
+  HTTP/2 NO_ERROR reset during an incomplete body as an error. XHTTP uses
+  h2 directly for HTTP/2. Tokio 1.54.2 hardens task cleanup after panics.
+  Shoes uses synchronous tun devices with its own readiness loop, so tun
+  0.8.17's async read changes do not replace that loop.
+- Serde 1.0.230 replaces the yanked 1.0.229 release. serde_json 1.0.157
+  addresses RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+  The resolved graph does not enable `raw_value`. No change to JSON ordering
+  or YAML flags. [jemalloc 5.4](https://github.com/tikv/jemallocator/releases/tag/0.8.0)
+  adapts thread caches to demand. Shoes sets none of the retired controls.
+- All 11 packages from the six protected repositories retain their revisions
+  and consumers. Registry rustls 0.23.49, Hickory 0.26.4 and GotaTun 0.11
+  require separate fork updates. Review [rustls 0.23.47's early-data fixes](https://github.com/rustls/rustls/releases/tag/v/0.23.47)
+  and subsequent key-share changes at the next rebase. The macOS Notify,
+  Android parking_lot and curve25519-dalek constraints above still apply.
+  JNI 0.22.5 requires windows-link 0.100 while ipconfig requires 0.101.
+- Go 1.27.5 builds the existing peers with new binary cache keys. Coverage
+  uses cargo-llvm-cov 0.9.4. The Rust toolchain action and action-gh-release
+  3.0.6 retain their inputs and permissions. Rust, Node, mobile and release
+  platform floors are unchanged.
+- Astro 7.5.2 and Vite 8.4.4 require rolldown 1.5 while Astro's Vite plugin
+  requires 1.4. Starlight 0.43.3 retains satteri 0.10 alongside Astro's 0.11.
+  SVGO 4.1.0 and its css-select dependency require css-what 7, excluding
+  [8.1.0](https://github.com/advisories/GHSA-4x64-245j-54h4). Recheck the
+  docs audit when SVGO updates. Do not force a cross-major override.
+
+## December 26, 2026 Refresh
+
+- [Tokio 1.55](https://github.com/tokio-rs/tokio/releases/tag/tokio-1.55.0)
+  fixes lost wakeups, permit accounting during semaphore closure and short
+  reads on pipes. Windows now uses generated bindings via windows-link.
+  Leave Tokio's optional parking_lot feature off. It would pull in 0.13 on
+  32-bit Android. Notify 9.0.1 still counts both live FSEvents watch sets
+  against the process limit during reload.
+- [etherparse 0.21.2](https://rustsec.org/advisories/RUSTSEC-2026-0720.html)
+  initializes ARP read buffers and [gaps between IP fragments](https://rustsec.org/advisories/RUSTSEC-2026-0721.html).
+  Shoes uses the packet builder and does not call either affected API.
+  The UUID parser is unchanged in 1.30. The cipher update reaches GotaTun's
+  XChaCha20-Poly1305 cookie handling. Keccak's software backend feeds ML-KEM and SHAKE.
+  All 11 packages from the six protected repositories retain their revisions
+  and consumers. GotaTun still requires x25519-dalek 2 and thus curve25519-dalek 4.
+- cc 1.16 inherits x86 target features on MSVC and clang-cl. OpenWrt 25.12.7
+  keeps GCC 14.3.0 and musl 1.2.5 with a [regcomp overflow fix](https://github.com/openwrt/openwrt/commit/1684a761a3bb99f11bb87eb02f62894563e119c6).
+  [action-gh-release 3.1.1](https://github.com/softprops/action-gh-release/releases/tag/v3.1.1)
+  checks uploaded assets and rejects ambiguous replacements. Keep the release
+  compiler and sysroot notices on 1.100.1 until the official Rust 1.101.0
+  Bookworm image is available for both amd64 and arm64.
+- Astro 7.5.3 and its Vite plugin require rolldown 1.5, while Vite 8.4.6
+  requires 1.6. Starlight 0.43.4 still uses satteri 0.10 alongside Astro's
+  0.11. SVGO still requires css-what 7 and pulls in domutils 3 via css-select.
+  Linkedom also pulls in domutils 3 via htmlparser2. Recheck the npm advisories
+  when these parents support css-what 8.1 and domutils 4.1.
+
+## Android compatibility
+
+The Android native libraries now require API level 24 for reentrant group name
+lookups with `getgrnam_r`. Earlier refresh notes record the minimum supported
+at the time. The 32-bit Android API 26–29 restriction on `parking_lot` still
+applies.
 
 ## Validation
 

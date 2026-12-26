@@ -1,6 +1,7 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{io, sync::Arc};
 
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -15,7 +16,6 @@ use crate::{
     async_stream::AsyncStream, resolver::NativeResolver, vless::encryption::ClientEncryption,
 };
 
-const LIMIT: Duration = Duration::from_secs(10);
 const UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
 
 async fn port() -> u16 {
@@ -54,7 +54,7 @@ async fn simultaneous_resumed_replays_across_bind_addresses_reach_destination_on
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::{sync::Barrier, task::JoinSet};
 
-    timeout(LIMIT, async {
+    timeout(HANG_LIMIT, async {
         let (encryption, decryption) = fixture_settings("random", true, &[32]);
         let client = ClientEncryption::new(&encryption).unwrap();
         let port = port().await;
@@ -167,7 +167,7 @@ async fn native_tickets_are_shared_across_bind_ips_but_isolated_by_sni_and_webso
         tls_client_handler::TlsClientHandler,
         websocket::WebsocketTcpClientHandler,
     };
-    timeout(LIMIT, async {
+    timeout(HANG_LIMIT, async {
         for tls in [false, true] {
             let (encryption, decryption) = fixture_settings("native", true, &[32]);
             let client = ClientEncryption::new(&encryption).unwrap();

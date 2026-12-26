@@ -27,9 +27,30 @@ On Linux, if directory permissions prevent watching a readable configuration's p
 During ordinary reloads, replacement configurations, certificates, and DNS resolvers are prepared while
 the current listeners continue serving. A preparation failure leaves the current
 configuration running. Unchanged fixed TCP listen addresses retain their sockets
-across generations. New-generation TCP and Unix listeners accept queued
-connections only after activation completes; connections may wait in the kernel
-backlog during that interval.
+across generations. TCP and Unix connections can queue in the kernel backlog
+during handoff. Only after activation succeeds do the new handlers accept them
+and apply the new rules.
+
+Unix stream servers retain the socket inode, mode and ACLs when the filesystem
+path and resolved [path permissions](/config/server/#unix-socket-permissions)
+stay the same. Relative paths and parent-directory aliases can refer to the
+same socket. If a directory rename moves a live socket to a different canonical
+path, Shoes rejects the reload before retiring the current handlers. On Linux,
+named abstract sockets retain their queues when the address bytes match
+exactly. An empty address requests a separate automatic bind each time.
+
+Changing the resolved `user`, `group`, or `mode` of an existing listener
+requires a restart. This includes adding or removing `path_permissions`.
+Shoes rejects the entire reload before retiring the current handlers.
+Equivalent settings, such as a group name and its numeric ID, keep the
+same listener and queue. New listeners receive their configured permissions
+when bound.
+
+Shoes can rebind a missing socket with the same policy. Activation fails if
+a socket is missing or replaced at the check before controller publication
+and certificate startup. Shoes moves removed sockets into private staging
+directories before announcing readiness. If a move or activation fails,
+rollback restores the paths already moved.
 
 If ordinary reload activation fails, shoes stops the candidate services and restores the previous
 configuration, including control state, resource limits, DNS ownership, and
@@ -37,8 +58,11 @@ certificate workers. A successful rollback keeps the process running; if rollbac
 also fails, shoes exits with status 1 rather than serving a partial generation.
 Existing TCP connections begin draining when their old listeners retire, for up
 to `global_settings.reload_grace_secs`. That deadline still applies after rollback.
-TUN, WireGuard, and QUIC services are stopped and restarted; their existing
-sessions are not migrated or restored by rollback.
+Automatic reloads can keep unchanged direct outbound [WireGuard](/protocols/wireguard/)
+devices and their flows running, including through rollback. Use SIGHUP to
+restart all WireGuard devices, for example after a peer loses session state.
+TUN, QUIC, and other WireGuard devices restart on reload. Rollback cannot
+restore sessions that have already closed.
 
 During [managed TUN recovery](/config/tun/#managed-linux-desktop-capture), failed
 reload activation instead leaves workers paused and schedules an accepted-state
@@ -71,3 +95,18 @@ Candidate QUIC buffer sizes are used during DNS preparation, but `global_setting
 On macOS, edit the configured file path or use SIGHUP when writing through a hard-link alias in another directory. Automatic detection of such alias writes is backend-dependent. System-volume directory symlinks are resolved without watching their immutable links.
 
 SIGINT/SIGTERM (or Ctrl-C on Windows) stop listeners and exit with status 0. Process shutdown does not wait for the TCP reload grace period.
+
+## Private Names
+
+A successful reload applies new `global_settings.tendns` keys and domains with
+fresh caches, and a rejected reload leaves the running policy unchanged.
+Connections draining after a reload keep the old policy for up to
+`reload_grace_secs`, 300 seconds by default, including new destinations on
+multiplexed connections opened before the reload. Setting `reload_grace_secs: 0`
+in the same edit does not shorten that window. Restart Shoes when a change must
+apply to every connection at once. A candidate also applies its own private-name
+settings while being prepared. If it drops a domain but still uses a name from it,
+such as a WireGuard peer, that name can be looked up in ordinary DNS even if the
+reload is then rejected.
+
+See [private names (tendns)](/dns/tendns/).

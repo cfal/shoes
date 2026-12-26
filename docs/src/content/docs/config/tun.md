@@ -51,8 +51,8 @@ default size, plus other connection overhead. Without admission caps, total
 buffer capacity grows with the connection count. Set `tcp_buffer_size: 32768`
 for a lower-memory 32 KiB setting, or use `tcp_memory_bytes` to bound admission.
 A memory budget admits at most `tcp_memory_bytes / (4 * tcp_buffer_size)` flows;
-it does not include other process memory. WireGuard retains its separate
-32 KiB buffer default.
+it does not include other process memory. WireGuard uses the same 128 KiB
+default outside iOS (and 32 KiB on iOS) with a bounded TCP memory budget.
 
 **Upgrade note:** If `tcp_memory_bytes` is set without `tcp_buffer_size`, the
 new default lowers the memory-derived connection limit: a 32 MiB budget permits
@@ -72,6 +72,13 @@ other flows. Kernel UDP buffers and TUN device queues can also drop packets
 under overload.
 `max_udp_queued_bytes` limits queued upload payloads, not all UDP memory;
 `tcp_buffer_size` does not change UDP queue capacity.
+
+TUN and WireGuard share fixed, nonconfigurable UDP setup limits of 129 concurrent
+dials per socket and 258 across the process, with one dial and its first packet
+exempt per socket when the process limit is full. Set `max_udp_sessions` to
+bound the number of sockets eligible for this exception. During setup, additional
+packets are capped at 256 packets or 8 MiB per socket and 512 packets or 16 MiB
+across the process, whichever limit is reached first.
 
 `segmentation_offload` controls TCPv4 transmit offload on a created Linux
 device. Omission tries it automatically and falls back to ordinary packets if

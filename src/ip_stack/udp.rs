@@ -1,5 +1,4 @@
-use super::{packet::PacketBuffer, wake::Wake};
-use crate::atomic::AtomicU64;
+use super::{driver::PacketDrops, packet::PacketBuffer, wake::Wake};
 use crate::{
     async_stream::*,
     resources::{Budget, BudgetPermit},
@@ -15,7 +14,9 @@ use std::{
 };
 use tokio::io::ReadBuf;
 
-const FLOW_QUEUE_CAPACITY: usize = 8;
+// Absorb two full WireGuard receive batches without enlarging the writer's burst.
+pub(super) const RX_QUEUE_CAPACITY: usize = 128;
+const TX_QUEUE_CAPACITY: usize = 8;
 
 pub(crate) struct Datagram {
     pub packet: PacketBuffer,
@@ -34,12 +35,18 @@ pub(crate) struct UdpControl {
 }
 
 impl UdpControl {
-    pub fn receive(&mut self, packet: PacketBuffer) -> bool {
-        if self.closed || self.incoming.len() == FLOW_QUEUE_CAPACITY {
-            return false;
+    pub fn receive(&mut self, packet: PacketBuffer, drops: &PacketDrops) {
+        if self.closed {
+            drops.udp_rx_closed.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if self.incoming.len() == RX_QUEUE_CAPACITY {
+            drops.udp_rx_full.fetch_add(1, Ordering::Relaxed);
+            return;
         }
         let Some(permit) = self.budget.acquire(packet.len()) else {
-            return false;
+            drops.udp_rx_budget.fetch_add(1, Ordering::Relaxed);
+            return;
         };
         self.incoming.push_back(Datagram {
             packet: packet.into_payload(true),
@@ -48,7 +55,6 @@ impl UdpControl {
         if let Some(waker) = self.reader.take() {
             waker.wake();
         }
-        true
     }
     pub fn close(&mut self) {
         self.closed = true;
@@ -67,7 +73,7 @@ pub(crate) struct UdpConnection {
     pub control: Arc<Mutex<UdpControl>>,
     pub wake: Wake,
     pub mtu: usize,
-    pub drops: Arc<AtomicU64>,
+    pub drops: Arc<PacketDrops>,
 }
 
 impl Drop for UdpConnection {
@@ -116,15 +122,15 @@ impl AsyncWriteMessage for UdpConnection {
         }
         let overhead = if control.local.is_ipv4() { 28 } else { 48 };
         if data.len() > self.mtu - overhead {
-            self.drops.fetch_add(1, Ordering::Relaxed);
+            self.drops.mtu_exceeded.fetch_add(1, Ordering::Relaxed);
             return Poll::Ready(Ok(()));
         }
-        if control.outgoing.len() == FLOW_QUEUE_CAPACITY {
+        if control.outgoing.len() == TX_QUEUE_CAPACITY {
             control.writer = Some(cx.waker().clone());
             return Poll::Pending;
         }
         let Some(permit) = control.budget.acquire(data.len() + overhead) else {
-            self.drops.fetch_add(1, Ordering::Relaxed);
+            self.drops.udp_tx_budget.fetch_add(1, Ordering::Relaxed);
             return Poll::Ready(Ok(()));
         };
         let packet =
@@ -162,12 +168,8 @@ impl AsyncShutdownMessage for UdpConnection {
         Poll::Ready(Ok(()))
     }
 }
-impl AsyncPing for UdpConnection {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for UdpConnection {}
 impl AsyncMessageStream for UdpConnection {}
+
+#[cfg(test)]
+include!("udp_contract.rs");

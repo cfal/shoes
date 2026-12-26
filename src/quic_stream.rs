@@ -70,18 +70,24 @@ impl AsyncWrite for QuicStream {
     }
 }
 
-impl AsyncPing for QuicStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
-        unimplemented!();
-    }
-}
+impl AsyncPing for QuicStream {}
 
 impl AsyncStream for QuicStream {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         self.peer
     }
 }
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::quic(b"", |mut stream| {
+        assert!(!stream.supports_ping());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write_ping(&mut cx),
+            Poll::Ready(Ok(false))
+        ));
+        stream
+    })
+);

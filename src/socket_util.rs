@@ -6,10 +6,23 @@ use std::mem::ManuallyDrop;
 
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
-#[cfg(target_family = "unix")]
-use std::path::Path;
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UdpBufferSizes {
+    pub recv: usize,
+    pub send: usize,
+}
+
+impl UdpBufferSizes {
+    pub const fn symmetric(size: usize) -> Self {
+        Self {
+            recv: size,
+            send: size,
+        }
+    }
+}
 
 pub fn new_udp_socket(
     is_ipv6: bool,
@@ -27,13 +40,26 @@ pub fn new_udp_socket(
 pub fn new_hostname_udp_socket(
     bind_interface: Option<String>,
 ) -> std::io::Result<tokio::net::UdpSocket> {
+    new_hostname_udp_socket_with_buffers(bind_interface, None)
+}
+
+pub fn new_hostname_udp_socket_with_buffers(
+    bind_interface: Option<String>,
+    buffers: Option<UdpBufferSizes>,
+) -> std::io::Result<tokio::net::UdpSocket> {
     let socket = prefer_ipv6_socket(|ipv6| {
-        new_socket2_udp_socket(ipv6, None, Some(get_unspecified_socket_addr(ipv6)), false)
+        new_socket2_udp_socket_with_buffers(
+            ipv6,
+            None,
+            Some(get_unspecified_socket_addr(ipv6)),
+            false,
+            buffers,
+        )
     })?;
     crate::socket_policy::apply(socket2::SockRef::from(&socket), bind_interface.as_deref())?;
     bind_udp_interface(&socket, bind_interface.as_deref())?;
     #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
-    crate::tun::protect_socket(socket.as_raw_fd())?;
+    crate::socket_protector::protect_socket(socket.as_raw_fd())?;
     into_tokio_udp_socket(socket)
 }
 
@@ -83,9 +109,19 @@ pub fn new_outbound_socket2_udp_socket(
     bind_interface: Option<String>,
     bind_address: Option<SocketAddr>,
 ) -> std::io::Result<Socket> {
-    let socket = new_socket2_udp_socket(is_ipv6, bind_interface, bind_address, false)?;
+    new_outbound_socket2_udp_socket_with_buffers(is_ipv6, bind_interface, bind_address, None)
+}
+
+pub fn new_outbound_socket2_udp_socket_with_buffers(
+    is_ipv6: bool,
+    bind_interface: Option<String>,
+    bind_address: Option<SocketAddr>,
+    buffers: Option<UdpBufferSizes>,
+) -> std::io::Result<Socket> {
+    let socket =
+        new_socket2_udp_socket_with_buffers(is_ipv6, bind_interface, bind_address, false, buffers)?;
     #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
-    crate::tun::protect_socket(socket.as_raw_fd())?;
+    crate::socket_protector::protect_socket(socket.as_raw_fd())?;
     Ok(socket)
 }
 
@@ -97,21 +133,28 @@ fn get_unspecified_socket_addr(is_ipv6: bool) -> SocketAddr {
     }
 }
 
-pub fn new_socket2_udp_socket(
-    is_ipv6: bool,
-    bind_interface: Option<String>,
-    bind_address: Option<SocketAddr>,
-    reuse_port: bool,
-) -> std::io::Result<socket2::Socket> {
-    new_socket2_udp_socket_with_buffer_size(is_ipv6, bind_interface, bind_address, reuse_port, None)
-}
-
 pub fn new_socket2_udp_socket_with_buffer_size(
     is_ipv6: bool,
     bind_interface: Option<String>,
     bind_address: Option<SocketAddr>,
     reuse_port: bool,
     buffer_size: Option<usize>,
+) -> std::io::Result<socket2::Socket> {
+    new_socket2_udp_socket_with_buffers(
+        is_ipv6,
+        bind_interface,
+        bind_address,
+        reuse_port,
+        buffer_size.map(UdpBufferSizes::symmetric),
+    )
+}
+
+fn new_socket2_udp_socket_with_buffers(
+    is_ipv6: bool,
+    bind_interface: Option<String>,
+    bind_address: Option<SocketAddr>,
+    reuse_port: bool,
+    buffers: Option<UdpBufferSizes>,
 ) -> std::io::Result<socket2::Socket> {
     let domain = if is_ipv6 { Domain::IPV6 } else { Domain::IPV4 };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
@@ -123,8 +166,8 @@ pub fn new_socket2_udp_socket_with_buffer_size(
 
     socket.set_nonblocking(true)?;
 
-    if let Some(size) = buffer_size {
-        set_udp_socket_buffers(socket2::SockRef::from(&socket), size);
+    if let Some(buffers) = buffers {
+        set_udp_socket_buffer_sizes(socket2::SockRef::from(&socket), buffers);
     }
 
     if reuse_port {
@@ -148,27 +191,43 @@ pub fn new_socket2_udp_socket_with_buffer_size(
 }
 
 pub(crate) fn set_udp_socket_buffers(socket: socket2::SockRef<'_>, size: usize) {
+    set_udp_socket_buffer_sizes(socket, UdpBufferSizes::symmetric(size));
+}
+
+fn set_udp_socket_buffer_sizes(socket: socket2::SockRef<'_>, buffers: UdpBufferSizes) {
     static RECEIVE_WARNING: AtomicBool = AtomicBool::new(false);
     static SEND_WARNING: AtomicBool = AtomicBool::new(false);
 
-    let receive_result = socket.set_recv_buffer_size(size);
+    let receive_result = socket.set_recv_buffer_size(buffers.recv);
     let receive_actual = socket.recv_buffer_size();
-    let send_result = socket.set_send_buffer_size(size);
+    let send_result = socket.set_send_buffer_size(buffers.send);
     let send_actual = socket.send_buffer_size();
 
-    for (direction, result, actual, warned) in [
-        ("receive", receive_result, receive_actual, &RECEIVE_WARNING),
-        ("send", send_result, send_actual, &SEND_WARNING),
+    for (direction, requested, result, actual, warned) in [
+        (
+            "receive",
+            buffers.recv,
+            receive_result,
+            receive_actual,
+            &RECEIVE_WARNING,
+        ),
+        (
+            "send",
+            buffers.send,
+            send_result,
+            send_actual,
+            &SEND_WARNING,
+        ),
     ] {
         // Linux reports twice the requested capacity for kernel accounting.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let actual = actual.map(|bytes| bytes / 2);
-        if result.is_ok() && actual.as_ref().is_ok_and(|bytes| *bytes >= size) {
+        if result.is_ok() && actual.as_ref().is_ok_and(|bytes| *bytes >= requested) {
             continue;
         }
         if !warned.swap(true, Ordering::Relaxed) {
             log::warn!(
-                "UDP {direction} buffer request of {size} bytes was not satisfied \
+                "UDP {direction} buffer request of {requested} bytes was not satisfied \
                  (set: {result:?}, effective bytes: {actual:?}); \
                  continuing with OS buffers (further {direction} buffer warnings suppressed)"
             );
@@ -204,7 +263,7 @@ pub fn new_tcp_socket(
         bind_interface.as_deref(),
     )?;
     #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
-    crate::tun::protect_socket(tcp_socket.as_raw_fd())?;
+    crate::socket_protector::protect_socket(tcp_socket.as_raw_fd())?;
 
     if let Some(_b) = bind_interface {
         #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
@@ -260,6 +319,12 @@ pub fn new_tcp_listener(
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     crate::socket_policy::apply(socket2::SockRef::from(&socket), bind_interface.as_deref())?;
 
+    // Windows accepts only IPv6 on `[::]` unless told otherwise; other platforms accept both.
+    #[cfg(windows)]
+    if bind_address.is_ipv6() {
+        socket.set_only_v6(false)?;
+    }
+
     socket.set_nonblocking(true)?;
     #[cfg(not(windows))]
     socket.set_reuse_address(true)?;
@@ -270,7 +335,10 @@ pub fn new_tcp_listener(
 
         // This should be handled during config validation.
         #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
-        panic!("Could not bind to device, unsupported platform.")
+        {
+            let _ = interface;
+            panic!("Could not bind to device, unsupported platform.")
+        }
     }
 
     socket.bind(&SockAddr::from(bind_address))?;
@@ -282,52 +350,58 @@ pub fn new_tcp_listener(
     tokio::net::TcpListener::from_std(std_listener)
 }
 
-#[cfg(target_family = "unix")]
-pub fn new_unix_listener<P: AsRef<Path>>(
-    path: P,
-    backlog: u32,
-) -> std::io::Result<tokio::net::UnixListener> {
-    let path = path.as_ref();
+#[cfg(test)]
+fn new_socket2_udp_socket(
+    is_ipv6: bool,
+    bind_interface: Option<String>,
+    bind_address: Option<SocketAddr>,
+    reuse_port: bool,
+) -> std::io::Result<socket2::Socket> {
+    new_socket2_udp_socket_with_buffer_size(is_ipv6, bind_interface, bind_address, reuse_port, None)
+}
 
-    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-    socket.set_nonblocking(true)?;
-
-    let addr = SockAddr::unix(path)?;
-    socket.bind(&addr)?;
-
-    let backlog = backlog.try_into().unwrap_or(4096);
-    socket.listen(backlog)?;
-
-    let std_listener: std::os::unix::net::UnixListener = socket.into();
-    tokio::net::UnixListener::from_std(std_listener)
+#[cfg(test)]
+pub(crate) fn assert_udp_buffers_match_reference(
+    socket: socket2::SockRef<'_>,
+    requested: UdpBufferSizes,
+) {
+    let reference = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+    let _ = reference.set_recv_buffer_size(requested.recv);
+    let _ = reference.set_send_buffer_size(requested.send);
+    assert_eq!(
+        socket.recv_buffer_size().unwrap(),
+        reference.recv_buffer_size().unwrap()
+    );
+    assert_eq!(
+        socket.send_buffer_size().unwrap(),
+        reference.send_buffer_size().unwrap()
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[test]
     fn udp_buffer_requests_match_os_supported_sizes() {
-        for size in [65536, 8 << 20] {
-            let reference = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
-            let _ = reference.set_recv_buffer_size(size);
-            let _ = reference.set_send_buffer_size(size);
-            let socket = new_socket2_udp_socket_with_buffer_size(
+        for buffers in [
+            UdpBufferSizes::symmetric(65536),
+            UdpBufferSizes::symmetric(8 << 20),
+            UdpBufferSizes {
+                recv: 4 << 20,
+                send: 65536,
+            },
+        ] {
+            let socket = new_socket2_udp_socket_with_buffers(
                 false,
                 None,
                 Some("0.0.0.0:0".parse().unwrap()),
                 false,
-                Some(size),
+                Some(buffers),
             )
             .unwrap();
-            assert_eq!(
-                socket.recv_buffer_size().unwrap(),
-                reference.recv_buffer_size().unwrap()
-            );
-            assert_eq!(
-                socket.send_buffer_size().unwrap(),
-                reference.send_buffer_size().unwrap()
-            );
+            assert_udp_buffers_match_reference(socket2::SockRef::from(&socket), buffers);
         }
     }
 
@@ -436,7 +510,7 @@ mod tests {
             ("127.0.0.1:0", format!("127.0.0.1:{port}")),
             ("[::1]:0", format!("[::1]:{port}")),
         ] {
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 let peer = match tokio::net::UdpSocket::bind(bind).await {
                     Ok(peer) => peer,
                     Err(error) if bind == "[::1]:0" && ipv6_unavailable(&error) => return,

@@ -1,6 +1,6 @@
 ---
 title: Global settings
-description: Default DNS, opt-in NTP, admission limits, remote-rule cache, QUIC buffers, and reload grace periods.
+description: Default DNS, opt-in NTP, admission limits, remote-rule cache, QUIC and WireGuard socket buffers, and reload grace periods.
 ---
 
 Use at most one `global_settings` entry across all configuration files. Omitted
@@ -23,11 +23,6 @@ cache directories and standalone `rule_cache_dir` entries are not accepted.
 Its path is relative to the declaring configuration file. See
 [remote rule sources](/routing/remote-sources/) for ownership, permissions,
 bootstrap, and restart requirements.
-
-`global_limits` remains a compatibility alias, but logs a warning and will be
-deprecated. Rename it to `global_settings`. Both names count toward the same
-single-entry limit, even for empty entries. Serialization always uses
-`global_settings`.
 
 ## Default DNS
 
@@ -56,6 +51,14 @@ all inheriting inbounds share one mapping pool and state file, owned by
 Independent DNS bootstrap, NTP, rule downloads, ACME, WireGuard peer preparation,
 and controller probes do not inherit this setting. See
 [DNS configuration](/dns/configuration/) for upstream options and bootstrap requirements.
+
+## Private Names
+
+`global_settings.tendns` sets `discovery` domain/key pairs and `hex_zones` for
+private names. It sits beside `default_dns` and applies to every resolver, even
+on listeners with explicit `dns`. Omit it or set `null` to turn it off.
+
+See [private names (tendns)](/dns/tendns/) and [tendns.yaml](/examples/tendns/).
 
 ## NTP
 
@@ -148,6 +151,12 @@ Admission budgets are not measurements of total process RSS. Lowering a cap
 does not revoke existing reservations; new work is blocked until usage permits
 it. See [reload behavior](/operations/reload/).
 
+HTTP/2 also tracks recently reset streams so that late frames can be discarded.
+This does not reserve live-stream slots. Shoes' own H2 transports track up to
+50 resets for one second. The Naive HTTP/2 server and Hickory DNS-over-HTTPS
+use their libraries' five-second window: 8,192 resets when no concurrency limit
+is advertised, otherwise twice the advertised limit with a minimum of 50.
+
 ## Buffers and reload
 
 Sizes below are integer bytes, not strings such as `2MiB`.
@@ -159,11 +168,19 @@ Sizes below are integer bytes, not strings such as `2MiB`.
 | `quic_stream_window` | 262,144 | 16,384-67,108,864 |
 | `quic_dns_memory_bytes` | 16,777,216 | 1,048,576-1,073,741,824 |
 | `quic_socket_buffer` | 8,388,608 | 65,536-16,777,216 |
+| `wireguard_socket_buffer` | 4,194,304 | 65,536-16,777,216 |
 | `reload_grace_secs` | 300 seconds | 0-86,400 seconds |
 
 `quic_dns_memory_bytes` is an admission estimate for the DNS library's private
 HTTP/3 transport, not a hard buffer limit. `quic_socket_buffer` requests OS socket
 buffer sizes; the OS can grant less. See [QUIC socket buffers](/config/quic-sockets/).
+
+`wireguard_socket_buffer` requests the receive buffer size of each direct
+WireGuard UDP socket, in bytes, and caps the requested send buffer at
+`min(wireguard_socket_buffer, 131072)` (128 KiB) to avoid large unpaced bursts
+in host link queues and let egress congestion control engage. Lower it on
+memory-constrained routers; the OS can grant less. Detoured endpoints open no
+WireGuard UDP socket. See [WireGuard](/protocols/wireguard/).
 
 Unknown fields and duplicate global-settings entries are rejected. Per-protocol
 limits, including [XHTTP](/protocols/xhttp/), [TUN](/config/tun/#resource-limits-and-device-framing), and

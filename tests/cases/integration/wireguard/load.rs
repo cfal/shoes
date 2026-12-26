@@ -1,6 +1,7 @@
 use super::support::{Pair, exchange, target, udp_echo};
 use serde_json::json;
 use shoes_test_support::{
+    HANG_LIMIT,
     socks5::Socks5UdpAssociation,
     wireguard::{EchoTargets, connect},
 };
@@ -104,10 +105,7 @@ async fn stalled_tcp_reader_does_not_starve_udp_or_lose_buffered_data() -> io::R
                 assert_eq!(response, bytes);
                 io::Result::Ok(())
             };
-            timeout(Duration::from_secs(20), async {
-                tokio::try_join!(send, receive)
-            })
-            .await??;
+            timeout(HANG_LIMIT, async { tokio::try_join!(send, receive) }).await??;
         }
         Ok(())
     })
@@ -172,7 +170,7 @@ async fn udp_connection_burst_and_quota_release_preserve_service() -> io::Result
         );
         drop(first);
         drop(second);
-        timeout(Duration::from_secs(15), async {
+        timeout(HANG_LIMIT, async {
             loop {
                 if let Ok(mut stream) = connect(pair.entry, target(false, echo.tcp().port())).await
                 {

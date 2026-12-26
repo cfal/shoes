@@ -273,7 +273,7 @@ impl XhttpServer {
         bind_ip: Option<IpAddr>,
     ) -> io::Result<Self> {
         config.validate()?;
-        let inner = crate::tcp::tcp_server_handler_factory::create_tcp_server_handler(
+        let inner = crate::tcp_factory::tcp_server_handler_factory::create_tcp_server_handler(
             *config.protocol.clone(),
             selector,
             resolver,
@@ -399,7 +399,7 @@ impl XhttpServer {
                         .await
                         .map_err(io::Error::other)?;
                     loop {
-                        // h3 0.0.8 has no send-side cancellation waiter. An empty
+                        // h3 has no send-side cancellation waiter. An empty
                         // DATA frame detects STOP_SENDING without changing the
                         // inner byte stream or closing a shared QUIC connection.
                         let frame =
@@ -1232,7 +1232,7 @@ impl State {
         let (stream_window, connection_window) = self.config.limits.h2_windows();
         let mut connection = tokio::time::timeout_at(
             deadline,
-            h2::server::Builder::new()
+            crate::http2::server_builder()
                 .max_header_list_size(self.config.header_limit().min(u32::MAX as usize) as u32)
                 .max_concurrent_streams(self.config.limits.request_limit() as u32)
                 .initial_window_size(stream_window)

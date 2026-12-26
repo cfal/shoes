@@ -1,0 +1,30 @@
+[package]
+name = "shoes-embedding"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+shoes = { path = "../.." }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync"] }
+
+# Cargo ignores a dependency's [patch.crates-io] table, so copy these entries from
+# the root Cargo.toml of the same Shoes revision. scripts/check-embedding-patches.py checks this.
+[patch.crates-io]
+# REALITY patches on stable rustls: reality/0.23.49-b2228364e2f5. Pins the patched commit, not the branch.
+rustls = { git = "https://github.com/cfal/rustls", rev = "6703a28b844bfe36708a2f65f92f58856d2ddea7" }
+blake3 = { git = "https://github.com/cfal/BLAKE3", rev = "965662a46e25fbc2adaffe9891989c08e3d4930d" }
+# Preserves empty DATA probes and stream-scoped HEADERS limits for Shoes and Hickory.
+h3 = { git = "https://github.com/cfal/h3", rev = "0499e8647bf4d95d2658370feadeeea900638502" }
+h3-quinn = { git = "https://github.com/cfal/h3", rev = "0499e8647bf4d95d2658370feadeeea900638502" }
+# Preserves transport failover, bounded receive progress and scoped DoH driver retirement.
+hickory-net = { git = "https://github.com/cfal/hickory-dns", rev = "1d80934f6b203f6e620cabe3378a6923ad059973" }
+hickory-proto = { git = "https://github.com/cfal/hickory-dns", rev = "1d80934f6b203f6e620cabe3378a6923ad059973" }
+hickory-resolver = { git = "https://github.com/cfal/hickory-dns", rev = "1d80934f6b203f6e620cabe3378a6923ad059973" }
+# Preserves TCP ACK sequences during retransmission.
+smoltcp = { git = "https://github.com/cfal/smoltcp", rev = "8b79b32f2f054b0b584cb5b1712f28cd295ec4f8" }
+# Releases handle_incoming locks before I/O, keeps persistent keepalive active after expiry,
+# preserves handshake confirmation and session ordering, and ignores cookie reply send errors.
+gotatun = { git = "https://github.com/cfal/gotatun", rev = "9e8358258197662ff328854369b881b0dd3c35ef" }

@@ -42,9 +42,12 @@ replacement never migrates existing flows or replays application bytes. UDP
 queues and fragmented-packet reassembly are bounded; overload drops packets.
 UDP requires permission from the server. TCP target errors surface when reading
 the response, allowing application writes before the server's success response.
-HTTP/3 authentication headers are limited to 16 KiB decoded. The H3 dependency
-rejects buffered frames larger than 1 MiB from their declared length and
-discards unknown-frame payloads incrementally, without a lifetime byte budget.
+The client limits decoded HTTP/3 authentication response headers to 16 KiB.
+H3 checks declared lengths before buffering, with a 1 MiB limit for encoded
+HEADERS and PUSH_PROMISE and 64 KiB for SETTINGS. It discards unknown frames
+incrementally. Each connection allows up to 4096 ignored frames totaling at
+most 16 MiB of declared payload per one-second window. Exceeding either
+budget closes the connection with `H3_EXCESSIVE_LOAD`.
 These limits do not apply to proxied TCP or UDP traffic.
 
 Congestion control is adaptive (Quinn's default CUBIC), with unknown receive

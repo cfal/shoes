@@ -1,8 +1,8 @@
 // XUDP frame protocol implementation
 // Protocol-agnostic UDP multiplexing used by VLESS and VMess
 
+use crate::address_codec::{VMESS, parse_name};
 use bytes::{Buf, BufMut, BytesMut};
-use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::address::{Address, NetLocation};
 
@@ -290,93 +290,76 @@ pub(crate) fn decode_frame(
     Ok(Some((metadata, buf.split_to(data_len))))
 }
 
+/// Appends one frame as a client would send it.
+#[cfg(test)]
+pub(crate) fn append_frame(
+    output: &mut BytesMut,
+    session_id: u16,
+    status: SessionStatus,
+    destination: Option<NetLocation>,
+    payload: Option<&[u8]>,
+) {
+    FrameMetadata {
+        session_id,
+        status,
+        option: if payload.is_some() {
+            FrameOption::new().with_data()
+        } else {
+            FrameOption::new()
+        },
+        network: destination.as_ref().map(|_| TargetNetwork::Udp),
+        target: destination,
+    }
+    .encode(output)
+    .unwrap();
+    if let Some(payload) = payload {
+        output.put_u16(payload.len() as u16);
+        output.extend_from_slice(payload);
+    }
+}
+
 /// Encode address to buffer (VLESS address format)
 fn encode_address(buf: &mut BytesMut, address: &Address) -> std::io::Result<()> {
-    match address {
-        Address::Ipv4(v4) => {
-            buf.put_u8(0x01);
-            buf.put_slice(&v4.octets());
-        }
-        Address::Hostname(hostname) => {
-            if hostname.len() > 255 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "hostname too long",
-                ));
-            }
-            buf.put_u8(0x02);
-            buf.put_u8(hostname.len() as u8);
-            buf.put_slice(hostname.as_bytes());
-        }
-        Address::Ipv6(v6) => {
-            buf.put_u8(0x03);
-            buf.put_slice(&v6.octets());
-        }
+    if let Address::Hostname(name) = address
+        && name.len() > 255
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "hostname too long",
+        ));
     }
+    VMESS.put_address(buf, address);
     Ok(())
 }
 
-/// Decode address from buffer (VLESS address format)
 fn decode_address(buf: &mut BytesMut) -> std::io::Result<Address> {
-    if buf.remaining() < 1 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
+    use std::io::{Error, ErrorKind};
+    if buf.is_empty() {
+        return Err(Error::new(
+            ErrorKind::UnexpectedEof,
             "incomplete address type",
         ));
     }
-
-    let addr_type = buf.get_u8();
-    match addr_type {
-        0x01 => {
-            // IPv4
-            if buf.remaining() < 4 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "incomplete IPv4 address",
-                ));
-            }
-            let mut octets = [0u8; 4];
-            buf.copy_to_slice(&mut octets);
-            Ok(Address::Ipv4(Ipv4Addr::from(octets)))
-        }
-        0x02 => {
-            // Hostname
-            if buf.remaining() < 1 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "incomplete hostname length",
-                ));
-            }
-            let len = buf.get_u8() as usize;
-            if buf.remaining() < len {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "incomplete hostname",
-                ));
-            }
-            let hostname_bytes = buf.copy_to_bytes(len);
-            let hostname = std::str::from_utf8(&hostname_bytes)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            Ok(Address::from(hostname)?)
-        }
-        0x03 => {
-            // IPv6
-            if buf.remaining() < 16 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "incomplete IPv6 address",
-                ));
-            }
-            let mut octets = [0u8; 16];
-            buf.copy_to_slice(&mut octets);
-            Ok(Address::Ipv6(Ipv6Addr::from(octets)))
-        }
-        other => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("invalid address type: {}", other),
-        )),
-    }
+    let tag = buf.get_u8();
+    let field = VMESS.field(tag).ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidData,
+            format!("invalid address type: {tag}"),
+        )
+    })?;
+    let mut input = &buf[..];
+    let result = field.take(
+        &mut input,
+        || Error::new(ErrorKind::UnexpectedEof, "incomplete address"),
+        parse_name,
+    );
+    let consumed = buf.len() - input.len();
+    buf.advance(consumed);
+    result
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wire_vectors;

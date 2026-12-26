@@ -10,7 +10,7 @@ use std::{
 use bytes::Bytes;
 use tokio::{io::ReadBuf, sync::mpsc};
 
-use super::{Protocol, hysteria2, session::Generation, tuic};
+use super::{Protocol, session::Generation};
 use crate::{
     address::NetLocation,
     async_stream::{
@@ -20,10 +20,12 @@ use crate::{
     config::quic_client::TuicUdpMode,
     udp_fragments::{MAX_UDP_PAYLOAD, UdpFragments},
 };
+use crate::{hysteria2::client as hysteria2, tuic::client as tuic};
 
 const QUEUE_SIZE: usize = 64;
 
-pub(super) struct Fragment<'a> {
+#[cfg_attr(feature = "fuzzing", derive(Debug, PartialEq))]
+pub(crate) struct Fragment<'a> {
     pub session: u32,
     pub packet: u16,
     pub index: u8,
@@ -318,14 +320,7 @@ impl AsyncShutdownMessage for Association {
         poll_pending(&mut self.pending_shutdown, cx)
     }
 }
-impl AsyncPing for Association {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for Association {}
 impl AsyncMessageStream for Association {}
 
 #[cfg(test)]

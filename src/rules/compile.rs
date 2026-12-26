@@ -29,6 +29,7 @@ pub struct Compiler {
 }
 
 impl Compiler {
+    #[cfg(unix)]
     pub(crate) fn charged_bytes(&self) -> usize {
         self.bytes
     }

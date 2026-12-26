@@ -13,6 +13,7 @@ OPTIONS:
   --no-reload          Disable automatic reloads on file changes
   -V                   Print the short version
   --version            Print version, target, and compiler
+  -h, --help           Print this usage and exit
 
 COMMANDS:
   check <config.yaml>                            Alias for --dry-run
@@ -29,8 +30,9 @@ COMMANDS:
 `generate-vless-encryption` accepts repeated `--auth x25519|mlkem768`,
 `--mode native|xorpub|random`, `--rtt 0rtt|1rtt`, and
 `--lifetime 600s|N-Ms|0s`. See [VLESS encryption](/protocols/vless-encryption/).
-SIGHUP reloads configuration even with `--no-reload`; SIGINT/SIGTERM stop
-listeners without waiting for the TCP reload drain.
+On Unix, SIGHUP reloads configuration even with `--no-reload`, and SIGINT/SIGTERM stop
+listeners without waiting for the TCP reload drain. On Windows, Ctrl-C stops listeners, and
+only file changes reload the configuration.
 
 `check` and `--dry-run` exit with status 0 for valid configuration and 1 for errors. They do not open listeners, create a file watcher, or perform DNS bootstrap networking. Runtime failures such as unavailable bind addresses remain possible after a successful check.
 
@@ -92,8 +94,11 @@ spaces to the data or creating separate records for the fragments.
 The value represents a whole publication, not an update to an existing one.
 Replace or remove the old `td1.` value when updating; merely adding the new value
 alongside it leaves both active. An invalid or expired value makes the lookup
-fail even when another value at the same owner is valid. Generation does not
-enable tendns resolution in Shoes; runtime activation is not available yet.
+fail even when another value at the same owner is valid. Generating a value does
+not turn on resolution in Shoes. Set the same domain and key in
+`global_settings.tendns` to resolve published names.
+
+See [private names (tendns)](/dns/tendns/).
 
 ### Configuration Diagnostics
 

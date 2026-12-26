@@ -94,7 +94,8 @@ See [dependency maintenance](DEPENDENCIES.md) for protected forks, update
 constraints and required integration checks.
 
 Precompiled binaries are available on [GitHub Releases](https://github.com/cfal/shoes/releases)
-for Linux x86_64/aarch64 and macOS Intel/Apple Silicon. Since v0.3.7, releases also include
+for Windows x86_64 (ZIP), Linux x86_64/aarch64 and macOS Intel/Apple Silicon.
+Since v0.3.7, releases also include
 Linux ARMv7 hard-float (`armv7-unknown-linux-gnueabihf` and
 `armv7-unknown-linux-musleabihf`), for CPUs that support 32-bit ARMv7 hard-float
 execution, not ARMv6 devices. GNU builds require a matching glibc userspace;
@@ -108,8 +109,8 @@ is approximately 32 MiB, so check available storage. Validation uses QEMU user
 mode with a 24Kc CPU, not physical
 routers or an OpenWrt kernel; MIPS TUN and independent-peer WireGuard operation
 have not been validated. No MIPS shared library or container image is provided.
-The Tier 3 build uses Rust 1.100.0 with matching `rust-src`, `RUSTC_BOOTSTRAP=1`
-and `-Z build-std`, plus the pinned OpenWrt 25.12.6 GCC 14.3.0/musl 1.2.5
+The Tier 3 build uses Rust 1.100.1 with matching `rust-src`, `RUSTC_BOOTSTRAP=1`
+and `-Z build-std`, plus the pinned OpenWrt 25.12.7 GCC 14.3.0/musl 1.2.5
 toolchain and GCC unwinder adapter in [the release workflow](.github/workflows/build.yml).
 
 Since v0.3.7, releases provide a separate `SHA256SUMS` asset
@@ -132,32 +133,24 @@ cargo install shoes
 ```
 
 GitHub release builds pin `h3` and `h3-quinn` to the
-[`cfal/h3` fork](https://github.com/cfal/h3/tree/90e3013710e35143d1969dc3421f5951fbe49966),
-including the [empty-DATA fix](https://github.com/hyperium/h3/pull/373).
-Empty HTTP/3 DATA frames must not be treated as body EOF; XHTTP uses them for
-idle cancellation probes. The fork also backports
-[bounded frame buffering](https://github.com/hyperium/h3/pull/366): oversized
-buffered frames are rejected from their declared lengths, and unknown-frame
-payloads are skipped incrementally. The fork defaults the local decoded-header
-limit to 64 KiB; callers can set their own limit. DATA payloads remain streamed.
-The workspace patches cover direct and transitive
-dependencies, including DNS over HTTP/3. The experimental zero-copy change in
-[h3 #368](https://github.com/hyperium/h3/pull/368) is not included.
+[`cfal/h3` fork](https://github.com/cfal/h3/tree/0499e8647bf4d95d2658370feadeeea900638502).
+The fork keeps XHTTP's empty DATA probes from ending a body and isolates
+oversized headers to the affected request. DNS over HTTP/3 uses the same
+patches. See the [H3 maintenance notes](DEPENDENCIES.md#h3).
 
-The `blake3` patch pins our [binary-context fork](https://github.com/cfal/BLAKE3/tree/5bd8a7ef060bac222502a449bb89b7bdcdb8ec09)
-for VLESS Encryption's arbitrary-byte derivation contexts. It includes unreleased
-upstream hex-formatting hardening and the earlier alignment and AVX-512 soundness
-fixes. See [fork maintenance notes](DEPENDENCIES.md#blake3) for provenance and
-compatibility requirements.
+The `blake3` patch pins our [binary-context fork](https://github.com/cfal/BLAKE3/tree/965662a46e25fbc2adaffe9891989c08e3d4930d)
+for VLESS Encryption's arbitrary-byte derivation contexts. Its upstream base,
+1.8.9, fixes AVX2 and AVX-512 assembly overreads without changing derived keys.
+See [fork maintenance notes](DEPENDENCIES.md#blake3) for provenance and compatibility requirements.
 
-The `nix` patch pins an [upstream commit](https://github.com/nix-rust/nix/commit/3eae6d68ec6382fef7b38cd58f97458e59a71af9)
-containing [nix #2821](https://github.com/nix-rust/nix/pull/2821) for iOS socket
-compatibility. Retain it until adopting a registry release containing that fix.
+Published nix 0.31.4 and 0.32.0 include the [iOS socket fix](DEPENDENCIES.md#nix);
+no nix workspace patch is needed.
 
-The `smoltcp` patch pins our [rebased TCP recovery fork](https://github.com/cfal/smoltcp/tree/7ef43e497f575cb0340a43e4f414f0f0b8760bf6)
+The `smoltcp` patch pins our [rebased TCP recovery fork](https://github.com/cfal/smoltcp/tree/8b79b32f2f054b0b584cb5b1712f28cd295ec4f8)
 to preserve TCP ACK sequencing during partial retransmission in TUN and WireGuard.
-It tracks unreleased upstream main after 0.14.0, including keepalive cancellation;
-see [fork maintenance notes](DEPENDENCIES.md#smoltcp) for provenance and invariants.
+It tracks unreleased upstream main after 0.14.0, including keepalive cancellation
+and the empty datagram-buffer fix. See [fork maintenance notes](DEPENDENCIES.md#smoltcp)
+for provenance and invariants.
 Retain it until adopting a registry release with equivalent loss-recovery fixes.
 When updating the pin, run the fork's `socket::tcp::test::` regressions with Reno
 and CUBIC enabled, plus shoes' rootless TUN and WireGuard suites.
@@ -186,12 +179,12 @@ This repository does not ship Kotlin wrappers, AARs, or XCFrameworks. Applicatio
 own their platform glue and packaging, including Android `VpnService` or iOS
 Network Extension setup.
 
-For Android, install `cargo-ndk` 4.1.2, set `ANDROID_NDK_HOME` to an installed Android
-NDK, and build the native libraries:
+Android embedding requires API level 24 or newer. Install `cargo-ndk` 4.1.2,
+set `ANDROID_NDK_HOME` to an installed Android NDK, and build the native libraries:
 
 ```sh
 rustup target add aarch64-linux-android armv7-linux-androideabi
-CARGO_BUILD_JOBS=1 cargo ndk -t arm64-v8a -t armeabi-v7a -P 21 -- build --release --lib --locked
+CARGO_BUILD_JOBS=1 cargo ndk -t arm64-v8a -t armeabi-v7a -P 24 -- build --release --lib --locked
 ```
 
 The resulting `target/<target>/release/libshoes.so` files expose the JNI methods

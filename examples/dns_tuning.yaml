@@ -68,8 +68,6 @@
           cipher: aes-128-gcm
           user_id: "b85798ef-e9dc-46a4-9a87-8da4499d36d0"
           h2mux:
-            max_connections: 2
-            min_streams: 4
             padding: true
 
 # DNS group that sends queries through the named tunnel.

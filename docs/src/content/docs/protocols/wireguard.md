@@ -22,10 +22,10 @@ and derive its public key with `wg pubkey`. Never share the private key.
 | `mtu` | Inner IP MTU, default 1408; supported range 1280-1420 |
 | `resource_limits` | [Same fields as TUN](/config/tun/#resource-limits-and-device-framing), with bounded WireGuard defaults |
 
-WireGuard defaults to a 32 MiB TCP memory budget, 256 TCP connections, 1,024
-UDP sessions, 4,096 UDP destinations, 64 destinations per session, and an 8 MiB
-UDP queue. Its TCP buffer size remains 32 KiB. Explicit values override those
-defaults; the TUN limit constraints still apply.
+WireGuard defaults to a 128 MiB TCP memory budget, 128 KiB TCP buffers (32 MiB
+and 32 KiB on iOS), 256 TCP connections, 1,024 UDP sessions, 4,096 UDP
+destinations, 64 destinations per session, and an 8 MiB UDP queue. Explicit
+values override those defaults; the TUN limit constraints still apply.
 
 These fields live inside `protocol`. WireGuard implies UDP; `transport: udp`
 is optional. TCP/QUIC transports and their socket settings are rejected.
@@ -72,10 +72,30 @@ Omit `endpoint` for a peer that initiates toward a directly listening server:
       action: allow
 ```
 
-Peer hostnames are resolved through native
-bootstrap DNS during preparation and refreshed on reload. Direct mode selects
-the first resolved address compatible with the bound socket at startup.
+Peer hostnames are resolved through native bootstrap DNS during preparation and
+refreshed on reload; with `tendns` configured, see below for private-name
+resolution. Direct mode selects the first resolved address compatible with the
+bound socket at startup.
 Authenticated WireGuard roaming can update the active peer address without a reload in direct mode.
+Direct mode also re-resolves a peer's configured hostname when its handshake is
+stale: none completed during the first minute, or at least 180 seconds have
+passed since the last handshake (plus `persistent_keepalive` and a 15-second
+grace period when keepalive is enabled). Checks run with the periodic report and
+back off from 60 to 300 seconds while the peer stays stale. A changed compatible
+address replaces the active endpoint without a reload or socket rebind. Healthy
+peers within that window are never re-resolved, so roamed addresses are
+preserved.
+
+With `global_settings.tendns` configured, peer hostnames from client `address`
+or server `endpoint` can be private names, resolved independently of listener
+`dns` and `default_dns`. Direct-mode stale-handshake checks use tendns, so a
+changed private peer address is found without reload. If a peer's publication
+cannot be read, startup fails or a reload is rejected while keeping the previous
+configuration. On Android and iOS, peer names in `discovery` domains do not
+work, but hex-zone names do.
+
+See [private names (tendns)](/dns/tendns/).
+
 Overlapping allowed prefixes between different peers, duplicate keys, and
 self-peering are rejected. Assign each client distinct tunnel addresses.
 
@@ -83,7 +103,14 @@ The server `address` must be one literal UDP socket address with a nonzero port,
 not a hostname, port range, or Unix socket path. `0.0.0.0:51820` listens only on IPv4;
 `[::]:51820` uses a dual-stack socket where supported. Direct clients bind an
 ephemeral dual-stack wildcard, with IPv4 fallback when IPv6 is unavailable.
-Outer sockets retain mobile socket protection and interface binding. Optional
+Outer sockets retain mobile socket protection and interface binding. Each direct
+socket requests `global_settings.wireguard_socket_buffer` for its receive buffer
+(4 MiB by default) and caps its requested send buffer at `min(wireguard_socket_buffer, 128 KiB)`
+to reduce unpaced bursts into host link qdiscs; lower `wireguard_socket_buffer` on
+memory-constrained routers. The OS can grant less. See [global settings](/config/global-settings/#buffers-and-reload).
+Linux and Android send and receive outer datagrams in batches of up to 64 and
+skip empty or oversized datagrams there. Transient receive errors, such as
+`ENOBUFS`, are retried without stopping the endpoint. Optional
 `bind_interface` belongs at the client-config level for clients and inside
 `protocol` for servers; Linux/Android/Fuchsia support it. No OS interface,
 route, firewall rule, or NAT rule is created.
@@ -157,16 +184,19 @@ outbound inner flow needs one.
 
 Detoured destinations are fixed for the configuration generation. Their message
 streams do not expose source addresses, so arbitrary peer address roaming is not
-supported. Peer hostname changes require reload. Peer and outer-proxy bootstrap
-use native DNS independently of routed DNS and the server's `dns`. Ensure host DNS and
-host routes do not themselves require the tunnel being established.
+supported. Unlike direct mode, detoured peer hostname changes require reload.
+Without `tendns`, peer and outer-proxy bootstrap use native DNS independently of
+routed DNS and the server's `dns`. With `tendns` configured, outer proxy hostnames
+in `peer_client_chain` can be private names too and are resolved with the same
+private-name policy as peer hostnames. Ensure host DNS and host routes do not
+themselves require the tunnel being established.
 
 Outer connect and blocked-write attempts time out after 10 seconds. Failed streams
 retry with backoff from 250 ms to 10 seconds, never falling back to direct UDP.
 Offline/overflow packets are dropped rather than indefinitely buffered; WireGuard
 and inner TCP perform their normal retries. Use `persistent_keepalive` to maintain
 idle proxy UDP mappings. Silent blackholes without stream errors remain UDP loss.
-Queues hold at most 64 packets per destination and 64 aggregate received packets,
+Queues hold at most 256 packets per destination and 256 aggregate received packets,
 with a 2048-byte outer datagram limit, above the supported inner MTU plus WireGuard
 overhead. Shutdown waits for workers to release their associations.
 
@@ -196,8 +226,8 @@ does not tunnel the application's default native DNS. Explicit TCP DNS,
 DoT, and DoH client chains may use WireGuard with a literal upstream IP.
 Use `server_name` for TLS authentication where needed. UDP DNS, HTTP/3 DNS,
 hostname upstreams on WireGuard chains, and bootstrap dependencies on
-WireGuard-routed DNS groups are rejected. Endpoint bootstrap itself is native
-DNS, not DNS through the not-yet-active tunnel.
+WireGuard-routed DNS groups are rejected. Endpoint bootstrap uses the peer
+resolver above, not DNS through the not-yet-active tunnel.
 
 This is TCP/UDP proxying, not arbitrary IP routing. Remote destinations see
 the gateway's outgoing proxy connection, not the original client's source
@@ -207,7 +237,9 @@ peer-to-peer IP forwarding, WARP reserved bytes, and
 wg-quick import are not implemented.
 
 Fragmented input and unsupported IPv6 extension chains are dropped before
-transport parsing. TCP advertises an MSS derived from the MTU. Outbound UDP
+transport parsing. TCP advertises an MSS derived from the MTU, sends RFC 7323
+timestamps when the peer supports them, uses a 200 ms minimum retransmission
+timeout, and starts each stack's ephemeral ports at a random offset. Outbound UDP
 writes larger than MTU minus 28 bytes (IPv4) or 48 bytes (IPv6) are dropped and
 counted without closing the flow; they are never truncated. UDP queue-budget
 exhaustion also drops individual writes. At MTU 1408 the payload limits are 1380 and 1360
@@ -218,31 +250,81 @@ Packets received from a peer above the local MTU are also dropped. Configure
 matching MTUs on both sides, including peers whose default is 1420 rather than
 shoes' 1408; TCP MSS negotiation does not protect UDP traffic.
 
-Default admission limits are 256 TCP connections, 32 KiB TCP buffers, a
-32 MiB TCP buffer budget, 1024 UDP sessions, 4096 UDP destinations, 64
+Default admission limits are 256 TCP connections, 128 KiB TCP buffers, a
+128 MiB TCP buffer budget (32 KiB buffers and a 32 MiB budget on iOS),
+1024 UDP sessions, 4096 UDP destinations, 64
 destinations per inbound UDP session, and 8 MiB queued UDP payloads.
 UDP forwarding and outbound associations have separate bounded pools.
+Each outbound UDP flow queues up to 128 replies and eight outgoing datagrams
+within the device byte budget. A full send queue backpressures the writer.
 Missing or null limit fields use WireGuard defaults rather than the unlimited
-TUN defaults. Stack packet and command queues are bounded at 64; inbound UDP
-session and destination upload queues are bounded at 128 and drop when full.
+TUN defaults. The stack output queue uses a 2,048-packet FQ-CoDel scheduler that hashes five-tuples
+into flow buckets; input, inbound UDP forwarding and reply, and command queues hold
+256 each. New and sparse flows are served ahead of backlogged bulk flows, sustained
+per-bucket queuing triggers single-packet CoDel drops on data segments (exempting
+TCP `SYN`, `FIN`, `RST`, and pure ACKs), and capacity overflow evicts from the largest
+queued bucket (preferring non-exempt data packets). On direct sockets, outer UDP write
+congestion gates transfer into GotaTun so excess packets remain in the FQ-CoDel queue
+rather than filling internal FIFOs.
+Inbound UDP session and destination upload queues are bounded at 128 and drop when full.
 Inbound UDP replies wait for bounded forwarding queue capacity; a destination
 closes if response-queue space remains unavailable for 30 seconds. These budgets
 cover modeled shoes-owned state, not total process RSS or all GotaTun state.
 
 The TCP buffers bound the advertised receive window and in-flight data across
-the tunnel. A 32 KiB window limits a single flow to roughly 5 Mbit/s at 50 ms RTT
-or 2.6 Mbit/s at 100 ms RTT, before other bottlenecks. For higher-bandwidth,
-higher-latency links, set `resource_limits.tcp_buffer_size` to, for example,
-262144 (256 KiB). Four buffers are budgeted per flow, so retaining 256 connections
-at that size also requires `tcp_memory_bytes: 268435456` (256 MiB); the default
-32 MiB budget would admit only 32 connections. Tune against measured RTT,
-throughput, and available memory rather than increasing buffers unconditionally.
+the tunnel. A 128 KiB window limits a single flow to roughly 21 Mbit/s at 50 ms RTT
+or 10.5 Mbit/s at 100 ms RTT, before other bottlenecks (a 32 KiB window on iOS
+limits a single flow to roughly 5 Mbit/s at 50 ms RTT or 2.6 Mbit/s at 100 ms RTT).
+For higher-bandwidth, higher-latency links, set `resource_limits.tcp_buffer_size`
+to, for example, 262144 (256 KiB). Four buffers are budgeted per flow, so retaining
+256 connections at that size also requires `tcp_memory_bytes: 268435456` (256 MiB);
+the default 128 MiB budget admits 128 connections at 256 KiB (32 on iOS). If you set
+`tcp_memory_bytes` without `tcp_buffer_size` on non-iOS platforms, remember that the
+128 KiB default budgets 512 KiB per flow (a 32 MiB budget admits 64 flows unless
+`tcp_buffer_size: 32768` is set explicitly). Tune against measured RTT, throughput,
+and available memory rather than increasing buffers unconditionally.
 
-Periodic logs report endpoint flow/drop counts and each peer's public key,
-handshake age, and byte counters. Private keys and PSKs are redacted.
+Periodic logs report endpoint flow counts and each peer's public key, handshake
+age, and byte counters. Drop counts appear as total `packet_drops` plus causes:
+`output_drops` for stack output queue congestion or overflow drops, `mtu_drops` for packets above the
+MTU, `invalid_drops` for malformed or unsupported packets, `udp_drops` for UDP
+queue losses, and `detour_drops` for peer chain losses. The breakdown of `udp_drops`
+distinguishes outbound flow reply queues (`udp_rx_full`, `udp_rx_closed`), byte
+budget exhaustion (`udp_rx_budget`, `udp_tx_budget`), and the inbound forwarding
+channel (`udp_inbound_full`, `udp_inbound_closed`). It excludes kernel socket drops.
+The shutdown log repeats these counters. Private keys and PSKs are redacted.
 
-Preparation failures retain the old configuration. Reload activation stops
-existing tunnel flows and rebuilds endpoints; sessions are not migrated.
+The periodic endpoint log also reports cumulative TCP counters. They survive
+reloads that retain the device and reset when the device is replaced. Each
+counter is read independently, so totals can differ briefly during a sample.
+
+- `logical` counts outbound TCP connection requests on an active endpoint,
+  including address resolution. Each request can try several addresses but ends
+  once in `logical_ok`, `logical_error`, or `logical_cancel` (caller dropped).
+- `race_timeout` counts address attempts that reached the 10-second deadline
+  when several addresses were available. `race_lost` counts pending attempts
+  cancelled when another address succeeded. Both can occur on a successful request.
+- `tcp_expired` counts outbound handshakes that expired in the TCP stack.
+  The caller's own 30-second timer can expire first.
+- At the connection limit, `tcp_limit_deferred` counts outbound address attempts
+  given a cleanup pass and `tcp_limit_rejected` counts attempts refused.
+  A deferred attempt can still be rejected.
+- When a SYN-ACK matches an outbound socket in `SYN-SENT`, it counts toward
+  `synack_established` if processing it moves the socket to `ESTABLISHED`
+  and `synack_ignored` otherwise. All other matches count toward `synack_late`,
+  including duplicates on established connections. `synack_unmatched` means
+  no socket matched.
+
+Use the logical outcomes to measure request failures. Adding packet, attempt
+or stack events to those outcomes would double-count some requests.
+
+Preparation failures retain the old configuration. On automatic reloads, direct
+outbound clients retain their sockets, sessions and active tunnel flows when
+device settings, resolved peer addresses, global limits and bootstrap DNS
+guards match; a device with a peer hostname also requires an unchanged
+private-name policy. Inbound and detoured devices restart with the new policy.
+Changed and removed devices close their flows. Underlay resets and explicit
+SIGHUP reloads restart all devices, including clients with stale sessions.
 Bind failures during activation trigger rollback to the previous configuration,
 but disconnected tunnel sessions are not restored. If rollback fails, shoes
 exits with status 1. Shutdown waits for buffered UDP tasks to release their

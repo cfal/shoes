@@ -1,5 +1,6 @@
 use super::*;
 use rustls::{ClientConnection, HandshakeKind, NamedGroup, ServerConnection};
+use shoes_test_support::HANG_LIMIT;
 use std::io::{Read, Write};
 
 fn configured_groups(names: &str) -> TlsKeyExchangeGroups {
@@ -191,6 +192,28 @@ fn explicit_order_hello_retry_and_classical_fallback() {
 }
 
 #[test]
+fn ordinary_tls_offers_hybrid_and_p384_before_retrying_x25519() {
+    for (server_groups, group, kind) in [
+        ("", NamedGroup::X25519MLKEM768, HandshakeKind::Full),
+        (
+            "X25519, SecP384r1",
+            NamedGroup::secp384r1,
+            HandshakeKind::Full,
+        ),
+        (
+            "X25519",
+            NamedGroup::X25519,
+            HandshakeKind::FullWithHelloRetryRequest,
+        ),
+    ] {
+        let (client, server) = configs("", server_groups);
+        let (client, server) = handshake(Arc::new(client), Arc::new(server)).unwrap();
+        assert_group(&client, &server, group);
+        assert_eq!(client.handshake_kind(), Some(kind));
+    }
+}
+
+#[test]
 fn provider_selection_is_local_and_ordered() {
     let original: Vec<_> = get_crypto_provider()
         .kx_groups
@@ -319,7 +342,7 @@ fn default_and_mixed_lists_preserve_tls12_compatibility() {
 async fn crypto_stream_handles_fragmented_hybrid_handshakes() {
     use crate::crypto::{CryptoTlsStream, TlsConnection, TlsReadMode};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for name in ["X25519MLKEM768", "SecP256r1MLKEM768"] {
             let (client, mut server) = configs(name, name);
             // Keep this tiny duplex focused on handshake fragmentation, not post-handshake tickets.
@@ -352,7 +375,7 @@ async fn crypto_stream_handles_fragmented_hybrid_handshakes() {
 
 #[tokio::test]
 async fn quic_hybrid_data_and_disjoint_group_rejection() {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for (client_name, server_name, success) in [
             ("X25519MLKEM768", "X25519MLKEM768", true),
             ("SecP256r1MLKEM768", "SecP256r1MLKEM768", true),

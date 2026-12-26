@@ -5,6 +5,7 @@ use super::*;
 use crate::vless::encryption::{
     ClientEncryption, EncryptionStream, ServerEncryption, tests::fixture_pair,
 };
+use shoes_test_support::HANG_LIMIT;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     time::{Duration, timeout},
@@ -18,7 +19,7 @@ async fn pair(
     resumed: bool,
 ) -> (NativeVision, NativeVision) {
     let (a, b) = tokio::io::duplex(65536);
-    let (a, b) = timeout(Duration::from_secs(3), async {
+    let (a, b) = timeout(HANG_LIMIT, async {
         tokio::join!(
             async {
                 let mut stream = client.handshake(a).await?;
@@ -84,7 +85,8 @@ async fn native_fresh_and_resumed_direct_decisions_preserve_both_directions() {
 
 #[tokio::test]
 async fn native_fragmented_records_preserve_direct_decisions_and_coalesced_tails() {
-    timeout(Duration::from_secs(60), async {
+    // Runs more than a thousand handshakes, which take a minute on slow CI runners.
+    timeout(Duration::from_secs(240), async {
         for mode in ["native", "xorpub", "random"] {
             for cipher in [0x1301, 0x1305] {
                 let hello = server_hello(cipher, 32, TLS13_VERSION);

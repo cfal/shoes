@@ -1,6 +1,7 @@
+use crate::config::resolved::{ResolvedClientChain, ResolvedDnsConfig, ResolvedRuleConfig};
+#[cfg(unix)]
 use crate::config::resolved::{
-    ResolvedClientChain, ResolvedDnsConfig, ResolvedRuleConfig, ResolvedServerConfig,
-    ResolvedWireguardClientConfig, ResolvedWireguardServerConfig,
+    ResolvedServerConfig, ResolvedWireguardClientConfig, ResolvedWireguardServerConfig,
 };
 #[cfg(unix)]
 use std::collections::HashSet;
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{ClientChain, tun::TunResourceLimits};
 use crate::option_util::NoneOrSome;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WireguardKey(pub [u8; 32]);
 
 impl fmt::Debug for WireguardKey {
@@ -41,7 +42,7 @@ impl<'de> Deserialize<'de> for WireguardKey {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireguardPeer {
     pub public_key: WireguardKey,
@@ -86,7 +87,7 @@ pub struct WireguardDeviceConfig {
     pub resource_limits: TunResourceLimits,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct WireguardClientRecord<C> {
     pub private_key: WireguardKey,
@@ -138,9 +139,19 @@ fn default_allowed_ips() -> Vec<String> {
     vec!["0.0.0.0/0".into(), "::/0".into()]
 }
 
+#[cfg(target_os = "ios")]
+const DEFAULT_TCP_BUFFER_SIZE: usize = 32 * 1024;
+#[cfg(not(target_os = "ios"))]
+const DEFAULT_TCP_BUFFER_SIZE: usize = 128 * 1024;
+
+#[cfg(target_os = "ios")]
+const DEFAULT_TCP_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(not(target_os = "ios"))]
+const DEFAULT_TCP_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+
 fn default_resource_limits() -> TunResourceLimits {
     TunResourceLimits {
-        tcp_buffer_size: 32 * 1024,
+        tcp_buffer_size: DEFAULT_TCP_BUFFER_SIZE,
         ..Default::default()
     }
 }
@@ -157,6 +168,7 @@ fn deserialize_resource_limits<'de, D: serde::Deserializer<'de>>(
         .map_err(serde::de::Error::custom)
 }
 
+#[cfg(unix)]
 impl ResolvedWireguardClientConfig {
     pub(crate) fn device(
         &self,
@@ -241,6 +253,7 @@ impl<C> WireguardServerRecord<C> {
         rules_empty: bool,
     ) -> io::Result<()> {
         DeviceValidation {
+            #[cfg(unix)]
             private_key: &self.private_key,
             addresses: &self.addresses,
             peers: &self.peers,
@@ -255,6 +268,7 @@ impl<C> WireguardServerRecord<C> {
     }
 }
 
+#[cfg(unix)]
 impl ResolvedWireguardServerConfig {
     pub(crate) fn device(
         &self,
@@ -301,6 +315,7 @@ impl WireguardDeviceConfig {
 
     pub fn validate(&self) -> io::Result<()> {
         DeviceValidation {
+            #[cfg(unix)]
             private_key: &self.private_key,
             addresses: &self.addresses,
             peers: &self.peers,
@@ -319,6 +334,7 @@ impl WireguardDeviceConfig {
 }
 
 struct DeviceValidation<'a> {
+    #[cfg(unix)]
     private_key: &'a WireguardKey,
     addresses: &'a [String],
     peers: &'a [WireguardPeer],
@@ -442,7 +458,7 @@ impl DeviceValidation<'_> {
 }
 
 #[cfg(unix)]
-fn can_reach_endpoint(listen: Option<SocketAddr>, endpoint: SocketAddr) -> bool {
+pub(crate) fn can_reach_endpoint(listen: Option<SocketAddr>, endpoint: SocketAddr) -> bool {
     listen.is_none_or(|listen| {
         let listen_ip = listen.ip().to_canonical();
         let endpoint_ip = endpoint.ip().to_canonical();
@@ -453,7 +469,9 @@ fn can_reach_endpoint(listen: Option<SocketAddr>, endpoint: SocketAddr) -> bool 
 
 pub(crate) fn device_limits(resource_limits: &TunResourceLimits) -> TunResourceLimits {
     let mut limits = resource_limits.clone();
-    limits.tcp_memory_bytes.get_or_insert(32 * 1024 * 1024);
+    limits
+        .tcp_memory_bytes
+        .get_or_insert(DEFAULT_TCP_MEMORY_BYTES);
     limits.max_tcp_connections.get_or_insert(256);
     limits.max_udp_sessions.get_or_insert(1024);
     limits.max_udp_destinations.get_or_insert(4096);
@@ -476,6 +494,7 @@ impl<C> WireguardClientRecord<C> {
             persistent_keepalive: self.persistent_keepalive,
         };
         DeviceValidation {
+            #[cfg(unix)]
             private_key: &self.private_key,
             addresses: &self.addresses,
             peers: &[peer],
@@ -498,12 +517,27 @@ mod tests {
     fn wireguard_buffer_defaults_preserve_admission_and_explicit_overrides() {
         use serde_json::json;
 
+        #[cfg(target_os = "ios")]
+        let (expected_buf, larger_buf, larger_conns, mem_32m_conns) = (32768, 131072, 64, 256);
+        #[cfg(not(target_os = "ios"))]
+        let (expected_buf, larger_buf, larger_conns, mem_32m_conns) = (131072, 262144, 128, 64);
+
         for server in [false, true] {
             for (limits, buffer, connections) in [
-                (None, 32768, 256),
-                (Some(json!({})), 32768, 256),
-                (Some(json!({"max_tcp_connections": 17})), 32768, 17),
-                (Some(json!({"tcp_buffer_size": 131072})), 131072, 64),
+                (None, expected_buf, 256),
+                (Some(json!({})), expected_buf, 256),
+                (Some(json!({"max_tcp_connections": 17})), expected_buf, 17),
+                (
+                    Some(json!({"tcp_memory_bytes": 33554432})),
+                    expected_buf,
+                    mem_32m_conns,
+                ),
+                (Some(json!({"tcp_buffer_size": 32768})), 32768, 256),
+                (
+                    Some(json!({"tcp_buffer_size": larger_buf})),
+                    larger_buf,
+                    larger_conns,
+                ),
                 (
                     Some(json!({"tcp_buffer_size": 262144, "tcp_memory_bytes": 268435456})),
                     262144,

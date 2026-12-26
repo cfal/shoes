@@ -1,6 +1,11 @@
 use super::{driver::PacketStack, udp::UdpConnection};
 use crate::{async_stream::*, config::tun::TunResourceLimits};
-use std::{io, net::SocketAddr, time::Duration};
+use shoes_test_support::HANG_LIMIT;
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     task::JoinSet,
@@ -22,6 +27,7 @@ fn stack(inbound: bool, ip: &str) -> PacketStack {
     )
     .unwrap()
 }
+/// Forwards packets directly between two stacks.
 fn bridge(left: &mut PacketStack, right: &mut PacketStack) -> JoinSet<()> {
     let mut tasks = JoinSet::new();
     for (mut input, output, wake) in [
@@ -47,6 +53,12 @@ fn bridge(left: &mut PacketStack, right: &mut PacketStack) -> JoinSet<()> {
     }
     tasks
 }
+/// Returns the port the stack allocates next; stacks start their port cursor at random.
+async fn next_udp_port(stack: &PacketStack, target: SocketAddr) -> u16 {
+    let probe = stack.handle.open_udp(target).await.unwrap();
+    let port = probe.control.lock().local.port();
+    if port == u16::MAX { 49152 } else { port + 1 }
+}
 async fn write_udp(stream: &mut UdpConnection, bytes: &[u8]) -> io::Result<()> {
     futures::future::poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_write_message(cx, bytes))
         .await
@@ -61,7 +73,7 @@ async fn read_udp(stream: &mut UdpConnection) -> io::Result<Vec<u8>> {
 
 #[tokio::test]
 async fn tcp_half_close_preserves_reply_and_large_transfer() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut client = stack(false, "10.77.0.2");
         let mut server = stack(true, "10.77.0.1");
         let mut tasks = bridge(&mut client, &mut server);
@@ -92,15 +104,20 @@ async fn tcp_half_close_preserves_reply_and_large_transfer() {
 #[tokio::test]
 async fn udp_empty_datagrams_boundaries_mtu_and_shutdown() {
     for (local, remote) in [("10.77.0.2", "10.77.0.1"), ("fd77::2", "fd77::1")] {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let mut client = stack(false, local);
             let mut server = stack(false, remote);
             let _bridge = bridge(&mut client, &mut server);
-            let target = SocketAddr::new(remote.parse().unwrap(), 49152);
+            let local: IpAddr = local.parse().unwrap();
+            let remote: IpAddr = remote.parse().unwrap();
+            let client_port = next_udp_port(&client, SocketAddr::new(remote, 53)).await;
+            let server_port = next_udp_port(&server, SocketAddr::new(local, 53)).await;
+            let target = SocketAddr::new(remote, server_port);
             let mut outbound = client.handle.open_udp(target).await.unwrap();
+            assert_eq!(outbound.control.lock().local.port(), client_port);
             let mut reverse = server
                 .handle
-                .open_udp(SocketAddr::new(local.parse().unwrap(), 49152))
+                .open_udp(SocketAddr::new(local, client_port))
                 .await
                 .unwrap();
             for data in [&b"one"[..], &b""[..], &b"three"[..]] {
@@ -110,12 +127,25 @@ async fn udp_empty_datagrams_boundaries_mtu_and_shutdown() {
                 assert_eq!(read_udp(&mut outbound).await.unwrap(), data);
             }
             write_udp(&mut outbound, &[0; 1408]).await.unwrap();
-            assert_eq!(client.drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!(
+                client
+                    .drops
+                    .mtu_exceeded
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
             write_udp(&mut outbound, b"after oversize").await.unwrap();
             assert_eq!(read_udp(&mut reverse).await.unwrap(), b"after oversize");
             let permit = outbound.control.lock().budget.acquire(65535).unwrap();
             write_udp(&mut outbound, b"over budget").await.unwrap();
-            assert_eq!(client.drops.load(std::sync::atomic::Ordering::Relaxed), 2);
+            assert_eq!(
+                client
+                    .drops
+                    .udp_tx_budget
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+            assert_eq!(client.drops.total(), 2);
             drop(permit);
             write_udp(&mut outbound, b"after budget").await.unwrap();
             assert_eq!(read_udp(&mut reverse).await.unwrap(), b"after budget");
@@ -142,10 +172,10 @@ async fn canceled_connects_release_admission_and_stopped_handles_fail() {
         );
     }
     let mut server = stack(true, "10.77.0.1");
-    while client.output.as_mut().unwrap().try_recv().is_ok() {}
+    while client.output.as_mut().unwrap().try_recv().is_some() {}
     let _bridge = bridge(&mut client, &mut server);
     let stream = tokio::time::timeout(
-        Duration::from_secs(2),
+        HANG_LIMIT,
         client.handle.connect("10.77.0.1:80".parse().unwrap()),
     )
     .await
@@ -184,35 +214,42 @@ fn shutdown_during_wake_acknowledgment_never_parks_the_worker() {
         }
         sent.send(()).unwrap();
     });
-    received.recv_timeout(Duration::from_secs(5)).unwrap();
+    received.recv_timeout(HANG_LIMIT).unwrap();
+}
+
+fn queue_udp_reply(stack: &PacketStack, remote: SocketAddr, local: SocketAddr, data: &[u8]) {
+    let packet = crate::tun::udp_handler::build_udp_packet(data, remote, local).unwrap();
+    stack.input.try_send(packet).unwrap();
 }
 
 #[tokio::test]
-async fn udp_receive_saturation_is_bounded_and_counted() {
+async fn udp_receive_bursts_are_bounded_ordered_and_isolated() {
     use std::sync::atomic::Ordering;
 
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let stack = stack(false, "10.77.0.2");
         let remote = "10.77.0.1:53".parse().unwrap();
         let mut stream = stack.handle.open_udp(remote).await.unwrap();
         let local = stream.control.lock().local;
-        for byte in 0..32 {
-            stack
-                .input
-                .send(crate::tun::udp_handler::build_udp_packet(&[byte], remote, local).unwrap())
-                .await
-                .unwrap();
-            stack.handle.wake.notify();
+        let mut other = stack.handle.open_udp(remote).await.unwrap();
+        let other_local = other.control.lock().local;
+        for byte in 0..144 {
+            queue_udp_reply(&stack, remote, local, &[byte]);
         }
-        while stack.drops.load(Ordering::Relaxed) != 24
-            || stack.counts.outbound_udp.load(Ordering::Relaxed) != 1
-        {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(stack.counts.outbound_udp.load(Ordering::Relaxed), 1);
-        for byte in 0..8 {
+        // The other flow is a FIFO barrier: the entire burst arrived before we read it.
+        queue_udp_reply(&stack, remote, other_local, &[200]);
+        stack.handle.wake.notify();
+        assert_eq!(read_udp(&mut other).await.unwrap(), [200]);
+        assert_eq!(stack.drops.total(), 16);
+        assert_eq!(stack.drops.udp_rx_full.load(Ordering::Relaxed), 16);
+        for byte in 0..128 {
             assert_eq!(read_udp(&mut stream).await.unwrap(), [byte]);
         }
+        queue_udp_reply(&stack, remote, local, &[201]);
+        stack.handle.wake.notify();
+        assert_eq!(read_udp(&mut stream).await.unwrap(), [201]);
+        assert_eq!(stack.drops.total(), 16);
+        drop(other);
         drop(stream);
         while stack.counts.outbound_udp.load(Ordering::Relaxed) != 0 {
             tokio::task::yield_now().await;
@@ -227,8 +264,89 @@ async fn udp_receive_saturation_is_bounded_and_counted() {
 }
 
 #[tokio::test]
+async fn udp_receive_budget_is_shared_and_recovers_on_read_and_close() {
+    use std::sync::atomic::Ordering;
+
+    const BUDGET: usize = 65535;
+    const BURST: usize = 50;
+    const PAYLOAD: usize = 1300;
+    const REMAINING: usize = BUDGET - BURST * PAYLOAD;
+
+    tokio::time::timeout(HANG_LIMIT, async {
+        let stack = stack(false, "10.77.0.2");
+        let remote = "10.77.0.1:53".parse().unwrap();
+        let mut first = stack.handle.open_udp(remote).await.unwrap();
+        let mut second = stack.handle.open_udp(remote).await.unwrap();
+        let budget = first.control.lock().budget.clone();
+        let first_local = first.control.lock().local;
+        let second_local = second.control.lock().local;
+        for _ in 0..BURST {
+            queue_udp_reply(&stack, remote, first_local, &[1; PAYLOAD]);
+        }
+        queue_udp_reply(&stack, remote, second_local, &[2; REMAINING + 1]);
+        queue_udp_reply(&stack, remote, second_local, &[3; REMAINING]);
+        stack.handle.wake.notify();
+        assert_eq!(read_udp(&mut second).await.unwrap(), [3; REMAINING]);
+        assert_eq!(stack.drops.udp_rx_budget.load(Ordering::Relaxed), 1);
+        assert_eq!(budget.snapshot().peak, BUDGET);
+        assert_eq!(budget.available_permits(), REMAINING);
+
+        assert_eq!(read_udp(&mut first).await.unwrap(), [1; PAYLOAD]);
+        queue_udp_reply(&stack, remote, second_local, &[4; PAYLOAD]);
+        stack.handle.wake.notify();
+        assert_eq!(read_udp(&mut second).await.unwrap(), [4; PAYLOAD]);
+        drop(first);
+        assert_eq!(budget.available_permits(), BUDGET);
+        assert_eq!(stack.drops.total(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn udp_send_queue_backpressures_after_eight_and_close_releases_budget() {
+    use super::{packet::PacketBuffer, udp::UdpControl, wake::Wake};
+    use futures::FutureExt;
+    use std::sync::{Arc, atomic::Ordering};
+
+    let (wake, _receiver) = Wake::new().unwrap();
+    let budget = Arc::new(crate::resources::Budget::new(Some(65535)));
+    let mut stream = UdpConnection {
+        control: Arc::new(parking_lot::Mutex::new(UdpControl {
+            local: "10.77.0.2:1000".parse().unwrap(),
+            remote: "10.77.0.1:53".parse().unwrap(),
+            incoming: Default::default(),
+            outgoing: Default::default(),
+            reader: None,
+            writer: None,
+            closed: false,
+            budget: budget.clone(),
+        })),
+        wake,
+        mtu: 1408,
+        drops: Default::default(),
+    };
+    for _ in 0..8 {
+        write_udp(&mut stream, b"a")
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+    }
+    assert!(write_udp(&mut stream, b"b").now_or_never().is_none());
+    assert_eq!(budget.snapshot().active, 8 * 29);
+    assert_eq!(stream.drops.total(), 0);
+    let mut control = stream.control.lock();
+    assert!(control.writer.is_some());
+    control.close();
+    assert_eq!(budget.snapshot().active, 0);
+    control.receive(PacketBuffer::copy_from_slice(b"late"), &stream.drops);
+    assert_eq!(stream.drops.udp_rx_closed.load(Ordering::Relaxed), 1);
+    assert_eq!(stream.drops.total(), 1);
+}
+
+#[tokio::test]
 async fn udp_admission_and_remote_tuple_isolation() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut stack = stack(false, "10.77.0.2");
         let remote: SocketAddr = "10.77.0.1:53".parse().unwrap();
         let mut streams = Vec::new();
@@ -276,7 +394,7 @@ async fn udp_admission_and_remote_tuple_isolation() {
 
 #[tokio::test]
 async fn udp_drop_releases_each_admission_limit_without_retrying() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for (sessions, destinations) in [(Some(1), None), (None, Some(1)), (Some(1), Some(1))] {
             let stack = PacketStack::new(
                 vec!["10.77.0.2".parse().unwrap()],
@@ -300,4 +418,16 @@ async fn udp_drop_releases_each_admission_limit_without_retrying() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn tcp_timestamp_ms_advances_monotonically() {
+    let first = super::tcp_timestamp_ms();
+    std::thread::sleep(Duration::from_millis(5));
+    let second = super::tcp_timestamp_ms();
+    let delta = second.wrapping_sub(first);
+    assert!(
+        (2..5_000).contains(&delta),
+        "expected monotonic millisecond advance, got delta={delta} ({first} -> {second})"
+    );
 }

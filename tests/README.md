@@ -39,6 +39,10 @@ which requires exactly one passing child test, not just exit status zero. Custom
 namespace or environment launchers can use `assert_one_test_passed` on their
 captured output. Empty-filter and failed-child regressions exercise the guard.
 
+Use `shoes_test_support::HANG_LIMIT` for waits that only need to be stopped when a
+test hangs. Give a wait its own limit when time is part of the checked behavior, or
+when a shorter timeout of Shoes or a peer would also end it.
+
 `test_local_server` and `test_local_server_streaming` reject HTTP error responses. Use
 `test_http_with_options` for intentional error-status assertions, and
 `test_local_server_streaming_verified` for bulk-transfer correctness rather than
@@ -83,7 +87,7 @@ cargo test --locked --lib vless::vless_message_stream::tests::
 | `reality_interop` | `optional-peer-tests` | Pinned Xray and local TLS camouflage endpoints. |
 | `vless_encryption_interop` | `optional-peer-tests` | Pinned Xray, Mihomo, and sing-box; see the [fixture guide](fixtures/vless_encryption/README.md). |
 | `external_network` | `external-network-tests` | Internet access and sing-box for DNS, external REALITY, and proxy cases. |
-| `privileged` | `privileged-tests` | Select a case explicitly. Kernel TUN needs Linux, `/dev/net/tun`, `ip`, IPv6 loopback, and passwordless sudo. Kernel WireGuard also needs `wg` and namespace tools. Native Naive cases have separate binary, libcronet, and CA prerequisites. |
+| `privileged` | `privileged-tests` | Select a case explicitly. Kernel TUN needs Linux, `/dev/net/tun`, `ip`, IPv6 loopback, and passwordless sudo. Kernel WireGuard also needs `wg`, `tc` (`sch_tbf` and `sch_netem`), and namespace tools. Native Naive cases have separate binary, libcronet, and CA prerequisites. |
 | `stress` | `stress-tests` | Sustained traffic and benchmarks; some cases are ignored and require explicit selection. |
 
 Examples:
@@ -153,7 +157,7 @@ peers must deliver server-first data and clean EOF after the acknowledged exchan
 ## Measuring Coverage
 
 The manual `Advisory verification evidence` workflow collects Linux unit/process
-coverage with Rust 1.99.1, `llvm-tools-preview`, and `cargo-llvm-cov` 0.9.1. It has
+coverage with Rust 1.99.1, `llvm-tools-preview`, and `cargo-llvm-cov` 0.9.4. It has
 no percentage gate. `smoke` selects one rule-loader unit test and one process
 test that verifies a child actually flushes a nonempty LLVM profile. `full` runs
 the library and process-contract suites, without optional features. Each command
@@ -168,7 +172,7 @@ In the recommendation batch VM, hold the shared foreground build lock around the
 entire script and use its dedicated target, as specified in `EXECUTION_RULES.md`.
 The script uses a fresh, named coverage target under `CARGO_TARGET_DIR`, refuses
 reuse, and never cleans shared artifacts. Tool installation, if needed, is
-`cargo install cargo-llvm-cov --version 0.9.1 --locked`; do not install another
+`cargo install cargo-llvm-cov --version 0.9.4 --locked`; do not install another
 toolchain just to manufacture local success evidence.
 
 The output retains test logs, commands, toolchain and skip information, LCOV,

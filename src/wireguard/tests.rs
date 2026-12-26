@@ -1,7 +1,9 @@
 use super::test_support as config;
 use super::*;
 use crate::async_stream::{AsyncReadMessage, AsyncWriteMessage};
+use crate::resolver::NativeResolver;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use shoes_test_support::HANG_LIMIT;
 use std::{pin::Pin, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, ReadBuf},
@@ -142,6 +144,204 @@ async fn reconnect_resolves_peers_again_and_retries_without_replacing_connectors
     ));
 }
 
+#[tokio::test]
+async fn stale_hostname_refresh_preserves_healthy_roaming() {
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug)]
+    struct Answer {
+        address: Mutex<SocketAddr>,
+        calls: AtomicUsize,
+    }
+    impl Resolver for Answer {
+        fn resolve_location(&self, _: &NetLocation) -> crate::resolver::ResolveFuture {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let address = *self.address.lock();
+            Box::pin(async move { Ok(vec![address]) })
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let interval = Duration::from_millis(200);
+        let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        // Swallows handshakes so the initially resolved address never becomes healthy.
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stale = blackhole.local_addr().unwrap();
+        let live: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let answer = Arc::new(Answer {
+            address: Mutex::new(stale),
+            calls: AtomicUsize::new(0),
+        });
+        let mut configs = validate(&pair_config(port)).unwrap();
+        let mut prepared = Prepared::new(&mut configs).await.unwrap();
+        let client = &mut prepared.endpoints[CLIENT];
+        client.config.peers[0].endpoint = Some(format!("peer.test:{port}"));
+        client.outer_resolver = answer.clone();
+        client.report_interval = interval;
+        prepared.refresh_peers().await.unwrap();
+        assert_eq!(prepared.endpoints[CLIENT].peers[0].endpoints, [stale]);
+        drop(reservation);
+        let mut running = start_prepared(&prepared).await;
+
+        // The never-established peer becomes stale after one interval and moves without reload.
+        *answer.address.lock() = live;
+        let before = answer.calls.load(Ordering::SeqCst);
+        while answer.calls.load(Ordering::SeqCst) == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (tcp, udp, _echoes) = echo_servers(false).await;
+        let connector = prepared.endpoints[CLIENT].connector.clone();
+        check_echo(connector.as_ref(), tcp, udp).await;
+
+        // A healthy peer is neither re-resolved nor moved back to a DNS answer.
+        *answer.address.lock() = stale;
+        let healthy = answer.calls.load(Ordering::SeqCst);
+        tokio::time::sleep(interval * 5).await;
+        assert_eq!(answer.calls.load(Ordering::SeqCst), healthy);
+        check_echo(connector.as_ref(), tcp, udp).await;
+        running.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn private_peer_rejects_fake_ip() {
+    let mut raw: serde_json::Value = serde_yaml::from_str(&pair_config(51820)).unwrap();
+    raw[1]["client_chains"][0]["address"] = serde_json::json!("c6120005.hex.test:51820");
+    raw.as_array_mut().unwrap().extend([
+        serde_json::json!({"global_settings":{"tendns":{"hex_zones":["hex.test"]}}}),
+        serde_json::json!({"dns_group":"fake","dns_servers":"system","fake_ip":true}),
+    ]);
+    let mut configs = validate(&raw.to_string()).unwrap();
+    let error = Prepared::new(&mut configs).await.err().unwrap();
+    assert_eq!(error.kind(), stdio::ErrorKind::InvalidData);
+}
+
+#[tokio::test]
+async fn private_peer_refresh_and_reload() {
+    let prepare = |key: Option<u8>, hostname: bool| async move {
+        let mut configs = validate(&pair_config(51820)).unwrap();
+        if hostname {
+            configs.wireguard_endpoints[CLIENT].peers[0].endpoint =
+                Some("c0000205.hex.test:51820".into());
+        }
+        configs.dns_groups.private = key.map(|byte| {
+            let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([byte; 32]);
+            let settings: crate::config::TendnsSettings = serde_yaml::from_str(&format!(
+                "hex_zones: [hex.test]\ndiscovery: [{{domain: private.test, key: '{key}'}}]"
+            ))
+            .unwrap();
+            settings.compile().unwrap()
+        });
+        Prepared::new(&mut configs).await.unwrap()
+    };
+    let first = prepare(Some(1), true).await;
+    let old = &first.endpoints[CLIENT];
+    let refresh = StalePeerRefresh::new(old, "0.0.0.0:1234".parse().unwrap()).unwrap();
+    let updates = refresh
+        .resolve_updates(
+            "client",
+            &[DuePeer {
+                index: 0,
+                previous: Some("192.0.2.4:51820".parse().unwrap()),
+                last_handshake_at: None,
+            }],
+        )
+        .await;
+    assert_eq!(updates[0].address, "192.0.2.5:51820".parse().unwrap());
+
+    for hostname in [true, false] {
+        let first = prepare(Some(1), hostname).await;
+        let mut next = prepare(Some(2), hostname).await;
+        let old = &first.endpoints[CLIENT];
+        let candidate = &mut next.endpoints[CLIENT];
+        assert_eq!(old.can_reuse(candidate), !hostname);
+        candidate.private = None;
+        assert_eq!(candidate.can_reuse(old), !hostname);
+        let rollback = prepare(Some(1), hostname).await;
+        assert!(old.can_reuse(&rollback.endpoints[CLIENT]));
+    }
+}
+
+#[test]
+fn stale_peer_refresh_respects_keepalive_window_across_session_expiry() {
+    let started = tokio::time::Instant::now();
+    let refresh = StalePeerRefresh {
+        peers: Vec::new(),
+        resolver: Arc::new(crate::resolver::NativeResolver::new()),
+        listen: None,
+        local: "0.0.0.0:51820".parse().unwrap(),
+        started,
+        interval: Duration::from_secs(60),
+    };
+
+    assert_eq!(StalePeerRefresh::stale_threshold(None), STALE_HANDSHAKE);
+    assert_eq!(StalePeerRefresh::stale_threshold(Some(0)), STALE_HANDSHAKE);
+    assert_eq!(
+        StalePeerRefresh::stale_threshold(Some(25)),
+        Duration::from_secs(220)
+    );
+    assert_eq!(
+        StalePeerRefresh::stale_threshold(Some(300)),
+        Duration::from_secs(495)
+    );
+
+    // Never-established peers become stale only after one report interval.
+    assert!(!refresh.is_stale(None, None, Some(25), started + Duration::from_secs(59)));
+    assert!(refresh.is_stale(None, None, Some(25), started + Duration::from_secs(60)));
+
+    // Healthy roamed peers with keepalive stay fresh after the 180 s session drops to None
+    // until keepalive + grace also elapses.
+    let handshake_at = started + Duration::from_secs(10);
+    assert!(!refresh.is_stale(
+        None,
+        Some(handshake_at),
+        Some(25),
+        handshake_at + Duration::from_secs(219)
+    ));
+    assert!(refresh.is_stale(
+        None,
+        Some(handshake_at),
+        Some(25),
+        handshake_at + Duration::from_secs(220)
+    ));
+    assert!(!refresh.is_stale(
+        Some(Duration::from_secs(300)),
+        Some(handshake_at),
+        Some(300),
+        handshake_at + Duration::from_secs(300)
+    ));
+    assert!(!refresh.is_stale(
+        None,
+        Some(handshake_at),
+        Some(300),
+        handshake_at + Duration::from_secs(494)
+    ));
+    assert!(refresh.is_stale(
+        None,
+        Some(handshake_at),
+        Some(300),
+        handshake_at + Duration::from_secs(495)
+    ));
+
+    // Peers without keepalive become stale at STALE_HANDSHAKE.
+    assert!(!refresh.is_stale(
+        None,
+        Some(handshake_at),
+        None,
+        handshake_at + Duration::from_secs(179)
+    ));
+    assert!(refresh.is_stale(
+        None,
+        Some(handshake_at),
+        None,
+        handshake_at + Duration::from_secs(180)
+    ));
+}
+
 fn dns_answer(bytes: &[u8]) -> Vec<u8> {
     use hickory_resolver::proto::{
         op::{Message, MessageType},
@@ -183,14 +383,14 @@ fn canonical_socket_addresses_preserve_native_ipv6_metadata() {
 
 #[tokio::test]
 async fn wireguard_tcp_udp_both_families_empty_outer_and_reload_rebind() {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let port = reservation.local_addr().unwrap().port();
         let mut configs = validate(&pair_config(port)).unwrap();
         let prepared = Prepared::new(&mut configs).await.unwrap();
         drop(reservation);
         let connector = prepared.endpoints[CLIENT].connector.clone();
-        assert!(connector.handle().is_err());
+        assert!(connector.active().is_err());
         let mut dns = DnsRegistry::new();
         let mut running = Running::default();
         for _ in 0..2 {
@@ -204,7 +404,7 @@ async fn wireguard_tcp_udp_both_families_empty_outer_and_reload_rebind() {
                 check_echo(connector.as_ref(), tcp, udp).await;
             }
             running.stop().await;
-            assert!(connector.handle().is_err());
+            assert!(connector.active().is_err());
             let _rebind = UdpSocket::bind(("0.0.0.0", port)).await.unwrap();
         }
     })
@@ -214,7 +414,7 @@ async fn wireguard_tcp_udp_both_families_empty_outer_and_reload_rebind() {
 
 #[tokio::test]
 async fn wireguard_mapped_ipv4_destinations_use_the_ipv4_tunnel() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let mut configs = validate(&pair_config(reservation.local_addr().unwrap().port())).unwrap();
         configs.wireguard_endpoints[CLIENT].addresses = vec!["10.77.0.2/32".into()];
@@ -244,7 +444,7 @@ async fn wireguard_fake_dns_restores_tcp_and_udp_in_both_families() {
         op::{Message, Query},
         rr::{Name, RData, RecordType},
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let mut documents: Vec<serde_yaml::Value> =
             serde_yaml::from_str(&pair_config(reservation.local_addr().unwrap().port())).unwrap();
@@ -339,7 +539,7 @@ async fn wireguard_config_sniffs_literal_and_restored_targets_without_rewriting(
         rr::{Name, RData, RecordType},
     };
     use serde_json::json;
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let exit = TcpListener::bind("0.0.0.0:0").await.unwrap();
         let mut documents: Vec<serde_json::Value> = serde_yaml::from_str(&pair_config(reservation.local_addr().unwrap().port())).unwrap();
@@ -410,7 +610,7 @@ async fn wireguard_config_sniffs_literal_and_restored_targets_without_rewriting(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wireguard_concurrent_tcp_transfers_preserve_all_data() {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let mut configs = validate(&pair_config(reservation.local_addr().unwrap().port())).unwrap();
         let prepared = Prepared::new(&mut configs).await.unwrap();
@@ -441,6 +641,8 @@ async fn wireguard_concurrent_tcp_transfers_preserve_all_data() {
         while let Some(result) = flows.join_next().await {
             result.unwrap();
         }
+        let active = prepared.endpoints[CLIENT].connector.active().unwrap();
+        assert_eq!(active.tcp.snapshot(), [16, 16, 0, 0, 0, 0]);
         running.stop().await;
     })
     .await
@@ -449,7 +651,7 @@ async fn wireguard_concurrent_tcp_transfers_preserve_all_data() {
 
 #[tokio::test]
 async fn wireguard_mapped_ipv4_outer_endpoint_uses_ipv4_transport() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for listen in [
             None,
             Some("0.0.0.0:0"),
@@ -493,7 +695,7 @@ async fn wireguard_mapped_ipv4_outer_endpoint_uses_ipv4_transport() {
 
 #[tokio::test]
 async fn wireguard_ipv6_outer_transport() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let reservation = std::net::UdpSocket::bind("[::]:0").unwrap();
         let port = reservation.local_addr().unwrap().port();
         let mut configs = validate(&pair_config(port)).unwrap();
@@ -513,6 +715,85 @@ async fn wireguard_ipv6_outer_transport() {
     .unwrap();
 }
 
+fn tcp_candidates(count: u16) -> Vec<SocketAddr> {
+    (1..=count)
+        .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn wireguard_tcp_race_separates_deadlines_from_losers() {
+    let tcp = TcpOutcomes::default();
+    let start = Instant::now();
+    let race = tcp.connect(tcp_candidates(4), |address| async move {
+        if address.port() < 3 {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        Ok(address.port())
+    });
+    assert_eq!(tcp.measure(race).await.unwrap(), 3);
+    assert_eq!(start.elapsed(), Duration::from_secs(11));
+    assert_eq!(tcp.snapshot(), [1, 1, 0, 0, 2, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wireguard_tcp_parent_cancel_does_not_lose_a_race() {
+    let tcp = TcpOutcomes::default();
+    let silent = |_| std::future::pending::<stdio::Result<()>>();
+    let race = tcp.measure(tcp.connect(tcp_candidates(2), silent));
+    tokio::time::timeout(Duration::from_secs(1), race)
+        .await
+        .unwrap_err();
+    assert_eq!(tcp.snapshot(), [1, 0, 0, 1, 0, 0]);
+
+    let error = tcp
+        .measure(tcp.connect(tcp_candidates(2), silent))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), stdio::ErrorKind::TimedOut);
+    assert_eq!(error.to_string(), "TCP connect to 127.0.0.1:2 timed out");
+    assert_eq!(tcp.snapshot(), [2, 0, 1, 1, 2, 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wireguard_tcp_singleton_and_socket_errors_keep_their_deadlines() {
+    let tcp = TcpOutcomes::default();
+    let singleton = tcp.connect(tcp_candidates(1), |_| async {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        Ok(())
+    });
+    tcp.measure(singleton).await.unwrap();
+    let race = tcp.connect(tcp_candidates(2), |address| async move {
+        if address.port() == 1 {
+            Err(stdio::ErrorKind::TimedOut.into())
+        } else {
+            Ok(())
+        }
+    });
+    tcp.measure(race).await.unwrap();
+    assert_eq!(tcp.snapshot(), [2, 2, 0, 0, 0, 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wireguard_tcp_unpolled_fallback_is_not_a_loser() {
+    let tcp = TcpOutcomes::default();
+    let ready = &tokio::sync::Notify::new();
+    let race = tcp.connect(tcp_candidates(2), |address| {
+        if address.port() == 2 {
+            // Queues the primary before the fallback enters FuturesUnordered.
+            ready.notify_one();
+        }
+        async move {
+            assert_eq!(address.port(), 1);
+            ready.notified().await;
+            Ok(())
+        }
+    });
+    tcp.measure(race).await.unwrap();
+    assert_eq!(tcp.snapshot(), [1, 1, 0, 0, 0, 0]);
+}
+
 #[tokio::test]
 async fn wireguard_dual_stack_connect_falls_back_without_waiting_for_blackholed_ipv6() {
     #[derive(Debug)]
@@ -528,7 +809,7 @@ async fn wireguard_dual_stack_connect_falls_back_without_waiting_for_blackholed_
         }
     }
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let mut configs = validate(&pair_config(reservation.local_addr().unwrap().port())).unwrap();
         // Authenticated IPv6 packets are dropped by the remote peer's allowed_ips check.
@@ -554,6 +835,8 @@ async fn wireguard_dual_stack_connect_falls_back_without_waiting_for_blackholed_
         stream.read_exact(&mut response).await.unwrap();
         assert_eq!(&response, b"fallback");
         drop(stream);
+        let active = prepared.endpoints[CLIENT].connector.active().unwrap();
+        assert_eq!(active.tcp.snapshot(), [1, 1, 0, 0, 0, 1]);
         running.stop().await;
     })
     .await
@@ -707,8 +990,12 @@ fn fake_dns_rejects_unbracketed_wireguard_literals() {
 async fn wireguard_ipv4_fallback_selects_a_compatible_resolved_peer() {
     let mut configs = validate(&pair_config(51820)).unwrap();
     let mut prepared = Prepared::new(&mut configs).await.unwrap();
-    let (udp, released, local) =
-        io::Factory::new(Some("0.0.0.0:0".parse().unwrap()), None).unwrap();
+    let (udp, released, local, _) = io::Factory::new(
+        Some("0.0.0.0:0".parse().unwrap()),
+        None,
+        crate::config::GlobalLimits::default().wireguard_socket_buffer,
+    )
+    .unwrap();
     assert!(local.is_ipv4());
     let ipv6: SocketAddr = "[::1]:51820".parse().unwrap();
     let ipv4: SocketAddr = "127.0.0.1:51820".parse().unwrap();
@@ -761,6 +1048,135 @@ fn wireguard_bind_validates_peer_address_families() {
             "listen: {listen}, endpoint: {endpoint}"
         );
     }
+}
+
+#[tokio::test]
+async fn wireguard_reload_requires_matching_direct_device_and_bootstrap_policy() {
+    let mut configs = validate(&pair_config(51820)).unwrap();
+    let first = Prepared::new(&mut configs).await.unwrap();
+    let mut next = Prepared::new(&mut configs).await.unwrap();
+    let old = &first.endpoints[CLIENT];
+    assert!(!first.endpoints[SERVER].can_reuse(&next.endpoints[SERVER]));
+    let candidate = &mut next.endpoints[CLIENT];
+    candidate.config.id = "client-99".into();
+    assert!(old.can_reuse(candidate));
+    let changes: &[fn(&mut WireguardDeviceConfig)] = &[
+        |c| c.private_key.0[4] ^= 1,
+        |c| c.peers[0].public_key.0[4] ^= 1,
+        |c| c.peers[0].pre_shared_key = None,
+        |c| c.peers[0].persistent_keepalive = 5,
+        |c| c.peers[0].endpoint = Some("localhost:51820".into()),
+        |c| c.peers[0].allowed_ips.truncate(1),
+        |c| c.addresses.truncate(1),
+        |c| c.mtu -= 1,
+        |c| c.resource_limits.max_udp_sessions = Some(1),
+        |c| c.bind_interface = Some("lo".into()),
+        |c| {
+            c.peer_client_chain = Some(
+                crate::config::test_support::from_yaml(
+                    "- address: '127.0.0.1:9'\n  protocol: {type: socks}",
+                )
+                .unwrap(),
+            )
+        },
+    ];
+    for change in changes {
+        change(&mut candidate.config);
+        assert!(!old.can_reuse(candidate));
+        candidate.config = old.config.clone();
+    }
+    candidate.global_limits.wireguard_socket_buffer *= 2;
+    assert!(!old.can_reuse(candidate));
+    candidate.global_limits = old.global_limits;
+    candidate.peers[0].endpoints = vec!["127.0.0.2:51820".parse().unwrap()];
+    assert!(!old.can_reuse(candidate));
+
+    configs.wireguard_endpoints.truncate(1);
+    let first = Prepared::new(&mut configs).await.unwrap();
+    let next = Prepared::with_forbidden(&mut configs, &["198.18.0.0/15".parse().unwrap()])
+        .await
+        .unwrap();
+    let mut running = start_prepared(&first).await;
+    running.retain_for_reload(&first, &next).await;
+    assert_eq!(running.len(), 0);
+    assert!(first.endpoints[CLIENT].connector.active().is_err());
+    assert!(next.endpoints[CLIENT].connector.active().is_err());
+}
+
+#[tokio::test]
+async fn wireguard_reload_rebuilds_failed_retained_device_in_either_direction() {
+    let mut configs = validate(&pair_config(51820)).unwrap();
+    configs.wireguard_endpoints.truncate(1);
+    let previous = Prepared::new(&mut configs).await.unwrap();
+    let next = Prepared::new(&mut configs).await.unwrap();
+    let mut running = start_prepared(&previous).await;
+    for (from, to, abort) in [(&previous, &next, false), (&next, &previous, true)] {
+        running.retain_for_reload(from, to).await;
+        let runtime = &running.endpoints[0];
+        if abort {
+            // Simulate a panic before the task clears the active connector.
+            runtime.task.abort();
+        } else {
+            runtime.cancel.cancel();
+        }
+        tokio::time::timeout(HANG_LIMIT, async {
+            while !runtime.task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        to.start(&mut DnsRegistry::new(), &mut running)
+            .await
+            .unwrap();
+        assert_eq!(running.len(), 1);
+        let active = to.endpoints[CLIENT].connector.active().unwrap();
+        active
+            .handle
+            .open_udp("127.0.0.1:53".parse().unwrap())
+            .await
+            .unwrap();
+    }
+    running.stop_unretained().await;
+    assert_eq!(running.len(), 0);
+}
+
+#[tokio::test]
+async fn wireguard_reload_revokes_dials_waiting_for_dns() {
+    #[derive(Debug)]
+    struct Delayed;
+    impl Resolver for Delayed {
+        fn resolve_location(&self, _: &NetLocation) -> crate::resolver::ResolveFuture {
+            Box::pin(async {
+                tokio::task::yield_now().await;
+                Ok(vec!["127.0.0.1:53".parse().unwrap()])
+            })
+        }
+    }
+
+    let mut configs = validate(&pair_config(51820)).unwrap();
+    configs.wireguard_endpoints.truncate(1);
+    let previous = Prepared::new(&mut configs).await.unwrap();
+    let next = Prepared::new(&mut configs).await.unwrap();
+    let mut running = start_prepared(&previous).await;
+    let old = &previous.endpoints[CLIENT].connector;
+    let resolver: Arc<dyn Resolver> = Arc::new(Delayed);
+    let target = ResolvedLocation::from(NetLocation::from_str("pending.test:53", None).unwrap());
+    let mut dropped = old.connect(&resolver, &target);
+    assert!(futures::poll!(&mut dropped).is_pending());
+    drop(dropped);
+    let mut udp = old.connect_udp_bidirectional(&resolver, target.clone());
+    let mut tcp = old.connect(&resolver, &target);
+    assert!(futures::poll!(&mut udp).is_pending());
+    assert!(futures::poll!(&mut tcp).is_pending());
+    running.retain_for_reload(&previous, &next).await;
+    assert_eq!(running.len(), 1);
+    assert!(matches!(udp.await, Err(e) if e.kind() == stdio::ErrorKind::NotConnected));
+    assert!(matches!(tcp.await, Err(e) if e.kind() == stdio::ErrorKind::NotConnected));
+    let active = next.endpoints[CLIENT].connector.active().unwrap();
+    assert!(!active.admission.is_cancelled());
+    assert_eq!(active.tcp.snapshot(), [2, 0, 1, 1, 0, 0]);
+    running.stop().await;
 }
 
 #[tokio::test]
@@ -1128,7 +1544,7 @@ async fn wireguard_nested_outer_chain_and_reload() {
                 check_echo(client.connector.as_ref(), tcp, udp).await;
             }
             running.stop().await;
-            assert!(client.connector.handle().is_err());
+            assert!(client.connector.active().is_err());
         }
     })
     .await
@@ -1137,7 +1553,7 @@ async fn wireguard_nested_outer_chain_and_reload() {
 
 #[tokio::test]
 async fn wireguard_detoured_endpoint_keeps_encrypted_peers_separate() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let first = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let second = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let mut configs = validate(&pair_config(first.local_addr().unwrap().port())).unwrap();
@@ -1274,7 +1690,7 @@ async fn wireguard_chains_load_client_certificate_paths_before_validation() {
 
 #[tokio::test]
 async fn wireguard_replay_corruption_and_authenticated_endpoint_roaming() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let port = reservation.local_addr().unwrap().port();
         let front = UdpSocket::bind("0.0.0.0:0").await.unwrap();
@@ -1325,8 +1741,9 @@ async fn wireguard_replay_corruption_and_authenticated_endpoint_roaming() {
         );
         let mut stream = prepared.endpoints[CLIENT]
             .connector
-            .handle()
+            .active()
             .unwrap()
+            .handle
             .open_udp(target_addr)
             .await
             .unwrap();
@@ -1386,13 +1803,13 @@ async fn wireguard_outer_socket_protection_failure_prevents_binding() {
         stdio::ErrorKind::PermissionDenied
     );
     running.stop().await;
-    assert!(prepared.endpoints[SERVER].connector.handle().is_err());
+    assert!(prepared.endpoints[SERVER].connector.active().is_err());
     std::net::UdpSocket::bind(("0.0.0.0", port)).unwrap();
 }
 
 #[tokio::test]
 async fn wireguard_rejects_wrong_psk_spoofed_sources_and_unsolicited_flows() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for failure in ["psk", "source", "inbound"] {
             let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
             let port = reservation.local_addr().unwrap().port();
@@ -1418,8 +1835,9 @@ async fn wireguard_rejects_wrong_psk_spoofed_sources_and_unsolicited_flows() {
             );
             let mut stream = prepared.endpoints[CLIENT]
                 .connector
-                .handle()
+                .active()
                 .unwrap()
+                .handle
                 .open_udp(address)
                 .await
                 .unwrap();
@@ -1445,22 +1863,33 @@ async fn wireguard_rejects_wrong_psk_spoofed_sources_and_unsolicited_flows() {
 
 #[tokio::test]
 async fn wireguard_multiple_peers_share_a_bind_without_cross_delivering_replies() {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        let port = reservation.local_addr().unwrap().port();
-        let mut configs = validate(&pair_config(port)).unwrap();
-        let mut peer = configs.wireguard_endpoints[SERVER].peers[0].clone();
-        peer.public_key = serde_yaml::from_str(&public(44)).unwrap();
-        peer.allowed_ips = vec!["10.77.0.3/32".into(), "fd77::3/128".into()];
-        configs.wireguard_endpoints[SERVER].peers.push(peer);
-        let mut client = configs.wireguard_endpoints[CLIENT].clone();
-        client.id = "second-client".into();
-        client.private_key = crate::config::wireguard::WireguardKey([44; 32]);
-        client.addresses = vec!["10.77.0.3/32".into(), "fd77::3/128".into()];
-        configs.wireguard_endpoints.push(client);
-        let prepared = Prepared::new(&mut configs).await.unwrap();
-        drop(reservation);
-        let mut running = start_prepared(&prepared).await;
+    tokio::time::timeout(HANG_LIMIT, async {
+        let mut retries = 3;
+        let (prepared, mut running) = loop {
+            let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            let port = reservation.local_addr().unwrap().port();
+            let mut configs = validate(&pair_config(port)).unwrap();
+            let mut peer = configs.wireguard_endpoints[SERVER].peers[0].clone();
+            peer.public_key = serde_yaml::from_str(&public(44)).unwrap();
+            peer.allowed_ips = vec!["10.77.0.3/32".into(), "fd77::3/128".into()];
+            configs.wireguard_endpoints[SERVER].peers.push(peer);
+            let mut client = configs.wireguard_endpoints[CLIENT].clone();
+            client.id = "second-client".into();
+            client.private_key = crate::config::wireguard::WireguardKey([44; 32]);
+            client.addresses = vec!["10.77.0.3/32".into(), "fd77::3/128".into()];
+            configs.wireguard_endpoints.push(client);
+            let prepared = Prepared::new(&mut configs).await.unwrap();
+            drop(reservation);
+            let mut running = Running::default();
+            match prepared.start(&mut DnsRegistry::new(), &mut running).await {
+                Ok(()) => break (prepared, running),
+                Err(error) if error.kind() == stdio::ErrorKind::AddrInUse && retries > 0 => {
+                    running.stop().await;
+                    retries -= 1;
+                }
+                Err(error) => panic!("WireGuard startup failed: {error}"),
+            }
+        };
         for v6 in [false, true] {
             let (tcp, udp, _echoes) = echo_servers(v6).await;
             tokio::join!(
@@ -1484,7 +1913,7 @@ async fn wireguard_dns_tcp_dot_doh_use_the_tunnel_and_fail_closed_after_stop() {
     };
     trait TestIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
     impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> TestIo for T {}
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let reservation = std::net::UdpSocket::bind("[::]:0").unwrap();
         let port = reservation.local_addr().unwrap().port();
         let mut raw: serde_json::Value = serde_yaml::from_str(&pair_config(port)).unwrap();
@@ -1519,7 +1948,7 @@ async fn wireguard_dns_tcp_dot_doh_use_the_tunnel_and_fail_closed_after_stop() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let mut server_tls = rustls::ServerConfig::builder()
+        let mut server_tls = shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.cert.der().clone()],
@@ -1595,7 +2024,7 @@ async fn wireguard_dns_tcp_dot_doh_use_the_tunnel_and_fail_closed_after_stop() {
                     vec![connection],
                 )],
             );
-            let tls = rustls::ClientConfig::builder()
+            let tls = shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
                 .with_root_certificates(roots.clone())
                 .with_no_client_auth();
             let resolver =
@@ -1620,7 +2049,7 @@ async fn wireguard_dns_tcp_dot_doh_use_the_tunnel_and_fail_closed_after_stop() {
 async fn wireguard_unused_dns_groups_do_not_contact_peers() {
     use serde_json::json;
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut client = config::client(peer.local_addr().unwrap().port());
         client["client_chains"][0]["protocol"]["persistent_keepalive"] = json!(1);
@@ -1648,7 +2077,7 @@ async fn wireguard_unused_dns_groups_do_not_contact_peers() {
         let prepared = Prepared::new(&mut configs).await.unwrap();
         let mut dns = crate::dns::build_dns_registry(configs.dns_groups).await.unwrap();
         prepared.start(&mut dns, &mut running).await.unwrap();
-        let length = tokio::time::timeout(Duration::from_secs(3), peer.recv(&mut packet))
+        let length = tokio::time::timeout(HANG_LIMIT, peer.recv(&mut packet))
             .await
             .unwrap()
             .unwrap();
@@ -1664,7 +2093,7 @@ async fn wireguard_unused_dns_groups_do_not_contact_peers() {
 async fn wireguard_dns_registry_prepares_inactive_generation_handles() {
     use serde_json::json;
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let port = reservation.local_addr().unwrap().port();
         let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
@@ -1732,4 +2161,92 @@ async fn wireguard_dns_registry_prepares_inactive_generation_handles() {
     })
     .await
     .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn recovery_discards_cached_private_publications() {
+    use tendns::hickory_proto::{
+        op::Message,
+        rr::{RData, Record, rdata::TXT},
+    };
+
+    const CHILD: &str = "SHOES_PRIVATE_RECOVERY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        shoes_test_support::isolated::run_isolated(
+            "wireguard::tests::recovery_discards_cached_private_publications",
+            CHILD,
+            "1",
+        );
+        return;
+    }
+
+    #[derive(Debug)]
+    struct Bootstrap(Mutex<String>);
+    impl Resolver for Bootstrap {
+        fn resolve_location(&self, _: &NetLocation) -> crate::resolver::ResolveFuture {
+            panic!("unexpected ordinary lookup")
+        }
+
+        fn exchange(&self, request: Vec<u8>) -> crate::resolver::DnsExchangeFuture {
+            let mut response = Message::from_vec(&request).unwrap().into_response();
+            let name = response.queries[0].name().clone();
+            response.answers.push(Record::from_rdata(
+                name,
+                60,
+                RData::TXT(TXT::new(vec![self.0.lock().clone()])),
+            ));
+            Box::pin(async move { response.to_vec().map_err(stdio::Error::other) })
+        }
+    }
+
+    let key = tendns::protocol::Secret::generate().unwrap();
+    let publish = |last| {
+        crate::cli::tendns_generator::generate_at(
+            &[
+                "--name",
+                "private.test",
+                "--entry",
+                &format!("peer:A:192.0.2.{last}"),
+            ]
+            .map(String::from),
+            &key,
+            crate::clock::unix_seconds().unwrap(),
+        )
+        .unwrap()
+    };
+    let bootstrap = Arc::new(Bootstrap(Mutex::new(publish(1))));
+    let _policy = crate::socket_policy::SocketPolicy::install(
+        "test0".into(),
+        0x40000000,
+        0x60000000,
+        vec![],
+        bootstrap.clone(),
+        vec![],
+    )
+    .unwrap();
+    let mut configs = validate(&pair_config(51820)).unwrap();
+    configs.wireguard_endpoints[CLIENT].peers[0].endpoint = Some("peer.private.test:51820".into());
+    let settings: crate::config::TendnsSettings = serde_yaml::from_str(&format!(
+        "discovery: [{{domain: private.test, key: '{key}'}}]"
+    ))
+    .unwrap();
+    configs.dns_groups.private = Some(settings.compile().unwrap());
+    let mut prepared = Prepared::new(&mut configs).await.unwrap();
+    let old = prepared.endpoints[CLIENT].outer_resolver.clone();
+    *bootstrap.0.lock() = publish(2);
+    let peer = NetLocation::from_str("peer.private.test:51820", None).unwrap();
+    assert_eq!(
+        old.resolve_location(&peer).await.unwrap(),
+        ["192.0.2.1:51820".parse::<SocketAddr>().unwrap()]
+    );
+    prepared.refresh_peers().await.unwrap();
+    assert_eq!(
+        prepared.endpoints[CLIENT].peers[0].endpoints,
+        ["192.0.2.2:51820".parse::<SocketAddr>().unwrap()]
+    );
+    assert!(Arc::ptr_eq(
+        &prepared.endpoints[CLIENT].outer_resolver,
+        &prepared.endpoints[SERVER].outer_resolver
+    ));
 }

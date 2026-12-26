@@ -4,7 +4,10 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+use shoes_test_support::HANG_LIMIT;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -172,6 +175,66 @@ async fn wireguard_conflicting_shared_client_reload_retains_live_flows() {
     assert!(process.exit().await.success());
     std::net::UdpSocket::bind(("0.0.0.0", port)).unwrap();
     std::net::TcpListener::bind(("0.0.0.0", entry)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wireguard_watched_reload_preserves_direct_tcp_and_udp() -> io::Result<()> {
+    use shoes_test_support::port_helper::PortHelper;
+    use shoes_test_support::socks5::Socks5UdpAssociation;
+    use shoes_test_support::wireguard::{EchoTargets, connect};
+
+    let directory = tempfile::tempdir()?;
+    let server_path = directory.path().join("server.yaml");
+    let client_path = directory.path().join("client.yaml");
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    let port = socket.local_addr()?.port();
+    let (_, entry) = PortHelper::new().get_localhost_listener_port();
+    let client_config = [
+        wireguard_support::client(port),
+        wireguard_support::socks(entry),
+    ];
+    std::fs::write(
+        &server_path,
+        serde_yaml::to_string(&[wireguard_support::server(port)]).unwrap(),
+    )?;
+    let client_yaml = serde_yaml::to_string(&client_config).unwrap();
+    std::fs::write(&client_path, &client_yaml)?;
+    drop(socket);
+    let mut server = Process::start(&server_path, &["--no-reload"]);
+    let mut client = Process::start(&client_path, &[]);
+    server.wait_for("Servers ready").await;
+    client.wait_for("Servers ready").await;
+    let echo = EchoTargets::new(false).await?;
+    let mut tcp = connect(entry, echo.tcp()).await?;
+    let udp = Socks5UdpAssociation::connect("127.0.0.1", entry).await?;
+    roundtrip(&mut tcp).await;
+    assert_eq!(udp.send_to(echo.udp(), b"before").await?, b"before");
+
+    let replacement = directory.path().join("replacement.yaml");
+    std::fs::write(&replacement, serde_json::to_vec(&client_config).unwrap())?;
+    std::fs::rename(replacement, &client_path)?;
+    client.wait_for("Servers ready").await;
+    roundtrip(&mut tcp).await;
+    assert_eq!(udp.send_to(echo.udp(), b"after").await?, b"after");
+    echo.check(entry, None).await?;
+
+    // SIGHUP during the next watch debounce must still force a device restart.
+    std::fs::write(&client_path, client_yaml)?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client.signal(libc::SIGHUP);
+    client
+        .wait_for_timeout("Servers ready", Duration::from_secs(3))
+        .await;
+    assert!(!matches!(
+        timeout(Duration::from_secs(3), tcp.read(&mut [0; 1])).await,
+        Ok(Ok(1)) | Err(_)
+    ));
+    client.signal(libc::SIGTERM);
+    server.signal(libc::SIGTERM);
+    assert!(client.exit().await.success());
+    assert!(server.exit().await.success());
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -643,7 +706,7 @@ impl Process {
     }
 
     async fn wait_for(&mut self, marker: &str) {
-        self.wait_for_timeout(marker, Duration::from_secs(8)).await;
+        self.wait_for_timeout(marker, HANG_LIMIT).await;
     }
 
     async fn wait_for_timeout(&mut self, marker: &str, duration: Duration) {
@@ -663,7 +726,7 @@ impl Process {
     }
 
     async fn exit(&mut self) -> ExitStatus {
-        timeout(Duration::from_secs(8), async {
+        timeout(HANG_LIMIT, async {
             loop {
                 if let Some(status) = self.child.try_wait().unwrap() {
                     return status;
@@ -678,6 +741,12 @@ impl Process {
     #[cfg(unix)]
     fn signal(&self, signal: i32) {
         assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
+    }
+
+    #[cfg(unix)]
+    async fn reload_and_wait(&mut self, marker: &str) {
+        self.signal(libc::SIGHUP);
+        self.wait_for(marker).await;
     }
 
     fn stop(&mut self, graceful: bool) {
@@ -784,14 +853,16 @@ async fn tun_worker_failure_exits_nonzero_and_releases_other_listeners() {
     }
 }
 
+#[cfg(unix)]
 fn forward(address: SocketAddr, target: SocketAddr) -> String {
     format!(
         "- global_settings: {{reload_grace_secs: 2}}\n- address: '{address}'\n  protocol:\n    type: forward\n    target: '{target}'\n"
     )
 }
 
-async fn roundtrip(stream: &mut TcpStream) {
-    timeout(Duration::from_secs(2), async {
+#[cfg(unix)]
+async fn roundtrip(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
+    timeout(HANG_LIMIT, async {
         stream.write_all(b"still serving").await.unwrap();
         let mut response = [0; 13];
         stream.read_exact(&mut response).await.unwrap();
@@ -837,7 +908,7 @@ fn invalid_protocol_configs(address: SocketAddr) -> Vec<String> {
         .map(|protocol| {
             serde_yaml::to_string(&json!([{
                 "address": address.to_string(), "protocol": {"type": "http"},
-                "rules": [{"masks": "0.0.0.0/0", "client_proxy": {
+                "rules": [{"masks": "0.0.0.0/0", "client_chain": {
                     "address": "127.0.0.1:443", "protocol": protocol
                 }}]
             }]))
@@ -890,13 +961,13 @@ fn invalid_server_auth_configs(address: SocketAddr) -> Vec<String> {
     let mut protocols = vec![
         empty.clone(),
         xhttp.clone(),
-        json!({"type": "tls", "default_target": xhttp_tls_target}),
+        json!({"type": "tls", "default_tls_target": xhttp_tls_target}),
         json!({"type": "snell", "cipher": "aes-128-gcm", "password": ""}),
         json!({"type": "shadowsocks", "cipher": "aes-128-gcm", "password": ""}),
         json!({"type": "trojan", "password": "do-not-log-this-secret", "shadowsocks": {"cipher": "aes-128-gcm", "password": ""}}),
         json!({"type": "anytls", "users": [{"password": "do-not-log-this-secret"}, {"password": ""}]}),
         json!({"type": "websocket", "targets": {"protocol": empty}}),
-        json!({"type": "tls", "default_target": tls_target}),
+        json!({"type": "tls", "default_tls_target": tls_target}),
         json!({"type": "tls", "tls_targets": {"localhost": tls_target}}),
         json!({"type": "tls", "reality_targets": {"localhost": {
             "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "dest": "localhost:443", "protocol": empty
@@ -918,7 +989,7 @@ fn invalid_server_auth_configs(address: SocketAddr) -> Vec<String> {
         {"username": "valid", "password": "do-not-log-this-secret"},
         {"username": "invalid", "password": ""}
     ]});
-    protocols.push(json!({"type": "tls", "default_target": naive}));
+    protocols.push(json!({"type": "tls", "default_tls_target": naive}));
     for cipher in ["2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm"] {
         for password in ["", "eA=="] {
             protocols.push(json!({"type": "shadowsocks", "cipher": cipher, "password": password}));
@@ -973,7 +1044,7 @@ fn invalid_server_protocol_configs(address: SocketAddr) -> Vec<String> {
         }}}));
         if inner["type"] != "naive" {
             let tls_target = json!({"cert": cert.cert.pem(), "key": cert.signing_key.serialize_pem(), "protocol": inner});
-            protocols.push(json!({"type": "tls", "default_target": tls_target}));
+            protocols.push(json!({"type": "tls", "default_tls_target": tls_target}));
             protocols.push(json!({"type": "tls", "tls_targets": {"localhost": tls_target}}));
             protocols.push(json!({"type": "tls", "reality_targets": {"localhost": {
                 "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "dest": "localhost:443", "protocol": inner
@@ -985,7 +1056,7 @@ fn invalid_server_protocol_configs(address: SocketAddr) -> Vec<String> {
         json!({"type": "naive", "users": [{"username": "user", "password": "do-not-log-this-secret"}]}),
     ] {
         let target = json!({"cert": cert.cert.pem(), "key": cert.signing_key.serialize_pem(), "vision": true, "protocol": inner});
-        protocols.push(json!({"type": "tls", "default_target": target}));
+        protocols.push(json!({"type": "tls", "default_tls_target": target}));
         protocols.push(json!({"type": "tls", "tls_targets": {"localhost": target}}));
         protocols.push(json!({"type": "tls", "reality_targets": {"localhost": {
             "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "dest": "localhost:443", "vision": true, "protocol": inner
@@ -1273,9 +1344,7 @@ async fn connection_budget_changes_only_with_accepted_reloads_and_counts_drainin
     async fn assert_rejected(address: SocketAddr) {
         let mut stream = TcpStream::connect(address).await.unwrap();
         let _ = stream.write_all(b"over budget").await;
-        let result = timeout(Duration::from_secs(5), stream.read_u8())
-            .await
-            .unwrap();
+        let result = timeout(HANG_LIMIT, stream.read_u8()).await.unwrap();
         assert!(result.is_err(), "an over-budget connection was served");
     }
 
@@ -1333,7 +1402,7 @@ async fn connection_budget_changes_only_with_accepted_reloads_and_counts_drainin
 
     // Closing the draining flow returns its permit.
     drop(draining);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + HANG_LIMIT;
     loop {
         let mut stream = TcpStream::connect(address).await.unwrap();
         stream.write_all(b"still serving").await.unwrap();
@@ -1461,6 +1530,168 @@ async fn hard_link_updates_trigger_reload() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn unix_permission_changes_require_restart_before_worker_retirement() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = tempfile::tempdir()?;
+    let config = directory.path().join("config.json");
+    let path = directory.path().join("proxy.sock");
+    let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+        .await
+        .unwrap();
+    let write_config = |mode: Option<&str>| {
+        let settings = serde_json::json!({"global_settings": {"reload_grace_secs": 0}});
+        let mut server = serde_json::json!({
+            "path": path,
+            "protocol": {"type": "forward", "target": echo.local_addr().to_string()},
+        });
+        if let Some(mode) = mode {
+            server["path_permissions"] = serde_json::json!({"mode": mode});
+        }
+        std::fs::write(&config, serde_json::to_vec(&[settings, server])?)
+    };
+    let rejection = format!(
+        "Reload rejected; current servers retained: changing path_permissions for {} requires a restart",
+        path.display()
+    );
+    write_config(None)?;
+    let mut child = Process::start(&config, &["--no-reload"]);
+    child.wait_for("Servers ready").await;
+    let original = path.symlink_metadata()?;
+    write_config(Some("0600"))?;
+    child.reload_and_wait(&rejection).await;
+    assert_eq!(path.symlink_metadata()?.ino(), original.ino());
+    child.signal(libc::SIGTERM);
+    assert!(child.exit().await.success());
+
+    let mut child = Process::start(&config, &["--no-reload"]);
+    child.wait_for("Servers ready").await;
+    let restarted = path.symlink_metadata()?;
+    assert_eq!(restarted.mode() & 0o777, 0o600);
+    let mut active = tokio::net::UnixStream::connect(&path).await?;
+    roundtrip(&mut active).await;
+    for mode in [Some("0660"), None] {
+        write_config(mode)?;
+        child.reload_and_wait(&rejection).await;
+        roundtrip(&mut active).await;
+        let retained = path.symlink_metadata()?;
+        assert_eq!(retained.ino(), restarted.ino());
+        assert_eq!(retained.mode(), restarted.mode());
+    }
+    write_config(Some("600"))?;
+    child.reload_and_wait("Servers ready").await;
+    assert_eq!(path.symlink_metadata()?.ino(), restarted.ino());
+    child.signal(libc::SIGTERM);
+    assert!(child.exit().await.success());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_retirement_failure_preserves_previous_sockets() -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let parent = directory.path().join("locked");
+    std::fs::create_dir(&parent)?;
+    let removed = parent.join("old.sock");
+    let retained = directory.path().join("live.sock");
+    let config = directory.path().join("config.json");
+    let server = serde_json::json!({
+        "path": retained,
+        "protocol": {"type": "socks"},
+        "path_permissions": {"mode": "0600"},
+    });
+    let old_server = serde_json::json!({"path": removed, "protocol": {"type": "socks"}});
+    std::fs::write(&config, serde_json::to_vec(&[&server, &old_server])?)?;
+    let mut child = Process::start(&config, &["--no-reload"]);
+    child.wait_for("Servers ready").await;
+    let original = retained.symlink_metadata()?;
+    let old = removed.symlink_metadata()?;
+    std::fs::write(&config, serde_json::to_vec(&[server])?)?;
+    // Without search permission, the old socket cannot be verified for rollback.
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o400))?;
+    child
+        .reload_and_wait("Reload rejected; current servers retained")
+        .await;
+    assert_eq!(retained.symlink_metadata()?.ino(), original.ino());
+
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500))?;
+    child
+        .reload_and_wait("Reload rejected; previous servers restored")
+        .await;
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))?;
+    assert_eq!(removed.symlink_metadata()?.ino(), old.ino());
+    assert_eq!(retained.symlink_metadata()?.ino(), original.ino());
+    assert_eq!(retained.symlink_metadata()?.mode(), original.mode());
+    child.signal(libc::SIGTERM);
+    assert!(child.exit().await.success());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_reload_readiness_excludes_retired_sockets() -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::path::PathBuf;
+
+    let directory = tempfile::tempdir()?;
+    let config = directory.path().join("config.json");
+    let stable = directory.path().join("stable.sock");
+    let [first, second] = [0, 1].map(|batch| {
+        (0..24)
+            .map(|i| directory.path().join(format!("{batch}-{i}.sock")))
+            .collect::<Vec<_>>()
+    });
+    let write_config = |batch: &[PathBuf]| {
+        let servers: Vec<_> = std::iter::once(&stable)
+            .chain(batch)
+            .map(|path| serde_json::json!({"path": path, "protocol": {"type": "socks"}}))
+            .collect();
+        std::fs::write(&config, serde_json::to_vec(&servers)?)
+    };
+    write_config(&first)?;
+    let mut child = Process::start(&config, &["--no-reload"]);
+    child.wait_for("Servers ready").await;
+    let original = stable.symlink_metadata()?;
+    assert!(original.file_type().is_socket());
+    let check_active = |batch: &[PathBuf]| -> io::Result<()> {
+        for path in batch {
+            assert!(path.symlink_metadata()?.file_type().is_socket());
+        }
+        let retained = stable.symlink_metadata()?;
+        assert_eq!(
+            (retained.dev(), retained.ino()),
+            (original.dev(), original.ino())
+        );
+        Ok(())
+    };
+    check_active(&first)?;
+    let mut previous = &first;
+    for current in [&second, &first, &second, &first] {
+        write_config(current)?;
+        child.reload_and_wait("Servers ready").await;
+        // Polling here would hide retirement after the readiness notification.
+        for path in previous {
+            assert!(
+                !path.try_exists()?,
+                "{} still present at readiness",
+                path.display()
+            );
+        }
+        check_active(current)?;
+        previous = current;
+    }
+    child.signal(libc::SIGTERM);
+    assert!(child.exit().await.success());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn quic_reload_readiness_excludes_retired_sockets() {
     use std::sync::Arc;
     let directory = tempfile::tempdir().unwrap();
@@ -1486,17 +1717,14 @@ async fn quic_reload_readiness_excludes_retired_sockets() {
     let connect = || async {
         let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
         endpoint.set_default_client_config(config.clone());
-        let connection = timeout(
-            Duration::from_secs(2),
-            endpoint.connect(address, "localhost").unwrap(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let connection = timeout(HANG_LIMIT, endpoint.connect(address, "localhost").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
         let (mut send, mut recv) = connection.open_bi().await.unwrap();
         send.write_all(b"ping").await.unwrap();
         let mut response = [0; 4];
-        timeout(Duration::from_secs(2), recv.read_exact(&mut response))
+        timeout(HANG_LIMIT, recv.read_exact(&mut response))
             .await
             .unwrap()
             .unwrap();
@@ -1627,7 +1855,7 @@ async fn shutdown_interrupts_dns_preparation_without_retiring_listeners() {
     child.wait_for("Servers ready").await;
     std::fs::write(&path, format!("{valid}\n- dns_group: pending\n  dns_servers:\n    - url: https://pending.test/dns-query\n      bootstrap_url: udp://{}\n", blackhole.local_addr().unwrap())).unwrap();
     child.signal(libc::SIGHUP);
-    timeout(Duration::from_secs(3), blackhole.recv(&mut [0; 512]))
+    timeout(HANG_LIMIT, blackhole.recv(&mut [0; 512]))
         .await
         .unwrap()
         .unwrap();

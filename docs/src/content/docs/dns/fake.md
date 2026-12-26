@@ -34,6 +34,14 @@ Static [`hosts`](/dns/configuration/#static-hosts) entries return real addresses
 before Fake DNS synthesis. Clients connecting to those addresses do not get
 hostname restoration; hostname-based routing requires a hostname from sniffing.
 
+With `global_settings.tendns` configured, Fake DNS behavior is unchanged and a
+`hosts` entry still overrides a publication. Groups with only `fake_ip` still
+apply tendns to names Fake DNS does not answer, and a publication cannot supply
+addresses inside fake-IP ranges. If `state_file` is set, private names appear in
+that file.
+
+See [private names (tendns)](/dns/tendns/).
+
 `false` disables the feature. An options object enables it with these defaults:
 
 ```yaml
@@ -106,7 +114,9 @@ carrier resolution, and configured forwarding/override targets until restart,
 including after a context is removed.
 With a state file, snapshots are private, atomically replaced, locked against
 multiple writers, and checked for pool and context identity compatibility. Create its parent directory
-before startup; protect it because the file records queried domains. State filenames
+before startup; protect it because the file records queried domains. On Unix, the state file and its `.lock` file must be regular files owned by the user running Shoes.
+Neither file may grant any permissions to the group or others. Shoes creates both
+with mode `0600` and rejects symbolic links. State filenames
 must not end in `.lock` (case-insensitive); that suffix is reserved for ownership locks. Cursor
 reservations are persisted before issuance; a crash can lose recent mappings,
 which then fail closed rather than restoring an obsolete owner. Back up or

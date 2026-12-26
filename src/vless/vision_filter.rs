@@ -1,11 +1,7 @@
-use crate::shadow_tls::parse_server_hello;
-
-// TLS record types
-const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
-
-// TLS handshake types
-const TLS_HANDSHAKE_TYPE_CLIENT_HELLO: u8 = 0x01;
-const TLS_HANDSHAKE_TYPE_SERVER_HELLO: u8 = 0x02;
+use crate::tls::wire::{
+    CONTENT_TYPE_HANDSHAKE, HANDSHAKE_TYPE_CLIENT_HELLO, HANDSHAKE_TYPE_SERVER_HELLO,
+    parse_server_hello,
+};
 
 /// VISION protocol filter state
 ///
@@ -93,9 +89,9 @@ impl VisionFilter {
         // Detect ClientHello - minimal check for TLS handshake record
         if !self.is_tls
             && data.len() >= 6
-            && data[0] == TLS_CONTENT_TYPE_HANDSHAKE
+            && data[0] == CONTENT_TYPE_HANDSHAKE
             && data[1] == 0x03 // TLS version major
-            && data[5] == TLS_HANDSHAKE_TYPE_CLIENT_HELLO
+            && data[5] == HANDSHAKE_TYPE_CLIENT_HELLO
         {
             self.is_tls = true;
             log::debug!("VISION: Detected TLS ClientHello");
@@ -104,10 +100,10 @@ impl VisionFilter {
         // Detect and parse ServerHello
         if !self.is_tls12_or_above
             && data.len() >= 6
-            && data[0] == TLS_CONTENT_TYPE_HANDSHAKE
+            && data[0] == CONTENT_TYPE_HANDSHAKE
             && data[1] == 0x03 // TLS version major
             && data[2] == 0x03 // TLS version minor (1.2)
-            && data[5] == TLS_HANDSHAKE_TYPE_SERVER_HELLO
+            && data[5] == HANDSHAKE_TYPE_SERVER_HELLO
         {
             self.is_tls12_or_above = true;
             self.is_tls = true;

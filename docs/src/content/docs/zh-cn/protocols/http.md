@@ -36,6 +36,6 @@ protocol:
   resolve_hostname: false      # Resolve destinations locally before CONNECT
 ```
 
-两个版本都建立 TCP CONNECT 隧道。当 H2 代理是第一也是唯一的跃点时，符合条件的路由将重用多个并发隧道的连接。链式 H2 跃点使用通过所选前缀建立的承载层，而不是跨路由共享隧道。 H1 保留其现有的每个连接一个隧道的行为。 CONNECT 失败后不会自动版本回退或重播。
+两个版本都建立 TCP CONNECT 隧道。H1 为每条隧道建立一个连接。当 H2 代理是唯一一跳，代理链包含 XHTTP、NaiveProxy 或 AnyTLS，或第一跳为 Hysteria2 或 TUIC 时，多条并发隧道可以复用同一个 H2 连接。其他常规多跳代理链为每条隧道建立新连接。通过 ShadowTLS 和 WebSocket 也可以复用连接。每个 H2 代理最多缓存 16 个会话，每条选定的路由独享一个会话。已提交的 CONNECT 请求不会重发，也不会自动回退到其他 HTTP 版本。
 
 对于 TLS 上的 H2，请在此处设置 `http_version: h2`，并在封闭的 TLS 客户端上设置 `alpn_protocols: [h2]`。握手必须协商`h2`。省略或显式的 `http_version: h1` 保留传统行为：它发送 HTTP/1.1 而不检查协商的 ALPN。当对等方要求 ALPN 匹配 HTTP 版本时，在封闭的 TLS 客户端上设置 `alpn_protocols: [http/1.1]`。 Cleartext H2 使用先验知识。请参阅[示例/http2-proxy.yaml](/zh-cn/examples/http2-proxy/)。

@@ -145,7 +145,7 @@ pub(in crate::reality) fn target_with_unknown_extension(record: &Bytes) -> Bytes
     let message_len = (hello.len() - 9) as u32;
     hello[6..9].copy_from_slice(&message_len.to_be_bytes()[1..]);
     assert!(
-        crate::shadow_tls::parse_server_hello(&hello)
+        crate::tls::wire::parse_server_hello(&hello)
             .unwrap()
             .is_tls13
     );

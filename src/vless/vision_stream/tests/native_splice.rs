@@ -1,6 +1,6 @@
 use super::decisions::{APPLICATION, TLS13_VERSION, client_hello, server_hello};
 use super::*;
-use crate::{copy_bidirectional::copy_bidirectional, vless::encryption::tests::fixture_pair};
+use crate::{copy_bidirectional::copy_spliceable, vless::encryption::tests::fixture_pair};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -79,7 +79,7 @@ async fn native_direct_splices_only_unmasked_tcp_and_preserves_half_close() {
                             (Box::new(crate::control::tracked_stream::TrackedStream::new(Box::new(relay_io), guard)), Box::new(remote))
                         };
                         let relay = tokio::spawn(async move {
-                            copy_bidirectional(&mut relay_io, &mut remote, false, false).await
+                            copy_spliceable(&mut relay_io, &mut remote, false, Some(crate::util::SHUTDOWN_TIMEOUT)).await
                         });
                         let hello = client_hello();
                         let flight = [

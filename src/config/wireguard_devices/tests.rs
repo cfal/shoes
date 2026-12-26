@@ -211,7 +211,7 @@ fn duplicate_server_identities_reject_with_or_without_fake_dns() {
 
 #[tokio::test]
 async fn server_private_dns_ownership_survives_reordering_clients_and_key_rotation() {
-    use crate::dns::{build_dns_registry, build_dns_registry_reusing};
+    use crate::dns::{build_dns_registry, build_dns_registry_for_runtime};
 
     let mut first = server();
     first["protocol"]["wireguard_name"] = json!("first");
@@ -289,10 +289,12 @@ async fn server_private_dns_ownership_survives_reordering_clients_and_key_rotati
             assert_eq!(group, group_names[index]);
             assert_eq!(group, format!("__inline_fake_dns:wireguard:{}", device.id));
         }
-        let next = build_dns_registry_reusing(
+        let next = build_dns_registry_for_runtime(
             validated.dns_groups,
             crate::resources::limits(),
             Some(&registry),
+            &[],
+            false,
         )
         .await
         .unwrap();
@@ -536,7 +538,14 @@ fn copied_clients_share_after_defaults_and_normalization() {
     config["allowed_ips"] = json!(["::/0", "0.0.0.0/0", "::/0"]);
     config["addresses"] = json!(["fd77:0::2/128", "10.77.0.2/32"]);
     config["pre_shared_key"] = json!(key(0));
-    config["resource_limits"] = json!({"max_tcp_connections": 256, "tcp_memory_bytes": 33554432});
+    #[cfg(target_os = "ios")]
+    let expected_tcp_memory_bytes = 33_554_432;
+    #[cfg(not(target_os = "ios"))]
+    let expected_tcp_memory_bytes = 134_217_728;
+    config["resource_limits"] = json!({
+        "max_tcp_connections": 256,
+        "tcp_memory_bytes": expected_tcp_memory_bytes,
+    });
     use base64::Engine;
     let mut equivalent_key = [42; 32];
     equivalent_key[0] ^= 7;

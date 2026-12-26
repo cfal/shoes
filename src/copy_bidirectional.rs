@@ -192,8 +192,8 @@ impl CopyBuffer {
 }
 
 enum TransferState {
-    Running,
-    ShuttingDown(Pin<Box<tokio::time::Sleep>>),
+    Running(Option<std::time::Duration>),
+    ShuttingDown(Option<Pin<Box<tokio::time::Sleep>>>),
     Done,
 }
 
@@ -219,10 +219,9 @@ impl<'a, A: AsyncStream + ?Sized, B: AsyncStream + ?Sized> CopyBidirectional<'a,
     fn new(
         a: &'a mut A,
         b: &'a mut B,
-        a_need_initial_flush: bool,
-        b_need_initial_flush: bool,
-        a_to_b_buf_size: usize,
-        b_to_a_buf_size: usize,
+        flush_a: bool,
+        buf_size: usize,
+        shutdown_timeout: Option<std::time::Duration>,
     ) -> Self {
         let sleep_future = if a.supports_ping() || b.supports_ping() {
             Some(Box::pin(tokio::time::sleep(
@@ -232,16 +231,16 @@ impl<'a, A: AsyncStream + ?Sized, B: AsyncStream + ?Sized> CopyBidirectional<'a,
             None
         };
 
-        let a_to_b_buf_size = copy_buffer_size(a_to_b_buf_size, b);
-        let b_to_a_buf_size = copy_buffer_size(b_to_a_buf_size, a);
+        let a_buf = CopyBuffer::new(copy_buffer_size(buf_size, b), false);
+        // A buffer owes the flush of the stream it writes to, not the one it reads from.
+        let b_buf = CopyBuffer::new(copy_buffer_size(buf_size, a), flush_a);
         Self {
             a,
             b,
-            // Each buffer's flush obligation belongs to its writer, not its reader.
-            a_buf: CopyBuffer::new(a_to_b_buf_size, b_need_initial_flush),
-            b_buf: CopyBuffer::new(b_to_a_buf_size, a_need_initial_flush),
-            a_to_b: TransferState::Running,
-            b_to_a: TransferState::Running,
+            a_buf,
+            b_buf,
+            a_to_b: TransferState::Running(shutdown_timeout),
+            b_to_a: TransferState::Running(shutdown_timeout),
             sleep_future,
             #[cfg(target_os = "linux")]
             allow_splice: false,
@@ -265,11 +264,10 @@ where
 
     loop {
         match state {
-            TransferState::Running => {
+            TransferState::Running(timeout) => {
                 ready!(buf.poll_copy(cx, r.as_mut(), w.as_mut()))?;
-                *state = TransferState::ShuttingDown(Box::pin(tokio::time::sleep(
-                    crate::util::SHUTDOWN_TIMEOUT,
-                )));
+                let deadline = timeout.map(|duration| Box::pin(tokio::time::sleep(duration)));
+                *state = TransferState::ShuttingDown(deadline);
             }
             TransferState::ShuttingDown(deadline) => match w.as_mut().poll_shutdown(cx) {
                 Poll::Ready(result) => {
@@ -277,6 +275,9 @@ where
                     *state = TransferState::Done;
                 }
                 Poll::Pending => {
+                    let Some(deadline) = deadline else {
+                        return Poll::Pending;
+                    };
                     ready!(deadline.as_mut().poll(cx));
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -337,8 +338,8 @@ where
         // packet to wake us. Recheck after both directions have been polled.
         #[cfg(target_os = "linux")]
         if *allow_splice
-            && matches!(a_to_b, TransferState::Running)
-            && matches!(b_to_a, TransferState::Running)
+            && matches!(a_to_b, TransferState::Running(_))
+            && matches!(b_to_a, TransferState::Running(_))
             && a_buf.can_handoff()
             && b_buf.can_handoff()
             && !a.supports_ping()
@@ -352,54 +353,32 @@ where
     }
 }
 
-/// Copies data in both directions between `a` and `b`.
+/// Copies in both directions until both have ended, and hands plain TCP sockets to the kernel.
 ///
-/// This function returns a future that will read from both streams,
-/// writing any data read to the opposing stream.
-/// This happens in both directions concurrently.
-///
-/// If an EOF is observed on one stream, [`shutdown()`] will be invoked on
-/// the other, and reading from that stream will stop. Copying of data in
-/// the other direction will continue.
-///
-/// The future will complete successfully once both directions of communication has been shut down.
-/// A direction is shut down when the reader reports EOF,
-/// at which point [`shutdown()`] is called on the corresponding writer.
-/// Each shutdown has a five-second deadline; an active read direction has no lifetime limit.
-///
-/// [`shutdown()`]: tokio::io::AsyncWriteExt::shutdown
-///
-/// # Errors
-///
-/// The future will immediately return an error if any IO operation on `a`
-/// or `b` returns an error. Some data read from either stream may be lost (not
-/// written to the other stream) in this case.
-///
-pub async fn copy_bidirectional<A, B>(
+/// The end of input on one stream shuts down the other, while the opposite direction continues.
+/// Each shutdown is limited by `shutdown_timeout`; an open direction has no time limit.
+/// `flush_a` says that `a` still holds unflushed output. An error can lose bytes already read.
+pub(crate) async fn copy_spliceable<A: AsyncStream + ?Sized, B: AsyncStream + ?Sized>(
     a: &mut A,
     b: &mut B,
-    a_need_initial_flush: bool,
-    b_need_initial_flush: bool,
-) -> io::Result<()>
-where
-    A: AsyncStream + ?Sized,
-    B: AsyncStream + ?Sized,
-{
+    flush_a: bool,
+    shutdown_timeout: Option<std::time::Duration>,
+) -> io::Result<()> {
     let a_flow = a.flow().cloned();
     let b_flow = b.flow().cloned();
     crate::control::tracked_stream::during_flows(
         a_flow.as_deref(),
         b_flow.as_deref(),
-        copy_bidirectional_inner(a, b, a_need_initial_flush, b_need_initial_flush),
+        copy_spliceable_inner(a, b, flush_a, shutdown_timeout),
     )
     .await
 }
 
-async fn copy_bidirectional_inner<A: AsyncStream + ?Sized, B: AsyncStream + ?Sized>(
+async fn copy_spliceable_inner<A: AsyncStream + ?Sized, B: AsyncStream + ?Sized>(
     a: &mut A,
     b: &mut B,
-    a_need_initial_flush: bool,
-    b_need_initial_flush: bool,
+    flush_a: bool,
+    shutdown_timeout: Option<std::time::Duration>,
 ) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if let (Some(a_tcp), Some(b_tcp)) = (a.plain_tcp(), b.plain_tcp()) {
@@ -413,14 +392,7 @@ async fn copy_bidirectional_inner<A: AsyncStream + ?Sized, B: AsyncStream + ?Siz
         .await;
     }
 
-    let copy = CopyBidirectional::new(
-        a,
-        b,
-        a_need_initial_flush,
-        b_need_initial_flush,
-        DEFAULT_BUF_SIZE,
-        DEFAULT_BUF_SIZE,
-    );
+    let copy = CopyBidirectional::new(a, b, flush_a, DEFAULT_BUF_SIZE, shutdown_timeout);
     #[cfg(target_os = "linux")]
     let copy = CopyBidirectional {
         allow_splice: true,
@@ -443,33 +415,15 @@ async fn copy_bidirectional_inner<A: AsyncStream + ?Sized, B: AsyncStream + ?Siz
     }
 }
 
-/// Copies data in both directions between `a` and `b` using buffers of the specified size.
-///
-/// This method is the same as the [`copy_bidirectional()`], except that it allows you to set the
-/// size of the internal buffers used when copying data.
-/// This path always uses buffered copying, including after protocol transitions.
-pub async fn copy_bidirectional_with_sizes<A, B>(
+/// Copies like [`copy_spliceable`], but always through userspace buffers of `buf_size` bytes.
+pub(crate) async fn copy_buffered<A: AsyncStream + ?Sized, B: AsyncStream + ?Sized>(
     a: &mut A,
     b: &mut B,
-    a_need_initial_flush: bool,
-    b_need_initial_flush: bool,
-    a_to_b_buf_size: usize,
-    b_to_a_buf_size: usize,
-) -> io::Result<()>
-where
-    A: AsyncStream + ?Sized,
-    B: AsyncStream + ?Sized,
-{
+    buf_size: usize,
+) -> io::Result<()> {
     let a_flow = a.flow().cloned();
     let b_flow = b.flow().cloned();
-    let copy = CopyBidirectional::new(
-        a,
-        b,
-        a_need_initial_flush,
-        b_need_initial_flush,
-        a_to_b_buf_size,
-        b_to_a_buf_size,
-    );
+    let copy = CopyBidirectional::new(a, b, false, buf_size, Some(crate::util::SHUTDOWN_TIMEOUT));
     crate::control::tracked_stream::during_flows(a_flow.as_deref(), b_flow.as_deref(), copy)
         .await
         .map(|_| ())

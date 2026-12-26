@@ -6,11 +6,14 @@ use std::task::Context;
 use std::time::Duration;
 
 use futures::task::{ArcWake, waker};
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
+use crate::address::ResolvedLocation;
 use crate::async_stream::AsyncPing;
 use crate::async_stream::test_streams::FlushGatedStream;
 use crate::client_proxy_selector::ClientProxySelector;
+use crate::tcp::tcp_handler::TcpClientSetupResult;
 
 const BAD_REQUEST_RESPONSE: &str =
     "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -227,7 +230,7 @@ fn frame(payload: &[u8]) -> Vec<u8> {
 
 #[tokio::test]
 async fn early_prefix_is_owned_and_split_exactly_once_for_all_carriers() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for header in [None, Some("X-Early-Data"), Some("Sec-WebSocket-Protocol")] {
             for length in [1, 2, 31, 32, 33, 70_000] {
                 let (client, peer) = tokio::io::duplex(37);
@@ -265,7 +268,7 @@ async fn early_prefix_is_owned_and_split_exactly_once_for_all_carriers() {
 #[tokio::test]
 async fn largest_validated_carriers_round_trip_above_the_automatic_cap() {
     for header in [None, Some("X-Early-Data"), Some("Sec-WebSocket-Protocol")] {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let headers = HashMap::from_iter([("Host".into(), "example.test".into())]);
             let max = (2049..MAX_LINE)
                 .rev()
@@ -345,20 +348,19 @@ async fn server_prefix_precedes_coalesced_frames_and_echoes_only_protocol_header
             };
             assert!(need_initial_flush);
             let mut peer: Box<dyn AsyncStream> = Box::new(peer);
-            let response =
-                tokio::time::timeout(Duration::from_secs(5), ParsedHttpData::parse(&mut peer))
-                    .await
-                    .unwrap_or_else(|_| {
-                        panic!("upgrade timed out: max={max}, header={header:?}, length={length}")
-                    })
-                    .unwrap();
+            let response = tokio::time::timeout(HANG_LIMIT, ParsedHttpData::parse(&mut peer))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("upgrade timed out: max={max}, header={header:?}, length={length}")
+                })
+                .unwrap();
             assert_eq!(
                 response.headers.get("sec-websocket-protocol"),
                 (header == Some("Sec-WebSocket-Protocol") && length > 0).then_some(&encoded)
             );
             assert_eq!(stream.read(&mut []).await.unwrap(), 0);
             let expected = [prefix, tail].concat();
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 for byte in expected {
                     assert_eq!(stream.read_u8().await.unwrap(), byte);
                 }
@@ -526,7 +528,7 @@ async fn structural_matching_precedes_decoding_and_only_candidates_are_ambiguous
                 panic!()
             };
             let mut received = [0; 4];
-            tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut received))
+            tokio::time::timeout(HANG_LIMIT, stream.read_exact(&mut received))
                 .await
                 .unwrap()
                 .unwrap();
@@ -537,11 +539,11 @@ async fn structural_matching_precedes_decoding_and_only_candidates_are_ambiguous
 
 #[tokio::test]
 async fn server_factory_preserves_mixed_case_selectors_and_explicit_carrier_limits() {
-    use crate::tcp::tcp_server_handler_factory::create_tcp_server_handler;
+    use crate::tcp_factory::tcp_server_handler_factory::create_tcp_server_handler;
     use serde_json::json;
 
     for (max, token) in [(0, "chat"), (0, "YQ"), (4, "YQ"), (4, "YWJjZGU")] {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let mut selected = json!({"matching_path": "/ws", "max_early_data": max,
                 "protocol": {"type": "forward", "targets": "127.0.0.1:81"}});
             let header = if max == 0 {
@@ -751,7 +753,7 @@ async fn automatic_routing_preserves_static_selectors_and_rejects_ambiguous_data
                 b"atail"
             };
             let mut received = vec![0; expected.len()];
-            tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut received))
+            tokio::time::timeout(HANG_LIMIT, stream.read_exact(&mut received))
                 .await
                 .unwrap_or_else(|_| {
                     panic!("selector_first={selector_first:?}, extra={extra:?} timed out")
@@ -866,7 +868,7 @@ async fn cancelled_reader_does_not_steal_handshake_writer_wakeup() {
             let peer = PrependStream::new(peer, Some(vec![first].into_boxed_slice()));
             accept(Box::new(peer), 32, None, b"early").await;
         });
-        tokio::time::timeout(Duration::from_secs(5), stream.flush())
+        tokio::time::timeout(HANG_LIMIT, stream.flush())
             .await
             .unwrap()
             .unwrap();
@@ -1121,7 +1123,7 @@ async fn client_rejects_bad_status_accept_and_subprotocol_but_accepts_absent_or_
         if matches!(case, "none" | "echo") {
             stream.flush().await.unwrap();
             let mut received = vec![0; 24000];
-            tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut received))
+            tokio::time::timeout(HANG_LIMIT, stream.read_exact(&mut received))
                 .await
                 .unwrap_or_else(|_| panic!("response read timed out: {case}"))
                 .unwrap();
@@ -1181,7 +1183,7 @@ async fn eager_client_rejects_bad_status_and_duplicate_response_headers() {
             peer.write_all(response.as_bytes()).await.unwrap();
             peer
         });
-        let result = handler.setup_client_stream_common(Box::new(client)).await;
+        let result = handler.wrap_stream(Box::new(client)).await;
         if case == "valid" {
             assert!(result.is_ok());
         } else {
@@ -1231,7 +1233,7 @@ async fn eager_and_early_clients_validate_upgrade_tokens_and_preserve_read_ahead
                 None,
             ),
         ] {
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 let (client, peer) = tokio::io::duplex(8192);
                 let handler = WebsocketTcpClientHandler {
                     handshake: handshake_options(max_early_data, Some("Sec-WebSocket-Protocol")),
@@ -1256,7 +1258,7 @@ async fn eager_and_early_clients_validate_upgrade_tokens_and_preserve_read_ahead
                 };
                 let client_exchange = async {
                     let mut stream = handler
-                        .setup_client_stream_common(Box::new(FlushGatedStream::new(client)))
+                        .wrap_stream(Box::new(FlushGatedStream::new(client)))
                         .await?;
                     if max_early_data > 0 {
                         stream.write_all(b"early").await?;
@@ -1322,7 +1324,7 @@ async fn read_first_inner_setup_and_destination_early_data_are_preserved() {
         });
         let location = crate::address::NetLocation::from_ip_addr("127.0.0.1".parse().unwrap(), 80);
         let result = tokio::time::timeout(
-            Duration::from_secs(5),
+            HANG_LIMIT,
             handler.setup_client_tcp_stream(Box::new(client), ResolvedLocation::new(location)),
         )
         .await
@@ -1374,7 +1376,7 @@ async fn automatic_and_explicit_servers_prepend_data_only_after_valid_upgrade() 
             b"framed"
         };
         let mut data = vec![0; expected.len()];
-        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut data))
+        tokio::time::timeout(HANG_LIMIT, stream.read_exact(&mut data))
             .await
             .unwrap_or_else(|_| panic!("prefix read timed out: max={max}, extra={extra:?}"))
             .unwrap();
@@ -1395,7 +1397,7 @@ async fn automatic_and_explicit_servers_prepend_data_only_after_valid_upgrade() 
 async fn automatic_reception_prevents_standard_header_loss_but_not_other_carrier_mismatches() {
     use crate::port_forward_handler::{PortForwardClientHandler, PortForwardServerHandler};
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for (header, server_max, server_header, catch_all) in [
             (Some("X-Early-Data"), 0, None, false),
             (Some("Sec-WebSocket-Protocol"), 0, None, false),
@@ -1605,3 +1607,39 @@ async fn transport_metadata_survives_upgrade_and_prefix_wrapping() {
         Some(Box::from(b"prefix".as_slice())),
     ));
 }
+
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::bounded(async {
+        use crate::stream_contract as suite;
+        use tokio::io::AsyncWriteExt;
+        let open = async || {
+            let (a, b) = suite::pair();
+            let cut = a.cut_after_next_byte();
+            let mut client = EarlyWebsocketStream::new(Box::new(a), handshake_options(8, None));
+            client.write_all(b"prefix").await.unwrap();
+            let (result, peer) =
+                tokio::join!(client.flush(), accept(Box::new(b), 8, None, b"prefix"));
+            result.unwrap();
+            (client, peer, cut)
+        };
+        let (client, peer, _) = open().await;
+        suite::delivered(client, peer, suite::Close::DiscardedHeader).await?;
+        let (client, peer, _) = open().await;
+        suite::delivered(peer, client, suite::Close::DiscardedHeader).await?;
+        let (mut client, mut peer, cut) = open().await;
+        cut();
+        peer.write_all(b"truncated").await?;
+        peer.flush().await?;
+        // Known failure: the upgraded reader discards a partial frame at EOF.
+        for _ in 0..2 {
+            assert_eq!(client.read(&mut [0]).await?, 0);
+        }
+        let (a, _b) = suite::pair();
+        let mut client =
+            EarlyWebsocketStream::new(Box::new(a.write_zero()), handshake_options(8, None));
+        client.write_all(b"prefix").await?;
+        assert!(client.flush().await.is_err());
+        Ok(())
+    })
+);

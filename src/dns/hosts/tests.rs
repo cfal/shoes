@@ -5,6 +5,7 @@ use std::time::Duration;
 use hickory_resolver::proto::op::{Edns, Query};
 use hickory_resolver::proto::rr::Name;
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 
 use crate::dns::{DnsContext, build_dns_registry};
 
@@ -201,7 +202,7 @@ async fn hosts_exchange_answers_both_families_and_nodata_without_fallback() {
     assert_eq!(fallback.deadlines.load(Ordering::SeqCst), 3);
 }
 
-fn groups(config: serde_json::Value) -> Vec<crate::config::ExpandedDnsGroup> {
+fn groups(config: serde_json::Value) -> crate::config::DnsGroups {
     crate::config::create_server_configs(serde_json::from_value(config).unwrap())
         .unwrap()
         .dns_groups
@@ -536,7 +537,7 @@ async fn hosts_registry_covers_native_pooled_mixed_and_fake_resolvers() {
 
 #[tokio::test]
 async fn hosts_bootstrap_and_reload_remain_scoped() {
-    use crate::dns::build_dns_registry_reusing;
+    use crate::dns::build_dns_registry_for_runtime;
     let config = |ip: &str| {
         json!([
             {"dns_group": "bootstrap", "dns_servers": "udp://127.0.0.1:9", "hosts": {"dns.invalid": "127.0.0.1"}},
@@ -547,10 +548,12 @@ async fn hosts_bootstrap_and_reload_remain_scoped() {
     let old = build_dns_registry(groups(config("192.0.2.1")))
         .await
         .unwrap();
-    let new = build_dns_registry_reusing(
+    let new = build_dns_registry_for_runtime(
         groups(config("192.0.2.2")),
         crate::config::GlobalLimits::default(),
         Some(&old),
+        &[],
+        false,
     )
     .await
     .unwrap();
@@ -580,10 +583,12 @@ async fn hosts_bootstrap_and_reload_remain_scoped() {
     ))
     .await
     .unwrap();
-    let error = build_dns_registry_reusing(
+    let error = build_dns_registry_for_runtime(
         protected,
         crate::config::GlobalLimits::default(),
         Some(&fake),
+        &[],
+        false,
     )
     .await
     .err()
@@ -681,7 +686,7 @@ async fn hosts_static_answers_obey_tcp_framing_udp_limits_and_prechecks() {
 
 #[tokio::test]
 async fn hosts_candidates_reach_real_socket_with_first_address_unavailable() {
-    use crate::tcp::chain_builder::build_direct_chain_group;
+    use crate::tcp_factory::chain_builder::build_direct_chain_group;
     let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let fallback = Arc::new(Fallback::default());
@@ -691,7 +696,7 @@ async fn hosts_candidates_reach_real_socket_with_first_address_unavailable() {
     );
     let chain = build_direct_chain_group(resolver.clone());
     let target = NetLocation::from_str(&format!("proxy.invalid:{port}"), None).unwrap();
-    let (result, accepted) = tokio::time::timeout(Duration::from_secs(3), async {
+    let (result, accepted) = tokio::time::timeout(HANG_LIMIT, async {
         tokio::join!(
             chain.connect_tcp(target.into(), &resolver),
             listener.accept()
