@@ -1,5 +1,7 @@
 use super::*;
 
+const MAX_CACHE_MIN_TTL_SECS: u32 = 3600;
+
 pub(super) fn validate_wireguard_dns(validated: &ValidatedConfigs) -> std::io::Result<()> {
     let tunnel_dns: HashSet<_> = validated
         .dns_groups
@@ -264,16 +266,17 @@ pub(super) fn expand_dns_specs(
             ));
         }
 
-        let cache = spec.cache();
-        let max_ttl_secs = cache.max_ttl_secs.unwrap_or(hickory_resolver::MAX_TTL);
-        if cache.min_ttl_secs > max_ttl_secs {
-            return Err(std::io::Error::other(format!(
-                "DNS cache min_ttl_secs must not exceed max_ttl_secs ({max_ttl_secs})",
-            )));
+        let cache_min_ttl_secs = spec.cache_min_ttl_secs();
+        if cache_min_ttl_secs.is_some_and(|seconds| seconds > MAX_CACHE_MIN_TTL_SECS) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("cache_min_ttl_secs must not exceed {MAX_CACHE_MIN_TTL_SECS} seconds"),
+            ));
         }
-        if matches!(parsed_url, ParsedDnsUrl::System) && cache != Default::default() {
-            return Err(std::io::Error::other(
-                "DNS cache policy requires a configured upstream; use native_cache_secs for system DNS",
+        if cache_min_ttl_secs.is_some() && matches!(parsed_url, ParsedDnsUrl::System) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cache_min_ttl_secs is not supported for system DNS resolver",
             ));
         }
 
@@ -358,7 +361,7 @@ pub(super) fn expand_dns_specs(
             connect_timeout_secs: spec.connect_timeout_secs(),
             attempts: spec.attempts(),
             native_cache_secs: spec.native_cache_secs().unwrap_or(0),
-            cache,
+            cache_min_ttl_secs: cache_min_ttl_secs.unwrap_or(0),
         });
     }
 

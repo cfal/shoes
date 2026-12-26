@@ -33,9 +33,25 @@ description: "选择解析器、可重用组、引导程序和代理路由。"
 | `timeout_secs` | 5 | 整个查找超时； `0` 禁用它 |
 | `connect_timeout_secs` | 5 | 连接设置超时 |
 | `attempts` | 1 | 查询重试次数 |
+| `cache_min_ttl_secs` | 0 | 成功上游地址应答的最小 TTL；0–3600，`system` 不可用 |
 | `native_cache_secs` | 0 | 仅限系统应用程序记忆窗口；参见[原生DNS](/zh-cn/dns/native/) |
 
-`ip_strategy` 还接受 `ipv4_only`、`ipv6_only`、`ipv4_and_ipv6` 和 `ipv6_then_ipv4`。选项对象拒绝未知字段。非系统上游无法设置 `native_cache_secs`，甚至为零。 `bootstrap_url` 本身不得包含主机名；命名组可用于多步引导，但循环被拒绝。
+`ip_strategy` 还接受 `ipv4_only`、`ipv6_only`、`ipv4_and_ipv6` 和 `ipv6_then_ipv4`。选项对象拒绝未知字段。非系统上游无法设置 `native_cache_secs`，甚至为零；`system` 也无法设置 `cache_min_ttl_secs`，即使为零。 `bootstrap_url` 本身不得包含主机名；命名组可用于多步引导，但循环被拒绝。
+
+以下示例将成功应答的 TTL 下限设为 60 秒：
+
+```yaml
+dns:
+  servers:
+    - url: tcp://1.1.1.1
+      cache_min_ttl_secs: 60
+```
+
+`cache_min_ttl_secs` 接受 0 到 3600 秒。省略或设为 0 时保持普通上游 TTL 行为。正值会将成功地址应答在当前缓存中的 TTL 至少提高到该值，包括上游 TTL 更短或为零的应答。地址变更因此可能最晚延迟这些秒才被发现。通过此服务器解析的代理主机名，以及通过更换地址进行故障转移的服务，也会延迟看到新地址；这些名称应使用未设置此选项的服务器。系统 DNS 改用 `native_cache_secs`。
+
+空应答和失败应答保留各自的缓存时间。转发的客户端查询（`dns_hijack`）、[tendns](/zh-cn/dns/tendns/) 私有名称应答和 Fake-IP 映射不受影响。组内所有服务器应使用相同值：不同的值会阻止共享池，使服务器改为依次尝试，而不是并行查询。
+
+此下限只作用于当前缓存中的条目。对于仅含上游解析器的 DNS 组，闲置超过 60 秒或发生可恢复的传输故障后，成功重建的解析器会从空缓存开始，但仍保留所配置的下限。
 
 TCP 和 TLS 丢弃已失效查询的响应后，会继续处理缓冲区中的其他响应。这不会增加重试次数或延长配置的超时时间。
 

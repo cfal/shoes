@@ -703,6 +703,7 @@ fn build_resolver_with_limits(
             request_timeout: (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs as u64)),
             connect_timeout: Duration::from_secs(entry.connect_timeout_secs as u64),
             attempts: entry.attempts,
+            cache_min_ttl_secs: entry.cache_min_ttl_secs,
             quic_memory_bytes: limits.quic_dns_memory_bytes,
             quic_socket_buffer: limits.quic_socket_buffer,
         };
@@ -1018,6 +1019,7 @@ async fn build_entry_and_plan(
         request_timeout: (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs as u64)),
         connect_timeout: Duration::from_secs(spec.connect_timeout_secs as u64),
         attempts: spec.attempts,
+        cache_min_ttl_secs: spec.cache_min_ttl_secs,
         quic_memory_bytes: registry.limits.quic_dns_memory_bytes,
         quic_socket_buffer: registry.limits.quic_socket_buffer,
     };
@@ -1075,6 +1077,7 @@ async fn build_entry_and_plan(
         spec.attempts,
     );
     entry.native_cache_secs = spec.native_cache_secs;
+    entry.cache_min_ttl_secs = spec.cache_min_ttl_secs;
 
     Ok((entry, plan))
 }

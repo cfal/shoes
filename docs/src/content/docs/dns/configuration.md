@@ -44,16 +44,15 @@ respectively. A URL object accepts these options:
 | `timeout_secs` | 5 | Whole lookup timeout; `0` disables it |
 | `connect_timeout_secs` | 5 | Connection setup timeout |
 | `attempts` | 1 | Query retry attempts |
-| `cache.size` | 8192 | Maximum number of cached DNS responses; `0` disables caching |
-| `cache.min_ttl_secs` | 0 | Minimum TTL for successful upstream answers |
-| `cache.max_ttl_secs` | 86400 | Maximum TTL for successful upstream answers |
+| `cache_min_ttl_secs` | 0 | Minimum TTL for successful upstream address answers; 0-3600, unavailable for `system` |
 | `native_cache_secs` | 0 | System-only application memoization window; see [native DNS](/dns/native/) |
 
 `ip_strategy` also accepts `ipv4_only`, `ipv6_only`, `ipv4_and_ipv6`, and
 `ipv6_then_ipv4`. Option objects reject unknown fields. A non-system upstream
-cannot set `native_cache_secs`, even to zero. `bootstrap_url` must not itself
-contain a hostname; named groups may be used for multi-step bootstrap, but
-cycles are rejected.
+cannot set `native_cache_secs`, even to zero; `system` cannot set
+`cache_min_ttl_secs`, even to zero. `bootstrap_url` must not itself contain a
+hostname; named groups may be used for multi-step bootstrap, but cycles are
+rejected.
 
 This example sets a 60-second TTL floor for successful answers:
 
@@ -61,20 +60,28 @@ This example sets a 60-second TTL floor for successful answers:
 dns:
   servers:
     - url: tcp://1.1.1.1
-      cache:
-        size: 8192
-        min_ttl_secs: 60
+      cache_min_ttl_secs: 60
 ```
 
-Set both TTL bounds to the same value for a fixed lifetime for successful
-answers. The minimum must not exceed the effective maximum, which defaults to
-86400 seconds. The TTL bounds apply only to successful address lookups. System
-DNS uses `native_cache_secs`. Only resolvers with matching cache policies can
-share a pool.
+`cache_min_ttl_secs` accepts 0 to 3600 seconds. Omission or 0 preserves ordinary
+upstream TTL behavior. A positive value raises the TTL of successful address
+answers to at least this value within the current cache, including answers whose
+upstream TTL is shorter or zero. A changed address can therefore be noticed up
+to this many seconds later. This also applies to proxy hostnames resolved
+through this server and to services that switch addresses for failover; resolve
+such names through a server without this option. System DNS uses
+`native_cache_secs` instead.
 
-TTL bounds govern entries within the current cache. For DNS groups that contain
-only upstream resolvers, the next lookup after more than 60 seconds of inactivity
-rebuilds the resolver with an empty cache.
+Empty and failed answers keep their own cache times. Forwarded client queries
+(`dns_hijack`), [tendns](/dns/tendns/) private-name answers, and Fake-IP mappings
+are not affected. All servers in a group should use the same value: different
+values prevent pooling, so the servers are tried one after another instead of
+in parallel.
+
+The minimum governs entries within the current cache. For DNS groups that
+contain only upstream resolvers, a successful rebuild after more than 60 seconds
+of inactivity or a refreshable transport failure starts with an empty cache. The
+new resolver retains the configured minimum.
 
 TCP and TLS keep processing buffered replies after discarding responses for
 inactive queries. This does not add retries or extend configured deadlines.

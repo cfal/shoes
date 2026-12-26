@@ -30,7 +30,8 @@ pub struct HickoryResolverOptions {
     pub connect_timeout: Duration,
     /// Number of retry attempts for failed queries.
     pub attempts: usize,
-    pub cache: crate::config::dns::DnsCacheConfig,
+    /// Minimum lifetime for successful upstream answers in seconds. 0 disables it.
+    pub cache_min_ttl_secs: u32,
 }
 
 impl Default for HickoryResolverOptions {
@@ -42,7 +43,7 @@ impl Default for HickoryResolverOptions {
             request_timeout: Some(Duration::from_secs(5)),
             connect_timeout: Duration::from_secs(5),
             attempts: 2,
-            cache: Default::default(),
+            cache_min_ttl_secs: 0,
         }
     }
 }
@@ -129,13 +130,8 @@ impl HickoryResolver {
             resolver_opts.timeout = timeout;
         }
         resolver_opts.attempts = options.attempts;
-        resolver_opts.cache_size = options.cache.size;
         resolver_opts.positive_min_ttl =
-            Some(Duration::from_secs(options.cache.min_ttl_secs.into()));
-        resolver_opts.positive_max_ttl = options
-            .cache
-            .max_ttl_secs
-            .map(|secs| Duration::from_secs(secs.into()));
+            Some(Duration::from_secs(options.cache_min_ttl_secs.into()));
         let exchange = Arc::new(super::exchange::RawDnsExchange::new(
             ns_configs,
             provider.clone(),
@@ -506,36 +502,30 @@ mod tests {
     }
 
     #[test]
-    fn test_dns_cache_policy_reaches_hickory() {
+    fn test_dns_cache_min_ttl_reaches_hickory() {
         let bootstrap: Arc<dyn ShoesResolver> = Arc::new(crate::resolver::NativeResolver::new());
-        let chain = Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+        let chain = Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
             bootstrap.clone(),
         ));
-        for (size, min, max) in [(8192, 60, None), (0, 0, Some(0)), (128, 60, Some(60))] {
-            let resolver = HickoryResolver::tcp(
-                "192.0.2.1:53".parse().unwrap(),
+        for seconds in [0, 60, 3600] {
+            let resolver = HickoryResolver::from_server(
+                ParsedDnsServer::Tcp {
+                    addr: "192.0.2.1:53".parse().unwrap(),
+                },
                 chain.clone(),
                 bootstrap.clone(),
                 HickoryResolverOptions {
-                    cache: crate::config::dns::DnsCacheConfig {
-                        size,
-                        min_ttl_secs: min,
-                        max_ttl_secs: max,
-                    },
+                    cache_min_ttl_secs: seconds,
                     ..Default::default()
                 },
             )
             .unwrap();
             let options = resolver.inner.options();
-            assert_eq!(options.cache_size, size);
             assert_eq!(
                 options.positive_min_ttl,
-                Some(Duration::from_secs(min.into()))
+                Some(Duration::from_secs(seconds.into()))
             );
-            assert_eq!(
-                options.positive_max_ttl,
-                max.map(|secs| Duration::from_secs(secs.into()))
-            );
+            assert_eq!(options.positive_max_ttl, None);
             assert_eq!(options.negative_min_ttl, None);
         }
     }
