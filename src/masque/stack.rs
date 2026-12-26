@@ -61,15 +61,28 @@ impl Drop for Stack {
     }
 }
 
+fn check_capacity(conn: &quinn::Connection, mtu: u16) -> io::Result<()> {
+    let available = conn.max_datagram_size().unwrap_or_default();
+    let required = usize::from(mtu) + 2;
+    if available < required {
+        return Err(io::Error::other(format!(
+            "MASQUE MTU {mtu} requires {required}-byte QUIC datagrams, path supports {available}"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn start(tunnel: Tunnel, addresses: &[IpAddr], mtu: usize) -> io::Result<Stack> {
     let mtu = u16::try_from(mtu).map_err(|_| io::Error::other("invalid MASQUE MTU"))?;
     // Stream zero and context zero each add one byte to every IP packet.
-    if let Tunnel::H3(conn) = &tunnel
-        && conn.max_datagram_size().unwrap_or_default() < usize::from(mtu) + 2
-    {
-        return Err(io::Error::other(
-            "QUIC datagram capacity is below the configured MASQUE MTU",
-        ));
+    match &tunnel {
+        Tunnel::H3(conn) => check_capacity(conn, mtu)?,
+        Tunnel::H2(..) if usize::from(mtu) > http2::MAX_CAPSULE => {
+            return Err(io::Error::other(
+                "MASQUE MTU exceeds the HTTP/2 capsule limit",
+            ));
+        }
+        _ => {}
     }
     let stack = PacketStack::new(addresses.to_vec(), mtu, false, Default::default())?;
     let handle = stack.handle.clone();
@@ -112,10 +125,13 @@ async fn forward(
         while output.recv_batch(&mut batch, 32).await != 0 {
             for packet in batch.drain(..) {
                 match &mut writer {
-                    Half::H3(conn) => conn
-                        .send_datagram_wait(h3::encode(&packet))
-                        .await
-                        .map_err(io::Error::other)?,
+                    Half::H3(conn) => {
+                        if let Err(err) = conn.send_datagram_wait(h3::encode(&packet)).await {
+                            // Path MTU discovery may have reduced capacity since setup.
+                            check_capacity(conn, mtu)?;
+                            return Err(io::Error::other(err));
+                        }
+                    }
                     Half::H2(stream) => http2::send(stream, &packet).await?,
                 }
             }

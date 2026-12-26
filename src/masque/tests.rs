@@ -111,6 +111,24 @@ async fn connect_ip_udp_echo_and_tcp_handshake() {
     .expect("local CONNECT-IP exchange timed out");
 }
 
+#[tokio::test]
+async fn insufficient_datagram_capacity() {
+    let (_client, _server, conn, _peer) = pair().await;
+    let mtu = conn.max_datagram_size().unwrap() - 1;
+    let error = stack::start(
+        stack::Tunnel::H3(conn),
+        &["192.0.2.1".parse().unwrap()],
+        mtu,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("requires {}-byte", mtu + 2))
+    );
+}
+
 async fn pair() -> (
     quinn::Endpoint,
     quinn::Endpoint,

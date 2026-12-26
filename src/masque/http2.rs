@@ -90,6 +90,8 @@ pub(super) async fn connect(
     ))
 }
 
+pub(super) const MAX_CAPSULE: usize = 65535;
+
 async fn varint(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<u64> {
     let mut bytes = [0; 8];
     bytes[0] = reader.read_u8().await?;
@@ -105,7 +107,7 @@ pub(super) async fn receive(
     loop {
         let kind = varint(reader).await?;
         let len = varint(reader).await?;
-        if len > 65535 || (kind == 0 && len > mtu as u64) {
+        if len > MAX_CAPSULE as u64 || (kind == 0 && len > mtu as u64) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "oversized MASQUE capsule",

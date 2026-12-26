@@ -40,7 +40,11 @@ use `endpoint_v4` or bracketed `endpoint_v6` with the selected transport’s por
 `address`. Copy `private_key` unchanged, put the decoded multiline PEM
 from `endpoint_pub_key` in `peer_public_key`, and list the assigned
 `ipv4` and/or `ipv6` in `addresses`. Shoes authenticates the peer by its
-pinned public key. The SNI shown above is the default. The only supported MTU is 1280.
+pinned public key. The SNI shown above is the default.
+
+`mtu` is the maximum inner IP packet size in bytes (default 1280). The range
+is 1280 to 1400 for HTTP/3 and 1280 to 1500 for HTTP/2. HTTP/3 needs a QUIC
+datagram at least two bytes larger. Lower the MTU if the path cannot carry it.
 
 `address` also accepts a hostname and port such as `warp.example.net:443`.
 On each new tunnel, including reconnects, Shoes resolves the endpoint outside

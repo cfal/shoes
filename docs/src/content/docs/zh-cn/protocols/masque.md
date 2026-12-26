@@ -29,7 +29,9 @@ protocol:
 
 `network` 默认为 `h3`（QUIC，使用 UDP）。如需通过 TCP 和 TLS 1.3 连接，请设为 `h2`（HTTP/2）。两种模式都使用 `address` 指定的端口，不会自动切换协议。
 
-如果已有 [usque](https://github.com/Diniboy1123/usque) 注册信息，请将 `endpoint_v4` 或用方括号括起的 `endpoint_v6` 与所选协议的端口组合为 `address`。原样复制 `private_key`，将 `endpoint_pub_key` 解码后的多行 PEM 填入 `peer_public_key`，并在 `addresses` 中列出分配的 `ipv4` 和/或 `ipv6` 地址。Shoes 使用固定的公钥验证对端身份。上例中的 SNI 是默认值。仅支持 1280 的 MTU。
+如果已有 [usque](https://github.com/Diniboy1123/usque) 注册信息，请将 `endpoint_v4` 或用方括号括起的 `endpoint_v6` 与所选协议的端口组合为 `address`。原样复制 `private_key`，将 `endpoint_pub_key` 解码后的多行 PEM 填入 `peer_public_key`，并在 `addresses` 中列出分配的 `ipv4` 和/或 `ipv6` 地址。Shoes 使用固定的公钥验证对端身份。上例中的 SNI 是默认值。
+
+`mtu` 指隧道内 IP 包的最大字节数，默认 1280。HTTP/3 允许 1280 到 1400，HTTP/2 允许 1280 到 1500。HTTP/3 要求 QUIC 数据报容量至少比 MTU 多两个字节。如果路径容量不足，请调低 MTU。
 
 `address` 也可以是域名和端口（例如 `warp.example.net:443`）。每次建立或重建隧道时，Shoes 都会在隧道外解析端点，并在 15 秒内依次尝试返回的地址。默认使用配置的解析器。启用 Linux 托管 TUN 后，Shoes 使用 `bootstrap_dns` 解析端点的公共域名，私有域名仍由本地解析器处理。现有连接需要重连。
 

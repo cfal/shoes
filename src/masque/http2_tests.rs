@@ -149,6 +149,35 @@ async fn packet(stream: &mut H2MultiStream) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn full_size_capsule() {
+    timeout(Duration::from_secs(5), async {
+        let (mut client, peer) = setup(true).await;
+        client.config.mtu = 1500;
+        tokio::join!(
+            async {
+                let stack = client.stack().await.unwrap();
+                let mut udp = stack
+                    .connect_udp("192.0.2.2:53".parse().unwrap())
+                    .await
+                    .unwrap();
+                poll_fn(|cx| Pin::new(&mut udp).poll_write_message(cx, &[42; 1472]))
+                    .await
+                    .unwrap();
+                while !stack.is_closed() {
+                    tokio::task::yield_now().await;
+                }
+            },
+            peer.serve(200, async |mut stream| {
+                let packet = super::http2::receive(&mut stream, 1500).await.unwrap();
+                assert_eq!(&packet[28..], &[42; 1472]);
+            })
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn udp_tcp_and_reconnect() {
     use tokio::io::AsyncWriteExt;
     timeout(Duration::from_secs(8), async {

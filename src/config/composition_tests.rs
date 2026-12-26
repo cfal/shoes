@@ -618,9 +618,17 @@ fn masque_requires_a_valid_first_hop() {
             "accepted {field}"
         );
     }
-    let mut bad = client.clone();
-    bad["protocol"]["mtu"] = json!(1350);
-    assert!(validate(json!([server(json!([bad]))])).is_err());
+    for (network, max) in [("h3", 1400), ("h2", 1500)] {
+        for mtu in [1279, 1280, 1350, max, max + 1, 65536] {
+            let mut custom = client.clone();
+            custom["protocol"]["network"] = json!(network);
+            custom["protocol"]["mtu"] = json!(mtu);
+            assert_eq!(
+                validate(json!([server(json!([custom]))])).is_ok(),
+                (1280..=max).contains(&mtu)
+            );
+        }
+    }
     let mut bad = client;
     bad["transport"] = json!("tcp");
     assert!(validate(json!([server(json!([bad]))])).is_err());

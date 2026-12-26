@@ -49,7 +49,7 @@ impl fmt::Debug for Connector {
 }
 
 pub(crate) fn validate_keys(private_key: &str, peer_public_key: &str) -> io::Result<()> {
-    transport::client_config(private_key, peer_public_key).map(drop)
+    transport::tls_config(private_key, peer_public_key, b"h3").map(drop)
 }
 
 // The HTTP/3 driver can retain a connection after the caller cancels a dial.
@@ -136,15 +136,8 @@ impl Connector {
             let tunnel = http2::connect(endpoint, c, self.bind_interface.clone()).await?;
             return stack::start(tunnel, &c.addresses, c.mtu);
         }
-        let conn = transport::connect(
-            endpoint,
-            &c.sni,
-            &c.private_key,
-            &c.peer_public_key,
-            self.bind_interface.clone(),
-            self.limits,
-        )
-        .await?;
+        let conn =
+            transport::connect(endpoint, c, self.bind_interface.clone(), self.limits).await?;
         let mut pending = PendingTunnel(Some(conn.clone()));
         h3::handshake(&conn).await?;
         let stack = stack::start(stack::Tunnel::H3(conn), &c.addresses, c.mtu)?;

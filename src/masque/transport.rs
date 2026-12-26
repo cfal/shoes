@@ -5,6 +5,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use crate::config::MasqueClientConfig;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rustls::{
     DigitallySignedStruct, Error, SignatureScheme,
@@ -108,32 +109,33 @@ pub(super) fn tls_config(
     Ok(tls)
 }
 
-pub(super) fn client_config(
-    private_key: &str,
-    peer_public_key: &str,
-) -> io::Result<quinn::ClientConfig> {
-    let tls = tls_config(private_key, peer_public_key, b"h3")?;
+fn client_config(
+    settings: &MasqueClientConfig,
+    limits: crate::config::GlobalLimits,
+) -> io::Result<(quinn::ClientConfig, usize)> {
+    let tls = tls_config(&settings.private_key, &settings.peer_public_key, b"h3")?;
     let crypto =
         quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
-    Ok(quinn::ClientConfig::new(Arc::new(crypto)))
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    let mut transport = quinn::TransportConfig::default();
+    let memory = crate::resources::configure_quic_transport_with_limits(&mut transport, limits);
+    // Short header with a 20-byte CID, packet number, AEAD tag, Quinn's
+    // DATAGRAM size bound and two zero IDs. Keep the original 1350 floor.
+    let outer = (settings.mtu as u16 + 52).max(1350);
+    transport
+        .initial_mtu(outer)
+        .keep_alive_interval(Some(Duration::from_secs(15)));
+    config.transport_config(Arc::new(transport));
+    Ok((config, memory))
 }
 
 pub(super) async fn connect(
     endpoint: SocketAddr,
-    sni: &str,
-    private_key: &str,
-    peer_public_key: &str,
+    settings: &MasqueClientConfig,
     bind_interface: Option<String>,
     limits: crate::config::GlobalLimits,
 ) -> io::Result<quinn::Connection> {
-    let mut config = client_config(private_key, peer_public_key)?;
-    let mut transport = quinn::TransportConfig::default();
-    let memory = crate::resources::configure_quic_transport_with_limits(&mut transport, limits);
-    // Leave room for a 1280-byte inner IP packet and HTTP/3 DATAGRAM framing.
-    transport
-        .initial_mtu(1350)
-        .keep_alive_interval(Some(Duration::from_secs(15)));
-    config.transport_config(Arc::new(transport));
+    let (config, memory) = client_config(settings, limits)?;
     let bind = if endpoint.is_ipv4() {
         SocketAddr::from(([0; 4], 0))
     } else {
@@ -150,7 +152,7 @@ pub(super) async fn connect(
     let mut client = crate::quic_endpoint::QuicEndpoint::new(None, socket.into(), memory)?;
     client.set_default_client_config(config);
     client
-        .connect(endpoint, sni)?
+        .connect(endpoint, &settings.sni)?
         .await
         .map_err(io::Error::other)
 }
@@ -172,11 +174,11 @@ pub(super) mod tests {
     #[test]
     fn rejects_invalid_credentials() {
         let peer = rcgen::KeyPair::generate().unwrap().public_key_pem();
-        assert!(client_config("!", &peer).is_err());
-        assert!(client_config("AAAA", &peer).is_err());
-        assert!(client_config(&usque_key(), "invalid").is_err());
+        assert!(crate::masque::validate_keys("!", &peer).is_err());
+        assert!(crate::masque::validate_keys("AAAA", &peer).is_err());
+        assert!(crate::masque::validate_keys(&usque_key(), "invalid").is_err());
         assert!(
-            client_config(
+            crate::masque::validate_keys(
                 &usque_key(),
                 "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----"
             )
@@ -216,14 +218,12 @@ pub(super) mod tests {
             (pair.public_key_pem(), true),
             (other.public_key_pem(), false),
         ] {
-            let client = connect(
-                addr,
-                "unrelated.test",
-                &key,
-                &peer,
-                None,
-                Default::default(),
-            );
+            let settings: MasqueClientConfig = serde_json::from_value(serde_json::json!({
+                "sni":"unrelated.test", "private_key":key, "peer_public_key":peer,
+                "addresses":["192.0.2.1"], "mtu":1400
+            }))
+            .unwrap();
+            let client = connect(addr, &settings, None, Default::default());
             let accept = async { server.accept().await.unwrap().await };
             let (result, remote) = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(client, accept)
@@ -233,14 +233,16 @@ pub(super) mod tests {
             if expected {
                 let connection = result.unwrap();
                 let remote = remote.unwrap();
-                connection.send_datagram(vec![1; 1280].into()).unwrap();
+                connection
+                    .send_datagram(crate::masque::h3::encode(&[1; 1400]))
+                    .unwrap();
                 assert_eq!(
                     tokio::time::timeout(Duration::from_secs(2), remote.read_datagram())
                         .await
                         .unwrap()
                         .unwrap()
                         .len(),
-                    1280
+                    1402
                 );
             } else {
                 assert!(

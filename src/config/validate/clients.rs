@@ -120,8 +120,15 @@ pub(in crate::config) fn resolve_client_config(
                 "MASQUE requires one assigned IPv4 and/or IPv6 address",
             ));
         }
-        if config.mtu != 1280 {
-            return Err(invalid("MASQUE mtu must be 1280"));
+        let max_mtu = if config.network == crate::config::MasqueNetwork::H2 {
+            1500
+        } else {
+            1400
+        };
+        if !(1280..=max_mtu).contains(&config.mtu) {
+            return Err(invalid(format!(
+                "MASQUE mtu must be between 1280 and {max_mtu}"
+            )));
         }
         #[cfg(unix)]
         crate::masque::validate_keys(&config.private_key, &config.peer_public_key)?;
