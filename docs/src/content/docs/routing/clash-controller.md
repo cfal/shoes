@@ -208,7 +208,8 @@ and writes are limited to 1 MiB; remove obsolete entries only while shoes is sto
 
 Supported endpoints: `/version`, read-only `/configs`, `/proxies`, `/group`,
 selector PUTs, node/group `/delay`, read-only `/rules`, `/connections` snapshots
-and DELETE cancellation, plus WebSocket/NDJSON `/traffic`, `/memory`, and `/logs`.
+and DELETE cancellation, read-only HTTP `/shoes/traffic`, plus WebSocket/NDJSON
+`/traffic`, `/memory`, and `/logs`.
 Provider collections return `{"providers":{}}`. Traffic counters measure outbound
 application payload, not headers, padding, or retransmissions. Probes, internal
 DNS/carrier traffic, and unauthenticated camouflage/fallback forwarding are excluded;
@@ -216,19 +217,39 @@ synthetic fake-DNS answers and ICMP are not represented as connections.
 Connection speeds are derived by the dashboard from successive byte counters.
 Process/GeoIP data is not fabricated.
 
-Each `/connections` snapshot, over HTTP and WebSocket, also carries
-`shoesScopeTotals`: cumulative `upload` and `download` bytes for each `inbound`
-and rule `scope` (the pair reported for a rule under `shoes` in `/rules`), counting
-both open and closed connections. Unlike per-connection counters, these include
-connections that opened and closed between two snapshots, so a client can account
-traffic per listener or per TLS, REALITY, ShadowTLS, or WebSocket target without
-sampling every connection. A target that inherits its listener's rules reports the
-listener's scope; give a target `override_rules` to account for it separately.
-Totals are process-wide and continue across reloads; they are neither persisted
-nor reset when an inbound is removed. Scopes that have carried no bytes are
-omitted. Closed-connection totals are retained for at most 16,384 scopes; beyond
-that, connections of further scopes are reported only while open, and
-`uploadTotal`/`downloadTotal` remain complete.
+`GET /shoes/traffic` uses the same HTTP authentication and returns cumulative
+payload bytes per listener and target. It is not a WebSocket or NDJSON stream,
+and `/connections` does not contain per-scope totals.
+
+```json
+{
+  "uploadTotal": 1200,
+  "downloadTotal": 8400,
+  "scopes": [
+    {
+      "inbound": "local-socks",
+      "scope": "root/websocket/1",
+      "upload": 1000,
+      "download": 8000
+    }
+  ],
+  "other": {"upload": 200, "download": 400}
+}
+```
+
+All numbers come from one consistent sample and include open and closed
+connections, including connections that opened and closed between requests.
+Each scope's `inbound` and `scope` are the pair reported under `shoes` in
+`/rules`. Scopes without traffic are omitted. The closed-scope table retains at
+most 16,384 pairs; traffic that does not fit is included in `other`, so `scopes`
+plus `other` always add up to `uploadTotal` and `downloadTotal`.
+
+Totals start at zero with the process and continue across reloads. They are not
+persisted or reset when an inbound is removed. An unnamed listener is called
+`inbound-<position>`, and a WebSocket target is counted by its position, such as
+`root/websocket/0`. Accounting across reloads therefore needs explicit listener
+names and an unchanged target order. A target that inherits its listener's rules
+is counted under the listener; `override_rules` gives it a separate scope.
 
 Optional `connection_notes: true` on a Clash API entry (`clash_api_address` or
 `clash_api_path`) adds setup notes to active `/connections` objects, over HTTP and
