@@ -2899,4 +2899,42 @@ mod masque {
                 .contains("resource_limits")
         );
     }
+
+    #[test]
+    fn rule_downloads_reject_masque_even_over_tcp() {
+        for network in ["h3", "h2"] {
+            let source: crate::rule_set::RuleSource = serde_json::from_value(json!({
+                "url":"https://rules.test/list",
+                "download":{"bootstrap_url":"system","client_chain":[client(network)]}
+            }))
+            .unwrap();
+            let err = validate_rule_bootstrap(&[], vec![source.clone()])
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("MASQUE"), "{err}");
+            let err = resolve_rule_downloads(
+                vec![source],
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                Default::default(),
+            )
+            .err()
+            .unwrap();
+            assert!(err.to_string().contains("MASQUE"), "{err}");
+        }
+    }
+
+    #[test]
+    fn tunnel_dns_requires_literal_ips_and_cannot_bootstrap_other_groups() {
+        let mut input = json!([{"dns_group":"tunnel","dns_servers":[{"url":"tcp://dns.test","client_chain":[client("h2")]}]}]);
+        let compile = |input: Value| create_server_configs(serde_json::from_value(input).unwrap());
+        let err = compile(input.clone()).err().unwrap();
+        assert!(err.to_string().contains("literal upstream IP"), "{err}");
+        input[0]["dns_servers"][0]["url"] = json!("tcp://192.0.2.53");
+        compile(input.clone()).unwrap();
+        input.as_array_mut().unwrap().push(json!({"dns_group":"other","dns_servers":[{"url":"tcp://dns.test","bootstrap_url":"tunnel"}]}));
+        let err = compile(input).err().unwrap();
+        assert!(err.to_string().contains("bootstrap cannot depend"), "{err}");
+    }
 }
