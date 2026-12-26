@@ -1,0 +1,245 @@
+use std::{future::poll_fn, pin::Pin, sync::Arc, time::Duration};
+
+use tokio::{
+    io::{AsyncReadExt, ReadBuf},
+    net::TcpListener,
+    time::timeout,
+};
+use tokio_rustls::TlsAcceptor;
+
+use super::{Connector, transport::tests::usque_key};
+use crate::{
+    async_stream::{AsyncReadMessage, AsyncWriteMessage},
+    config::{MasqueClientConfig, MasqueNetwork},
+    http2::stream::H2MultiStream,
+};
+
+struct Peer {
+    listener: TcpListener,
+    tls: TlsAcceptor,
+}
+
+async fn setup(alpn: bool) -> (Connector, Peer) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pair = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["server.test".into()])
+        .unwrap()
+        .self_signed(&pair)
+        .unwrap();
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.into()],
+        rustls::pki_types::PrivateKeyDer::Pkcs8(pair.serialize_der().into()),
+    )
+    .unwrap();
+    if alpn {
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+    }
+    let connector = Connector {
+        endpoint: crate::address::NetLocation::from_str(
+            &listener.local_addr().unwrap().to_string(),
+            None,
+        )
+        .unwrap(),
+        outer: Arc::new(crate::resolver::NativeResolver),
+        cache: Default::default(),
+        config: MasqueClientConfig {
+            network: MasqueNetwork::H2,
+            private_key: usque_key(),
+            peer_public_key: pair.public_key_pem(),
+            sni: "client.test".into(),
+            addresses: vec!["192.0.2.1".parse().unwrap()],
+            mtu: 1280,
+            dns: None,
+        },
+        session: Default::default(),
+    };
+    (
+        connector,
+        Peer {
+            listener,
+            tls: TlsAcceptor::from(Arc::new(tls)),
+        },
+    )
+}
+
+impl Peer {
+    async fn accept(
+        &self,
+    ) -> std::io::Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>> {
+        self.tls.accept(self.listener.accept().await?.0).await
+    }
+
+    async fn serve(&self, status: u16, exchange: impl AsyncFnOnce(H2MultiStream)) {
+        let socket = self.accept().await.unwrap();
+        assert_eq!(socket.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+        let mut connection = crate::http2::server_builder()
+            .initial_window_size(16)
+            .handshake(socket)
+            .await
+            .unwrap();
+        let (req, mut respond) = connection.accept().await.unwrap().unwrap();
+        assert_eq!(req.method(), "CONNECT");
+        assert_eq!(req.uri().to_string(), "cloudflareaccess.com:443");
+        assert!(req.extensions().get::<h2::ext::Protocol>().is_none());
+        assert_eq!(req.headers()["cf-connect-proto"], "cf-connect-ip");
+        assert_eq!(req.headers()["pq-enabled"], "false");
+        assert_eq!(req.headers()["user-agent"], "");
+        let send = respond
+            .send_response(
+                http::Response::builder().status(status).body(()).unwrap(),
+                false,
+            )
+            .unwrap();
+        tokio::select! {
+            _ = exchange(H2MultiStream::new(send, req.into_body())) => (),
+            _ = connection.accept() => (),
+        }
+    }
+}
+
+#[tokio::test]
+async fn rejects_wrong_pin_and_missing_alpn() {
+    timeout(Duration::from_secs(5), async {
+        for alpn in [true, false] {
+            let (mut client, peer) = setup(alpn).await;
+            if alpn {
+                client.config.peer_public_key =
+                    rcgen::KeyPair::generate().unwrap().public_key_pem();
+            }
+            let (result, server) = tokio::join!(client.stack(), peer.accept());
+            assert!(result.is_err());
+            if !alpn {
+                assert!(server.is_ok());
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn rejects_non_success() {
+    timeout(Duration::from_secs(5), async {
+        let (client, peer) = setup(true).await;
+        let (result, _) = tokio::join!(
+            client.stack(),
+            peer.serve(403, async |_| std::future::pending::<()>().await)
+        );
+        assert!(result.err().unwrap().to_string().contains("403"));
+    })
+    .await
+    .unwrap();
+}
+
+async fn packet(stream: &mut H2MultiStream) -> Vec<u8> {
+    assert_eq!(stream.read_u8().await.unwrap(), 0);
+    let len = stream.read_u8().await.unwrap();
+    assert!(len < 64);
+    let mut data = vec![0; len as usize];
+    stream.read_exact(&mut data).await.unwrap();
+    data
+}
+
+#[tokio::test]
+async fn udp_tcp_and_reconnect() {
+    use tokio::io::AsyncWriteExt;
+    timeout(Duration::from_secs(8), async {
+        let (client, peer) = setup(true).await;
+        let (done, wait) = tokio::sync::oneshot::channel();
+        let server = peer.serve(201, async |mut stream| {
+            let mut ip = packet(&mut stream).await;
+            assert_eq!(ip[0], 0x45);
+            assert_eq!(ip[9], 17);
+            assert_eq!(&ip[28..], b"ping");
+            ip[12..20].rotate_left(4);
+            ip[20..24].rotate_left(2);
+            // Split a multibyte length and an IP packet, coalescing the unknown and data capsules.
+            stream.write_all(&[7, 0x40]).await.unwrap();
+            let mut frame = vec![1, 42, 0, ip.len() as u8];
+            frame.extend_from_slice(&ip[..5]);
+            stream.write_all(&frame).await.unwrap();
+            stream.write_all(&ip[5..]).await.unwrap();
+            let data = packet(&mut stream).await;
+            let ip = etherparse::Ipv4HeaderSlice::from_slice(&data).unwrap();
+            let syn = etherparse::TcpHeaderSlice::from_slice(&data[ip.slice().len()..]).unwrap();
+            assert!(syn.syn() && !syn.ack());
+            let mut reply = vec![0, 0];
+            etherparse::PacketBuilder::ipv4(ip.destination(), ip.source(), 64)
+                .tcp(443, syn.source_port(), 1234, 4096)
+                .syn()
+                .ack(syn.sequence_number().wrapping_add(1))
+                .write(&mut reply, &[])
+                .unwrap();
+            reply[1] = (reply.len() - 2) as u8;
+            stream.write_all(&reply).await.unwrap();
+            wait.await.unwrap();
+        });
+        let (first, _) = tokio::join!(
+            async {
+                let stack = client.stack().await.unwrap();
+                let mut udp = stack
+                    .connect_udp("192.0.2.2:53".parse().unwrap())
+                    .await
+                    .unwrap();
+                poll_fn(|cx| Pin::new(&mut udp).poll_write_message(cx, b"ping"))
+                    .await
+                    .unwrap();
+                let mut bytes = [0; 32];
+                let mut buf = ReadBuf::new(&mut bytes);
+                poll_fn(|cx| Pin::new(&mut udp).poll_read_message(cx, &mut buf))
+                    .await
+                    .unwrap();
+                assert_eq!(buf.filled(), b"ping");
+                assert!(Arc::ptr_eq(&stack, &client.stack().await.unwrap()));
+                let _tcp = stack
+                    .connect_tcp("192.0.2.2:443".parse().unwrap())
+                    .await
+                    .unwrap();
+                done.send(()).unwrap();
+                stack
+            },
+            server
+        );
+        while !first.is_closed() {
+            tokio::task::yield_now().await;
+        }
+        tokio::join!(
+            async {
+                let second = client.stack().await.unwrap();
+                assert!(!Arc::ptr_eq(&first, &second));
+                while !second.is_closed() {
+                    tokio::task::yield_now().await;
+                }
+            },
+            peer.serve(200, async |mut stream| {
+                stream.write_all(&[0, 0x80, 1, 0, 0]).await.unwrap();
+                std::future::pending::<()>().await;
+            })
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_connect_releases_socket() {
+    timeout(Duration::from_secs(5), async {
+        let (client, peer) = setup(true).await;
+        let mut connection = tokio::select! {
+            _ = client.stack() => panic!("CONNECT completed without a response"),
+            conn = async {
+                let mut conn = crate::http2::server_builder().handshake::<_, bytes::Bytes>(peer.accept().await.unwrap()).await.unwrap();
+                let request = conn.accept().await.unwrap().unwrap();
+                (conn, request)
+            } => conn,
+        };
+        // Keep the request alive so only cancellation can end this connection.
+        assert!(!matches!(connection.0.accept().await, Some(Ok(_))));
+    }).await.unwrap();
+}

@@ -2,6 +2,7 @@ mod dns;
 #[cfg(test)]
 mod framing_tests;
 mod h3;
+mod http2;
 mod stack;
 #[cfg(test)]
 mod tests;
@@ -111,10 +112,14 @@ async fn open_endpoint<T, F: Future<Output = io::Result<T>>>(
 impl Connector {
     async fn open(&self, endpoint: SocketAddr) -> io::Result<stack::Stack> {
         let c = &self.config;
+        if c.network == crate::config::MasqueNetwork::H2 {
+            let tunnel = http2::connect(endpoint, c).await?;
+            return stack::start(tunnel, &c.addresses, c.mtu);
+        }
         let conn = transport::connect(endpoint, &c.sni, &c.private_key, &c.peer_public_key).await?;
         let mut pending = PendingTunnel(Some(conn.clone()));
         h3::handshake(&conn).await?;
-        let stack = stack::start(conn, &c.addresses, c.mtu)?;
+        let stack = stack::start(stack::Tunnel::H3(conn), &c.addresses, c.mtu)?;
         pending.0 = None;
         Ok(stack)
     }
@@ -229,3 +234,6 @@ impl SocketConnector for Connector {
         None
     }
 }
+
+#[cfg(test)]
+mod http2_tests;

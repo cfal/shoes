@@ -564,6 +564,16 @@ fn masque_requires_a_valid_first_hop() {
     };
     assert_eq!(settings.sni, "consumer-masque.cloudflareclient.com");
     assert_eq!(settings.mtu, 1280);
+    assert_eq!(settings.network, crate::config::MasqueNetwork::H3);
+    let mut h2 = client.clone();
+    h2["protocol"]["network"] = json!("h2");
+    let parsed: crate::config::ClientConfig = serde_json::from_value(h2.clone()).unwrap();
+    assert_eq!(parsed.transport, crate::config::Transport::Tcp);
+    validate(json!([server(json!([h2]))])).unwrap();
+    h2["transport"] = json!("udp");
+    assert!(validate(json!([server(json!([h2]))])).is_err());
+    h2["protocol"]["network"] = json!("http2");
+    assert!(serde_json::from_value::<crate::config::ClientConfig>(h2).is_err());
     validate(json!([server(json!([client]))])).unwrap();
     validate(json!([server(json!([client, proxy("next")]))])).unwrap();
     assert!(validate(json!([server(json!([proxy("first"), client]))])).is_err());

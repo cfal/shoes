@@ -65,13 +65,13 @@ pub(in crate::config) fn resolve_client_config(
         if !cfg!(unix) {
             return Err(invalid("MASQUE requires Unix"));
         }
-        if client_config.transport != Transport::Udp
+        if client_config.transport != config.network.transport()
             || client_config.tcp_settings.is_some()
             || client_config.quic_settings.is_some()
             || client_config.bind_interface.is_one()
         {
             return Err(invalid(
-                "MASQUE requires UDP without TCP/QUIC settings or bind_interface",
+                "MASQUE requires UDP for h3 or TCP for h2 without TCP/QUIC settings or bind_interface",
             ));
         }
         let endpoint = &client_config.address;

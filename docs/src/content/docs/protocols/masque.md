@@ -1,10 +1,10 @@
 ---
 title: "Cloudflare WARP MASQUE"
-description: Route TCP and UDP through an enrolled WARP device over HTTP/3.
+description: Route TCP and UDP through an enrolled WARP device over HTTP/3 or HTTP/2.
 ---
 
 On Unix, use a `masque` client as the first hop of a chain. Shoes opens a
-QUIC connection on demand and shares the tunnel across flows. It uses
+connection on demand and shares the tunnel across flows. It uses
 Cloudflare's `cf-connect-ip` protocol and the userspace IP stack. No system
 TUN interface is needed.
 
@@ -17,6 +17,7 @@ the **same enrolled device**. Keep the configuration private.
 address: "192.0.2.10:443"
 protocol:
   type: masque
+  network: h3
   private_key: "<base64 SEC1 P-256 private key>"
   peer_public_key: |
     -----BEGIN PUBLIC KEY-----
@@ -30,8 +31,12 @@ protocol:
   dns: ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"]
 ```
 
+`network` defaults to `h3` (QUIC over UDP). Set it to `h2` for HTTP/2 over TCP
+with TLS 1.3. Both modes use the port in `address`. Shoes never switches
+transports automatically.
+
 For an existing [usque](https://github.com/Diniboy1123/usque) enrollment,
-use `endpoint_v4` or bracketed `endpoint_v6` with the UDP port for
+use `endpoint_v4` or bracketed `endpoint_v6` with the selected transport’s port for
 `address`. Copy `private_key` unchanged, put the decoded multiline PEM
 from `endpoint_pub_key` in `peer_public_key`, and list the assigned
 `ipv4` and/or `ipv6` in `addresses`. Shoes authenticates the peer by its
@@ -52,4 +57,4 @@ to use the configured Shoes resolver.
 This applies to names dialed directly by MASQUE, including a next proxy hop.
 IP-based routing rules can trigger an earlier lookup outside the tunnel before
 client selection. Match by domain or use a catch-all rule first to avoid it.
-IP-only targets skip DNS. Enrollment and HTTP/2 fallback are outside this client.
+IP-only targets skip DNS. Shoes does not enroll devices.

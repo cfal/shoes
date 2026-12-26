@@ -64,10 +64,11 @@ impl ServerCertVerifier for PinnedPeer {
     }
 }
 
-pub(super) fn client_config(
+pub(super) fn tls_config(
     private_key: &str,
     peer_public_key: &str,
-) -> io::Result<quinn::ClientConfig> {
+    alpn: &[u8],
+) -> io::Result<rustls::ClientConfig> {
     let der = STANDARD.decode(private_key.trim()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -103,7 +104,15 @@ pub(super) fn client_config(
         .with_custom_certificate_verifier(Arc::new(peer))
         .with_client_auth_cert(vec![cert.into()], key)
         .map_err(io::Error::other)?;
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    Ok(tls)
+}
+
+pub(super) fn client_config(
+    private_key: &str,
+    peer_public_key: &str,
+) -> io::Result<quinn::ClientConfig> {
+    let tls = tls_config(private_key, peer_public_key, b"h3")?;
     let crypto =
         quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
@@ -136,14 +145,14 @@ pub(super) async fn connect(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use aws_lc_rs::{
         encoding::{AsDer, EcPrivateKeyRfc5915Der},
         signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair},
     };
 
-    fn usque_key() -> String {
+    pub(in crate::masque) fn usque_key() -> String {
         let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
         let der: EcPrivateKeyRfc5915Der<'_> = pair.private_key().as_der().unwrap();
         STANDARD.encode(der.as_ref())

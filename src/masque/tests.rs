@@ -50,7 +50,12 @@ async fn connect_ip_udp_echo_and_tcp_handshake() {
         });
         result.unwrap();
 
-        let stack = stack::start(client_conn, &["192.0.2.1".parse().unwrap()], 1280).unwrap();
+        let stack = stack::start(
+            stack::Tunnel::H3(client_conn),
+            &["192.0.2.1".parse().unwrap()],
+            1280,
+        )
+        .unwrap();
         let mut udp = stack
             .connect_udp("192.0.2.2:53".parse().unwrap())
             .await
@@ -211,7 +216,7 @@ async fn tunnel_dns_timeout_tcp_retry_cache_and_no_leak() {
 
     let (_client, _server, conn, peer) = pair().await;
     let assigned = vec!["192.0.2.1".parse().unwrap()];
-    let stack = stack::start(conn, &assigned, 1280).unwrap();
+    let stack = stack::start(stack::Tunnel::H3(conn), &assigned, 1280).unwrap();
     let resolver: Arc<dyn Resolver> = Arc::new(NoDns);
     let mut connector = super::Connector {
         outer: resolver.clone(),
@@ -222,6 +227,7 @@ async fn tunnel_dns_timeout_tcp_retry_cache_and_no_leak() {
         }),
         cache: Default::default(),
         config: super::MasqueClientConfig {
+            network: Default::default(),
             addresses: assigned,
             mtu: 1280,
             private_key: String::new(),
@@ -336,7 +342,7 @@ async fn ipv6_only_dns_uses_aaaa_and_expires_zero_ttl() {
     };
     let (_client, _server, conn, peer) = pair().await;
     let assigned = ["2001:db8::1".parse().unwrap()];
-    let stack = stack::start(conn, &assigned, 1280).unwrap();
+    let stack = stack::start(stack::Tunnel::H3(conn), &assigned, 1280).unwrap();
     let cache = super::dns::Cache::default();
     let servers = ["192.0.2.2".parse().unwrap(), "2001:db8::2".parse().unwrap()];
     for suffix in [3, 4] {

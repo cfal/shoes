@@ -1,9 +1,9 @@
 ---
 title: "Cloudflare WARP MASQUE"
-description: 使用已注册的 WARP 设备通过 HTTP/3 转发 TCP 和 UDP 流量。
+description: 使用已注册的 WARP 设备通过 HTTP/3 或 HTTP/2 转发 TCP 和 UDP 流量。
 ---
 
-在 Unix 上，将 `masque` 客户端用作代理链的第一跳。Shoes 按需建立 QUIC 连接，多个流共享同一条隧道。它使用 Cloudflare 的 `cf-connect-ip` 协议和用户空间 IP 协议栈，无需系统 TUN 接口。
+在 Unix 上，将 `masque` 客户端用作代理链的第一跳。Shoes 按需建立连接，多个流共享同一条隧道。它使用 Cloudflare 的 `cf-connect-ip` 协议和用户空间 IP 协议栈，无需系统 TUN 接口。
 
 ## 客户端
 
@@ -13,6 +13,7 @@ description: 使用已注册的 WARP 设备通过 HTTP/3 转发 TCP 和 UDP 流�
 address: "192.0.2.10:443"
 protocol:
   type: masque
+  network: h3
   private_key: "<base64 SEC1 P-256 private key>"
   peer_public_key: |
     -----BEGIN PUBLIC KEY-----
@@ -26,10 +27,12 @@ protocol:
   dns: ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"]
 ```
 
-如果已有 [usque](https://github.com/Diniboy1123/usque) 注册信息，请将 `endpoint_v4` 或用方括号括起的 `endpoint_v6` 与 UDP 端口组合为 `address`。原样复制 `private_key`，将 `endpoint_pub_key` 解码后的多行 PEM 填入 `peer_public_key`，并在 `addresses` 中列出分配的 `ipv4` 和/或 `ipv6` 地址。Shoes 使用固定的公钥验证对端身份。上例中的 SNI 是默认值。仅支持 1280 的 MTU。
+`network` 默认为 `h3`（QUIC，使用 UDP）。如需通过 TCP 和 TLS 1.3 连接，请设为 `h2`（HTTP/2）。两种模式都使用 `address` 指定的端口，不会自动切换协议。
+
+如果已有 [usque](https://github.com/Diniboy1123/usque) 注册信息，请将 `endpoint_v4` 或用方括号括起的 `endpoint_v6` 与所选协议的端口组合为 `address`。原样复制 `private_key`，将 `endpoint_pub_key` 解码后的多行 PEM 填入 `peer_public_key`，并在 `addresses` 中列出分配的 `ipv4` 和/或 `ipv6` 地址。Shoes 使用固定的公钥验证对端身份。上例中的 SNI 是默认值。仅支持 1280 的 MTU。
 
 `address` 也可以是域名和端口（例如 `warp.example.net:443`）。每次建立或重建隧道时，Shoes 都会在隧道外使用配置的解析器解析端点，并在 15 秒内依次尝试返回的地址。现有连接需要重连。
 
 可选的 `protocol.dns` 是非空的 DNS 服务器 IP 列表，至少一个服务器的地址族必须与分配的地址匹配。Shoes 通过隧道向端口 53 发送 A 和/或 AAAA 查询，UDP 响应被截断时改用 TCP，失败时尝试下一台服务器。结果按 TTL 缓存。失败时不会回退到普通解析器。省略 `dns` 时使用 Shoes 配置的解析器。
 
-此设置只影响 MASQUE 直接连接的域名（包括下一跳）。按 IP 匹配的路由规则可能在选中客户端之前就在隧道外解析域名。要避免此类查询，请优先使用域名规则或直接匹配所有流量。纯 IP 目标不会触发查询。客户端不负责设备注册，也不支持回退到 HTTP/2。
+此设置只影响 MASQUE 直接连接的域名（包括下一跳）。按 IP 匹配的路由规则可能在选中客户端之前就在隧道外解析域名。要避免此类查询，请优先使用域名规则或直接匹配所有流量。纯 IP 目标不会触发查询。客户端不负责设备注册。

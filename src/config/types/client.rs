@@ -15,9 +15,28 @@ use super::server::WebsocketPingType;
 use super::shadowsocks::ShadowsocksConfig;
 use super::transport::{ClientQuicConfig, TcpConfig, Transport};
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum MasqueNetwork {
+    #[default]
+    H3,
+    H2,
+}
+
+impl MasqueNetwork {
+    pub(crate) fn transport(self) -> Transport {
+        match self {
+            Self::H3 => Transport::Udp,
+            Self::H2 => Transport::Tcp,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MasqueClientConfig {
+    #[serde(default)]
+    pub network: MasqueNetwork,
     pub private_key: String,
     pub peer_public_key: String,
     #[serde(default = "masque_sni")]
@@ -174,9 +193,9 @@ impl<'de> Deserialize<'de> for ClientConfig {
         }
         let fields = Fields::deserialize(deserializer)?;
         let transport = fields.transport.unwrap_or_else(|| {
-            if fields.protocol.is_wireguard()
-                || matches!(fields.protocol, ClientProxyConfig::Masque(_))
-            {
+            if let ClientProxyConfig::Masque(config) = &fields.protocol {
+                config.network.transport()
+            } else if fields.protocol.is_wireguard() {
                 Transport::Udp
             } else if fields.protocol.is_native_quic() {
                 Transport::Quic

@@ -27,7 +27,7 @@ quic_settings:
   key_exchange_groups: [X25519MLKEM768] # Optional; see TLS key exchange
 ```
 
-如需通过 HTTP/3 使用 Cloudflare WARP，请参阅 [MASQUE](/zh-cn/protocols/masque/)。
+如需通过 HTTP/3 或 HTTP/2 使用 Cloudflare WARP，请参阅 [MASQUE](/zh-cn/protocols/masque/)。
 
 WireGuard 客户端使用 `address` 作为其对等端点，并拒绝 TCP/QUIC 套接字设置。有关其协议字段，请参阅 [WireGuard](/zh-cn/protocols/wireguard/)。
 

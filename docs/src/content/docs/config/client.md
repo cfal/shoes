@@ -32,7 +32,7 @@ quic_settings:
   key_exchange_groups: [X25519MLKEM768] # Optional; see TLS key exchange
 ```
 
-For Cloudflare WARP over HTTP/3, see [MASQUE](/protocols/masque/).
+For Cloudflare WARP over HTTP/3 or HTTP/2, see [MASQUE](/protocols/masque/).
 
 WireGuard clients use `address` for their peer endpoint and reject TCP/QUIC
 socket settings. See [WireGuard](/protocols/wireguard/) for their protocol fields.
