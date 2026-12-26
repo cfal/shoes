@@ -197,13 +197,15 @@ mod tests {
     use super::*;
     use crate::address::NetLocation;
     use crate::config::{ResolvedClientChain, ResolvedClientProxyConfig};
-    use crate::option_util::{NoneOrOne, NoneOrSome, OneOrSome};
+    use crate::option_util::{NoneOrSome, OneOrSome};
     use crate::resolver::NativeResolver;
     use std::net::{IpAddr, Ipv4Addr};
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn socket_initialization_failure_is_returned() {
+        use crate::option_util::NoneOrOne;
+
         let build = |interface: Option<&str>| {
             let mut config: ResolvedClientConfig = crate::config::test_support::from_yaml(
                 "address: '127.0.0.1:443'\ntransport: quic\nprotocol: {type: socks}\n",

@@ -660,9 +660,7 @@ async fn wireguard_client_interface_binding_is_applied_to_outer_socket() {
         let prepared = Prepared::new(&mut configs).await.unwrap();
         drop(reservation);
         let mut running = Running::default();
-        let result = prepared
-            .start(&mut DnsRegistry::new(), &mut running)
-            .await;
+        let result = prepared.start(&mut DnsRegistry::new(), &mut running).await;
         running.stop().await;
         let error = result.err().unwrap();
         assert_eq!(error.kind(), stdio::ErrorKind::NotFound, "{error}");
