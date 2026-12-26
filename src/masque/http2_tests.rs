@@ -494,3 +494,70 @@ async fn address_assignment_is_bounded_by_setup_timeout() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn rotation_preserves_existing_flows_until_they_drop() {
+    timeout(Duration::from_secs(6), async {
+        let (mut client, peer) = setup(true).await;
+        client.config.connection_rotation_secs = Some(60);
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        let (received, ack) = tokio::sync::oneshot::channel();
+        let first = peer.serve(200, async |mut stream| {
+            ready.send(()).unwrap();
+            let first = packet(&mut stream).await;
+            assert_eq!(&first[28..], b"old");
+            received.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let second = async {
+            wait.await.unwrap();
+            peer.serve(200, async |mut stream| {
+                let second = packet(&mut stream).await;
+                assert_eq!(&second[28..], b"new");
+            })
+            .await;
+        };
+        let use_flows = async {
+            let addr = "192.0.2.2:53".parse().unwrap();
+            let mut old = client
+                .stack()
+                .await
+                .unwrap()
+                .connect_udp(addr)
+                .await
+                .unwrap();
+            client.session.lock().await.created =
+                Some(tokio::time::Instant::now() - Duration::from_secs(61));
+            let mut new = client
+                .stack()
+                .await
+                .unwrap()
+                .connect_udp(addr)
+                .await
+                .unwrap();
+            assert_eq!(old.max_message_size(), new.max_message_size());
+            poll_fn(|cx| Pin::new(&mut old).poll_write_message(cx, b"old"))
+                .await
+                .unwrap();
+            ack.await.unwrap();
+            drop(old);
+            poll_fn(|cx| Pin::new(&mut new).poll_write_message(cx, b"new"))
+                .await
+                .unwrap();
+            while !client
+                .session
+                .lock()
+                .await
+                .stack
+                .as_ref()
+                .unwrap()
+                .is_closed()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::join!(first, second, use_flows);
+    })
+    .await
+    .unwrap();
+}

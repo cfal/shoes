@@ -3,7 +3,8 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::task::JoinHandle;
@@ -15,10 +16,13 @@ use super::{
     capsules::{self, Address, Capsule},
     h3,
 };
-use tokio::io::{AsyncRead, AsyncWriteExt, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, WriteHalf};
 
 use crate::{
-    async_stream::{AsyncMessageStream, AsyncStream},
+    async_stream::{
+        AsyncFlushMessage, AsyncMessageStream, AsyncPing, AsyncReadMessage, AsyncShutdownMessage,
+        AsyncStream, AsyncWriteMessage,
+    },
     config::tun::TunResourceLimits,
     http2::stream::H2MultiStream,
     ip_stack::{
@@ -119,34 +123,119 @@ impl Channel {
 pub(super) struct Stack {
     pub addresses: Vec<IpAddr>,
     handle: StackHandle,
+    running: Arc<RunningTunnel>,
+}
+
+struct RunningTunnel {
     conn: Option<quinn::Connection>,
     task: JoinHandle<()>,
 }
 
 impl Stack {
     pub(super) fn is_closed(&self) -> bool {
-        self.conn
+        self.running
+            .conn
             .as_ref()
             .is_some_and(|c| c.close_reason().is_some())
-            || self.task.is_finished()
+            || self.running.task.is_finished()
     }
 
     pub(super) async fn connect_tcp(
         &self,
         address: SocketAddr,
     ) -> io::Result<Box<dyn AsyncStream>> {
-        Ok(Box::new(self.handle.connect(address).await?))
+        Ok(Box::new(Flow {
+            inner: self.handle.connect(address).await?,
+            _tunnel: self.running.clone(),
+        }))
     }
 
     pub(super) async fn connect_udp(
         &self,
         address: SocketAddr,
     ) -> io::Result<Box<dyn AsyncMessageStream>> {
-        Ok(Box::new(self.handle.open_udp(address).await?))
+        Ok(Box::new(Flow {
+            inner: self.handle.open_udp(address).await?,
+            _tunnel: self.running.clone(),
+        }))
     }
 }
 
-impl Drop for Stack {
+// Each flow keeps its original forwarding task alive after the connector
+// rotates to a new session. The last flow releases the retired tunnel.
+struct Flow<T> {
+    inner: T,
+    _tunnel: Arc<RunningTunnel>,
+}
+
+impl<T> AsyncPing for Flow<T> {}
+impl<T: AsyncStream> AsyncStream for Flow<T> {}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Flow<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+impl<T: AsyncWrite + Unpin> AsyncWrite for Flow<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+impl<T: AsyncMessageStream> AsyncMessageStream for Flow<T> {
+    fn max_message_size(&self) -> Option<usize> {
+        self.inner.max_message_size()
+    }
+}
+impl<T: AsyncMessageStream> AsyncReadMessage for Flow<T> {
+    fn read_message_eof_on_empty(&self) -> bool {
+        self.inner.read_message_eof_on_empty()
+    }
+    fn poll_read_message(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read_message(cx, buf)
+    }
+}
+impl<T: AsyncMessageStream> AsyncWriteMessage for Flow<T> {
+    fn poll_write_message(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_write_message(cx, buf)
+    }
+}
+impl<T: AsyncMessageStream> AsyncFlushMessage for Flow<T> {
+    fn poll_flush_message(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush_message(cx)
+    }
+}
+impl<T: AsyncMessageStream> AsyncShutdownMessage for Flow<T> {
+    fn poll_shutdown_message(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown_message(cx)
+    }
+}
+
+impl Drop for RunningTunnel {
     fn drop(&mut self) {
         if let Some(conn) = &self.conn {
             conn.close(0u32.into(), b"MASQUE endpoint stopped");
@@ -208,8 +297,7 @@ pub(super) fn start_with_limits(
     }));
     Ok(Stack {
         handle,
-        conn,
-        task,
+        running: Arc::new(RunningTunnel { conn, task }),
         addresses: addresses.to_vec(),
     })
 }

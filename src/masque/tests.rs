@@ -255,6 +255,7 @@ async fn tunnel_dns_timeout_tcp_retry_cache_and_no_leak() {
             stack: Some(Arc::new(stack)),
             l4: None,
             retry_after: None,
+            created: None,
         }),
         carrier: None,
         cache: Default::default(),

@@ -47,6 +47,7 @@ struct Connector {
 
 #[derive(Default)]
 struct Session {
+    created: Option<Instant>,
     stack: Option<Arc<stack::Stack>>,
     l4: Option<l4::Client>,
     retry_after: Option<Instant>,
@@ -230,10 +231,18 @@ impl Connector {
         Ok(stack)
     }
 
+    fn rotation_due(&self, session: &Session) -> bool {
+        self.config
+            .connection_rotation_secs
+            .zip(session.created)
+            .is_some_and(|(secs, created)| created.elapsed() >= Duration::from_secs(secs.into()))
+    }
+
     async fn l4_client(&self) -> io::Result<(l4::Client, bool)> {
         let mut session = self.session.lock().await;
         if let Some(client) = &session.l4
             && !client.closed()
+            && !self.rotation_due(&session)
         {
             return Ok((client.clone(), true));
         }
@@ -243,6 +252,7 @@ impl Connector {
                 l4::Client::new(self.quic(addr).await?).await
             })
             .await?;
+        session.created = Some(Instant::now());
         session.l4 = Some(client.clone());
         Ok((client, false))
     }
@@ -252,11 +262,13 @@ impl Connector {
         let mut session = self.session.lock().await;
         if let Some(stack) = &session.stack
             && !stack.is_closed()
+            && !self.rotation_due(&session)
         {
             return Ok(stack.clone());
         }
         session.stack = None;
         let stack = Arc::new(self.establish(&mut session, |addr| self.open(addr)).await?);
+        session.created = Some(Instant::now());
         session.stack = Some(stack.clone());
         Ok(stack)
     }
