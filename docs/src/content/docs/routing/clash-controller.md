@@ -223,8 +223,8 @@ and `/connections` does not contain per-scope totals.
 
 ```json
 {
-  "uploadTotal": 1200,
-  "downloadTotal": 8400,
+  "uploadTotal": 1000,
+  "downloadTotal": 8000,
   "scopes": [
     {
       "inbound": "local-socks",
@@ -233,7 +233,7 @@ and `/connections` does not contain per-scope totals.
       "download": 8000
     }
   ],
-  "other": {"upload": 200, "download": 400}
+  "other": {"upload": 0, "download": 0}
 }
 ```
 
@@ -241,15 +241,18 @@ All numbers come from one consistent sample and include open and closed
 connections, including connections that opened and closed between requests.
 Each scope's `inbound` and `scope` are the pair reported under `shoes` in
 `/rules`. Scopes without traffic are omitted. The closed-scope table retains at
-most 16,384 pairs; traffic that does not fit is included in `other`, so `scopes`
-plus `other` always add up to `uploadTotal` and `downloadTotal`.
+most 16,384 pairs. Once it is full, only retained scopes are listed, including
+for their open connections; all unretained traffic remains in `other`, so
+`scopes` plus `other` always add up to `uploadTotal` and `downloadTotal`.
 
 Totals start at zero with the process and continue across reloads. They are not
 persisted or reset when an inbound is removed. An unnamed listener is called
-`inbound-<position>`, and a WebSocket target is counted by its position, such as
-`root/websocket/0`. Accounting across reloads therefore needs explicit listener
-names and an unchanged target order. A target that inherits its listener's rules
-is counted under the listener; `override_rules` gives it a separate scope.
+`inbound-<position>`, and an unnamed TUN listener is called `tun-<position>`. A
+WebSocket target is counted by its position, such as `root/websocket/0`.
+Accounting across reloads therefore needs explicit listener names and an
+unchanged target order. A target without rules of its own is counted under the
+nearest enclosing target with `override_rules`, or under the listener if there
+is none.
 
 Optional `connection_notes: true` on a Clash API entry (`clash_api_address` or
 `clash_api_path`) adds setup notes to active `/connections` objects, over HTTP and
