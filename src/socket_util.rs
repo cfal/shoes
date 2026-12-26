@@ -57,19 +57,7 @@ pub fn new_hostname_udp_socket_with_buffers(
         )
     })?;
     crate::socket_policy::apply(socket2::SockRef::from(&socket), bind_interface.as_deref())?;
-    #[cfg(target_os = "macos")]
-    let is_ipv6 = if bind_interface.is_some() {
-        socket.local_addr()?.is_ipv6()
-    } else {
-        false
-    };
-    #[cfg(not(target_os = "macos"))]
-    let is_ipv6 = false;
-    bind_socket_interface(
-        socket2::SockRef::from(&socket),
-        bind_interface.as_deref(),
-        is_ipv6,
-    )?;
+    bind_socket_interface(socket2::SockRef::from(&socket), bind_interface.as_deref())?;
     #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
     crate::socket_protector::protect_socket(socket.as_raw_fd())?;
     into_tokio_udp_socket(socket)
@@ -103,7 +91,6 @@ fn ipv6_unavailable(error: &std::io::Error) -> bool {
 fn bind_socket_interface(
     socket: socket2::SockRef<'_>,
     interface: Option<&str>,
-    is_ipv6: bool,
 ) -> std::io::Result<()> {
     let Some(interface) = interface else {
         return Ok(());
@@ -111,7 +98,6 @@ fn bind_socket_interface(
 
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     {
-        let _ = is_ipv6;
         socket.bind_device(Some(interface.as_bytes()))
     }
 
@@ -134,7 +120,7 @@ fn bind_socket_interface(
             }
             return Err(error);
         };
-        if is_ipv6 {
+        if socket.local_addr()?.is_ipv6() {
             socket.bind_device_by_index_v6(Some(index))
         } else {
             socket.bind_device_by_index_v4(Some(index))
@@ -148,7 +134,7 @@ fn bind_socket_interface(
         target_os = "macos"
     )))]
     {
-        let _ = (socket, is_ipv6);
+        let _ = socket;
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "binding sockets to an interface is unsupported",
@@ -233,11 +219,7 @@ fn new_socket2_udp_socket_with_buffers(
         ));
     }
 
-    bind_socket_interface(
-        socket2::SockRef::from(&socket),
-        bind_interface.as_deref(),
-        is_ipv6,
-    )?;
+    bind_socket_interface(socket2::SockRef::from(&socket), bind_interface.as_deref())?;
 
     if let Some(bind_address) = bind_address {
         socket.bind(&SockAddr::from(bind_address))?;
@@ -324,7 +306,6 @@ pub fn new_tcp_socket(
     bind_socket_interface(
         socket2::SockRef::from(&tcp_socket),
         bind_interface.as_deref(),
-        is_ipv6,
     )?;
 
     Ok(tcp_socket)
