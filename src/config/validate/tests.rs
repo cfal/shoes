@@ -2856,4 +2856,47 @@ mod masque {
         };
         assert_eq!(config.peer_public_key, peer.as_str().unwrap());
     }
+
+    #[test]
+    fn packet_stack_limits_are_normalized_and_checked() {
+        let compile = |input| {
+            compiler::compile_client(
+                serde_json::from_value(input).unwrap(),
+                &Default::default(),
+                &Default::default(),
+                Default::default(),
+            )
+        };
+        for network in ["h2", "h3"] {
+            let mut input = client(network);
+            input["protocol"]["resource_limits"] = json!({"max_udp_sessions":2});
+            let ResolvedClientProxyConfig::Masque(config) =
+                compile(input.clone()).unwrap().protocol
+            else {
+                panic!()
+            };
+            let limits = config.resource_limits.unwrap();
+            assert_eq!(limits.max_udp_sessions, Some(2));
+            assert_eq!(limits.max_tcp_connections, Some(256));
+            input["protocol"]["resource_limits"]["max_udp_sessions"] = json!(0);
+            assert!(
+                compile(input)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("resource limits")
+            );
+        }
+        let mut input = client("h3-l4proxy");
+        input["protocol"]
+            .as_object_mut()
+            .unwrap()
+            .remove("addresses");
+        input["protocol"]["resource_limits"] = json!({});
+        assert!(
+            compile(input)
+                .unwrap_err()
+                .to_string()
+                .contains("resource_limits")
+        );
+    }
 }

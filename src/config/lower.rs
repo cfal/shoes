@@ -63,6 +63,7 @@ pub(super) fn client_protocol(
                 dns: config.dns,
                 sni: config.sni,
                 mtu: config.mtu,
+                resource_limits: config.resource_limits,
                 congestion_controller: config.congestion_controller,
                 cwnd: config.cwnd,
                 peer_client_chain: carrier,

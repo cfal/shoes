@@ -75,6 +75,12 @@ pub struct MasqueClientConfig<C = super::ClientChain> {
         skip_serializing_if = "Option::is_none"
     )]
     pub mtu: Option<usize>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resource_limits: Option<crate::config::tun::TunResourceLimits>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub congestion_controller: Option<MasqueCongestionController>,
     #[serde(skip_serializing_if = "Option::is_none")]

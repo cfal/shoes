@@ -119,12 +119,20 @@ pub(in crate::config) fn resolve_client_config(
             return Err(invalid("MASQUE cwnd must be between 2 and 1024 packets"));
         }
         if config.network == crate::config::MasqueNetwork::H3L4Proxy {
+            if config.resource_limits.is_some() {
+                return Err(invalid("MASQUE h3-l4proxy does not use resource_limits"));
+            }
             if config.addresses.is_some() || config.dns.is_some() || config.mtu.is_some() {
                 return Err(invalid(
                     "MASQUE h3-l4proxy does not use addresses, dns or mtu",
                 ));
             }
         } else {
+            let limits = crate::config::types::wireguard::device_limits(
+                &config.resource_limits.take().unwrap_or_default(),
+            );
+            limits.validate()?;
+            config.resource_limits = Some(limits);
             let addresses = config.addresses();
             if let Some(servers) = &config.dns
                 && (servers

@@ -61,6 +61,7 @@ pub(super) async fn setup(alpn: bool) -> (Connector, Peer) {
             sni: Some("client.test".into()),
             addresses: Some(vec!["192.0.2.1".parse().unwrap()]),
             mtu: Some(1280),
+            resource_limits: None,
             congestion_controller: None,
             cwnd: None,
             peer_client_chain: None,
