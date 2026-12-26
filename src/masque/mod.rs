@@ -158,9 +158,25 @@ impl Connector {
         Duration::from_secs(self.config.handshake_timeout_secs.into())
     }
 
+    async fn dial_endpoint<T, F: Future<Output = io::Result<T>>>(
+        &self,
+        dial: impl Fn(SocketAddr) -> F,
+    ) -> io::Result<T> {
+        if self.carrier.is_some() {
+            // The carrier resolves the real target. Quinn still needs a peer
+            // address for its virtual socket, while H2 ignores it.
+            let peer = self
+                .endpoint
+                .to_socket_addr_nonblocking()
+                .unwrap_or_else(|| SocketAddr::from(([192, 0, 2, 1], self.endpoint.port())));
+            return dial(peer).await;
+        }
+        open_endpoint(&self.outer, &self.endpoint, self.setup_timeout(), dial).await
+    }
+
     async fn quic(&self, endpoint: SocketAddr) -> io::Result<quinn::Connection> {
         let socket = if let Some(chain) = &self.carrier {
-            let target = NetLocation::from_ip_addr(endpoint.ip(), endpoint.port()).into();
+            let target = self.endpoint.clone().into();
             Some(chain.connect_udp_bidirectional(&self.outer, target).await?)
         } else {
             None
@@ -179,7 +195,7 @@ impl Connector {
         let c = &self.config;
         if c.network == crate::config::MasqueNetwork::H2 {
             let socket = if let Some(chain) = &self.carrier {
-                let target = NetLocation::from_ip_addr(endpoint.ip(), endpoint.port()).into();
+                let target = self.endpoint.clone().into();
                 let result = chain.connect_tcp(target, &self.outer).await?;
                 Some(result.into_stream())
             } else {
@@ -204,13 +220,9 @@ impl Connector {
             return Ok(client.clone());
         }
         session.l4 = None;
-        let client = open_endpoint(
-            &self.outer,
-            &self.endpoint,
-            self.setup_timeout(),
-            |addr| async move { l4::Client::new(self.quic(addr).await?).await },
-        )
-        .await?;
+        let client = self
+            .dial_endpoint(|addr| async move { l4::Client::new(self.quic(addr).await?).await })
+            .await?;
         session.l4 = Some(client.clone());
         Ok(client)
     }
@@ -232,9 +244,7 @@ impl Connector {
         }
         match timeout(
             self.setup_timeout(),
-            open_endpoint(&self.outer, &self.endpoint, self.setup_timeout(), |addr| {
-                self.open(addr)
-            }),
+            self.dial_endpoint(|addr| self.open(addr)),
         )
         .await
         .map_err(io::Error::from)

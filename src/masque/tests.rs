@@ -501,3 +501,50 @@ async fn managed_endpoint_refreshes_bootstrap_and_skips_tun_addresses() {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
+
+#[tokio::test]
+async fn carrier_receives_unresolved_endpoint() {
+    use crate::config::{MasqueNetwork, ResolvedClientChain};
+    use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+
+    for network in [
+        MasqueNetwork::H2,
+        MasqueNetwork::H3,
+        MasqueNetwork::H3L4Proxy,
+    ] {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let route: ResolvedClientChain = crate::config::test_support::from_json(serde_json::json!([{
+            "address": proxy.local_addr().unwrap().to_string(),
+            "protocol": {"type":"vless","user_id":"00112233-4455-4677-8899-aabbccddeeff","udp_enabled":true}
+        }])).unwrap();
+        let (mut client, _peer) = super::http2_tests::setup(true).await;
+        client.config.network = network;
+        client.endpoint = NetLocation::from_str("remote.invalid:8443", None).unwrap();
+        client.outer = Arc::new(NoDns);
+        client.carrier = Some(crate::tcp_factory::chain_builder::build_client_proxy_chain(
+            route.hops,
+            client.outer.clone(),
+        ));
+        let dial = async {
+            if network == MasqueNetwork::H3L4Proxy {
+                client.l4_client().await.map(drop)
+            } else {
+                client.stack().await.map(drop)
+            }
+        };
+        tokio::select! {
+            result = dial => panic!("unexpected dial result: {result:?}"),
+            request = timeout(Duration::from_secs(3), async {
+                let mut socket = proxy.accept().await.unwrap().0;
+                let mut header = [0; 23];
+                socket.read_exact(&mut header).await.unwrap();
+                assert_eq!(header[18], if network == MasqueNetwork::H2 { 1 } else { 2 });
+                assert_eq!(header[19..21], 8443u16.to_be_bytes());
+                assert_eq!(header[21], 2);
+                let mut host = vec![0; usize::from(header[22])];
+                socket.read_exact(&mut host).await.unwrap();
+                assert_eq!(host, b"remote.invalid");
+            }) => request.unwrap(),
+        }
+    }
+}
