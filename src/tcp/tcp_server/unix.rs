@@ -576,7 +576,7 @@ impl Stage {
         }
         let stat = unsafe { stat.assume_init() };
         if (stat.st_mode & libc::S_IFMT) != libc::S_IFSOCK
-            || Node(stat.st_dev as u64, stat.st_ino as u64) != node
+            || Node(stat.st_dev as _, stat.st_ino as _) != node
         {
             return Err(conflict(&self.socket()));
         }

@@ -1,6 +1,5 @@
 use super::*;
 use shoes_test_support::HANG_LIMIT;
-use std::time::Duration;
 
 fn direct(factory: Factory) -> (Udp, UdpSender, UdpReceiver) {
     let (sender, receiver) = factory.0.unwrap();
@@ -283,7 +282,7 @@ async fn empty_and_truncated_datagrams_do_not_stall_or_fail_batched_receive() {
     peer.send_to(&[], local).unwrap();
     assert!(
         tokio::time::timeout(
-            Duration::from_millis(100),
+            std::time::Duration::from_millis(100),
             receiver.recv_many_from(&mut buffer, &mut pool, &mut Vec::new())
         )
         .await
@@ -351,6 +350,7 @@ fn retry_receive_and_skip_send_classify_transient_and_fatal_errors() {
         ipv6: false,
         gate: Arc::new(TxGate::new()),
         receive_errors: AtomicUsize::new(0),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         send_errors: AtomicUsize::new(0),
     };
     assert!(socket.retry_receive(&io::Error::from(io::ErrorKind::Interrupted)));
@@ -379,33 +379,36 @@ fn retry_receive_and_skip_send_classify_transient_and_fatal_errors() {
     }
     assert_eq!(socket.receive_errors.load(Ordering::Relaxed), 6);
 
-    for errno in [
-        libc::EHOSTUNREACH,
-        libc::ENETUNREACH,
-        libc::ECONNREFUSED,
-        libc::EMSGSIZE,
-        libc::EPERM,
-        libc::EACCES,
-        libc::EINVAL,
-        libc::EADDRNOTAVAIL,
-        libc::EAFNOSUPPORT,
-        libc::ENOBUFS,
-        libc::ENOMEM,
-        libc::ENETDOWN,
-        libc::EHOSTDOWN,
-    ] {
-        assert!(
-            socket.skip_send_error(&io::Error::from_raw_os_error(errno)),
-            "errno {errno} should drop only the failing datagram"
-        );
-    }
-    assert_eq!(socket.send_errors.load(Ordering::Relaxed), 13);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        for errno in [
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::ECONNREFUSED,
+            libc::EMSGSIZE,
+            libc::EPERM,
+            libc::EACCES,
+            libc::EINVAL,
+            libc::EADDRNOTAVAIL,
+            libc::EAFNOSUPPORT,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::ENETDOWN,
+            libc::EHOSTDOWN,
+        ] {
+            assert!(
+                socket.skip_send_error(&io::Error::from_raw_os_error(errno)),
+                "errno {errno} should drop only the failing datagram"
+            );
+        }
+        assert_eq!(socket.send_errors.load(Ordering::Relaxed), 13);
 
-    for errno in [libc::EBADF, libc::ENOTSOCK] {
-        assert!(
-            !socket.skip_send_error(&io::Error::from_raw_os_error(errno)),
-            "errno {errno} should remain fatal on send"
-        );
+        for errno in [libc::EBADF, libc::ENOTSOCK] {
+            assert!(
+                !socket.skip_send_error(&io::Error::from_raw_os_error(errno)),
+                "errno {errno} should remain fatal on send"
+            );
+        }
+        assert_eq!(socket.send_errors.load(Ordering::Relaxed), 13);
     }
-    assert_eq!(socket.send_errors.load(Ordering::Relaxed), 13);
 }
