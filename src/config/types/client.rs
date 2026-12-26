@@ -43,6 +43,15 @@ pub enum MasqueCongestionController {
     Bbr,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum MasqueConnectProtocol {
+    #[default]
+    Auto,
+    CfConnectIp,
+    ConnectIp,
+}
+
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MasqueClientConfig<C = super::ClientChain> {
@@ -52,9 +61,67 @@ pub struct MasqueClientConfig<C = super::ClientChain> {
     pub handshake_timeout_secs: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
-    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
-    pub private_key: String,
-    pub peer_public_key: String,
+    #[serde(default, alias = "connect_protocol")]
+    pub protocol_mode: MasqueConnectProtocol,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub verify: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "super::tls::TlsKeyExchangeGroups::is_default"
+    )]
+    pub key_exchange_groups: super::tls::TlsKeyExchangeGroups,
+    #[serde(default, skip_serializing_if = "NoneOrSome::is_unspecified")]
+    pub ca_certs: NoneOrSome<String>,
+    #[serde(default, skip_serializing_if = "NoneOrSome::is_unspecified")]
+    pub server_fingerprints: NoneOrSome<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub private_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_capsule_context_id: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub username: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub password: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub bearer_token: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub headers: Option<HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_rotation_secs: Option<u32>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -94,6 +161,9 @@ impl<C> std::fmt::Debug for MasqueClientConfig<C> {
         f.debug_struct("MasqueClientConfig")
             .field("network", &self.network)
             .field("private_key", &"<redacted>")
+            .field("key", &"<redacted>")
+            .field("password", &"<redacted>")
+            .field("bearer_token", &"<redacted>")
             .finish_non_exhaustive()
     }
 }
@@ -110,16 +180,54 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 impl<C> MasqueClientConfig<C> {
+    pub(crate) fn is_warp(&self) -> bool {
+        match self.protocol_mode {
+            MasqueConnectProtocol::CfConnectIp => true,
+            MasqueConnectProtocol::ConnectIp => false,
+            // Legacy WARP configs can use custom CONNECT origins and paths.
+            MasqueConnectProtocol::Auto => {
+                self.private_key.is_some()
+                    && self.peer_public_key.is_some()
+                    && !self.uri.as_deref().is_some_and(|uri| {
+                        uri.contains("/.well-known/masque/ip/")
+                            || uri.contains("{target}")
+                            || uri.contains("{ipproto}")
+                    })
+            }
+        }
+    }
+
+    pub(crate) fn include_context_id(&self) -> bool {
+        !self
+            .disable_capsule_context_id
+            .unwrap_or_else(|| self.network == MasqueNetwork::H2 && self.is_warp())
+    }
+
+    pub(crate) fn keepalive(&self) -> Option<std::time::Duration> {
+        let secs = self.keepalive_secs.unwrap_or(15);
+        (secs != 0).then(|| std::time::Duration::from_secs(secs.into()))
+    }
+
     pub(crate) fn connect_uri(&self) -> std::io::Result<http::Uri> {
         let invalid = || {
             crate::config::composition::invalid(
-                "MASQUE uri requires an absolute HTTPS URI without credentials, templates or fragments",
+                "MASQUE uri requires an absolute HTTPS URI without credentials, unresolved templates or fragments",
             )
         };
-        let raw = self
-            .uri
-            .as_deref()
-            .unwrap_or("https://cloudflareaccess.com/");
+        let raw = match (&self.uri, self.is_warp()) {
+            (Some(uri), false) => uri.replace("{target}", "*").replace("{ipproto}", "*"),
+            (Some(uri), true) => uri.clone(),
+            (None, true) => "https://cloudflareaccess.com/".into(),
+            (None, false) => {
+                let host = self.sni();
+                let host = if host.contains(':') {
+                    format!("[{host}]")
+                } else {
+                    host.to_owned()
+                };
+                format!("https://{host}/.well-known/masque/ip/*/*/")
+            }
+        };
         let uri: http::Uri = raw.parse().map_err(|_| invalid())?;
         let authority = uri.authority().ok_or_else(invalid)?.as_str();
         let host = crate::address::NetLocation::from_authority(authority, Some(443))
@@ -135,7 +243,10 @@ impl<C> MasqueClientConfig<C> {
         {
             return Err(invalid());
         }
-        if self.network == MasqueNetwork::H2 && (uri.path() != "/" || uri.query().is_some()) {
+        if self.is_warp()
+            && self.network == MasqueNetwork::H2
+            && (uri.path() != "/" || uri.query().is_some())
+        {
             return Err(crate::config::composition::invalid(
                 "HTTP/2 CONNECT only accepts an HTTPS origin without a path or query",
             ));
@@ -146,7 +257,8 @@ impl<C> MasqueClientConfig<C> {
     pub fn sni(&self) -> &str {
         self.sni.as_deref().unwrap_or(match self.network {
             MasqueNetwork::H3L4Proxy => "consumer-masque-proxy.cloudflareclient.com",
-            _ => "consumer-masque.cloudflareclient.com",
+            _ if self.is_warp() => "consumer-masque.cloudflareclient.com",
+            _ => "",
         })
     }
 

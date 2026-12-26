@@ -1,3 +1,4 @@
+pub(crate) mod capsules;
 mod carrier;
 #[cfg(test)]
 mod carrier_tests;
@@ -46,6 +47,7 @@ struct Connector {
 
 #[derive(Default)]
 struct Session {
+    created: Option<Instant>,
     stack: Option<Arc<stack::Stack>>,
     l4: Option<l4::Client>,
     retry_after: Option<Instant>,
@@ -59,8 +61,14 @@ impl fmt::Debug for Connector {
     }
 }
 
-pub(crate) fn validate_keys(private_key: &str, peer_public_key: &str) -> io::Result<()> {
-    transport::tls_config(private_key, peer_public_key, b"h3").map(drop)
+pub(crate) fn validate_config(config: &crate::config::MasqueClientConfig) -> io::Result<()> {
+    transport::headers(config)?;
+    let alpn = if config.network == crate::config::MasqueNetwork::H2 {
+        "h2"
+    } else {
+        "h3"
+    };
+    transport::tls_config(config, alpn).map(drop)
 }
 
 // The HTTP/3 driver can retain a connection after the caller cancels a dial.
@@ -201,20 +209,21 @@ impl Connector {
             } else {
                 None
             };
-            let tunnel = http2::connect(endpoint, c, self.bind_interface.clone(), socket).await?;
+            let (tunnel, addresses) =
+                http2::connect(endpoint, c, self.bind_interface.clone(), socket).await?;
             return stack::start_with_limits(
                 tunnel,
-                c.addresses(),
+                &addresses,
                 c.mtu(),
                 c.resource_limits.clone().unwrap_or_default(),
             );
         }
         let conn = self.quic(endpoint).await?;
         let mut pending = PendingTunnel(Some(conn.clone()));
-        h3::handshake(&conn, &c.connect_uri()?).await?;
+        let (tunnel, addresses) = h3::handshake(&conn, c).await?;
         let stack = stack::start_with_limits(
-            stack::Tunnel::H3(conn),
-            c.addresses(),
+            tunnel,
+            &addresses,
             c.mtu(),
             c.resource_limits.clone().unwrap_or_default(),
         )?;
@@ -222,10 +231,18 @@ impl Connector {
         Ok(stack)
     }
 
+    fn rotation_due(&self, session: &Session) -> bool {
+        self.config
+            .connection_rotation_secs
+            .zip(session.created)
+            .is_some_and(|(secs, created)| created.elapsed() >= Duration::from_secs(secs.into()))
+    }
+
     async fn l4_client(&self) -> io::Result<(l4::Client, bool)> {
         let mut session = self.session.lock().await;
         if let Some(client) = &session.l4
             && !client.closed()
+            && !self.rotation_due(&session)
         {
             return Ok((client.clone(), true));
         }
@@ -235,6 +252,7 @@ impl Connector {
                 l4::Client::new(self.quic(addr).await?).await
             })
             .await?;
+        session.created = Some(Instant::now());
         session.l4 = Some(client.clone());
         Ok((client, false))
     }
@@ -244,11 +262,13 @@ impl Connector {
         let mut session = self.session.lock().await;
         if let Some(stack) = &session.stack
             && !stack.is_closed()
+            && !self.rotation_due(&session)
         {
             return Ok(stack.clone());
         }
         session.stack = None;
         let stack = Arc::new(self.establish(&mut session, |addr| self.open(addr)).await?);
+        session.created = Some(Instant::now());
         session.stack = Some(stack.clone());
         Ok(stack)
     }
@@ -276,6 +296,7 @@ impl Connector {
 
     async fn destinations(
         &self,
+        stack: &Arc<stack::Stack>,
         resolver: &Arc<dyn Resolver>,
         target: &ResolvedLocation,
     ) -> io::Result<Vec<SocketAddr>> {
@@ -287,9 +308,8 @@ impl Connector {
                         "MASQUE tunnel DNS cannot forward a private tendns name",
                     ));
                 }
-                let stack = self.stack().await?;
                 self.cache
-                    .lookup(&stack, servers, self.config.addresses(), host)
+                    .lookup(stack, servers, &stack.addresses, host)
                     .await?
                     .into_iter()
                     .map(|ip| SocketAddr::new(ip, target.location().port()))
@@ -301,8 +321,8 @@ impl Connector {
             };
         addresses.retain_mut(|addr| {
             addr.set_ip(addr.ip().to_canonical());
-            self.config
-                .addresses()
+            stack
+                .addresses
                 .iter()
                 .any(|ip| ip.is_ipv4() == addr.is_ipv4())
         });
@@ -367,8 +387,8 @@ impl SocketConnector for Connector {
             }
             return Err(last);
         }
-        let addresses = self.destinations(resolver, target).await?;
         let stack = self.stack().await?;
+        let addresses = self.destinations(&stack, resolver, target).await?;
         let mut last = None;
         for address in addresses {
             match stack.connect_tcp(address).await {
@@ -390,8 +410,9 @@ impl SocketConnector for Connector {
                 "h3-l4proxy supports TCP only",
             ));
         }
-        let address = self.destinations(resolver, &target).await?[0];
-        self.stack().await?.connect_udp(address).await
+        let stack = self.stack().await?;
+        let address = self.destinations(&stack, resolver, &target).await?[0];
+        stack.connect_udp(address).await
     }
 
     fn bind_interface(&self) -> Option<&str> {

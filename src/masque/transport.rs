@@ -20,7 +20,9 @@ use x509_parser::prelude::{FromDer, SubjectPublicKeyInfo};
 
 #[derive(Debug)]
 struct PinnedPeer {
-    key: SubjectPublicKeyInfoDer<'static>,
+    key: Option<SubjectPublicKeyInfoDer<'static>>,
+    verifier: Option<Arc<rustls::client::WebPkiServerVerifier>>,
+    fingerprints: std::collections::BTreeSet<Vec<u8>>,
     algorithms: WebPkiSupportedAlgorithms,
 }
 
@@ -28,16 +30,26 @@ impl ServerCertVerifier for PinnedPeer {
     fn verify_server_cert(
         &self,
         leaf: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
+        intermediates: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        // WARP's SNI can differ from the certificate name. Registration supplies the trust anchor.
-        let (rest, cert) = x509_parser::parse_x509_certificate(leaf.as_ref())
-            .map_err(|_| Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-        if !rest.is_empty() || cert.public_key().raw != self.key.as_ref() {
-            return Err(Error::General("WARP peer public key mismatch".into()));
+        if let Some(verifier) = &self.verifier {
+            verifier.verify_server_cert(leaf, intermediates, name, ocsp, now)?;
+        }
+        if let Some(key) = &self.key {
+            let (rest, cert) = x509_parser::parse_x509_certificate(leaf.as_ref())
+                .map_err(|_| Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+            if !rest.is_empty() || cert.public_key().raw != key.as_ref() {
+                return Err(Error::General("WARP peer public key mismatch".into()));
+            }
+        }
+        if !self.fingerprints.is_empty() {
+            let fingerprint = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, leaf.as_ref());
+            if !self.fingerprints.contains(fingerprint.as_ref()) {
+                return Err(Error::General("MASQUE server fingerprint mismatch".into()));
+            }
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -65,11 +77,9 @@ impl ServerCertVerifier for PinnedPeer {
     }
 }
 
-pub(super) fn tls_config(
+fn warp_identity(
     private_key: &str,
-    peer_public_key: &str,
-    alpn: &[u8],
-) -> io::Result<rustls::ClientConfig> {
+) -> io::Result<(PrivateKeyDer<'static>, CertificateDer<'static>)> {
     let der = STANDARD.decode(private_key.trim()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -87,7 +97,10 @@ pub(super) fn tls_config(
     params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
     let cert = params.self_signed(&pair).map_err(io::Error::other)?;
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    Ok((key, cert.into()))
+}
+
+fn warp_pin(peer_public_key: &str) -> io::Result<SubjectPublicKeyInfoDer<'static>> {
     let key_pin = SubjectPublicKeyInfoDer::from_pem_slice(peer_public_key.as_bytes())
         .map_err(io::Error::other)?;
     if !matches!(SubjectPublicKeyInfo::from_der(key_pin.as_ref()), Ok(([], spki)) if matches!(spki.parsed(), Ok(x509_parser::public_key::PublicKey::EC(_))))
@@ -97,19 +110,130 @@ pub(super) fn tls_config(
             "expected a WARP EC public key",
         ));
     }
-    let peer = PinnedPeer {
-        key: key_pin,
-        algorithms: provider.signature_verification_algorithms,
+    Ok(key_pin)
+}
+
+pub(super) fn tls_config<C>(
+    settings: &MasqueClientConfig<C>,
+    alpn: &str,
+) -> io::Result<rustls::ClientConfig> {
+    let identity = match (&settings.private_key, &settings.key, &settings.cert) {
+        (Some(_), None, None) => None,
+        (None, Some(key), Some(cert)) => Some((key.as_bytes().to_vec(), cert.as_bytes().to_vec())),
+        (None, None, None) => None,
+        _ => return Err(io::Error::other("invalid MASQUE client credentials")),
     };
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(io::Error::other)?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(peer))
-        .with_client_auth_cert(vec![cert.into()], key)
-        .map_err(io::Error::other)?;
-    tls.alpn_protocols = vec![alpn.to_vec()];
+    let fingerprints = settings.server_fingerprints.clone().into_vec();
+    let mut tls = crate::rustls_config_util::try_create_client_config(
+        settings.verify,
+        fingerprints.clone(),
+        vec![alpn.to_owned()],
+        true,
+        identity,
+        alpn == "h3" || settings.is_warp(),
+        &settings.key_exchange_groups,
+    )?;
+    if let Some(private_key) = &settings.private_key {
+        // WARP stores SEC1 bytes. Re-serializing them as PKCS#8 PEM changes
+        // the key format rustls expects without converting the underlying DER.
+        let (key, cert) = warp_identity(private_key)?;
+        let identity = rustls::sign::CertifiedKey::from_der(vec![cert], key, tls.crypto_provider())
+            .map_err(io::Error::other)?;
+        tls.client_auth_cert_resolver = Arc::new(rustls::sign::SingleCertAndKey::from(identity));
+    }
+    let algorithms = tls.crypto_provider().signature_verification_algorithms;
+    let mut verifier = None;
+    if !settings.ca_certs.is_empty() {
+        let mut roots = rustls::RootCertStore::empty();
+        for pem in settings.ca_certs.iter() {
+            let count = roots.len();
+            for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+                roots
+                    .add(cert.map_err(io::Error::other)?)
+                    .map_err(io::Error::other)?;
+            }
+            if roots.len() == count {
+                return Err(io::Error::other("empty MASQUE CA certificate"));
+            }
+        }
+        if settings.verify {
+            verifier = Some(
+                rustls::client::WebPkiServerVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    tls.crypto_provider().clone(),
+                )
+                .build()
+                .map_err(io::Error::other)?,
+            );
+        }
+    }
+    if settings.peer_public_key.is_some() || verifier.is_some() {
+        // WARP pins replace public name checks. Explicit CAs and certificate
+        // fingerprints, when supplied, are additional constraints.
+        let key = settings
+            .peer_public_key
+            .as_deref()
+            .map(warp_pin)
+            .transpose()?;
+        tls.dangerous()
+            .set_certificate_verifier(Arc::new(PinnedPeer {
+                key,
+                algorithms,
+                verifier,
+                fingerprints: crate::rustls_config_util::process_fingerprints(&fingerprints)?,
+            }));
+    }
     Ok(tls)
+}
+
+pub(super) fn headers<C>(settings: &MasqueClientConfig<C>) -> io::Result<http::HeaderMap> {
+    use http::header::{HeaderMap, HeaderName, HeaderValue, PROXY_AUTHORIZATION};
+    let mut headers = HeaderMap::new();
+    for (name, value) in settings.headers.iter().flatten() {
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(io::Error::other)?;
+        if matches!(
+            name.as_str(),
+            "proxy-authorization"
+                | "capsule-protocol"
+                | "connection"
+                | "proxy-connection"
+                | "host"
+                | "transfer-encoding"
+                | "upgrade"
+                | "keep-alive"
+                | "te"
+                | "trailer"
+                | "content-length"
+                | "cf-connect-proto"
+                | "pq-enabled"
+        ) || headers.contains_key(&name)
+        {
+            return Err(io::Error::other("reserved or duplicate MASQUE header"));
+        }
+        headers.insert(
+            name,
+            HeaderValue::from_str(value).map_err(io::Error::other)?,
+        );
+    }
+    let auth = match (
+        &settings.username,
+        &settings.password,
+        &settings.bearer_token,
+    ) {
+        (Some(user), Some(password), None) if !user.contains(':') => Some(format!(
+            "Basic {}",
+            STANDARD.encode(format!("{user}:{password}"))
+        )),
+        (None, None, Some(token)) if !token.is_empty() => Some(format!("Bearer {token}")),
+        (None, None, None) => None,
+        _ => return Err(io::Error::other("invalid MASQUE proxy credentials")),
+    };
+    if let Some(auth) = auth {
+        let mut value = HeaderValue::from_str(&auth).map_err(io::Error::other)?;
+        value.set_sensitive(true);
+        headers.insert(PROXY_AUTHORIZATION, value);
+    }
+    Ok(headers)
 }
 
 fn client_config(
@@ -118,7 +242,7 @@ fn client_config(
     outer: u16,
     proxied: bool,
 ) -> io::Result<(quinn::ClientConfig, usize)> {
-    let tls = tls_config(&settings.private_key, &settings.peer_public_key, b"h3")?;
+    let tls = tls_config(settings, "h3")?;
     let crypto =
         quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
@@ -130,7 +254,18 @@ fn client_config(
     }
     transport
         .initial_mtu(outer)
-        .keep_alive_interval(Some(Duration::from_secs(15)));
+        .keep_alive_interval(settings.keepalive());
+    if let Some(secs) = settings.idle_timeout_secs {
+        transport.max_idle_timeout(if secs == 0 {
+            None
+        } else {
+            Some(
+                Duration::from_secs(secs.into())
+                    .try_into()
+                    .map_err(io::Error::other)?,
+            )
+        });
+    }
     if settings.congestion_controller.is_some() || settings.cwnd.is_some() {
         use crate::config::MasqueCongestionController::*;
         use quinn::congestion::{BbrConfig, CubicConfig, NewRenoConfig};
@@ -237,14 +372,20 @@ pub(super) mod tests {
         STANDARD.encode(der.as_ref())
     }
 
+    fn validate_keys(private: &str, peer: &str) -> io::Result<()> {
+        warp_identity(private)?;
+        warp_pin(peer)?;
+        Ok(())
+    }
+
     #[test]
     fn rejects_invalid_credentials() {
         let peer = rcgen::KeyPair::generate().unwrap().public_key_pem();
-        assert!(crate::masque::validate_keys("!", &peer).is_err());
-        assert!(crate::masque::validate_keys("AAAA", &peer).is_err());
-        assert!(crate::masque::validate_keys(&usque_key(), "invalid").is_err());
+        assert!(validate_keys("!", &peer).is_err());
+        assert!(validate_keys("AAAA", &peer).is_err());
+        assert!(validate_keys(&usque_key(), "invalid").is_err());
         assert!(
-            crate::masque::validate_keys(
+            validate_keys(
                 &usque_key(),
                 "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----"
             )
@@ -269,7 +410,7 @@ pub(super) mod tests {
             now: UnixTime,
         ) -> Result<ClientCertVerified, Error> {
             let (_, cert) = x509_parser::parse_x509_certificate(leaf.as_ref()).unwrap();
-            if cert.public_key().raw != self.0.key.as_ref() {
+            if cert.public_key().raw != self.0.key.as_ref().unwrap().as_ref() {
                 return Err(Error::General("unregistered client key".into()));
             }
             let now = x509_parser::time::ASN1Time::from_timestamp(now.as_secs() as i64).unwrap();
@@ -320,7 +461,9 @@ pub(super) mod tests {
         let pair =
             rcgen::KeyPair::from_der_and_sign_algo(&der, &rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let verifier = RegisteredClient(PinnedPeer {
-            key: SubjectPublicKeyInfoDer::from_pem_slice(pair.public_key_pem().as_bytes()).unwrap(),
+            key: Some(warp_pin(&pair.public_key_pem()).unwrap()),
+            verifier: None,
+            fingerprints: Default::default(),
             algorithms: rustls::crypto::aws_lc_rs::default_provider()
                 .signature_verification_algorithms,
         });
@@ -359,8 +502,9 @@ pub(super) mod tests {
         }
     }
 
-    pub(in crate::masque) fn server() -> (quinn::Endpoint, String) {
-        server_with_verifier(Arc::new(rustls::server::NoClientAuth))
+    pub(in crate::masque) fn server() -> (quinn::Endpoint, Option<String>) {
+        let (server, peer) = server_with_verifier(Arc::new(rustls::server::NoClientAuth));
+        (server, Some(peer))
     }
 
     fn server_with_verifier(verifier: Arc<dyn ClientCertVerifier>) -> (quinn::Endpoint, String) {
@@ -447,7 +591,7 @@ pub(super) mod tests {
         let addr = server.local_addr().unwrap();
         let key = usque_key();
         let other = rcgen::KeyPair::generate().unwrap();
-        for (peer, expected) in [(peer, true), (other.public_key_pem(), false)] {
+        for (peer, expected) in [(peer, true), (Some(other.public_key_pem()), false)] {
             let settings: MasqueClientConfig = serde_json::from_value(serde_json::json!({
                 "sni":"unrelated.test", "private_key":key, "peer_public_key":peer,
                 "addresses":["192.0.2.1"], "mtu":1400
@@ -481,6 +625,75 @@ pub(super) mod tests {
                         .to_string()
                         .contains("WARP peer public key mismatch")
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod generic_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn webpki_pins_and_mutual_tls() {
+        let server = rcgen::generate_simple_self_signed(vec!["edge.test".into()]).unwrap();
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, server.cert.der());
+        let pin: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        for algorithm in [&rcgen::PKCS_ED25519, &rcgen::PKCS_ECDSA_P256_SHA256] {
+            let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
+            let identity = rcgen::CertificateParams::new(vec!["client.test".into()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(identity.der().clone()).unwrap();
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider.clone(),
+            )
+            .build()
+            .unwrap();
+            let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(
+                    vec![server.cert.der().clone()],
+                    PrivateKeyDer::Pkcs8(server.signing_key.serialize_der().into()),
+                )
+                .unwrap();
+            tls.alpn_protocols = vec![b"h2".to_vec()];
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+            for (verify, ca, fingerprint, expected) in [
+                (true, None, None, false),
+                (true, Some(server.cert.pem()), Some(pin.clone()), true),
+                (true, Some(server.cert.pem()), Some("00".repeat(32)), false),
+                (false, None, None, true),
+                (false, None, Some(pin.clone()), true),
+                (false, None, Some("00".repeat(32)), false),
+            ] {
+                let settings: MasqueClientConfig = serde_json::from_value(json!({
+                    "verify": verify, "ca_certs": ca, "server_fingerprints": fingerprint,
+                    "key":key.serialize_pem(), "cert":identity.pem(), "key_exchange_groups":["X25519"]
+                })).unwrap();
+                let tls = tls_config(&settings, "h2").unwrap();
+                assert_eq!(tls.crypto_provider().kx_groups.len(), 1);
+                let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+                let (client, peer) = tokio::io::duplex(65536);
+                let (result, remote) = tokio::join!(
+                    connector.connect("edge.test".try_into().unwrap(), client),
+                    acceptor.accept(peer)
+                );
+                assert_eq!(result.is_ok(), expected, "{result:?}");
+                if expected {
+                    let remote = remote.unwrap();
+                    assert_eq!(
+                        remote.get_ref().1.peer_certificates().unwrap()[0],
+                        *identity.der()
+                    );
+                }
             }
         }
     }

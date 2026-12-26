@@ -2854,7 +2854,7 @@ mod masque {
         let ResolvedClientProxyConfig::Masque(config) = resolved.protocol else {
             panic!()
         };
-        assert_eq!(config.peer_public_key, peer.as_str().unwrap());
+        assert_eq!(config.peer_public_key.as_deref(), peer.as_str());
     }
 
     #[test]

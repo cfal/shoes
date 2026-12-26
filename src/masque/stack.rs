@@ -1,15 +1,28 @@
 use std::{
+    future::pending,
     io,
     net::{IpAddr, SocketAddr},
-    sync::atomic::Ordering,
+    pin::Pin,
+    sync::{Arc, atomic::Ordering},
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::task::JoinHandle;
 
-use super::{h3, http2};
+#[cfg(test)]
+use super::http2;
+use super::{
+    MasqueClientConfig,
+    capsules::{self, Address, Capsule},
+    h3,
+};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, WriteHalf};
 
 use crate::{
-    async_stream::{AsyncMessageStream, AsyncStream},
+    async_stream::{
+        AsyncFlushMessage, AsyncMessageStream, AsyncPing, AsyncReadMessage, AsyncShutdownMessage,
+        AsyncStream, AsyncWriteMessage,
+    },
     config::tun::TunResourceLimits,
     http2::stream::H2MultiStream,
     ip_stack::{
@@ -19,43 +32,210 @@ use crate::{
 };
 
 pub(super) enum Tunnel {
+    #[cfg(test)]
     H3(quinn::Connection),
-    H2(
-        H2MultiStream,
-        std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
-    ),
+    Connect(Channel),
+}
+
+pub(super) struct Channel {
+    pub conn: Option<quinn::Connection>,
+    pub datagrams: bool,
+    pub reader: Pin<Box<dyn AsyncRead + Send>>,
+    pub writer: Writer,
+    pub driver: Pin<Box<dyn Future<Output = ()> + Send>>,
+    pub context: bool,
+    pub idle: Option<Duration>,
+}
+
+pub(super) enum Writer {
+    H2(WriteHalf<H2MultiStream>),
+    H3(quinn::SendStream),
+    #[cfg(test)]
+    DatagramOnly,
+}
+
+impl Writer {
+    async fn capsule(&mut self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::H2(writer) => writer.write_all(data).await,
+            Self::H3(writer) => h3::write_data(writer, data).await,
+            #[cfg(test)]
+            Self::DatagramOnly => Err(io::Error::other("missing CONNECT stream")),
+        }
+    }
+}
+
+impl Channel {
+    pub(super) async fn negotiate(
+        mut self,
+        config: &MasqueClientConfig,
+    ) -> io::Result<(Tunnel, Vec<IpAddr>)> {
+        let mut addresses = config.addresses().to_vec();
+        if !config.is_warp() {
+            let exchange = async {
+                if !addresses.is_empty() {
+                    let requested = addresses
+                        .iter()
+                        .enumerate()
+                        .map(|(index, &ip)| Address {
+                            request_id: index as u64 + 1,
+                            ip,
+                            prefix_len: if ip.is_ipv4() { 32 } else { 128 },
+                        })
+                        .collect();
+                    let request = Capsule::AddressRequest(requested).encode(self.context)?;
+                    return self.writer.capsule(&request).await;
+                }
+                loop {
+                    if let Capsule::AddressAssign(assigned) =
+                        Capsule::read(&mut self.reader, self.context).await?
+                    {
+                        // PacketStack uses one source address per family. Zero denotes rejection.
+                        for entry in assigned {
+                            let ip = entry.ip;
+                            if !ip.is_unspecified()
+                                && !ip.is_multicast()
+                                && !ip.is_loopback()
+                                && !addresses.iter().any(|a| a.is_ipv4() == ip.is_ipv4())
+                            {
+                                addresses.push(ip);
+                            }
+                        }
+                        if addresses.is_empty() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AddrNotAvailable,
+                                "CONNECT-IP assigned no usable address",
+                            ));
+                        }
+                        return Ok(());
+                    }
+                }
+            };
+            tokio::select! {
+                result = exchange => result?,
+                _ = &mut self.driver => return Err(io::Error::other("CONNECT-IP closed during address assignment")),
+            }
+        }
+        Ok((Tunnel::Connect(self), addresses))
+    }
 }
 
 pub(super) struct Stack {
+    pub addresses: Vec<IpAddr>,
     handle: StackHandle,
+    running: Arc<RunningTunnel>,
+}
+
+struct RunningTunnel {
     conn: Option<quinn::Connection>,
     task: JoinHandle<()>,
 }
 
 impl Stack {
     pub(super) fn is_closed(&self) -> bool {
-        self.conn
+        self.running
+            .conn
             .as_ref()
             .is_some_and(|c| c.close_reason().is_some())
-            || self.task.is_finished()
+            || self.running.task.is_finished()
     }
 
     pub(super) async fn connect_tcp(
         &self,
         address: SocketAddr,
     ) -> io::Result<Box<dyn AsyncStream>> {
-        Ok(Box::new(self.handle.connect(address).await?))
+        Ok(Box::new(Flow {
+            inner: self.handle.connect(address).await?,
+            _tunnel: self.running.clone(),
+        }))
     }
 
     pub(super) async fn connect_udp(
         &self,
         address: SocketAddr,
     ) -> io::Result<Box<dyn AsyncMessageStream>> {
-        Ok(Box::new(self.handle.open_udp(address).await?))
+        Ok(Box::new(Flow {
+            inner: self.handle.open_udp(address).await?,
+            _tunnel: self.running.clone(),
+        }))
     }
 }
 
-impl Drop for Stack {
+// Each flow keeps its original forwarding task alive after the connector
+// rotates to a new session. The last flow releases the retired tunnel.
+struct Flow<T> {
+    inner: T,
+    _tunnel: Arc<RunningTunnel>,
+}
+
+impl<T> AsyncPing for Flow<T> {}
+impl<T: AsyncStream> AsyncStream for Flow<T> {}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Flow<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+impl<T: AsyncWrite + Unpin> AsyncWrite for Flow<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+impl<T: AsyncMessageStream> AsyncMessageStream for Flow<T> {
+    fn max_message_size(&self) -> Option<usize> {
+        self.inner.max_message_size()
+    }
+}
+impl<T: AsyncMessageStream> AsyncReadMessage for Flow<T> {
+    fn read_message_eof_on_empty(&self) -> bool {
+        self.inner.read_message_eof_on_empty()
+    }
+    fn poll_read_message(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read_message(cx, buf)
+    }
+}
+impl<T: AsyncMessageStream> AsyncWriteMessage for Flow<T> {
+    fn poll_write_message(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_write_message(cx, buf)
+    }
+}
+impl<T: AsyncMessageStream> AsyncFlushMessage for Flow<T> {
+    fn poll_flush_message(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush_message(cx)
+    }
+}
+impl<T: AsyncMessageStream> AsyncShutdownMessage for Flow<T> {
+    fn poll_shutdown_message(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown_message(cx)
+    }
+}
+
+impl Drop for RunningTunnel {
     fn drop(&mut self) {
         if let Some(conn) = &self.conn {
             conn.close(0u32.into(), b"MASQUE endpoint stopped");
@@ -64,6 +244,7 @@ impl Drop for Stack {
     }
 }
 
+#[cfg(test)]
 fn check_capacity(conn: &quinn::Connection, mtu: u16) -> io::Result<()> {
     let available = conn.max_datagram_size().unwrap_or_default();
     let required = usize::from(mtu) + 2;
@@ -75,6 +256,7 @@ fn check_capacity(conn: &quinn::Connection, mtu: u16) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn start(tunnel: Tunnel, addresses: &[IpAddr], mtu: usize) -> io::Result<Stack> {
     start_with_limits(tunnel, addresses, mtu, Default::default())
 }
@@ -86,41 +268,38 @@ pub(super) fn start_with_limits(
     limits: TunResourceLimits,
 ) -> io::Result<Stack> {
     let mtu = u16::try_from(mtu).map_err(|_| io::Error::other("invalid MASQUE MTU"))?;
-    // Stream zero and context zero each add one byte to every IP packet.
-    match &tunnel {
-        Tunnel::H3(conn) => check_capacity(conn, mtu)?,
-        Tunnel::H2(..) if usize::from(mtu) > http2::MAX_CAPSULE => {
-            return Err(io::Error::other(
-                "MASQUE MTU exceeds the HTTP/2 capsule limit",
-            ));
+    let channel = match tunnel {
+        Tunnel::Connect(channel) => channel,
+        #[cfg(test)]
+        Tunnel::H3(conn) => {
+            check_capacity(&conn, mtu)?;
+            Channel {
+                conn: Some(conn),
+                datagrams: true,
+                reader: Box::pin(tokio_util::io::StreamReader::new(
+                    futures::stream::pending::<io::Result<bytes::Bytes>>(),
+                )),
+                writer: Writer::DatagramOnly,
+                driver: Box::pin(pending()),
+                context: true,
+                idle: None,
+            }
         }
-        _ => {}
-    }
+    };
+    let conn = channel.conn.clone();
     let stack = PacketStack::new(addresses.to_vec(), mtu, false, limits)?;
     let handle = stack.handle.clone();
-    let conn = match &tunnel {
-        Tunnel::H3(conn) => Some(conn.clone()),
-        Tunnel::H2(..) => None,
-    };
     // Guard before spawning so cancellation before the first poll is safe too.
     let mut owner = StackOwner(Some(stack));
     let task = tokio::spawn(crate::network_tasks::inherit(async move {
         let stack = owner.stack();
-        match tunnel {
-            Tunnel::H3(conn) => {
-                forward(stack, Half::H3(&conn), Half::H3(&conn), mtu).await;
-                conn.close(0u32.into(), b"MASQUE packet forwarding ended");
-            }
-            Tunnel::H2(stream, driver) => {
-                let (reader, writer) = tokio::io::split(stream);
-                tokio::select! {
-                    _ = driver => (),
-                    _ = forward(stack, Half::H2(reader), Half::H2(writer), mtu) => (),
-                }
-            }
-        }
+        forward(stack, channel, mtu.into()).await;
     }));
-    Ok(Stack { handle, conn, task })
+    Ok(Stack {
+        handle,
+        running: Arc::new(RunningTunnel { conn, task }),
+        addresses: addresses.to_vec(),
+    })
 }
 
 struct StackOwner(Option<PacketStack>);
@@ -153,52 +332,87 @@ fn report(counts: &FlowCounts, drops: &PacketDrops, event: &str) {
     );
 }
 
-enum Half<'a, T> {
-    H3(&'a quinn::Connection),
-    H2(T),
-}
-
-async fn forward(
-    stack: &mut PacketStack,
-    mut reader: Half<'_, tokio::io::ReadHalf<H2MultiStream>>,
-    mut writer: Half<'_, tokio::io::WriteHalf<H2MultiStream>>,
-    mtu: u16,
-) {
+async fn forward(stack: &mut PacketStack, channel: Channel, mtu: usize) {
+    let Channel {
+        conn,
+        datagrams,
+        mut reader,
+        mut writer,
+        driver,
+        context,
+        idle,
+    } = channel;
     let mut output = stack.output.take().unwrap();
+    let activity = tokio::sync::Notify::new();
+    let idle_close = async {
+        let Some(duration) = idle else {
+            return pending::<()>().await;
+        };
+        while tokio::time::timeout(duration, activity.notified())
+            .await
+            .is_ok()
+        {}
+    };
     let outbound = async {
         let mut batch = Vec::with_capacity(32);
         while output.recv_batch(&mut batch, 32).await != 0 {
+            if idle.is_some() {
+                activity.notify_one();
+            }
             for packet in batch.drain(..) {
-                match &mut writer {
-                    Half::H3(conn) => {
-                        if let Err(err) = conn.send_datagram_wait(h3::encode(&packet)).await {
-                            // Path MTU discovery may have reduced capacity since setup.
-                            check_capacity(conn, mtu)?;
-                            return Err(io::Error::other(err));
-                        }
+                if let Some(conn) = &conn
+                    && datagrams
+                    && conn.max_datagram_size().is_some_and(|size| size >= mtu + 2)
+                {
+                    match conn.send_datagram_wait(h3::encode(&packet)).await {
+                        Ok(()) => continue,
+                        // PMTUD can shrink the path between the size check and the send.
+                        Err(quinn::SendDatagramError::TooLarge) => (),
+                        Err(err) => return Err(io::Error::other(err)),
                     }
-                    Half::H2(stream) => http2::send(stream, &packet).await?,
                 }
+                writer
+                    .capsule(&capsules::datagram(&packet, context)?)
+                    .await?;
             }
         }
         Ok(())
     };
-    let inbound = async {
+    let deliver = async |data: &[u8]| -> io::Result<()> {
+        if data.len() > mtu {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversized MASQUE packet",
+            ));
+        }
+        if idle.is_some() {
+            activity.notify_one();
+        }
+        stack
+            .input
+            .send(PacketBuffer::copy_from_slice(data))
+            .await
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        stack.handle.wake.notify();
+        Ok(())
+    };
+    // Never cancel a partially read capsule when a QUIC datagram arrives.
+    let stream_input = async {
         loop {
-            let packet = match &mut reader {
-                Half::H3(conn) => {
-                    let data = conn.read_datagram().await.map_err(io::Error::other)?;
-                    let Some(packet) = h3::decode(&data) else {
-                        continue;
-                    };
-                    PacketBuffer::copy_from_slice(packet)
-                }
-                Half::H2(stream) => http2::receive(stream, mtu.into()).await?,
-            };
-            if stack.input.send(packet).await.is_err() {
-                return Ok(());
+            if let Capsule::Datagram(packet) = Capsule::read(&mut reader, context).await? {
+                deliver(&packet).await?;
             }
-            stack.handle.wake.notify();
+        }
+    };
+    let datagram_input = async {
+        let Some(conn) = conn.as_ref().filter(|_| datagrams) else {
+            return pending().await;
+        };
+        loop {
+            let data = conn.read_datagram().await.map_err(io::Error::other)?;
+            if let Some(packet) = h3::decode(&data) {
+                deliver(packet).await?;
+            }
         }
     };
     let stats = async {
@@ -213,9 +427,15 @@ async fn forward(
     let result: io::Result<()> = tokio::select! {
         _ = stats => Ok(()),
         result = outbound => result,
-        result = inbound => result,
+        result = stream_input => result,
+        result = datagram_input => result,
+        _ = driver => Ok(()),
+        _ = idle_close => Ok(()),
         _ = &mut stack.done => Ok(()),
     };
+    if let Some(conn) = &conn {
+        conn.close(0u32.into(), b"MASQUE packet forwarding ended");
+    }
     if let Err(error) = result {
         log::debug!("MASQUE packet forwarding ended: {error}");
     }
@@ -233,7 +453,7 @@ mod tests {
             let endpoint = peer.listener.local_addr().unwrap();
             tokio::join!(
                 async {
-                    let tunnel = http2::connect(endpoint, &client.config, None, None)
+                    let (tunnel, _) = http2::connect(endpoint, &client.config, None, None)
                         .await
                         .unwrap();
                     let stack = start_with_limits(

@@ -14,13 +14,15 @@ async fn connect_ip_udp_echo_and_tcp_handshake() {
 }
 
 async fn connect_ip(authority: &str, path: &str) {
-    let uri = format!("https://{authority}{path}").parse().unwrap();
+    let config = config(serde_json::json!({
+        "protocol_mode":"cf-connect-ip","addresses":["192.0.2.1"],"uri":format!("https://{authority}{path}")
+    }));
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_client, _server, client_conn, peer) = pair().await;
         let mut control = peer.open_uni().await.unwrap();
         // HTTP/3 control stream, SETTINGS enabling extended CONNECT and datagrams.
         control.write_all(&[0, 4, 4, 8, 1, 0x33, 1]).await.unwrap();
-        let (result, _streams) = tokio::join!(h3::handshake(&client_conn, &uri), async {
+        let (result, _streams) = tokio::join!(h3::handshake(&client_conn, &config), async {
             let (mut send, mut recv) = peer.accept_bi().await.unwrap();
             assert_eq!(send.id().index(), 0);
             let mut first = [0; 1];
@@ -56,14 +58,8 @@ async fn connect_ip(authority: &str, path: &str) {
             send.write_all(&[1, 3, 0, 0, 0xd9]).await.unwrap();
             (send, recv)
         });
-        result.unwrap();
-
-        let stack = stack::start(
-            stack::Tunnel::H3(client_conn),
-            &["192.0.2.1".parse().unwrap()],
-            1280,
-        )
-        .unwrap();
+        let (tunnel, addresses) = result.unwrap();
+        let stack = stack::start(tunnel, &addresses, 1280).unwrap();
         let mut udp = stack
             .connect_udp("192.0.2.2:53".parse().unwrap())
             .await
@@ -153,7 +149,7 @@ async fn pair() -> (
     .unwrap();
     let mut client_config = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
     let mut transport = quinn::TransportConfig::default();
-    transport.initial_mtu(1400);
+    transport.initial_mtu(1400).mtu_discovery_config(None);
     let transport = Arc::new(transport);
     server_config.transport_config(transport.clone());
     client_config.transport_config(transport);
@@ -259,11 +255,27 @@ async fn tunnel_dns_timeout_tcp_retry_cache_and_no_leak() {
             stack: Some(Arc::new(stack)),
             l4: None,
             retry_after: None,
+            created: None,
         }),
         carrier: None,
         cache: Default::default(),
         config: super::MasqueClientConfig {
             handshake_timeout_secs: 15,
+            protocol_mode: Default::default(),
+            verify: true,
+            key_exchange_groups: Default::default(),
+            ca_certs: Default::default(),
+            server_fingerprints: Default::default(),
+            cert: None,
+            key: None,
+            disable_capsule_context_id: None,
+            username: None,
+            password: None,
+            bearer_token: None,
+            headers: None,
+            keepalive_secs: None,
+            idle_timeout_secs: None,
+            connection_rotation_secs: None,
             uri: None,
             network: Default::default(),
             addresses: Some(assigned),
@@ -272,8 +284,8 @@ async fn tunnel_dns_timeout_tcp_retry_cache_and_no_leak() {
             congestion_controller: None,
             cwnd: None,
             peer_client_chain: None,
-            private_key: String::new(),
-            peer_public_key: String::new(),
+            private_key: None,
+            peer_public_key: None,
             sni: None,
             dns: Some(vec![
                 "::1".parse().unwrap(),
@@ -352,7 +364,10 @@ async fn tunnel_dns_timeout_tcp_retry_cache_and_no_leak() {
     let lookup = async {
         for _ in 0..2 {
             assert_eq!(
-                connector.destinations(&resolver, &target).await.unwrap(),
+                connector
+                    .destinations(&connector.stack().await.unwrap(), &resolver, &target)
+                    .await
+                    .unwrap(),
                 vec!["192.0.2.4:443".parse::<SocketAddr>().unwrap()]
             );
         }
@@ -368,7 +383,7 @@ async fn tunnel_dns_timeout_tcp_retry_cache_and_no_leak() {
         .into();
     assert_eq!(
         connector
-            .destinations(&resolver, &missing)
+            .destinations(&connector.stack().await.unwrap(), &resolver, &missing)
             .await
             .unwrap_err()
             .kind(),
@@ -547,5 +562,145 @@ async fn carrier_receives_unresolved_endpoint() {
                 assert_eq!(host, b"remote.invalid");
             }) => request.unwrap(),
         }
+    }
+}
+
+fn config(mut input: serde_json::Value) -> super::MasqueClientConfig {
+    input["type"] = serde_json::json!("masque");
+    let crate::config::ResolvedClientProxyConfig::Masque(config) =
+        crate::config::test_support::from_json(input).unwrap()
+    else {
+        panic!()
+    };
+    *config
+}
+
+#[tokio::test]
+async fn standard_h3_assigns_addresses_and_falls_back_to_data_frames() {
+    use super::capsules::{self, Address, Capsule, Route};
+
+    for (advertise, small, dynamic) in [
+        (false, false, true),
+        (true, true, true),
+        (true, false, false),
+    ] {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            let (_client, _server, conn, peer) = pair().await;
+            let mtu = if small {
+                conn.max_datagram_size().unwrap()
+            } else {
+                1280
+            };
+            let mut settings = config(serde_json::json!({
+                "sni":"edge.test", "mtu":mtu, "bearer_token":"token", "headers":{"x-connect":"test"}
+            }));
+            let source = "192.0.2.1".parse().unwrap();
+            if !dynamic {
+                settings.addresses = Some(vec![source]);
+            }
+            let mut control = peer.open_uni().await.unwrap();
+            let settings_frame: &[u8] = if advertise {
+                &[0, 4, 4, 8, 1, 0x33, 1]
+            } else {
+                &[0, 4, 2, 8, 1]
+            };
+            control.write_all(settings_frame).await.unwrap();
+            let (result, (mut send, mut recv)) =
+                tokio::join!(h3::handshake(&conn, &settings), async {
+                    let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+                    let (kind, data) = h3::frame(&mut recv).await.unwrap();
+                    assert_eq!(kind, 1);
+                    let headers =
+                        ::h3::qpack::decode_stateless(&mut data.as_slice(), 8192).unwrap();
+                    for (name, value) in [
+                        (":protocol", "connect-ip"),
+                        (":path", "/.well-known/masque/ip/*/*/"),
+                        ("capsule-protocol", "?1"),
+                        ("proxy-authorization", "Bearer token"),
+                        ("x-connect", "test"),
+                    ] {
+                        assert!(
+                            headers
+                                .fields
+                                .contains(&::h3::qpack::HeaderField::new(name, value)),
+                            "{name}"
+                        );
+                    }
+                    send.write_all(&[1, 3, 0, 0, 0xd9]).await.unwrap();
+                    if dynamic {
+                        let mut wire = Capsule::RouteAdvertisement(vec![Route {
+                            start: "0.0.0.0".parse().unwrap(),
+                            end: "255.255.255.255".parse().unwrap(),
+                            protocol: 0,
+                        }])
+                        .encode(true)
+                        .unwrap();
+                        wire.extend(
+                            Capsule::AddressAssign(vec![Address {
+                                request_id: 0,
+                                ip: source,
+                                prefix_len: 32,
+                            }])
+                            .encode(true)
+                            .unwrap(),
+                        );
+                        // Split the assignment across frames and leave part of a following capsule buffered.
+                        let split = wire.len() - 2;
+                        wire.push(7);
+                        h3::write_data(&mut send, &wire[..split]).await.unwrap();
+                        h3::write_data(&mut send, &wire[split..]).await.unwrap();
+                    } else {
+                        let (kind, data) = h3::frame(&mut recv).await.unwrap();
+                        assert_eq!(kind, 0);
+                        assert_eq!(
+                            Capsule::read(&mut data.as_slice(), true).await.unwrap(),
+                            Capsule::AddressRequest(vec![Address {
+                                request_id: 1,
+                                ip: source,
+                                prefix_len: 32
+                            }])
+                        );
+                    }
+                    (send, recv)
+                });
+            let (tunnel, assigned) = result.unwrap();
+            assert_eq!(assigned, [source]);
+            let stack = stack::start(tunnel, &assigned, mtu).unwrap();
+            let mut udp = stack
+                .connect_udp("192.0.2.2:53".parse().unwrap())
+                .await
+                .unwrap();
+            poll_fn(|cx| Pin::new(&mut udp).poll_write_message(cx, b"ping"))
+                .await
+                .unwrap();
+            let mut packet = if advertise && !small {
+                h3::decode(&peer.read_datagram().await.unwrap())
+                    .unwrap()
+                    .to_vec()
+            } else {
+                let (kind, data) = h3::frame(&mut recv).await.unwrap();
+                assert_eq!(kind, 0);
+                let Capsule::Datagram(packet) =
+                    Capsule::read(&mut data.as_slice(), true).await.unwrap()
+                else {
+                    panic!()
+                };
+                packet
+            };
+            assert_eq!(&packet[28..], b"ping");
+            packet[12..20].rotate_left(4);
+            packet[20..24].rotate_left(2);
+            let mut reply = if dynamic { vec![0] } else { Vec::new() };
+            reply.extend(capsules::datagram(&packet, true).unwrap());
+            h3::write_data(&mut send, &reply).await.unwrap();
+            let mut bytes = [0; 32];
+            let mut buf = ReadBuf::new(&mut bytes);
+            poll_fn(|cx| Pin::new(&mut udp).poll_read_message(cx, &mut buf))
+                .await
+                .unwrap();
+            assert_eq!(buf.filled(), b"ping");
+        })
+        .await
+        .unwrap();
     }
 }

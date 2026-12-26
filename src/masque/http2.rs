@@ -1,17 +1,14 @@
 use std::{io, net::SocketAddr, time::Duration};
 
-use quinn::VarInt;
-use quinn_proto::coding::Codec;
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    time::{sleep, timeout},
-};
+use tokio::time::{sleep, timeout};
 
-use super::{stack::Tunnel, transport};
+use super::{
+    stack::{Channel, Tunnel, Writer},
+    transport,
+};
 use crate::{
     crypto::{CryptoTlsStream, TlsConnection, TlsReadMode},
     http2::stream::H2MultiStream,
-    ip_stack::packet::PacketBuffer,
     masque::MasqueClientConfig,
 };
 
@@ -20,8 +17,8 @@ pub(super) async fn connect(
     config: &MasqueClientConfig,
     bind_interface: Option<String>,
     carrier: Option<Box<dyn crate::async_stream::AsyncStream>>,
-) -> io::Result<Tunnel> {
-    let tls = transport::tls_config(&config.private_key, &config.peer_public_key, b"h2")?;
+) -> io::Result<(Tunnel, Vec<std::net::IpAddr>)> {
+    let tls = transport::tls_config(config, "h2")?;
     let name = config
         .sni()
         .to_owned()
@@ -58,11 +55,28 @@ pub(super) async fn connect(
         .await
         .map_err(io::Error::other)?;
     let mut ping = connection.ping_pong().unwrap();
+    if !config.is_warp() {
+        // h2's ready() only checks stream capacity. A PONG follows the peer's
+        // initial SETTINGS, so an absent extension can be distinguished from a late one.
+        tokio::select! {
+            result = ping.ping(h2::Ping::opaque()) => result.map_err(io::Error::other)?,
+            _ = &mut connection => return Err(io::Error::other("MASQUE HTTP/2 closed before SETTINGS")),
+        };
+        if !client.is_extended_connect_protocol_enabled() {
+            return Err(io::Error::other(
+                "MASQUE peer did not enable extended CONNECT",
+            ));
+        }
+    }
     // Keep ownership of the socket in the dial future until the stack takes over.
+    let interval = config.keepalive();
     let mut driver = Box::pin(async move {
         let keepalive = async {
+            let Some(interval) = interval else {
+                return std::future::pending().await;
+            };
             loop {
-                sleep(Duration::from_secs(15)).await;
+                sleep(interval).await;
                 if !matches!(
                     timeout(Duration::from_secs(15), ping.ping(h2::Ping::opaque())).await,
                     Ok(Ok(_))
@@ -76,22 +90,29 @@ pub(super) async fn connect(
             _ = keepalive => (),
         }
     });
-    // Ordinary HTTP/2 CONNECT carries only the authority, including its port.
     let uri = config.connect_uri()?;
-    let authority = uri
-        .authority()
-        .ok_or_else(|| io::Error::other("missing CONNECT authority"))?;
-    let target = format!(
-        "{}:{}",
-        authority.host(),
-        authority.port_u16().unwrap_or(443)
-    );
-    let request = http::Request::connect(target)
-        .header("cf-connect-proto", "cf-connect-ip")
-        .header("pq-enabled", "false")
-        .header("user-agent", "")
-        .body(())
-        .map_err(io::Error::other)?;
+    let request = if config.is_warp() {
+        // Ordinary HTTP/2 CONNECT carries only the authority, including its port.
+        let authority = uri
+            .authority()
+            .ok_or_else(|| io::Error::other("missing CONNECT authority"))?;
+        let target = format!(
+            "{}:{}",
+            authority.host(),
+            authority.port_u16().unwrap_or(443)
+        );
+        http::Request::connect(target)
+            .header("cf-connect-proto", "cf-connect-ip")
+            .header("pq-enabled", "false")
+            .header("user-agent", "")
+    } else {
+        http::Request::connect(uri)
+            .version(http::Version::HTTP_2)
+            .extension(h2::ext::Protocol::from_static("connect-ip"))
+            .header("capsule-protocol", "?1")
+    };
+    let mut request = request.body(()).map_err(io::Error::other)?;
+    request.headers_mut().extend(transport::headers(config)?);
     let (response, send) = client
         .send_request(request, false)
         .map_err(io::Error::other)?;
@@ -105,51 +126,19 @@ pub(super) async fn connect(
             response.status()
         )));
     }
-    Ok(Tunnel::H2(
-        H2MultiStream::new(send, response.into_body()),
+    let (reader, writer) = tokio::io::split(H2MultiStream::new(send, response.into_body()));
+    Channel {
+        conn: None,
+        datagrams: false,
+        reader: Box::pin(reader),
+        writer: Writer::H2(writer),
         driver,
-    ))
-}
-
-pub(super) const MAX_CAPSULE: usize = 65535;
-
-async fn varint(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<u64> {
-    let mut bytes = [0; 8];
-    bytes[0] = reader.read_u8().await?;
-    let width = 1 << (bytes[0] >> 6);
-    reader.read_exact(&mut bytes[1..width]).await?;
-    Ok(VarInt::decode(&mut &bytes[..width]).unwrap().into_inner())
-}
-
-pub(super) async fn receive(
-    reader: &mut (impl AsyncRead + Unpin),
-    mtu: usize,
-) -> io::Result<PacketBuffer> {
-    loop {
-        let kind = varint(reader).await?;
-        let len = varint(reader).await?;
-        if len > MAX_CAPSULE as u64 || (kind == 0 && len > mtu as u64) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "oversized MASQUE capsule",
-            ));
-        }
-        if kind != 0 {
-            tokio::io::copy(&mut reader.take(len), &mut tokio::io::sink()).await?;
-            continue;
-        }
-        let mut packet = PacketBuffer::with_capacity(len as usize);
-        packet.resize(len as usize);
-        reader.read_exact(&mut packet).await?;
-        return Ok(packet);
+        context: config.include_context_id(),
+        idle: config
+            .idle_timeout_secs
+            .filter(|&s| s != 0)
+            .map(|s| Duration::from_secs(s.into())),
     }
-}
-
-pub(super) async fn send(writer: &mut (impl AsyncWrite + Unpin), packet: &[u8]) -> io::Result<()> {
-    // Unlike HTTP/3 datagrams, type zero carries the IP packet without a context ID.
-    let mut frame = Vec::with_capacity(packet.len() + 3);
-    frame.push(0);
-    VarInt::from_u32(packet.len() as u32).encode(&mut frame);
-    frame.extend_from_slice(packet);
-    writer.write_all(&frame).await
+    .negotiate(config)
+    .await
 }
