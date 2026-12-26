@@ -120,6 +120,16 @@ pub(in crate::config) fn resolve_client_config(
                 "MASQUE requires one assigned IPv4 and/or IPv6 address",
             ));
         }
+        if config.network == crate::config::MasqueNetwork::H2
+            && (config.congestion_controller.is_some() || config.cwnd.is_some())
+        {
+            return Err(invalid(
+                "MASQUE congestion_controller and cwnd require HTTP/3",
+            ));
+        }
+        if config.cwnd.is_some_and(|n| !(2..=1024).contains(&n)) {
+            return Err(invalid("MASQUE cwnd must be between 2 and 1024 packets"));
+        }
         let max_mtu = if config.network == crate::config::MasqueNetwork::H2 {
             1500
         } else {

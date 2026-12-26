@@ -46,6 +46,11 @@ pinned public key. The SNI shown above is the default.
 is 1280 to 1400 for HTTP/3 and 1280 to 1500 for HTTP/2. HTTP/3 needs a QUIC
 datagram at least two bytes larger. Lower the MTU if the path cannot carry it.
 
+For HTTP/3, set `congestion_controller` to `cubic` (Quinn's default),
+`new_reno` or `bbr`. Optional `cwnd` sets the initial congestion window in
+outer packets (2 to 1024). Omit it for the controller's default. HTTP/2
+rejects both options. Quinn has no configurable BBR profiles.
+
 `address` also accepts a hostname and port such as `warp.example.net:443`.
 On each new tunnel, including reconnects, Shoes resolves the endpoint outside
 the tunnel and tries the returned addresses within a 15-second setup budget.

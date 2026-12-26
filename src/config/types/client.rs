@@ -32,6 +32,15 @@ impl MasqueNetwork {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum MasqueCongestionController {
+    #[default]
+    Cubic,
+    NewReno,
+    Bbr,
+}
+
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MasqueClientConfig {
@@ -46,6 +55,10 @@ pub struct MasqueClientConfig {
     pub dns: Option<Vec<std::net::IpAddr>>,
     #[serde(default = "masque_mtu")]
     pub mtu: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub congestion_controller: Option<MasqueCongestionController>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwnd: Option<u16>,
 }
 
 fn masque_sni() -> String {

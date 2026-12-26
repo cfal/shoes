@@ -618,6 +618,31 @@ fn masque_requires_a_valid_first_hop() {
             "accepted {field}"
         );
     }
+    for (field, value) in [
+        ("congestion_controller", json!("cubic")),
+        ("congestion_controller", json!("new_reno")),
+        ("congestion_controller", json!("bbr")),
+        ("cwnd", json!(32)),
+    ] {
+        let mut custom = client.clone();
+        custom["protocol"][field] = value;
+        validate(json!([server(json!([custom]))])).unwrap();
+        custom["protocol"]["network"] = json!("h2");
+        assert!(validate(json!([server(json!([custom]))])).is_err());
+    }
+    for (field, value) in [
+        ("congestion_controller", json!("bbr_meta_v2")),
+        ("bbr_profile", json!("foo")),
+    ] {
+        let mut custom = client.clone();
+        custom["protocol"][field] = value;
+        assert!(serde_json::from_value::<crate::config::ClientConfig>(custom).is_err());
+    }
+    for cwnd in [0, 1, 1025] {
+        let mut custom = client.clone();
+        custom["protocol"]["cwnd"] = json!(cwnd);
+        assert!(validate(json!([server(json!([custom]))])).is_err());
+    }
     for (network, max) in [("h3", 1400), ("h2", 1500)] {
         for mtu in [1279, 1280, 1350, max, max + 1, 65536] {
             let mut custom = client.clone();

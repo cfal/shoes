@@ -250,6 +250,8 @@ async fn tunnel_dns_timeout_tcp_retry_cache_and_no_leak() {
             network: Default::default(),
             addresses: assigned,
             mtu: 1280,
+            congestion_controller: None,
+            cwnd: None,
             private_key: String::new(),
             peer_public_key: String::new(),
             sni: String::new(),

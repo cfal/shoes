@@ -125,6 +125,37 @@ fn client_config(
     transport
         .initial_mtu(outer)
         .keep_alive_interval(Some(Duration::from_secs(15)));
+    if settings.congestion_controller.is_some() || settings.cwnd.is_some() {
+        use crate::config::MasqueCongestionController::*;
+        use quinn::congestion::{BbrConfig, CubicConfig, NewRenoConfig};
+        // Quinn takes an initial window in bytes. cwnd counts outer packets.
+        let window = settings.cwnd.map(|n| u64::from(n) * u64::from(outer));
+        transport.congestion_controller_factory(
+            match settings.congestion_controller.unwrap_or_default() {
+                Cubic => {
+                    let mut cc = CubicConfig::default();
+                    if let Some(bytes) = window {
+                        cc.initial_window(bytes);
+                    }
+                    Arc::new(cc)
+                }
+                NewReno => {
+                    let mut cc = NewRenoConfig::default();
+                    if let Some(bytes) = window {
+                        cc.initial_window(bytes);
+                    }
+                    Arc::new(cc)
+                }
+                Bbr => {
+                    let mut cc = BbrConfig::default();
+                    if let Some(bytes) = window {
+                        cc.initial_window(bytes);
+                    }
+                    Arc::new(cc)
+                }
+            },
+        );
+    }
     config.transport_config(Arc::new(transport));
     Ok((config, memory))
 }
@@ -186,8 +217,7 @@ pub(super) mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn accepts_only_registered_peer_with_unrelated_sni() {
+    pub(in crate::masque) fn server() -> (quinn::Endpoint, String) {
         let pair = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["server.test".into()])
             .unwrap()
@@ -211,13 +241,54 @@ pub(super) mod tests {
             "127.0.0.1:0".parse().unwrap(),
         )
         .unwrap();
+        (server, pair.public_key_pem())
+    }
+
+    #[tokio::test]
+    async fn negotiated_congestion_controller() {
+        use quinn::congestion::{Bbr, Cubic, NewReno};
+        use std::any::TypeId;
+        let (server, peer) = server();
+        for (cc, expected) in [
+            (None, TypeId::of::<Cubic>()),
+            (Some("cubic"), TypeId::of::<Cubic>()),
+            (Some("new_reno"), TypeId::of::<NewReno>()),
+            (Some("bbr"), TypeId::of::<Bbr>()),
+        ] {
+            let settings: MasqueClientConfig = serde_json::from_value(serde_json::json!({
+                "private_key":usque_key(), "peer_public_key":peer,
+                "addresses":["192.0.2.1"], "congestion_controller":cc, "cwnd":cc.map(|_| 17)
+            }))
+            .unwrap();
+            let (client, remote) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    connect(
+                        server.local_addr().unwrap(),
+                        &settings,
+                        None,
+                        Default::default()
+                    ),
+                    async { server.accept().await.unwrap().await }
+                )
+            })
+            .await
+            .unwrap();
+            let _remote = remote.unwrap();
+            let controller = client.unwrap().congestion_state();
+            if cc.is_some() {
+                assert_eq!(controller.initial_window(), 17 * 1350);
+            }
+            assert_eq!(controller.into_any().as_ref().type_id(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn accepts_only_registered_peer_with_unrelated_sni() {
+        let (server, peer) = server();
         let addr = server.local_addr().unwrap();
         let key = usque_key();
         let other = rcgen::KeyPair::generate().unwrap();
-        for (peer, expected) in [
-            (pair.public_key_pem(), true),
-            (other.public_key_pem(), false),
-        ] {
+        for (peer, expected) in [(peer, true), (other.public_key_pem(), false)] {
             let settings: MasqueClientConfig = serde_json::from_value(serde_json::json!({
                 "sni":"unrelated.test", "private_key":key, "peer_public_key":peer,
                 "addresses":["192.0.2.1"], "mtu":1400

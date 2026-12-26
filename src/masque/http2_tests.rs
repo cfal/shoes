@@ -57,6 +57,8 @@ async fn setup(alpn: bool) -> (Connector, Peer) {
             sni: "client.test".into(),
             addresses: vec!["192.0.2.1".parse().unwrap()],
             mtu: 1280,
+            congestion_controller: None,
+            cwnd: None,
             dns: None,
         },
         session: Default::default(),
