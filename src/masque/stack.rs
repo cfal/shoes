@@ -8,6 +8,7 @@ use super::{h3, http2};
 
 use crate::{
     async_stream::{AsyncMessageStream, AsyncStream},
+    config::tun::TunResourceLimits,
     http2::stream::H2MultiStream,
     ip_stack::{
         driver::{PacketStack, StackHandle},
@@ -73,6 +74,15 @@ fn check_capacity(conn: &quinn::Connection, mtu: u16) -> io::Result<()> {
 }
 
 pub(super) fn start(tunnel: Tunnel, addresses: &[IpAddr], mtu: usize) -> io::Result<Stack> {
+    start_with_limits(tunnel, addresses, mtu, Default::default())
+}
+
+pub(super) fn start_with_limits(
+    tunnel: Tunnel,
+    addresses: &[IpAddr],
+    mtu: usize,
+    limits: TunResourceLimits,
+) -> io::Result<Stack> {
     let mtu = u16::try_from(mtu).map_err(|_| io::Error::other("invalid MASQUE MTU"))?;
     // Stream zero and context zero each add one byte to every IP packet.
     match &tunnel {
@@ -84,7 +94,7 @@ pub(super) fn start(tunnel: Tunnel, addresses: &[IpAddr], mtu: usize) -> io::Res
         }
         _ => {}
     }
-    let stack = PacketStack::new(addresses.to_vec(), mtu, false, Default::default())?;
+    let stack = PacketStack::new(addresses.to_vec(), mtu, false, limits)?;
     let handle = stack.handle.clone();
     let conn = match &tunnel {
         Tunnel::H3(conn) => Some(conn.clone()),
@@ -163,5 +173,50 @@ async fn forward(
     };
     if let Err(error) = result {
         log::debug!("MASQUE packet forwarding ended: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use crate::masque::http2_tests::setup;
+
+    #[tokio::test]
+    async fn h2_stack_enforces_udp_limit() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, peer) = setup(true).await;
+            let endpoint = peer.listener.local_addr().unwrap();
+            tokio::join!(
+                async {
+                    let tunnel = http2::connect(endpoint, &client.config, None, None)
+                        .await
+                        .unwrap();
+                    let stack = start_with_limits(
+                        tunnel,
+                        client.config.addresses(),
+                        1280,
+                        TunResourceLimits {
+                            max_udp_sessions: Some(1),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    let _first = stack
+                        .connect_udp("192.0.2.2:53".parse().unwrap())
+                        .await
+                        .unwrap();
+                    assert!(
+                        stack
+                            .connect_udp("192.0.2.3:53".parse().unwrap())
+                            .await
+                            .is_err()
+                    );
+                },
+                peer.serve(200, async |_| std::future::pending().await)
+            );
+        })
+        .await
+        .unwrap();
     }
 }
