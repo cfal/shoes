@@ -12,6 +12,19 @@ Download the archive for your operating system and architecture from
 it directly from the extraction directory. Read that release's notes for
 supported platforms, checksums, and installation requirements.
 
+For 32-bit MIPS routers, releases also provide `mips-unknown-linux-musl`
+(big-endian, since v0.3.7) and `mipsel-unknown-linux-musl` (little-endian,
+for routers such as MediaTek MT7621 and MT7628). Both are static MIPS32r2, o32,
+soft-float CLI executables; they do not support MIPS64, pre-R2 or R6 CPUs and
+require 4 KiB kernel pages. Each executable is approximately 32 MiB, so check
+available storage. Validation uses QEMU user mode with a 24Kc CPU, not physical
+routers or an OpenWrt kernel; MIPS TUN and independent-peer WireGuard operation
+have not been validated. No MIPS shared library or container image is provided.
+The Tier 3 build uses Rust 1.100.1 with matching `rust-src`, `RUSTC_BOOTSTRAP=1`
+and `-Z build-std`, plus pinned OpenWrt 25.12.7 GCC 14.3.0/musl 1.2.5 toolchains
+(`ath79/generic` and `ramips/mt7621`) and the GCC unwinder adapter in the
+[release workflow](https://github.com/cfal/shoes/blob/master/.github/workflows/build.yml).
+
 ```sh
 shoes --version
 ```

@@ -102,16 +102,10 @@ execution, not ARMv6 devices. GNU builds require a matching glibc userspace;
 musl builds are statically linked. ARMv7 release smoke checks run under QEMU,
 not on physical boards.
 
-Since v0.3.7, releases also include `mips-unknown-linux-musl`: a static,
-big-endian MIPS32r2, o32, soft-float CLI executable. It is not for little-endian
-MIPS, MIPS64, pre-R2 or R6 CPUs, and requires 4 KiB kernel pages. The executable
-is approximately 32 MiB, so check available storage. Validation uses QEMU user
-mode with a 24Kc CPU, not physical
-routers or an OpenWrt kernel; MIPS TUN and independent-peer WireGuard operation
-have not been validated. No MIPS shared library or container image is provided.
-The Tier 3 build uses Rust 1.100.1 with matching `rust-src`, `RUSTC_BOOTSTRAP=1`
-and `-Z build-std`, plus the pinned OpenWrt 25.12.7 GCC 14.3.0/musl 1.2.5
-toolchain and GCC unwinder adapter in [the release workflow](.github/workflows/build.yml).
+Releases include static `mips-unknown-linux-musl` (big-endian) and
+`mipsel-unknown-linux-musl` (little-endian) MIPS32r2 executables, checked only
+under QEMU user mode. See the [installation page](https://shoes-rs.github.io/start/installation/)
+for CPU, storage and toolchain details.
 
 Since v0.3.7, releases provide a separate `SHA256SUMS` asset
 and GitHub build-provenance attestations. From the directory containing the
