@@ -34,7 +34,7 @@ use crate::quic_stream::QuicStream;
 use crate::resolver::Resolver;
 use crate::routing::udp_relay::UdpRelay;
 use crate::tcp::ingress::PreparedTcp;
-use crate::tcp::relay::{Interrupted, relay_buffered, send_initial, send_prefix};
+use crate::tcp::relay::{relay_buffered, send_initial, send_prefix};
 use crate::tcp::tcp_handler::{ConnectFailure, TcpClientSetupResult};
 use crate::udp_fragments::UdpFragments;
 use crate::util::{timeout_stream_setup, write_all};
@@ -507,14 +507,7 @@ async fn finish_tcp_setup(
                 timeout_stream_setup(async {
                     // An optimistic success still needs a flush after the dial.
                     let response = (!success_sent).then(|| tcp_response(true, ""));
-                    send_initial(
-                        Interrupted::Propagate,
-                        server,
-                        response.as_deref(),
-                        early_data,
-                        true,
-                    )
-                    .await
+                    send_initial(server, response.as_deref(), early_data, true).await
                 }),
             )
             .await?;
@@ -617,12 +610,7 @@ pub(crate) async fn relay_tcp_stream(
     };
 
     if !prefix.is_empty() {
-        timeout_stream_setup(send_prefix(
-            Interrupted::Propagate,
-            &mut client_stream,
-            &prefix,
-        ))
-        .await?;
+        timeout_stream_setup(send_prefix(&mut client_stream, &prefix)).await?;
     }
     drop(prefix);
 

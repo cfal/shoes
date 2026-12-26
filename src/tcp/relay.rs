@@ -3,41 +3,20 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::async_stream::AsyncStream;
 use crate::copy_bidirectional::copy_buffered;
-use crate::util::timeout_stream_setup;
-
-#[derive(Clone, Copy)]
-pub(crate) enum Interrupted {
-    Propagate,
-    Retry,
-}
-
-impl Interrupted {
-    async fn write_all(
-        self,
-        stream: &mut (impl AsyncWrite + Unpin),
-        bytes: &[u8],
-    ) -> io::Result<()> {
-        match self {
-            // A wrapper can retain the error, so retrying in one poll can starve cancellation.
-            Self::Propagate => crate::util::write_all(stream, bytes).await,
-            Self::Retry => stream.write_all(bytes).await,
-        }
-    }
-}
+use crate::util::{timeout_stream_setup, write_all};
 
 pub(crate) async fn send_initial(
-    interrupted: Interrupted,
     client: &mut (impl AsyncWrite + Unpin),
     response: Option<&[u8]>,
     early: Option<Vec<u8>>,
     flush: bool,
 ) -> io::Result<()> {
     if let Some(bytes) = response {
-        interrupted.write_all(client, bytes).await?;
+        write_all(client, bytes).await?;
     }
     let flush = flush || early.is_some();
     if let Some(bytes) = early {
-        interrupted.write_all(client, &bytes).await?;
+        write_all(client, &bytes).await?;
     }
     if flush {
         client.flush().await?;
@@ -46,26 +25,24 @@ pub(crate) async fn send_initial(
 }
 
 pub(crate) async fn send_prefix(
-    interrupted: Interrupted,
     upstream: &mut (impl AsyncWrite + Unpin),
     prefix: &[u8],
 ) -> io::Result<()> {
     if !prefix.is_empty() {
-        interrupted.write_all(upstream, prefix).await?;
+        write_all(upstream, prefix).await?;
         upstream.flush().await?;
     }
     Ok(())
 }
 
 pub(crate) async fn exchange_initial(
-    interrupted: Interrupted,
     client: &mut (impl AsyncWrite + Unpin),
     upstream: &mut (impl AsyncWrite + Unpin),
     early: Option<Vec<u8>>,
     prefix: &[u8],
 ) -> io::Result<()> {
-    send_initial(interrupted, client, None, early, false).await?;
-    send_prefix(interrupted, upstream, prefix).await
+    send_initial(client, None, early, false).await?;
+    send_prefix(upstream, prefix).await
 }
 
 pub(crate) async fn exchange_separately(
@@ -77,12 +54,12 @@ pub(crate) async fn exchange_separately(
     if early.is_some() {
         crate::control::tracked_stream::during_flow(
             upstream.flow().map(AsRef::as_ref),
-            timeout_stream_setup(send_initial(Interrupted::Retry, client, None, early, false)),
+            timeout_stream_setup(send_initial(client, None, early, false)),
         )
         .await?;
     }
     if !prefix.is_empty() {
-        timeout_stream_setup(send_prefix(Interrupted::Retry, upstream, prefix)).await?;
+        timeout_stream_setup(send_prefix(upstream, prefix)).await?;
     }
     Ok(())
 }
@@ -105,15 +82,9 @@ mod tests {
     #[tokio::test]
     async fn response_precedes_early_bytes() {
         let mut client = Vec::new();
-        send_initial(
-            Interrupted::Propagate,
-            &mut client,
-            Some(b"ok"),
-            Some(vec![1]),
-            false,
-        )
-        .await
-        .unwrap();
+        send_initial(&mut client, Some(b"ok"), Some(vec![1]), false)
+            .await
+            .unwrap();
         assert_eq!(client, b"ok\x01");
     }
 
@@ -122,15 +93,9 @@ mod tests {
         let (mut client, peer) = tokio::io::duplex(1);
         drop(peer);
         let mut upstream = Vec::new();
-        let error = exchange_initial(
-            Interrupted::Propagate,
-            &mut client,
-            &mut upstream,
-            Some(vec![1]),
-            b"prefix",
-        )
-        .await
-        .unwrap_err();
+        let error = exchange_initial(&mut client, &mut upstream, Some(vec![1]), b"prefix")
+            .await
+            .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         assert!(upstream.is_empty());
     }
@@ -173,31 +138,17 @@ mod tests {
     #[tokio::test]
     async fn interrupted_setup_writes_return_after_partial_progress() {
         let mut writer = InterruptedWriter::default();
-        let error = send_initial(
-            Interrupted::Propagate,
-            &mut writer,
-            Some(b"ab"),
-            None,
-            false,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-        let mut writer = InterruptedWriter::default();
-        let error = send_initial(
-            Interrupted::Propagate,
-            &mut writer,
-            None,
-            Some(b"ab".to_vec()),
-            false,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-        let mut writer = InterruptedWriter::default();
-        let error = send_prefix(Interrupted::Propagate, &mut writer, b"ab")
+        let error = send_initial(&mut writer, Some(b"ab"), None, false)
             .await
             .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        let mut writer = InterruptedWriter::default();
+        let error = send_initial(&mut writer, None, Some(b"ab".to_vec()), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        let mut writer = InterruptedWriter::default();
+        let error = send_prefix(&mut writer, b"ab").await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     }
 }
