@@ -16,7 +16,7 @@ use super::shadowsocks::ShadowsocksConfig;
 use super::transport::{ClientQuicConfig, TcpConfig, Transport};
 
 /// Configuration for h2mux (HTTP/2 multiplexing) on protocols that support it.
-#[derive(PartialEq, Debug, Clone, Deserialize, Serialize)]
+#[derive(PartialEq, Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct H2MuxConfig {
     /// Maximum number of connections (default: 4)
@@ -59,6 +59,26 @@ impl H2MuxConfig {
                 "h2mux max_streams cannot be combined with max_connections or min_streams",
             )),
         }
+    }
+}
+
+/// Accepts `true` for the default settings and `false` or null for no H2MUX, besides a settings map.
+fn deserialize_h2mux<'de, D>(deserializer: D) -> Result<Option<H2MuxConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    use serde_yaml::Value;
+
+    match Value::deserialize(deserializer)? {
+        Value::Null | Value::Bool(false) => Ok(None),
+        Value::Bool(true) => Ok(Some(H2MuxConfig::default())),
+        settings @ Value::Mapping(_) => serde_yaml::from_value(settings)
+            .map(Some)
+            .map_err(Error::custom),
+        _ => Err(Error::custom(
+            "h2mux must be true, false or a map of settings",
+        )),
     }
 }
 
@@ -299,7 +319,11 @@ pub enum ClientProxyConfig {
         #[serde(default = "default_true", skip_serializing_if = "is_true")]
         udp_enabled: bool,
         /// H2MUX multiplexing configuration
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_h2mux",
+            skip_serializing_if = "Option::is_none"
+        )]
         h2mux: Option<H2MuxConfig>,
     },
     Trojan {
@@ -308,7 +332,11 @@ pub enum ClientProxyConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shadowsocks: Option<ShadowsocksConfig>,
         /// H2MUX multiplexing configuration
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_h2mux",
+            skip_serializing_if = "Option::is_none"
+        )]
         h2mux: Option<H2MuxConfig>,
     },
     Reality {
@@ -360,7 +388,11 @@ pub enum ClientProxyConfig {
         #[serde(default = "default_true", skip_serializing_if = "is_true")]
         udp_enabled: bool,
         /// H2MUX multiplexing configuration
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_h2mux",
+            skip_serializing_if = "Option::is_none"
+        )]
         h2mux: Option<H2MuxConfig>,
     },
     #[serde(alias = "ws")]
@@ -888,15 +920,26 @@ protocol:
     }
 
     #[test]
-    fn h2mux_requires_a_mapping_to_be_enabled() {
+    fn h2mux_accepts_a_flag_or_a_map() {
         for protocol in ["vless", "vmess", "trojan"] {
-            for (value, enabled) in [("{}", true), ("", false), ("null", false)] {
-                let config: ClientProxyConfig =
-                    serde_yaml::from_str(&protocol_with_h2mux(protocol, value)).unwrap();
-                assert_eq!(h2mux(&config).is_some(), enabled, "{protocol}: {value}");
-                if enabled {
-                    assert!(!h2mux(&config).as_ref().unwrap().padding);
-                }
+            let parse = |value| {
+                serde_yaml::from_str::<ClientProxyConfig>(&protocol_with_h2mux(protocol, value))
+            };
+            for value in ["true", "{}"] {
+                let config = parse(value).unwrap();
+                assert_eq!(h2mux(&config), &Some(H2MuxConfig::default()), "{value}");
+                let saved = serde_yaml::to_string(&config).unwrap();
+                assert!(saved.contains("h2mux: {}"), "{value}: {saved}");
+            }
+            for value in ["false", "", "null"] {
+                assert_eq!(h2mux(&parse(value).unwrap()), &None, "{value}");
+            }
+            for (value, message) in [
+                ("{max_stream: 8}", "unknown field `max_stream`"),
+                ("4", "h2mux must be true, false or a map of settings"),
+            ] {
+                let error = parse(value).unwrap_err().to_string();
+                assert!(error.contains(message), "{value}: {error}");
             }
         }
     }
