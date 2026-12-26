@@ -31,6 +31,8 @@ protocol:
 
 如果已有 [usque](https://github.com/Diniboy1123/usque) 注册信息，请将 `endpoint_v4` 或用方括号括起的 `endpoint_v6` 与所选协议的端口组合为 `address`。原样复制 `private_key`，将 `endpoint_pub_key` 解码后的多行 PEM 填入 `peer_public_key`，并在 `addresses` 中列出分配的 `ipv4` 和/或 `ipv6` 地址。Shoes 使用固定的公钥验证对端身份。上例中的 SNI 是默认值。
 
+`uri` 指定 CONNECT-IP 请求的 HTTPS URI，默认为 `https://cloudflareaccess.com/`，不改变实际连接的 `address` 或 TLS 的 `sni`。HTTP/3 允许路径和查询参数。HTTP/2 只发送主机和端口（默认 443），因此只接受 HTTPS 源地址。不能包含用户信息、片段或模板变量。
+
 HTTP/3 的 `congestion_controller` 可选 `cubic`（Quinn 默认值）、`new_reno` 或 `bbr`。可选的 `cwnd` 以外层数据包数设置初始拥塞窗口（2 到 1024），省略时使用控制器默认值。HTTP/2 不接受这两个选项。Quinn 不支持配置 BBR 档位。
 
 `mtu` 指隧道内 IP 包的最大字节数，默认 1280。HTTP/3 允许 1280 到 1400，HTTP/2 允许 1280 到 1500。HTTP/3 要求 QUIC 数据报容量至少比 MTU 多两个字节。如果路径容量不足，请调低 MTU。
@@ -51,6 +53,6 @@ HTTP/3 的 `congestion_controller` 可选 `cubic`（Quinn 默认值）、`new_re
 
 ## 仅代理 TCP
 
-将上例中的 `network` 改为 `h3-l4proxy`，并删除 `addresses`、`dns`、`mtu` 和示例中的 `sni`。此模式默认使用 `consumer-masque-proxy.cloudflareclient.com` 作为 SNI，仍需设备私钥和对端公钥。
+在上例中设置 `network: h3-l4proxy`，并删除 `addresses`、`dns`、`mtu`、`uri` 和示例中的 `sni`。此模式默认使用 `consumer-masque-proxy.cloudflareclient.com` 作为 SNI，仍需设备私钥和对端公钥。
 
 每条 TCP 连接在共享的 QUIC 连接上使用独立的 HTTP/3 CONNECT 流。Shoes 将目标主机名和端口交给代理，私有域名由本地解析。此模式不建立 IP 隧道，不支持 UDP 目标，也不接受隧道专用选项。若配置了 `peer_client_chain`，它仍须支持 UDP，且至少能传送 1200 字节的 UDP 载荷。

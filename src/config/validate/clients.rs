@@ -106,6 +106,12 @@ pub(in crate::config) fn resolve_client_config(
                 "MASQUE congestion_controller and cwnd require HTTP/3",
             ));
         }
+        if config.uri.is_some() {
+            if config.network == crate::config::MasqueNetwork::H3L4Proxy {
+                return Err(invalid("h3-l4proxy does not use uri"));
+            }
+            config.connect_uri()?;
+        }
         if config.handshake_timeout_secs == 0 {
             return Err(invalid("MASQUE handshake_timeout_secs must be positive"));
         }

@@ -17,6 +17,7 @@ use crate::{
 pub(super) struct Peer {
     pub(super) listener: TcpListener,
     tls: TlsAcceptor,
+    authority: &'static str,
 }
 
 pub(super) async fn setup(alpn: bool) -> (Connector, Peer) {
@@ -53,6 +54,7 @@ pub(super) async fn setup(alpn: bool) -> (Connector, Peer) {
         cache: Default::default(),
         config: super::MasqueClientConfig {
             handshake_timeout_secs: 15,
+            uri: None,
             network: MasqueNetwork::H2,
             private_key: usque_key(),
             peer_public_key: pair.public_key_pem(),
@@ -70,6 +72,7 @@ pub(super) async fn setup(alpn: bool) -> (Connector, Peer) {
         connector,
         Peer {
             listener,
+            authority: "cloudflareaccess.com:443",
             tls: TlsAcceptor::from(Arc::new(tls)),
         },
     )
@@ -92,7 +95,7 @@ impl Peer {
             .unwrap();
         let (req, mut respond) = connection.accept().await.unwrap().unwrap();
         assert_eq!(req.method(), "CONNECT");
-        assert_eq!(req.uri().to_string(), "cloudflareaccess.com:443");
+        assert_eq!(req.uri().to_string(), self.authority);
         assert!(req.extensions().get::<h2::ext::Protocol>().is_none());
         assert_eq!(req.headers()["cf-connect-proto"], "cf-connect-ip");
         assert_eq!(req.headers()["pq-enabled"], "false");
@@ -176,6 +179,9 @@ async fn full_size_capsule() {
     timeout(Duration::from_secs(5), async {
         let (mut client, peer) = setup(true).await;
         client.config.mtu = Some(1500);
+        let mut peer = peer;
+        client.config.uri = Some("https://connect.test:8443".into());
+        peer.authority = "connect.test:8443";
         tokio::join!(
             async {
                 let stack = client.stack().await.unwrap();

@@ -565,6 +565,28 @@ fn masque_requires_a_valid_first_hop() {
     assert_eq!(settings.sni(), "consumer-masque.cloudflareclient.com");
     assert_eq!(settings.mtu(), 1280);
     assert_eq!(settings.handshake_timeout_secs, 15);
+    for (network, uri, accepted) in [
+        ("h3", "https://connect.example:8443/tunnel?q=1", true),
+        ("h2", "https://connect.example:8443", true),
+        ("h2", "https://connect.example/path", false),
+        ("h2", "https://connect.example/?query", false),
+        ("h3", "/relative", false),
+        ("h3", "http://connect.example", false),
+        ("h3", "https://connect.example:0", false),
+        ("h3", "https://connect.example:bad", false),
+        ("h3", "https://user@connect.example", false),
+        ("h3", "https://connect.example/#fragment", false),
+        ("h3", "https://connect.example/{var}", false),
+    ] {
+        let mut custom = client.clone();
+        custom["protocol"]["network"] = json!(network);
+        custom["protocol"]["uri"] = json!(uri);
+        assert_eq!(
+            validate(json!([server(json!([custom]))])).is_ok(),
+            accepted,
+            "{uri}"
+        );
+    }
     let mut timed = client.clone();
     timed["protocol"]["handshake_timeout_secs"] = json!(30);
     validate(json!([server(json!([timed]))])).unwrap();
@@ -588,6 +610,7 @@ fn masque_requires_a_valid_first_hop() {
         ("mtu", json!(1280)),
         ("dns", json!(["1.1.1.1"])),
         ("addresses", json!([])),
+        ("uri", json!("https://example.net")),
     ] {
         let mut bad = l4.clone();
         bad["protocol"][field] = value;

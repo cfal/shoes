@@ -76,7 +76,17 @@ pub(super) async fn connect(
             _ = keepalive => (),
         }
     });
-    let request = http::Request::connect("cloudflareaccess.com:443")
+    // Ordinary HTTP/2 CONNECT carries only the authority, including its port.
+    let uri = config.connect_uri()?;
+    let authority = uri
+        .authority()
+        .ok_or_else(|| io::Error::other("missing CONNECT authority"))?;
+    let target = format!(
+        "{}:{}",
+        authority.host(),
+        authority.port_u16().unwrap_or(443)
+    );
+    let request = http::Request::connect(target)
         .header("cf-connect-proto", "cf-connect-ip")
         .header("pq-enabled", "false")
         .header("user-agent", "")

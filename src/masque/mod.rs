@@ -190,7 +190,7 @@ impl Connector {
         }
         let conn = self.quic(endpoint).await?;
         let mut pending = PendingTunnel(Some(conn.clone()));
-        h3::handshake(&conn).await?;
+        h3::handshake(&conn, &c.connect_uri()?).await?;
         let stack = stack::start(stack::Tunnel::H3(conn), c.addresses(), c.mtu())?;
         pending.0 = None;
         Ok(stack)

@@ -46,6 +46,11 @@ pinned public key. The SNI shown above is the default.
 is 1280 to 1400 for HTTP/3 and 1280 to 1500 for HTTP/2. HTTP/3 needs a QUIC
 datagram at least two bytes larger. Lower the MTU if the path cannot carry it.
 
+`uri` sets the HTTPS URI for CONNECT-IP (default `https://cloudflareaccess.com/`).
+It leaves the dial address and TLS SNI unchanged. HTTP/3 accepts a path and
+query. HTTP/2 sends only the host and port (default 443), so use an HTTPS
+origin. Credentials, fragments and URI templates are rejected.
+
 For HTTP/3, set `congestion_controller` to `cubic` (Quinn's default),
 `new_reno` or `bbr`. Optional `cwnd` sets the initial congestion window in
 outer packets (2 to 1024). Omit it for the controller's default. HTTP/2
@@ -91,9 +96,9 @@ IP-only targets skip DNS. Shoes does not enroll devices.
 
 ## TCP-only proxy
 
-Set `network: h3-l4proxy` and remove `addresses`, `dns`, `mtu` and the example
+Set `network: h3-l4proxy` and remove `addresses`, `dns`, `mtu`, `uri` and the example
 `sni` above. The default SNI for this mode is
-`consumer-masque-proxy.cloudflareclient.com`. Keep both device keys.
+`consumer-masque-proxy.cloudflareclient.com`. Keep the device private key and the pinned peer public key.
 
 Each TCP connection uses its own HTTP/3 CONNECT stream on a shared QUIC
 connection. Shoes sends the destination hostname and port to the proxy and

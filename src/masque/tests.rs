@@ -7,12 +7,18 @@ use super::{h3, stack};
 
 #[tokio::test]
 async fn connect_ip_udp_echo_and_tcp_handshake() {
+    connect_ip("cloudflareaccess.com", "/").await;
+    connect_ip("connect.test:8443", "/tunnel?x=1").await;
+}
+
+async fn connect_ip(authority: &str, path: &str) {
+    let uri = format!("https://{authority}{path}").parse().unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_client, _server, client_conn, peer) = pair().await;
         let mut control = peer.open_uni().await.unwrap();
         // HTTP/3 control stream, SETTINGS enabling extended CONNECT and datagrams.
         control.write_all(&[0, 4, 4, 8, 1, 0x33, 1]).await.unwrap();
-        let (result, _streams) = tokio::join!(h3::handshake(&client_conn), async {
+        let (result, _streams) = tokio::join!(h3::handshake(&client_conn, &uri), async {
             let (mut send, mut recv) = peer.accept_bi().await.unwrap();
             assert_eq!(send.id().index(), 0);
             let mut first = [0; 1];
@@ -33,9 +39,9 @@ async fn connect_ip_udp_echo_and_tcp_handshake() {
             for (name, value) in [
                 (":method", "CONNECT"),
                 (":protocol", "cf-connect-ip"),
-                (":authority", "cloudflareaccess.com"),
+                (":authority", authority),
                 (":scheme", "https"),
-                (":path", "/"),
+                (":path", path),
             ] {
                 assert!(
                     headers
@@ -256,6 +262,7 @@ async fn tunnel_dns_timeout_tcp_retry_cache_and_no_leak() {
         cache: Default::default(),
         config: super::MasqueClientConfig {
             handshake_timeout_secs: 15,
+            uri: None,
             network: Default::default(),
             addresses: Some(assigned),
             mtu: Some(1280),

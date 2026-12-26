@@ -50,6 +50,8 @@ pub struct MasqueClientConfig<C = super::ClientChain> {
     pub network: MasqueNetwork,
     #[serde(default = "masque_handshake_timeout")]
     pub handshake_timeout_secs: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
     pub private_key: String,
     pub peer_public_key: String,
     #[serde(
@@ -92,6 +94,39 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 impl<C> MasqueClientConfig<C> {
+    pub(crate) fn connect_uri(&self) -> std::io::Result<http::Uri> {
+        let invalid = || {
+            crate::config::composition::invalid(
+                "MASQUE uri requires an absolute HTTPS URI without credentials, templates or fragments",
+            )
+        };
+        let raw = self
+            .uri
+            .as_deref()
+            .unwrap_or("https://cloudflareaccess.com/");
+        let uri: http::Uri = raw.parse().map_err(|_| invalid())?;
+        let authority = uri.authority().ok_or_else(invalid)?.as_str();
+        let host = crate::address::NetLocation::from_authority(authority, Some(443))
+            .map_err(|_| invalid())?;
+        if uri.scheme_str() != Some("https")
+            || raw.contains(['#', '{', '}'])
+            || authority.contains('@')
+            || host.port() == 0
+            || host
+                .address()
+                .hostname()
+                .is_some_and(|h| crate::dns::canonical_hostname(h).is_none())
+        {
+            return Err(invalid());
+        }
+        if self.network == MasqueNetwork::H2 && (uri.path() != "/" || uri.query().is_some()) {
+            return Err(crate::config::composition::invalid(
+                "HTTP/2 CONNECT only accepts an HTTPS origin without a path or query",
+            ));
+        }
+        Ok(uri)
+    }
+
     pub fn sni(&self) -> &str {
         self.sni.as_deref().unwrap_or(match self.network {
             MasqueNetwork::H3L4Proxy => "consumer-masque-proxy.cloudflareclient.com",

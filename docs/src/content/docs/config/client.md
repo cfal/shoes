@@ -16,7 +16,7 @@ for supported groups and [certificates](/security/certificates/) for identity so
 address: string                # Proxy server address (e.g., "proxy.example.com:1080")
 protocol: ClientProxyConfig
 name: string?                 # Optional named group member
-transport: tcp | quic | udp    # WireGuard and MASQUE require udp and default to it
+transport: tcp | quic | udp    # WireGuard uses udp. MASQUE infers udp for HTTP/3 and tcp for HTTP/2.
 bind_interface: string         # Optional, Linux/Android/Fuchsia only
 
 tcp_settings:

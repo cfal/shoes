@@ -58,6 +58,7 @@ pub(super) fn client_protocol(
                 peer_public_key: config.peer_public_key,
                 network: config.network,
                 handshake_timeout_secs: config.handshake_timeout_secs,
+                uri: config.uri,
                 addresses: config.addresses,
                 dns: config.dns,
                 sni: config.sni,

@@ -79,7 +79,7 @@ fn settings(mut data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) async fn handshake(conn: &Connection) -> io::Result<()> {
+pub(super) async fn handshake(conn: &Connection, uri: &http::Uri) -> io::Result<()> {
     let mut control = conn.open_uni().await?;
     // Control stream, SETTINGS, extended CONNECT, H3_DATAGRAM and Cloudflare's draft 0x276.
     control
@@ -106,8 +106,16 @@ pub(super) async fn handshake(conn: &Connection) -> io::Result<()> {
     let headers = [
         (":method", "CONNECT"),
         (":scheme", "https"),
-        (":authority", "cloudflareaccess.com"),
-        (":path", "/"),
+        (
+            ":authority",
+            uri.authority()
+                .ok_or_else(|| invalid("missing CONNECT authority"))?
+                .as_str(),
+        ),
+        (
+            ":path",
+            uri.path_and_query().map_or("/", |path| path.as_str()),
+        ),
         (":protocol", "cf-connect-ip"),
         ("capsule-protocol", "?1"),
     ]
