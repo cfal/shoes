@@ -885,6 +885,62 @@ mod tests {
     }
 
     #[test]
+    fn naive_tls_and_reality_targets_label_inherited_selectors() {
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let naive = || json!({"type":"naive", "users":[{"username":"user", "password":"pass"}]});
+        let selector = Arc::new(ClientProxySelector::new(vec![]));
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let mut services = HandlerServices::default();
+        let mut scope = ServiceScope {
+            services: &mut services,
+            path: Vec::new(),
+        };
+
+        let tls = create_tls_server_target(
+            crate::config::test_support::from_json(json!({
+                "cert": certificate.cert.pem(),
+                "key": certificate.signing_key.serialize_pem(),
+                "protocol": naive(),
+            }))
+            .unwrap(),
+            &selector,
+            &resolver,
+            None,
+            &mut scope,
+        )
+        .unwrap();
+        let TlsServerTarget::Tls {
+            effective_selector, ..
+        } = tls
+        else {
+            panic!("expected TLS target")
+        };
+        assert_eq!(effective_selector.inbound_type(), Some("NaiveProxy"));
+
+        let reality = create_reality_server_target(
+            crate::config::test_support::from_json(json!({
+                "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "short_ids": ["0123456789abcdef"],
+                "dest": "localhost:443",
+                "protocol": naive(),
+            }))
+            .unwrap(),
+            &selector,
+            &resolver,
+            None,
+            &mut scope,
+        )
+        .unwrap();
+        let TlsServerTarget::Reality(reality) = reality else {
+            panic!("expected REALITY target")
+        };
+        assert_eq!(
+            reality.effective_selector.inbound_type(),
+            Some("NaiveProxy")
+        );
+    }
+
+    #[test]
     fn native_vless_services_share_only_within_one_generation_and_protocol_path() {
         for mask_depth in 0..=2 {
             check_native_service_scope(mask_depth);

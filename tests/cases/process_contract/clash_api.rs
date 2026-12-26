@@ -1756,6 +1756,11 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
             "trojan" => "Trojan",
             _ => unreachable!("missing controller type for {name}"),
         };
+        let expected_scope = match name {
+            "naive" => Some("(root):"),
+            "naive-override" => Some("(root/tls/default):"),
+            _ => None,
+        };
         if let Some(alpn) = tls_alpn {
             server = json!({"type":"tls", "default_tls_target":{"cert":certificate.cert.pem(), "key":certificate.signing_key.serialize_pem(), "alpn_protocols":[alpn], "protocol":server}});
             client = json!({"type":"tls", "sni_hostname":"localhost", "verify":false, "alpn_protocols":[alpn], "protocol":client});
@@ -1813,6 +1818,15 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
                 let snapshot = api(controller, "GET", "/connections", Value::Null).await.1;
                 let connections = snapshot["connections"].as_array().unwrap();
                 assert_eq!(connections.len(), 1, "{name}: {snapshot}");
+                if let Some(expected_scope) = expected_scope {
+                    assert!(
+                        connections[0]["rulePayload"]
+                            .as_str()
+                            .unwrap()
+                            .contains(expected_scope),
+                        "{name}: expected scope {expected_scope} in {snapshot}"
+                    );
+                }
                 let actual_type = connections[0]["metadata"]["type"].as_str().unwrap();
                 if actual_type != expected_type {
                     wrong_types.push(format!(
