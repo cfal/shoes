@@ -83,7 +83,7 @@ pub async fn setup_reality_server_stream(
 
     // Connect to dest before auth processing to minimize timing differences
     let TcpClientSetupResult {
-        client_stream: mut dest_stream,
+        client_stream,
         early_data,
     } = target
         .dest_client_chain
@@ -95,11 +95,14 @@ pub async fn setup_reality_server_stream(
                 format!("REALITY: Failed to connect to dest {}: {}", target.dest, e),
             )
         })?;
-
-    debug_assert!(
-        early_data.is_none(),
-        "unexpected early_data from dest connection"
-    );
+    // Replays bytes read with a proxy reply as the start of the destination's response.
+    let mut dest_stream = match early_data {
+        Some(data) if !data.is_empty() => Box::new(PrependStream::new(
+            client_stream,
+            Some(data.into_boxed_slice()),
+        )) as Box<dyn AsyncStream>,
+        _ => client_stream,
+    };
 
     log::debug!(
         "REALITY: Connected to dest {}, forwarding ClientHello ({} bytes)",
@@ -458,3 +461,77 @@ fn start_forward_to_dest(
 #[cfg(test)]
 #[path = "tests/reality_server_handler.rs"]
 mod tests;
+
+#[cfg(test)]
+mod early_data_tests {
+    use super::*;
+    use crate::port_forward_handler::PortForwardServerHandler;
+    use crate::reality::CipherSuite;
+    use crate::reality::tests::reality_fixtures::configs;
+    use crate::shadow_tls::test_support::{http_client_chain, serve_http_reply_with_early_data};
+    use shoes_test_support::HANG_LIMIT;
+
+    #[tokio::test]
+    async fn tls12_fallback_replays_http_reply_early_data() {
+        tokio::time::timeout(HANG_LIMIT, async {
+            let early_data = b"early target bytes";
+            let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+            let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+            let mut client = rustls::ClientConnection::new(
+                Arc::new(client_config),
+                "cover.test".try_into().unwrap(),
+            )
+            .unwrap();
+            let mut hello = Vec::new();
+            client.write_tls(&mut hello).unwrap();
+
+            let (_, server_config) = configs(CipherSuite::AES_128_GCM_SHA256);
+            let selector = Arc::new(ClientProxySelector::new(Vec::new()));
+            let (proxy_stream, proxy_peer) = tokio::io::duplex(65536);
+            let target = RealityServerTarget {
+                mldsa65_key: server_config.mldsa65_key,
+                private_key: server_config.private_key,
+                short_ids: server_config.short_ids,
+                dest: server_config.dest.clone(),
+                max_time_diff: None,
+                min_client_version: None,
+                max_client_version: None,
+                cipher_suites: server_config.cipher_suites,
+                effective_selector: selector.clone(),
+                inner_protocol: InnerProtocol::Normal(Box::new(PortForwardServerHandler::new(
+                    vec![server_config.dest],
+                    selector,
+                ))),
+                dest_client_chain: http_client_chain(proxy_stream, &resolver),
+            };
+            let (io, mut client_peer) = tokio::io::duplex(65536);
+            client_peer.write_all(&hello).await.unwrap();
+            let mut io: Box<dyn AsyncStream> = Box::new(io);
+            let parsed = crate::tls::wire::read_client_hello(&mut io).await.unwrap();
+            assert!(!parsed.supports_tls13);
+            let proxy = serve_http_reply_with_early_data(proxy_peer, early_data, &hello);
+            let (result, ()) = tokio::join!(
+                setup_reality_server_stream(io, &target, parsed, &resolver),
+                proxy
+            );
+            let TcpServerSetupResult::Session(session) = result.unwrap() else {
+                panic!("expected TLS 1.2 fallback session");
+            };
+            let client = async {
+                let mut received = vec![0; early_data.len()];
+                client_peer.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, early_data);
+                client_peer.shutdown().await.unwrap();
+            };
+            tokio::join!(session, client);
+        })
+        .await
+        .expect("TLS 1.2 fallback stalled");
+    }
+}

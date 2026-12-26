@@ -13,6 +13,7 @@
 - TUN, WireGuard and Linux desktop capture now send WebSocket keepalives, close the upstream after an error, and no longer let one slow UDP destination block the others on the same socket. See [TUN limits](https://shoes-rs.github.io/config/tun/).
 - Fixed Snell UDP sessions that stopped for good in one direction when the peer read slowly, and VMess UDP datagrams that were joined when several arrived in one read.
 - Proxy chains now pass bytes that arrive together with an intermediate proxy's reply on to the next hop. They used to be dropped or to fail the connection.
+- Authenticated ShadowTLS remote handshakes and REALITY destination connections now preserve bytes read together with a proxy reply when `client_chain` or `dest_client_chain` is used, instead of dropping them or panicking in debug builds.
 - HTTP/2 CONNECT sessions are now also reused behind ShadowTLS and WebSocket, and after XHTTP, NaiveProxy, AnyTLS, Hysteria2 and TUIC hops. Different routes never share a session.
 - VLESS and AnyTLS fallback now tries every address of the destination.
 - SOCKS5 and Hysteria2 clients are no longer told that a rule blocked a connection when the dial was refused for another reason, such as a rejected upstream login or a local firewall.

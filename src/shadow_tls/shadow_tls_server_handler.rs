@@ -16,6 +16,7 @@ use super::shadow_tls_stream::ShadowTlsStream;
 use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_chain::ClientProxyChain;
+use crate::prepend_stream::PrependStream;
 use crate::resolver::Resolver;
 use crate::rustls_connection_util::feed_rustls_server_connection;
 use crate::stream_reader::StreamReader;
@@ -259,6 +260,10 @@ mod fallback_tests;
 #[path = "tests/local_handshake.rs"]
 mod local_handshake_tests;
 
+#[cfg(test)]
+#[path = "tests/remote_handshake.rs"]
+mod remote_handshake_tests;
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 async fn setup_remote_handshake(
@@ -275,8 +280,8 @@ async fn setup_remote_handshake(
 
     // The TLS handshake server is called client_stream (we are a client to it).
     let TcpClientSetupResult {
-        mut client_stream,
-        early_data: _,
+        client_stream,
+        early_data,
     } = client_chain
         .connect_tcp(remote_addr.into(), resolver)
         .await
@@ -286,6 +291,14 @@ async fn setup_remote_handshake(
                 format!("failed to connect to remote handshake server: {e}"),
             )
         })?;
+    // Replays bytes read with a proxy reply as the start of the handshake server's response.
+    let mut client_stream = match early_data {
+        Some(data) if !data.is_empty() => Box::new(PrependStream::new(
+            client_stream,
+            Some(data.into_boxed_slice()),
+        )) as Box<dyn AsyncStream>,
+        _ => client_stream,
+    };
 
     write_all(&mut client_stream, &client_hello_frame)
         .await
