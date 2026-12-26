@@ -376,7 +376,19 @@ impl DeviceValidation<'_> {
         if self.empty_rules {
             return Err(invalid("WireGuard server requires nonempty explicit rules"));
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "fuchsia")))]
+        // macOS binding controls outgoing traffic but does not filter server receives.
+        #[cfg(target_os = "macos")]
+        if self.listen.is_some() && self.bind_interface.is_some() {
+            return Err(invalid(
+                "WireGuard server bind_interface is unsupported on macOS",
+            ));
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "macos"
+        )))]
         if self.bind_interface.is_some() {
             return Err(invalid(
                 "WireGuard bind_interface is unsupported on this platform",
@@ -616,5 +628,64 @@ mod tests {
                 .to_string();
             assert!(!error.contains("secret-value"));
         }
+    }
+
+    #[cfg(any(
+        target_os = "android",
+        target_os = "fuchsia",
+        target_os = "linux",
+        target_os = "macos"
+    ))]
+    #[test]
+    fn bind_interface_validation_depends_on_platform_and_role() {
+        use serde_json::json;
+
+        let key = |byte| STANDARD.encode([byte; 32]);
+        let clients = json!([
+            {
+                "client_group": "ordinary",
+                "client_chains": [{
+                    "bind_interface": "lo0",
+                    "protocol": {"type": "direct"}
+                }]
+            },
+            {
+                "client_group": "wireguard",
+                "client_chains": [{
+                    "address": "127.0.0.1:51820",
+                    "bind_interface": "lo0",
+                    "protocol": {
+                        "type": "wireguard",
+                        "private_key": key(7),
+                        "public_key": key(8),
+                        "addresses": ["10.77.0.2/32"]
+                    }
+                }]
+            }
+        ]);
+        crate::config::create_server_configs(serde_json::from_value(clients).unwrap()).unwrap();
+
+        let server = json!([{
+            "address": "127.0.0.1:51820",
+            "rules": "block-all",
+            "protocol": {
+                "type": "wireguard",
+                "private_key": key(7),
+                "addresses": ["10.77.0.1/32"],
+                "bind_interface": "lo0",
+                "peers": [{
+                    "public_key": key(8),
+                    "allowed_ips": ["10.77.0.2/32"]
+                }]
+            }
+        }]);
+        let result = crate::config::create_server_configs(serde_json::from_value(server).unwrap());
+        #[cfg(target_os = "macos")]
+        {
+            let error = result.err().unwrap();
+            assert!(error.to_string().contains("unsupported on macOS"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        result.unwrap();
     }
 }
