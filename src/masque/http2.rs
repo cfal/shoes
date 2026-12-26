@@ -7,11 +7,13 @@ use tokio::{
     net::TcpStream,
     time::{sleep, timeout},
 };
-use tokio_rustls::TlsConnector;
 
 use super::{stack::Tunnel, transport};
 use crate::{
-    config::MasqueClientConfig, http2::stream::H2MultiStream, ip_stack::packet::PacketBuffer,
+    config::MasqueClientConfig,
+    crypto::{CryptoTlsStream, TlsConnection, TlsReadMode},
+    http2::stream::H2MultiStream,
+    ip_stack::packet::PacketBuffer,
 };
 
 pub(super) async fn connect(
@@ -22,10 +24,16 @@ pub(super) async fn connect(
     let name = config.sni.clone().try_into().map_err(io::Error::other)?;
     let socket = TcpStream::connect(endpoint).await?;
     socket.set_nodelay(true)?;
-    let tls = TlsConnector::from(std::sync::Arc::new(tls))
-        .connect(name, socket)
-        .await?;
-    if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
+    let connection =
+        rustls::ClientConnection::new(std::sync::Arc::new(tls), name).map_err(io::Error::other)?;
+    let tls = CryptoTlsStream::handshake(
+        socket,
+        TlsConnection::new(connection),
+        TlsReadMode::Stream,
+        &[],
+    )
+    .await?;
+    if tls.alpn_protocol() != Some(b"h2") {
         return Err(io::Error::other("MASQUE peer did not negotiate h2"));
     }
 
