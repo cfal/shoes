@@ -924,7 +924,7 @@ mod tests {
     #[tokio::test]
     async fn paused_uploads_do_not_stall_other_streams() {
         const PAUSED: usize = 8;
-        timeout(Duration::from_secs(60), async {
+        timeout(HANG_LIMIT, async {
             let (client, peer) = tokio::io::duplex(65536);
             let options = H2MuxOptions::default();
             let (client, server) = tokio::join!(

@@ -175,12 +175,13 @@ impl H2MuxClientSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn stream_errors_preserve_transport_causes_with_and_without_padding() {
         use crate::http2::transport::tests::{Fault, cases};
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for padding in [false, true] {
                 for lazy in [false, true] {
                     for (make_error, local) in cases() {
@@ -250,7 +251,7 @@ mod tests {
             let destination = NetLocation::from_str("example.com:443", None).unwrap();
             let mut stream = session.open_tcp(&destination).await.unwrap();
             drop(session);
-            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 stream.write_all(b"abc").await.unwrap();
                 stream.flush().await.unwrap();
                 let mut bytes = [0; 3];
@@ -261,10 +262,14 @@ mod tests {
             .unwrap();
             drop(stream);
             assert!(owner.upgrade().is_none());
-            tokio::time::timeout(std::time::Duration::from_secs(1), peer)
-                .await
-                .unwrap()
-                .unwrap();
+            // SHUTDOWN_DRAIN_TIMEOUT would end this drain wait on its own.
+            tokio::time::timeout(
+                SHUTDOWN_DRAIN_TIMEOUT - std::time::Duration::from_secs(1),
+                peer,
+            )
+            .await
+            .unwrap()
+            .unwrap();
         }
     }
 
@@ -316,10 +321,14 @@ mod tests {
         stream.flush().await.unwrap();
         stream.shutdown().await.unwrap();
         drop(stream);
-        let tail = tokio::time::timeout(std::time::Duration::from_secs(1), peer)
-            .await
-            .unwrap()
-            .unwrap();
+        // SHUTDOWN_DRAIN_TIMEOUT would end this drain wait on its own.
+        let tail = tokio::time::timeout(
+            SHUTDOWN_DRAIN_TIMEOUT - std::time::Duration::from_secs(1),
+            peer,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(tail, b"FINAL-TAIL");
     }
 
@@ -346,7 +355,7 @@ mod tests {
     #[tokio::test]
     async fn paused_downloads_do_not_stall_other_streams() {
         const PAUSED: usize = 8;
-        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let (client, peer) = tokio::io::duplex(65536);
             let options = H2MuxOptions::default();
             let (client, server) = tokio::join!(

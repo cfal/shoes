@@ -350,6 +350,7 @@ impl AsyncMessageStream for H2MuxUdpMessageStream {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -428,13 +429,10 @@ mod tests {
                 .unwrap();
         });
         let mut bytes = Vec::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            peer.read_to_end(&mut bytes),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::time::timeout(HANG_LIMIT, peer.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
         writer.await.unwrap();
         assert_eq!(&bytes, b"\0\x03abc\0\x04defg");
     }

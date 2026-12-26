@@ -405,6 +405,7 @@ mod tests {
     use super::*;
     use crate::h2mux::H2MuxOptions;
     use crate::h2mux::h2mux_protocol::{SessionRequest, encode_error_response};
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::AsyncReadExt;
 
     async fn read_response(frames: Vec<Bytes>) -> io::Result<Vec<u8>> {
@@ -422,7 +423,7 @@ mod tests {
             send.send_data(Bytes::new(), true).unwrap();
             while connection.accept().await.is_some() {}
         });
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let result = tokio::time::timeout(HANG_LIMIT, async {
             let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
                 .await
                 .unwrap();
@@ -572,18 +573,15 @@ mod tests {
     #[tokio::test]
     async fn split_window_credit_coalesced_success() {
         for window in [4, 6, 8] {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                check_response_credit(window),
-            )
-            .await
-            .unwrap();
+            tokio::time::timeout(HANG_LIMIT, check_response_credit(window))
+                .await
+                .unwrap();
         }
     }
 
     #[tokio::test]
     async fn split_window_credit_fragmented_rejection() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), check_response_credit(1))
+        tokio::time::timeout(HANG_LIMIT, check_response_credit(1))
             .await
             .unwrap();
     }
@@ -645,6 +643,7 @@ mod write_tests {
         h2mux_protocol::{SessionRequest, StreamRequest},
     };
     use crate::http2::transport::tests::Fault;
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
     use tokio::time::{Duration, timeout};
@@ -663,7 +662,7 @@ mod write_tests {
     async fn exercise(scenario: Scenario, split: isize) {
         let tcp = !matches!(scenario, Scenario::Udp);
         let credit = matches!(scenario, Scenario::CancelReservation);
-        timeout(Duration::from_secs(3), async {
+        timeout(HANG_LIMIT, async {
             let dest = NetLocation::from_str("example.com:443", None).unwrap();
             let mut expected = if tcp {
                 StreamRequest::tcp(dest.clone())
@@ -840,7 +839,9 @@ mod write_tests {
     async fn banner(half_close: bool) {
         use std::sync::Arc;
         use tokio::task::JoinSet;
-        timeout(Duration::from_secs(5), async {
+        // SHUTDOWN_TIMEOUT would end this relay's copy on its own.
+        let limit = crate::util::SHUTDOWN_TIMEOUT - Duration::from_secs(1);
+        timeout(limit, async {
             let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let dest =
                 NetLocation::from_str(&target.local_addr().unwrap().to_string(), None).unwrap();
@@ -949,7 +950,7 @@ mod write_tests {
 
     #[tokio::test]
     async fn rejection_does_not_wait_for_send_credit() {
-        timeout(Duration::from_secs(3), async {
+        timeout(HANG_LIMIT, async {
             for forbidden in [true, false] {
                 let (mut stream, mut response, _recv, _grant, _fault) = zero_window().await;
                 let mut send = response
@@ -982,7 +983,7 @@ mod write_tests {
 
     #[tokio::test]
     async fn failed_connection_preserves_transport_error_before_first_write() {
-        timeout(Duration::from_secs(3), async {
+        timeout(HANG_LIMIT, async {
             let (mut stream, _response, _recv, _grant, fault) = zero_window().await;
             fault.inject();
             while stream.session.is_ready() {
@@ -1002,7 +1003,7 @@ mod write_tests {
     }
 
     async fn split_write(empty_first: bool) {
-        timeout(Duration::from_secs(3), async {
+        timeout(HANG_LIMIT, async {
             let (stream, mut response, mut recv, grant, _fault) = zero_window().await;
             let mut expected = stream.request_bytes.clone().unwrap().to_vec();
             expected.extend_from_slice(b"hello");

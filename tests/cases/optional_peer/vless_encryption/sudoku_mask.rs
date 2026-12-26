@@ -180,7 +180,7 @@ async fn run(case: Case) {
         masked(client_kind, client_settings, false, &case),
     )
     .await;
-    let result = timeout(Duration::from_secs(30), async {
+    let result = timeout(HANG_LIMIT, async {
         for _ in 0..3 {
             let mut stream = socks_connect(client_port, target).await?;
             transfer(&mut stream).await?;
@@ -189,7 +189,14 @@ async fn run(case: Case) {
                 case.transport,
                 Transport::Raw | Transport::Tls | Transport::Reality
             ) {
-                assert_eq!(stream.read(&mut [0]).await?, 0);
+                // The relay's 5 second shutdown timeout would end a broken half-close as well. Xray
+                // does not forward the half-close and ends the connection with its own timer.
+                let limit = if case.peer == Kind::Shoes {
+                    Duration::from_secs(4)
+                } else {
+                    HANG_LIMIT
+                };
+                assert_eq!(timeout(limit, stream.read(&mut [0])).await??, 0);
             }
         }
         let association = Socks5UdpAssociation::connect("127.0.0.1", client_port).await?;
@@ -408,7 +415,7 @@ async fn later_hop_mixed_pool_preserves_masks_and_carrier_reuse() {
         }]),
     )
     .await;
-    let result = timeout(Duration::from_secs(30), async {
+    let result = timeout(HANG_LIMIT, async {
         for _ in 0..8 {
             let mut stream = socks_connect(client_port, target).await?;
             transfer(&mut stream).await?;
@@ -479,7 +486,7 @@ async fn anytls_separate_tasks_preserve_full_duplex_under_backpressure() {
             ),
         )
         .await;
-        let result = timeout(Duration::from_secs(30), async {
+        let result = timeout(HANG_LIMIT, async {
             for _ in 0..2 {
                 let mut stream = socks_connect(client_port, target).await?;
                 let (mut read, mut write) = stream.split();

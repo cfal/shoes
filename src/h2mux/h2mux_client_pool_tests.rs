@@ -10,13 +10,12 @@ use crate::port_forward_handler::PortForwardClientHandler;
 use crate::stream_contract::{flush, receive, send};
 use crate::tcp::carrier_dialer::RouteKey;
 use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler};
+use shoes_test_support::HANG_LIMIT;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
-
-const HANG_GUARD: Duration = Duration::from_secs(60);
 
 /// Dials echoing H2MUX servers and counts the connections.
 #[derive(Clone)]
@@ -145,7 +144,7 @@ async fn wait_until_unusable(client: &H2MuxClientHandler) {
 #[tokio::test]
 async fn streams_spread_over_connections_within_the_limits() {
     let connections = |max, min_streams| ReuseLimits::Connections { max, min_streams };
-    timeout(HANG_GUARD, async {
+    timeout(HANG_LIMIT, async {
         for (limits, expected) in [
             (connections(4, 4), vec![4, 1]),
             (connections(4, 4), vec![4, 4, 4, 4]),
@@ -179,7 +178,7 @@ async fn streams_spread_over_connections_within_the_limits() {
 
 #[tokio::test]
 async fn a_burst_waits_for_connections_that_are_being_dialed() {
-    timeout(HANG_GUARD, async {
+    timeout(HANG_LIMIT, async {
         let server = Server::gated();
         let client = client(ReuseLimits::Connections {
             max: 4,
@@ -203,7 +202,7 @@ async fn a_burst_waits_for_connections_that_are_being_dialed() {
 
 #[tokio::test]
 async fn a_waiter_reselects_when_the_server_limit_is_lower() {
-    timeout(HANG_GUARD, async {
+    timeout(HANG_LIMIT, async {
         let server = Server {
             max_streams: 1,
             ..Server::gated()
@@ -230,7 +229,7 @@ async fn a_waiter_reselects_when_the_server_limit_is_lower() {
 
 #[tokio::test]
 async fn a_failed_dial_fails_its_waiters_and_leaves_the_pool_usable() {
-    timeout(HANG_GUARD, async {
+    timeout(HANG_LIMIT, async {
         let server = Server::new();
         let client = client(ONE_CONNECTION);
         let release = Arc::new(Notify::new());
@@ -266,7 +265,8 @@ async fn a_failed_dial_fails_its_waiters_and_leaves_the_pool_usable() {
 
 #[tokio::test]
 async fn a_waiter_takes_over_a_cancelled_dial() {
-    timeout(HANG_GUARD, async {
+    // DIAL_TIMEOUT would end this stalled dial on its own.
+    timeout(DIAL_TIMEOUT - Duration::from_secs(1), async {
         let server = Server::new();
         let client = client(ONE_CONNECTION);
         let mut stalled = server.transport(1);
@@ -288,7 +288,7 @@ async fn a_waiter_takes_over_a_cancelled_dial() {
 
 #[tokio::test]
 async fn a_cancelled_dial_leaves_no_empty_slot() {
-    timeout(HANG_GUARD, async {
+    timeout(HANG_LIMIT, async {
         let server = Server::new();
         let client = client(ReuseLimits::Connections {
             max: 2,
@@ -353,7 +353,7 @@ async fn only_idle_connections_expire() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(route.upgrade().is_none());
     let connection = server.connections.lock().remove(0);
-    timeout(HANG_GUARD, connection).await.unwrap().unwrap();
+    timeout(HANG_LIMIT, connection).await.unwrap().unwrap();
 
     echo(&mut open(&client, server.transport(1)).await.unwrap()).await;
     assert_eq!(server.dials(), 2);
@@ -361,7 +361,7 @@ async fn only_idle_connections_expire() {
 
 #[tokio::test]
 async fn routes_do_not_share_connections_or_limits() {
-    timeout(HANG_GUARD, async {
+    timeout(HANG_LIMIT, async {
         let server = Server::new();
         let client = client(ReuseLimits::Connections {
             max: 2,
@@ -385,7 +385,7 @@ async fn routes_do_not_share_connections_or_limits() {
 
 #[tokio::test]
 async fn a_draining_connection_keeps_its_streams_and_takes_no_new_ones() {
-    timeout(HANG_GUARD, async {
+    timeout(HANG_LIMIT, async {
         let server = Server::new();
         let client = client(ONE_CONNECTION);
         let mut draining = open(&client, server.transport(1)).await.unwrap();
@@ -404,7 +404,7 @@ async fn a_draining_connection_keeps_its_streams_and_takes_no_new_ones() {
 
 #[tokio::test]
 async fn dead_connections_are_replaced() {
-    timeout(HANG_GUARD, async {
+    timeout(HANG_LIMIT, async {
         for network_reset in [false, true] {
             let server = Server::new();
             let client = client(ONE_CONNECTION);
@@ -432,7 +432,7 @@ async fn dead_connections_are_replaced() {
 
 #[tokio::test]
 async fn a_request_that_was_not_sent_moves_to_a_new_connection() {
-    timeout(HANG_GUARD, async {
+    timeout(HANG_LIMIT, async {
         let server = Server::new();
         let client = client(ONE_CONNECTION);
         let (lease, _transport) = client.pool.checkout(server.transport(1).into());
@@ -464,7 +464,7 @@ async fn a_request_that_was_not_sent_moves_to_a_new_connection() {
 
 #[tokio::test]
 async fn warm_reuse_does_not_build_a_deferred_transport() {
-    timeout(HANG_GUARD, async {
+    timeout(HANG_LIMIT, async {
         let server = Server::new();
         let client = client(ONE_CONNECTION);
         echo(&mut open(&client, server.transport(1)).await.unwrap()).await;
@@ -497,7 +497,7 @@ async fn warm_reuse_does_not_build_a_deferred_transport() {
 
 #[tokio::test]
 async fn an_invalid_target_returns_without_sending_connect() {
-    timeout(HANG_GUARD, async {
+    timeout(HANG_LIMIT, async {
         let (stream, mut peer) = tokio::io::duplex(65536);
         let (check_tx, check_rx) = oneshot::channel();
         let server = tokio::spawn(async move {
@@ -529,7 +529,7 @@ async fn an_invalid_target_returns_without_sending_connect() {
 
 #[tokio::test]
 async fn a_full_server_connection_overrides_the_connection_limit() {
-    timeout(HANG_GUARD, async {
+    timeout(HANG_LIMIT, async {
         let server = Server {
             max_streams: 2,
             ..Server::new()
@@ -551,7 +551,7 @@ async fn a_full_server_connection_overrides_the_connection_limit() {
 
 #[tokio::test]
 async fn udp_and_tcp_streams_share_connections() {
-    timeout(HANG_GUARD, async {
+    timeout(HANG_LIMIT, async {
         let server = Server::new();
         let client = client(ONE_CONNECTION);
         let mut udp = client
