@@ -636,7 +636,8 @@ consumers after re-resolution.
   All 11 packages from the six protected repositories retain their revisions
   and consumers. GotaTun still requires x25519-dalek 2 and thus curve25519-dalek 4.
 - cc 1.16 inherits x86 target features on MSVC and clang-cl. OpenWrt 25.12.7
-  keeps GCC 14.3.0 and musl 1.2.5 with a [regcomp overflow fix](https://github.com/openwrt/openwrt/commit/1684a761a3bb99f11bb87eb02f62894563e119c6).
+  keeps GCC 14.3.0 and musl 1.2.5 with a [regcomp overflow fix](https://github.com/openwrt/openwrt/commit/1684a761a3bb99f11bb87eb02f62894563e119c6) for
+  both MIPS toolchains (`ath79/generic` and `ramips/mt7621`).
   [action-gh-release 3.1.1](https://github.com/softprops/action-gh-release/releases/tag/v3.1.1)
   checks uploaded assets and rejects ambiguous replacements. Keep the release
   compiler and sysroot notices on 1.100.1 until the official Rust 1.101.0
