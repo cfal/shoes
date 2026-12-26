@@ -1693,3 +1693,49 @@ mod cache_lifetime {
         assert_eq!(count.load(Ordering::SeqCst), 3);
     }
 }
+
+#[tokio::test]
+async fn resolver_descriptions_omit_credentials_and_paths() {
+    #[derive(Debug)]
+    struct Bootstrap;
+    impl Resolver for Bootstrap {
+        fn resolve_location(
+            &self,
+            _: &crate::address::NetLocation,
+        ) -> crate::resolver::ResolveFuture {
+            Box::pin(async {
+                Ok(vec![
+                    "192.0.2.1:0".parse().unwrap(),
+                    "192.0.2.2:0".parse().unwrap(),
+                ])
+            })
+        }
+    }
+
+    let mut bootstraps: FxHashMap<Option<String>, Arc<dyn Resolver>> = FxHashMap::default();
+    bootstraps.insert(None, Arc::new(Bootstrap));
+    let mut plans = Vec::new();
+    for host in ["192.0.2.3", "multi.example.org"] {
+        let spec = make_spec(&format!(
+            "https://sentinel-user:sentinel-pass@{host}/sentinel-path"
+        ));
+        let (_, plan) = build_entry_and_plan(&spec, &DnsRegistry::new(), &mut bootstraps)
+            .await
+            .unwrap();
+        let plan = plan.unwrap();
+        let debug = format!("{:?}", plan.build().await.unwrap());
+        assert!(!debug.contains("sentinel"));
+        assert_eq!(plan.description, format!("https://{host}"));
+        assert!(debug.contains(&plan.description));
+        plans.push(plan);
+    }
+    let debug = format!(
+        "{:?}",
+        try_build_hickory_pool_from_plans(&plans)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert!(!debug.contains("sentinel"));
+    assert!(debug.contains("pool[https://192.0.2.3, https://multi.example.org]"));
+}

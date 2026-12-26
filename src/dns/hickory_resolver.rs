@@ -94,13 +94,8 @@ impl Debug for HickoryResolver {
 }
 
 impl HickoryResolver {
-    pub(super) fn from_server(
-        server: ParsedDnsServer,
-        chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn ShoesResolver>,
-        options: HickoryResolverOptions,
-    ) -> std::io::Result<Self> {
-        let description = match &server {
+    pub(super) fn server_description(server: &ParsedDnsServer) -> String {
+        match server {
             ParsedDnsServer::System => {
                 unreachable!("system resolver should not use hickory build path")
             }
@@ -109,23 +104,19 @@ impl HickoryResolver {
             ParsedDnsServer::Tls { addr, server_name } => format!("tls://{addr}#{server_name}"),
             ParsedDnsServer::Https { server_name, .. } => format!("https://{server_name}"),
             ParsedDnsServer::H3 { server_name, .. } => format!("h3://{server_name}"),
-        };
-        let pair = super::builder::server_to_ns_config(&server).expect("non-system DNS server");
-        Self::build_pooled(vec![pair], chain_group, bootstrap, options, description)
+        }
     }
 
-    /// Create a resolver with multiple nameservers in a single hickory pool.
-    /// Hickory's NameServerPool handles ordering and parallelism internally,
-    /// avoiding the sequential fallback behavior of CompositeResolver.
-    pub fn build_pooled(
-        servers: Vec<(std::net::IpAddr, ConnectionConfig)>,
+    pub(super) fn from_server(
+        server: ParsedDnsServer,
         chain_group: Arc<ClientChainGroup>,
         bootstrap: Arc<dyn ShoesResolver>,
         options: HickoryResolverOptions,
-        description: String,
     ) -> std::io::Result<Self> {
-        Self::build_pooled_cached(
-            servers,
+        let description = Self::server_description(&server);
+        let pair = super::builder::server_to_ns_config(&server).expect("non-system DNS server");
+        Self::build_pooled(
+            vec![pair],
             chain_group,
             bootstrap,
             options,
@@ -134,7 +125,10 @@ impl HickoryResolver {
         )
     }
 
-    pub(super) fn build_pooled_cached(
+    /// Create a resolver with multiple nameservers in a single hickory pool.
+    /// Hickory's NameServerPool handles ordering and parallelism internally,
+    /// avoiding the sequential fallback behavior of CompositeResolver.
+    pub(super) fn build_pooled(
         servers: Vec<(std::net::IpAddr, ConnectionConfig)>,
         chain_group: Arc<ClientChainGroup>,
         bootstrap: Arc<dyn ShoesResolver>,
@@ -147,7 +141,7 @@ impl HickoryResolver {
             .map(|(ip, conn_config)| NameServerConfig::new(ip, true, vec![conn_config]))
             .collect();
 
-        Self::build_with_ns_configs_cached(
+        Self::build_with_ns_configs(
             ns_configs,
             chain_group,
             bootstrap,
@@ -158,23 +152,6 @@ impl HickoryResolver {
     }
 
     pub(super) fn build_with_ns_configs(
-        ns_configs: Vec<NameServerConfig>,
-        chain_group: Arc<ClientChainGroup>,
-        bootstrap: Arc<dyn ShoesResolver>,
-        options: HickoryResolverOptions,
-        description: String,
-    ) -> std::io::Result<Self> {
-        Self::build_with_ns_configs_cached(
-            ns_configs,
-            chain_group,
-            bootstrap,
-            options,
-            description,
-            Arc::default(),
-        )
-    }
-
-    pub(super) fn build_with_ns_configs_cached(
         ns_configs: Vec<NameServerConfig>,
         chain_group: Arc<ClientChainGroup>,
         bootstrap: Arc<dyn ShoesResolver>,
@@ -527,6 +504,7 @@ mod tests {
                             bootstrap,
                             options,
                             "empty test pool".into(),
+                            Arc::default(),
                         )?
                     } else {
                         HickoryResolver::from_server(
