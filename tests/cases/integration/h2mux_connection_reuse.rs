@@ -1,5 +1,6 @@
 //! Counts the TCP connections that the H2MUX client opens to Shoes and sing-box servers.
 
+use super::connection_relay::Relay;
 use futures::future::try_join_all;
 use serde_json::{Value, json};
 use shoes_test_support::HANG_LIMIT;
@@ -14,49 +15,13 @@ use shoes_test_support::test_servers::{
 };
 use std::error::Error;
 use std::io;
-use std::net::Ipv4Addr;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 const UUID: &str = "a3482e88-686a-4a58-8126-99c9034e4b09";
 const PASSWORD: &str = "secret";
-
-/// Forwards connections to a server port and counts them.
-struct Relay {
-    port: u16,
-    connections: Arc<AtomicUsize>,
-    _task: JoinSet<()>,
-}
-
-impl Relay {
-    async fn start(server: u16) -> io::Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let port = listener.local_addr()?.port();
-        let connections = Arc::new(AtomicUsize::new(0));
-        let count = connections.clone();
-        let mut task = JoinSet::new();
-        task.spawn(async move {
-            let mut relays = JoinSet::new();
-            while let Ok((mut client, _)) = listener.accept().await {
-                count.fetch_add(1, Ordering::SeqCst);
-                relays.spawn(async move {
-                    let mut server = TcpStream::connect((Ipv4Addr::LOCALHOST, server)).await?;
-                    tokio::io::copy_bidirectional(&mut client, &mut server).await
-                });
-            }
-        });
-        Ok(Self {
-            port,
-            connections,
-            _task: task,
-        })
-    }
-}
 
 struct Case {
     name: &'static str,

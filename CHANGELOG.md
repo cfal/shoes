@@ -19,6 +19,7 @@
 - Fixed the Clash controller reporting an outer carrier such as TLS or WebSocket instead of the inner protocol that accepted a connection when the target inherited the listener's rules.
 - Proxy chains now pass bytes that arrive together with an intermediate proxy's reply on to the next hop. They used to be dropped or to fail the connection.
 - HTTP/2 CONNECT sessions are now also reused behind ShadowTLS and WebSocket, and after XHTTP, NaiveProxy, AnyTLS, Hysteria2 and TUIC hops. Different routes never share a session.
+- NaiveProxy and HTTP/2 CONNECT clients open one connection for concurrent first requests, and a paused tunnel no longer stalls the others. NaiveProxy also keeps its connection when a single destination fails, and replaces one that the server is closing or that stops answering.
 - VLESS and AnyTLS fallback now tries every address of the destination.
 - SOCKS5 and Hysteria2 clients are no longer told that a rule blocked a connection when the dial was refused for another reason, such as a rejected upstream login or a local firewall.
 - Listeners on `0.0.0.0` and on a specific IPv6 address with the same port no longer count as overlapping.

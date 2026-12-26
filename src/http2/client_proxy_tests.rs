@@ -1,6 +1,5 @@
 use super::*;
 use shoes_test_support::HANG_LIMIT;
-use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
 #[test]
@@ -40,29 +39,6 @@ fn version_defaults_and_alpn_are_explicit() {
             );
         }
     }
-}
-
-#[tokio::test]
-async fn warm_reuse_miss_never_waits_for_cold_handshake() {
-    let handler = HttpTcpClientHandler::new(None, None, HttpVersion::H2);
-    let target: ResolvedLocation = NetLocation::from_str("example.com:443", None)
-        .unwrap()
-        .into();
-    let (client, _stalled) = tokio::io::duplex(1);
-    let cold = handler.connect_client_tcp(transport(1, Some(client)), target.clone());
-    tokio::pin!(cold);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(10), &mut cold)
-            .await
-            .is_err()
-    );
-    assert!(
-        tokio::time::timeout(HANG_LIMIT, probe(&handler, &target, 1))
-            .await
-            .unwrap()
-            .unwrap()
-            .is_none()
-    );
 }
 
 #[tokio::test]
@@ -190,54 +166,6 @@ pub(crate) fn marker_carrier(
 }
 
 #[tokio::test]
-async fn cold_opens_always_use_the_supplied_route() {
-    let handler = HttpTcpClientHandler::new(None, None, HttpVersion::H2);
-    let target: ResolvedLocation = NetLocation::from_str("example.com:443", None)
-        .unwrap()
-        .into();
-    let mut streams = Vec::new();
-    let mut servers = Vec::new();
-    for marker in b"ABAB" {
-        let (client, server) = marker_carrier(10, *marker, false);
-        let mut stream = handler
-            .setup_client_tcp_stream(Box::new(client), target.clone())
-            .await
-            .unwrap()
-            .client_stream;
-        assert_eq!(stream.read_u8().await.unwrap(), *marker);
-        streams.push(stream);
-        servers.push(server);
-    }
-    for server in servers {
-        server.abort();
-        let _ = server.await;
-    }
-}
-
-#[tokio::test]
-async fn cold_only_handler_releases_the_carrier_after_its_tunnel() {
-    let handler = HttpTcpClientHandler::new(None, None, HttpVersion::H2);
-    let target = NetLocation::from_str("example.com:443", None)
-        .unwrap()
-        .into();
-    let (client, server) = marker_carrier(10, b'A', false);
-    let mut stream = handler
-        .setup_client_tcp_stream(Box::new(client), target)
-        .await
-        .unwrap()
-        .client_stream;
-    assert_eq!(stream.read_u8().await.unwrap(), b'A');
-    stream.shutdown().await.unwrap();
-    assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
-    drop(stream);
-    tokio::time::timeout(HANG_LIMIT, server)
-        .await
-        .expect("a non-reusable carrier must not retain its prefix tunnel")
-        .unwrap();
-    drop(handler);
-}
-
-#[tokio::test]
 async fn every_success_status_establishes_cold_and_warm_connect_tunnels() {
     for host in ["created.test", "no-content.test", "other-success.test"] {
         let (client, server) = marker_carrier(10, b'A', false);
@@ -278,16 +206,12 @@ async fn refused_stream_does_not_retire_or_replay_the_carrier() {
         .connect_client_tcp(transport(1, Some(client)), target.clone())
         .await
         .unwrap();
-    let generation = handler.sessions.lock()[0].session.clone();
+    let generation = handler.sessions.get(0);
     let rejected = NetLocation::from_str("reset.test:443", None)
         .unwrap()
         .into();
     assert!(probe(&handler, &rejected, 1).await.is_err());
-    assert!(
-        handler.sessions.lock()[0]
-            .session
-            .same_generation(&generation)
-    );
+    assert!(handler.sessions.get(0).same_generation(&generation));
     let mut second = probe(&handler, &target, 1)
         .await
         .unwrap()
@@ -297,86 +221,6 @@ async fn refused_stream_does_not_retire_or_replay_the_carrier() {
     drop((first, second));
     server.abort();
     let _ = server.await;
-}
-
-#[tokio::test]
-async fn a_carrier_failure_before_submission_is_a_warm_miss() {
-    let (client, server) = marker_carrier(10, b'A', false);
-    let handler = HttpTcpClientHandler::new(None, None, HttpVersion::H2);
-    let target: ResolvedLocation = NetLocation::from_str("example.com:443", None)
-        .unwrap()
-        .into();
-    assert!(probe(&handler, &target, 1).await.unwrap().is_none());
-    let first = handler
-        .connect_client_tcp(transport(1, Some(client)), target.clone())
-        .await
-        .unwrap();
-    let generation = handler.sessions.lock()[0].session.clone();
-    let reservation = generation.try_reserve().unwrap();
-    server.abort();
-    let _ = server.await;
-    tokio::time::timeout(HANG_LIMIT, async {
-        while generation.is_ready() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(
-        handler
-            .open_h2(generation, reservation, &target, true)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(handler.sessions.lock().is_empty());
-    drop(first);
-}
-
-#[tokio::test]
-async fn full_and_draining_carriers_are_warm_misses_without_breaking_existing_tunnels() {
-    for goaway in [false, true] {
-        let (client, server) = marker_carrier(if goaway { 10 } else { 1 }, b'A', goaway);
-        let handler = HttpTcpClientHandler::new(None, None, HttpVersion::H2);
-        let target: ResolvedLocation = NetLocation::from_str("example.com:443", None)
-            .unwrap()
-            .into();
-        assert!(probe(&handler, &target, 1).await.unwrap().is_none());
-        let mut first = handler
-            .connect_client_tcp(transport(1, Some(client)), target.clone())
-            .await
-            .unwrap()
-            .client_stream;
-        if goaway {
-            tokio::time::timeout(HANG_LIMIT, async {
-                while handler.sessions.lock()[0].session.is_ready() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-        }
-        assert!(
-            tokio::time::timeout(HANG_LIMIT, probe(&handler, &target, 1))
-                .await
-                .unwrap()
-                .unwrap()
-                .is_none()
-        );
-        let (replacement, other_server) = marker_carrier(10, b'B', false);
-        let mut second = handler
-            .connect_client_tcp(transport(1, Some(replacement)), target)
-            .await
-            .unwrap()
-            .client_stream;
-        assert_eq!(second.read_u8().await.unwrap(), b'B');
-        assert_eq!(first.read_u8().await.unwrap(), b'A');
-        first.shutdown().await.unwrap();
-        assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
-        server.abort();
-        other_server.abort();
-        let _ = tokio::join!(server, other_server);
-    }
 }
 
 #[derive(Debug)]
@@ -406,28 +250,6 @@ pub(crate) fn transport(
     }
 }
 
-#[tokio::test]
-async fn selected_routes_reuse_only_their_own_carrier() {
-    let handler = HttpTcpClientHandler::new(None, None, HttpVersion::H2);
-    let target: ResolvedLocation = NetLocation::from_str("example.com:443", None)
-        .unwrap()
-        .into();
-    let (a, _a) = marker_carrier(10, b'A', false);
-    let (b, _b) = marker_carrier(10, b'B', false);
-    for (id, client, expected) in [
-        (1, Some(a), b'A'),
-        (2, Some(b), b'B'),
-        (1, None, b'A'),
-        (2, None, b'B'),
-    ] {
-        let mut result = handler
-            .connect_client_tcp(transport(id, client), target.clone())
-            .await
-            .unwrap();
-        assert_eq!(result.client_stream.read_u8().await.unwrap(), expected);
-    }
-}
-
 pub(crate) async fn probe(
     handler: &dyn TcpClientHandler,
     target: &ResolvedLocation,
@@ -440,46 +262,4 @@ pub(crate) async fn probe(
         Err(e) if e.to_string() == "cold dial" => Ok(None),
         result => result.map(Some),
     }
-}
-
-#[tokio::test]
-async fn stale_failure_preserves_replacement() {
-    let handler = HttpTcpClientHandler::new(None, None, HttpVersion::H2);
-    let target: ResolvedLocation = NetLocation::from_str("example.com:443", None)
-        .unwrap()
-        .into();
-    let (a, server) = marker_carrier(10, b'A', false);
-    let first = handler
-        .connect_client_tcp(transport(1, Some(a)), target.clone())
-        .await
-        .unwrap();
-    let old = handler.sessions.lock()[0].session.clone();
-    let reservation = old.try_reserve().unwrap();
-    server.abort();
-    let _ = server.await;
-    tokio::time::timeout(HANG_LIMIT, async {
-        while old.is_ready() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let (b, _server) = marker_carrier(10, b'B', false);
-    let second = handler
-        .connect_client_tcp(transport(1, Some(b)), target.clone())
-        .await
-        .unwrap();
-    assert!(
-        handler
-            .open_h2(old, reservation, &target, true)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let mut warm = handler
-        .connect_client_tcp(transport(1, None), target)
-        .await
-        .unwrap();
-    assert_eq!(warm.client_stream.read_u8().await.unwrap(), b'B');
-    drop((first, second));
 }

@@ -181,8 +181,8 @@ async fn transport_compatibility(peer: Peer) -> Result<(), Box<dyn std::error::E
             let mut first = support::connect(entry, &target).await?;
             assert_eq!(count.load(Ordering::SeqCst), 1);
 
-            // Exceed the standard HTTP/2 proxy's 30 s + 5 s PING watchdog, which
-            // Naive must not inherit, but stay below Caddy 2.11.7's 60 s body timeout.
+            // Exceed the shared 30 s receive-idle PING interval, but stay below
+            // Caddy 2.11.7's 60 s body timeout.
             phase.set("active stream idle wait");
             tokio::time::sleep(Duration::from_secs(40)).await;
             phase.set("active stream after idle");

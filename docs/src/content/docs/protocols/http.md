@@ -50,8 +50,13 @@ H2 can share a connection across concurrent tunnels when the proxy is the only
 hop, the chain includes XHTTP, NaiveProxy or AnyTLS, or its first hop is
 Hysteria2 or TUIC. Other ordinary multihop chains open a fresh connection for each tunnel. Reuse also works through
 ShadowTLS and WebSocket. Each H2 proxy caches up to 16 sessions, one per
-selected route. A submitted CONNECT is never replayed, and there is no automatic
-version fallback.
+selected route. Concurrent first requests share one connection, and another
+one opens when the proxy accepts no more tunnels on it. A submitted CONNECT is never
+replayed, and there is no automatic version fallback.
+
+A paused tunnel can hold up to 1 MiB in memory without slowing other tunnels. A
+connection that stops answering is noticed after about 45 seconds and no longer
+used for new tunnels; open tunnels are left alone.
 
 For H2 over TLS, set `http_version: h2` here and `alpn_protocols: [h2]` on
 the enclosing TLS client. The handshake must negotiate `h2`. Omitted or explicit

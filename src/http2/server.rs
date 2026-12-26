@@ -31,8 +31,8 @@ pub(crate) async fn serve(
     let budget = Arc::new(Budget::new(limit));
     let mut connection = crate::util::timeout_stream_setup(async {
         super::server_builder()
-            .initial_window_size(super::STREAM_WINDOW)
-            .initial_connection_window_size(super::CONNECTION_WINDOW)
+            .initial_window_size(super::SERVER_STREAM_WINDOW)
+            .initial_connection_window_size(super::SERVER_CONNECTION_WINDOW)
             .max_frame_size(16 * 1024)
             .max_header_list_size(16 * 1024)
             .max_concurrent_streams(limit.unwrap_or(1024).min(u32::MAX as usize) as u32)

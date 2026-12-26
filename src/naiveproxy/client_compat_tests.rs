@@ -4,22 +4,34 @@ use bytes::Bytes;
 use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::naive_client_session::NaiveClientSession;
+use super::naive_client_session::{request, wrap_stream};
 use crate::address::NetLocation;
+use crate::async_stream::AsyncStream;
+use crate::http2::client::H2ClientSession;
+
+async fn open(
+    session: &H2ClientSession,
+    target: &NetLocation,
+) -> std::io::Result<Box<dyn AsyncStream>> {
+    let (response, stream) = session
+        .reserve()
+        .open(request(target, "Basic dTpw", false)?)
+        .await?;
+    wrap_stream(response, stream, target, false)
+}
 
 #[tokio::test(start_paused = true)]
-async fn existing_settings_and_idle_policy_are_unchanged() {
+async fn naive_settings_include_large_windows_without_a_header_limit() {
     let (client, mut peer) = tokio::io::duplex(8192);
-    let session = NaiveClientSession::new(Box::new(client)).await.unwrap();
+    let session = H2ClientSession::new(Box::new(client), None).await.unwrap();
     let mut settings = BTreeMap::new();
     let mut connection_window = 65_535;
     let mut acknowledged = false;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut preface = [0; 24];
         peer.read_exact(&mut preface).await.unwrap();
         assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
         peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
-
         while !acknowledged || connection_window == 65_535 {
             let mut header = [0; 9];
             peer.read_exact(&mut header).await.unwrap();
@@ -45,29 +57,22 @@ async fn existing_settings_and_idle_policy_are_unchanged() {
         }
     })
     .await
-    .expect("Naive handshake did not advertise its connection window");
-    assert_eq!(connection_window, 256 * 1024);
-    assert_eq!(settings.get(&4), Some(&(256 * 1024)));
+    .unwrap();
+    assert_eq!(connection_window, 1 << 30);
+    assert_eq!(settings.get(&4), Some(&(1024 * 1024)));
     assert_eq!(settings.get(&5), Some(&(16 * 1024)));
     assert_eq!(settings.get(&3), Some(&1024));
-    assert!(!settings.contains_key(&2), "push policy changed");
+    assert_eq!(settings.get(&2), Some(&0));
     assert!(!settings.contains_key(&6), "header limit changed");
-
-    assert!(
-        tokio::time::timeout(Duration::from_secs(360), peer.read_u8())
-            .await
-            .is_err(),
-        "an idle Naive carrier must not originate PINGs or shut down"
-    );
     assert!(session.is_ready());
 }
 
 #[tokio::test(start_paused = true)]
-async fn unresponsive_idle_peer_does_not_retire_naive_session() {
+async fn unresponsive_idle_peer_retires_naive_session() {
     let (client, peer) = tokio::io::duplex(8192);
-    let session = NaiveClientSession::new(Box::new(client)).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(360)).await;
-    assert!(session.is_ready());
+    let session = H2ClientSession::new(Box::new(client), None).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(46)).await;
+    assert!(!session.is_ready());
     drop(peer);
 }
 
@@ -86,15 +91,10 @@ async fn response_headers_larger_than_16_kib_remain_accepted() {
         send.send_data(Bytes::from_static(b"ok"), true).unwrap();
         while connection.accept().await.is_some() {}
     });
-    let mut session = NaiveClientSession::new(Box::new(client)).await.unwrap();
+    let session = H2ClientSession::new(Box::new(client), None).await.unwrap();
+    let target = NetLocation::from_str("example.com:443", None).unwrap();
     let result = tokio::time::timeout(HANG_LIMIT, async {
-        let mut stream = session
-            .open_stream(
-                &NetLocation::from_str("example.com:443", None).unwrap(),
-                "Basic dTpw",
-                false,
-            )
-            .await?;
+        let mut stream = open(&session, &target).await?;
         let mut data = Vec::new();
         stream.read_to_end(&mut data).await?;
         assert_eq!(data, b"ok");
@@ -113,7 +113,7 @@ async fn peer_stream_limit_queues_without_dropping_existing_tunnel() {
         atomic::{AtomicUsize, Ordering},
     };
 
-    use super::h2_multi_stream::H2MultiStream;
+    use crate::http2::stream::H2MultiStream;
 
     let (client, peer) = tokio::io::duplex(8192);
     let count = Arc::new(AtomicUsize::new(0));
@@ -140,23 +140,15 @@ async fn peer_stream_limit_queues_without_dropping_existing_tunnel() {
             });
         }
     });
-    let mut session = NaiveClientSession::new(Box::new(client)).await.unwrap();
+    let session = H2ClientSession::new(Box::new(client), None).await.unwrap();
     let target = NetLocation::from_str("example.com:443", None).unwrap();
-    let mut first = tokio::time::timeout(
-        HANG_LIMIT,
-        session.open_stream(&target, "Basic dTpw", false),
-    )
-    .await
-    .expect("first tunnel did not open")
-    .unwrap();
-    let mut second_session = session.clone();
-    let second = second_session.open_stream(&target, "Basic dTpw", false);
+    let mut first = tokio::time::timeout(HANG_LIMIT, open(&session, &target))
+        .await
+        .unwrap()
+        .unwrap();
+    let second = open(&session, &target);
     tokio::pin!(second);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut second)
-            .await
-            .is_err()
-    );
+    assert!(futures::poll!(&mut second).is_pending());
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let mut response = Vec::new();
     tokio::time::timeout(HANG_LIMIT, async {
@@ -165,7 +157,7 @@ async fn peer_stream_limit_queues_without_dropping_existing_tunnel() {
         first.read_to_end(&mut response).await.unwrap();
     })
     .await
-    .expect("first tunnel did not finish while the second was queued");
+    .unwrap();
     assert_eq!(response, b"first");
     drop(first);
     let mut second = tokio::time::timeout(HANG_LIMIT, second)
@@ -180,7 +172,7 @@ async fn peer_stream_limit_queues_without_dropping_existing_tunnel() {
         second.read_to_end(&mut response).await.unwrap();
     })
     .await
-    .expect("second tunnel did not finish after receiving a stream slot");
+    .unwrap();
     assert_eq!(response, b"second");
     server.abort();
     let _ = server.await;
