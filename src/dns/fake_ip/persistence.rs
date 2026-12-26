@@ -304,6 +304,8 @@ mod tests {
     use super::super::FakeIpPool;
     use super::*;
     use crate::dns::fake_ip::FakeIpOptions;
+    #[cfg(unix)]
+    use shoes_test_support::HANG_LIMIT;
 
     fn options(path: &Path) -> FakeIpOptions {
         FakeIpOptions {
@@ -717,7 +719,7 @@ mod tests {
                 .map_err(|error| error.to_string());
             let _ = sender.send(result);
         });
-        match receiver.recv_timeout(std::time::Duration::from_secs(2)) {
+        match receiver.recv_timeout(HANG_LIMIT) {
             Ok(Ok(())) => panic!("FIFO was accepted as fake DNS state"),
             Ok(Err(error)) => assert!(error.contains("regular file"), "{error}"),
             Err(error) => panic!("opening a FIFO without a writer did not finish: {error}"),

@@ -35,7 +35,9 @@ use crate::prepend_stream::PrependStream;
 
 /// HTTP/2 window and frame size configuration
 const STREAM_WINDOW_SIZE: u32 = 256 * 1024; // 256 KB per stream
-const CONNECTION_WINDOW_SIZE: u32 = 1 << 20; // 1 MB (matches Go's http2 default)
+// Clients share connections. With 1 MiB, four stalled uploads exhaust the shared window and
+// block every other stream.
+const CONNECTION_WINDOW_SIZE: u32 = 8 << 20;
 const MAX_FRAME_SIZE: u32 = 16 * 1024;
 
 /// Channel buffer size for inbound streams
@@ -566,12 +568,13 @@ mod tests {
     use super::*;
     use crate::address::NetLocation;
     use crate::h2mux::{H2MuxClientSession, H2MuxOptions};
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn fake_dns_udp_modes() {
         use crate::routing::ingress::tests::{PacketMode, UdpCase, UdpFixture};
-        timeout(Duration::from_secs(10), async {
+        timeout(HANG_LIMIT, async {
             for packet_addr in [false, true] {
                 for case in UdpCase::ALL {
                     let mut tasks = JoinSet::new();
@@ -641,7 +644,7 @@ mod tests {
     #[tokio::test]
     async fn udp_resolver_denial_is_not_a_policy_block() {
         use crate::routing::ingress::tests::{DeniedResolver, ip_rule_selector};
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let target = NetLocation::from_str("target.test:443", None).unwrap();
             let (client, server) = tokio::io::duplex(8192);
             let options = H2MuxOptions::default();
@@ -651,7 +654,7 @@ mod tests {
             );
             let mut client = client.unwrap();
             let mut server = server.unwrap();
-            let mut stream = client.open_udp(&target, false).await.unwrap();
+            let mut stream = client.open_stream(&target, false).unwrap();
             stream.write_all(&[0, 1, 42]).await.unwrap();
             stream.flush().await.unwrap();
             let inbound = server.accept().await.unwrap();
@@ -668,7 +671,7 @@ mod tests {
     #[tokio::test]
     async fn udp_optimistic_failures_close_without_a_second_status() {
         use crate::routing::ingress::tests::{PacketMode, protocol_failure_selector};
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             for blocked in [true, false] {
                 let target = NetLocation::from_str("192.0.2.1:443", None).unwrap();
                 let (mut peer, server) = tokio::io::duplex(8192);
@@ -731,7 +734,7 @@ mod tests {
     #[tokio::test]
     async fn fake_dns_adapter_contract() {
         use crate::tcp::ingress::tests::FakeTcpCase;
-        timeout(Duration::from_secs(10), async {
+        timeout(HANG_LIMIT, async {
             for case in [
                 FakeTcpCase::Dns,
                 FakeTcpCase::Tls,
@@ -783,7 +786,7 @@ mod tests {
 
     #[tokio::test]
     async fn sniffed_stream_preserves_lazy_status_early_data_and_half_close() {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let mut tasks = JoinSet::new();
             let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
             let (selector, resolver) =
@@ -919,6 +922,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paused_uploads_do_not_stall_other_streams() {
+        const PAUSED: usize = 8;
+        timeout(HANG_LIMIT, async {
+            let (client, peer) = tokio::io::duplex(65536);
+            let options = H2MuxOptions::default();
+            let (client, server) = tokio::join!(
+                H2MuxClientSession::new(client, &options),
+                H2MuxServerSession::new(peer),
+            );
+            let mut client = client.unwrap();
+            let mut server = server.unwrap();
+            let destination = NetLocation::from_str("example.com:443", None).unwrap();
+            let upload = vec![0; STREAM_WINDOW_SIZE as usize / 2];
+            let mut paused = Vec::new();
+            for _ in 0..PAUSED {
+                let mut stream = client.open_stream(&destination, true).unwrap();
+                stream.write_all(&upload).await.unwrap();
+                paused.push(stream);
+            }
+            let mut server_paused = Vec::new();
+            for _ in 0..PAUSED {
+                server_paused.push(server.accept().await.unwrap().stream);
+            }
+            let mut stream = client.open_stream(&destination, true).unwrap();
+            stream.write_all(b"request").await.unwrap();
+            let mut inbound = server.accept().await.unwrap().stream;
+            inbound.write_all(b"reply").await.unwrap();
+            let mut reply = [0; 5];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"reply");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn dropping_server_closes_driver_and_waiting_streams() {
         let (client, server) = tokio::io::duplex(65536);
         let options = H2MuxOptions::default();
@@ -933,12 +972,9 @@ mod tests {
         let mut stream = client.open_tcp(&location).await.unwrap();
         stream.write_all(b"probe").await.unwrap();
         stream.flush().await.unwrap();
-        let inbound = timeout(Duration::from_secs(1), server.accept())
-            .await
-            .unwrap()
-            .unwrap();
+        let inbound = timeout(HANG_LIMIT, server.accept()).await.unwrap().unwrap();
         drop(server);
-        timeout(Duration::from_secs(1), async {
+        timeout(HANG_LIMIT, async {
             while !driver.is_finished() {
                 tokio::task::yield_now().await;
             }

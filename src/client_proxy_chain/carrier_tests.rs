@@ -2,8 +2,8 @@ use super::*;
 use crate::address::NetLocation;
 use crate::async_stream::{AsyncReadMessage, AsyncStream};
 use crate::tcp::tcp_handler::TcpClientHandler;
+use shoes_test_support::HANG_LIMIT;
 use std::sync::Mutex;
-use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const TRANSPORT_DATA: &[u8] = b"transport";
@@ -402,15 +402,13 @@ impl ProxyConnector for Proxy {
             .push(format!("prepare {} -> {}", self.location, target));
         Ok(target)
     }
-    async fn connect_tcp_with_prefix(
+    async fn connect_tcp_with_dialer(
         &self,
-        _: &(dyn for<'k> Fn(&'k [usize]) -> bool + Sync),
-        dial: &(dyn Fn() -> Arc<dyn CarrierDialer> + Sync),
+        dialer: Arc<dyn CarrierDialer>,
         target: &ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
         private_targets::assert_public(target);
         if !self.reusable {
-            let dialer = dial();
             if self.lazy {
                 drop(dialer.open_stream().await?);
             }
@@ -453,7 +451,7 @@ impl ProxyConnector for Proxy {
             .unwrap()
             .push(format!("udp {} -> {}", self.location, target));
         let mut bytes = Vec::new();
-        tokio::time::timeout(Duration::from_secs(1), stream.read_to_end(&mut bytes))
+        tokio::time::timeout(HANG_LIMIT, stream.read_to_end(&mut bytes))
             .await
             .expect("UDP chain transport did not reach EOF")?;
         self.calls
@@ -1071,7 +1069,7 @@ impl ProxyConnector for TcpHop {
         _: &ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
         let mut buf = vec![0u8; self.reply.len() + self.read_ahead.len()];
-        tokio::time::timeout(Duration::from_secs(1), stream.read_exact(&mut buf))
+        tokio::time::timeout(HANG_LIMIT, stream.read_exact(&mut buf))
             .await
             .map_err(|_| {
                 std::io::Error::new(
@@ -1150,7 +1148,7 @@ impl ProxyConnector for UdpHop {
             .unwrap()
             .push(format!("udp {}", self.index));
         let mut handshake = vec![0u8; self.handshake.len()];
-        tokio::time::timeout(Duration::from_secs(1), stream.read_exact(&mut handshake))
+        tokio::time::timeout(HANG_LIMIT, stream.read_exact(&mut handshake))
             .await
             .map_err(|_| {
                 std::io::Error::new(
@@ -1169,7 +1167,7 @@ impl ProxyConnector for UdpHop {
         }
         let mut buffered = vec![0u8; self.buffered.len()];
         if !buffered.is_empty() {
-            tokio::time::timeout(Duration::from_secs(1), stream.read_exact(&mut buffered))
+            tokio::time::timeout(HANG_LIMIT, stream.read_exact(&mut buffered))
                 .await
                 .map_err(|_| {
                     std::io::Error::new(
@@ -1280,7 +1278,7 @@ async fn read_datagram(
     let mut bytes = vec![0u8; capacity];
     let mut buffer = tokio::io::ReadBuf::new(&mut bytes);
     tokio::time::timeout(
-        Duration::from_secs(1),
+        HANG_LIMIT,
         std::future::poll_fn(|cx| {
             std::pin::Pin::new(&mut *stream).poll_read_message(cx, &mut buffer)
         }),
@@ -1355,13 +1353,10 @@ async fn tcp_early_bytes_reach_next_hop_on_fixed_pooled_and_pinned_chains() {
                 "{context}"
             );
             let mut remaining = Vec::new();
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                result.client_stream.read_to_end(&mut remaining),
-            )
-            .await
-            .unwrap_or_else(|_| panic!("{context}: drain timed out"))
-            .unwrap();
+            tokio::time::timeout(HANG_LIMIT, result.client_stream.read_to_end(&mut remaining))
+                .await
+                .unwrap_or_else(|_| panic!("{context}: drain timed out"))
+                .unwrap();
             assert!(remaining.is_empty(), "{context}: leftover {remaining:?}");
             let mut expected_reads = Vec::new();
             for index in 0..hops {
@@ -1615,13 +1610,10 @@ async fn http_connect_hop_passes_reply_adjacent_bytes_to_next_hop() {
             .unwrap_or_else(|error| panic!("{context}: {error}"));
         assert!(result.early_data.is_none(), "{context}");
         let mut remaining = Vec::new();
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            result.client_stream.read_to_end(&mut remaining),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("{context}: drain timed out"))
-        .unwrap();
+        tokio::time::timeout(HANG_LIMIT, result.client_stream.read_to_end(&mut remaining))
+            .await
+            .unwrap_or_else(|_| panic!("{context}: drain timed out"))
+            .unwrap();
         assert_eq!(remaining, tail, "{context}");
         server_task.await.unwrap();
         assert_eq!(

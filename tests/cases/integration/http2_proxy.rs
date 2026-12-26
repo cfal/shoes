@@ -2,7 +2,7 @@ use std::{io, sync::Arc, time::Duration};
 
 use serde_json::json;
 use shoes_test_support::{
-    port_helper::PortHelper, test_fixture::start_shoes_server,
+    HANG_LIMIT, port_helper::PortHelper, test_fixture::start_shoes_server,
     test_servers::start_tcp_stream_echo_server,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -64,7 +64,7 @@ async fn h2_and_h1_through_http_and_mixed_with_optional_auth_and_tls() -> io::Re
 
 #[tokio::test]
 async fn h2_tls_alpn_mismatch_fails_instead_of_falling_back() -> io::Result<()> {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
         for alpn in [vec!["http/1.1"], vec![], vec!["custom"]] {
@@ -129,7 +129,7 @@ async fn default_and_explicit_h1_preserve_permissive_tls_alpn() -> io::Result<()
 
 #[tokio::test]
 async fn named_tls_target_routing_and_h2_proxy_chaining() -> io::Result<()> {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
         let mut ports = PortHelper::new();
@@ -166,7 +166,7 @@ async fn named_tls_target_routing_and_h2_proxy_chaining() -> io::Result<()> {
 
 #[tokio::test]
 async fn pooled_prefixes_do_not_share_a_subsequent_h2_carrier() -> io::Result<()> {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut markers = Vec::new();
         let mut tasks = tokio::task::JoinSet::new();
         for marker in b"AB" {
@@ -218,7 +218,7 @@ async fn pooled_prefixes_do_not_share_a_subsequent_h2_carrier() -> io::Result<()
 
 #[tokio::test]
 async fn h2_tls_tunnels_share_one_socket_and_handshake() -> io::Result<()> {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let mut tls_config = shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
             .with_no_client_auth()

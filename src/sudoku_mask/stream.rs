@@ -232,6 +232,7 @@ impl AsyncStream for SudokuStream {
 mod tests {
     use super::*;
     use serde_json::json;
+    use shoes_test_support::HANG_LIMIT;
     use std::{
         collections::VecDeque,
         sync::{
@@ -804,7 +805,7 @@ mod tests {
                 server.write_all(&data).await.unwrap();
                 server.shutdown().await.unwrap();
             };
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 tokio::join!(send, echo);
             })
             .await
@@ -834,7 +835,7 @@ mod tests {
                     client = Box::new(SudokuStream::new(client, config.clone(), Role::Client));
                     server = Box::new(SudokuStream::new(server, config, Role::Server));
                 }
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::time::timeout(HANG_LIMIT, async {
                     tokio::join!(
                         async {
                             client.write_all(b"question").await.unwrap();

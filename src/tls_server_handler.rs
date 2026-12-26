@@ -279,6 +279,7 @@ impl TcpServerHandler for TlsServerHandler {
 mod tests {
     use super::*;
     use crate::port_forward_handler::PortForwardServerHandler;
+    use shoes_test_support::HANG_LIMIT;
 
     fn server_config(cert: &rcgen::CertifiedKey<rcgen::KeyPair>) -> rustls::ServerConfig {
         shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
@@ -316,7 +317,7 @@ mod tests {
         use crate::tcp_factory::socket_connector_impl::SocketConnectorImpl;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for uppercase in [false, true] {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let dest = NetLocation::from_ip_addr(
@@ -446,7 +447,7 @@ mod tests {
                 .connect("localhost".try_into().unwrap(), client_io)
                 .await
         };
-        let (setup, client) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (setup, client) = tokio::time::timeout(HANG_LIMIT, async {
             tokio::join!(handler.setup_server_stream(Box::new(server_io)), client)
         })
         .await

@@ -87,8 +87,8 @@ mod request_tests {
     use crate::client_proxy_selector::ClientProxySelector;
     use crate::resolver::NativeResolver;
     use crate::socks_handler::SocksTcpServerHandler;
+    use shoes_test_support::HANG_LIMIT;
     use std::sync::Arc;
-    use std::time::Duration;
     use tokio::io::AsyncReadExt;
 
     #[tokio::test]
@@ -229,7 +229,7 @@ mod request_tests {
         client.write_all(request.as_bytes()).await.unwrap();
 
         let mut status = [0; 12];
-        tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut status))
+        tokio::time::timeout(HANG_LIMIT, client.read_exact(&mut status))
             .await
             .expect("upgrade response was not flushed")
             .unwrap();

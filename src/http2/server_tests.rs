@@ -3,6 +3,7 @@ use crate::http2::client::H2ClientSession;
 use crate::resolver::NativeResolver;
 use crate::tcp::tcp_handler::{TcpServerHandler, TcpServerSetupResult};
 use crate::tcp_factory::tcp_client_handler_factory::create_test_selector;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Peer {
@@ -13,7 +14,7 @@ struct Peer {
 #[tokio::test]
 async fn fake_dns_adapter_contract() {
     use crate::tcp::ingress::tests::FakeTcpCase;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for case in [
             FakeTcpCase::Dns,
             FakeTcpCase::Tls,
@@ -61,7 +62,7 @@ async fn fake_dns_adapter_contract() {
 
 #[tokio::test]
 async fn reply_gated_sniff_routes_and_replays_after_early_data() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut tasks = JoinSet::new();
         let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
         let (selector, resolver) =
@@ -99,7 +100,7 @@ impl Drop for Peer {
 async fn sniff_failures_reset_after_success_without_a_second_response() {
     for sniff in [false, true] {
         for blocked in [false, true] {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 let (client, transport) = tokio::io::duplex(8192);
                 let server = tokio::spawn(serve(
                     Box::new(transport),
@@ -246,7 +247,7 @@ async fn late_data_observes_reset_retention_independently_of_stream_admission() 
             respond.send_reset(h2::Reason::CANCEL);
         }
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         client
             .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
             .await
@@ -428,17 +429,14 @@ async fn connect_racing_idle_goaway_is_not_cut_off_by_the_shutdown_deadline() {
 
 #[tokio::test]
 async fn authenticated_tunnel_survives_another_streams_wrong_credentials() {
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        accepted_tunnel_survives_graceful_shutdown(true),
-    )
-    .await
-    .unwrap();
+    tokio::time::timeout(HANG_LIMIT, accepted_tunnel_survives_graceful_shutdown(true))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn final_upload_data_survives_graceful_goaway() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let target = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         let upstream = tokio::spawn(async move {
@@ -573,7 +571,7 @@ async fn unread_upload_does_not_exhaust_connection_credit() {
     }
     let mut first_send = first_send;
     tokio::time::timeout(
-        Duration::from_secs(1),
+        HANG_LIMIT,
         write(&mut first_send, super::super::STREAM_WINDOW as usize),
     )
     .await
@@ -582,7 +580,7 @@ async fn unread_upload_does_not_exhaust_connection_credit() {
     let (second_response, mut second_send) = sender
         .send_request(connect("pending.test:443"), false)
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(1), write(&mut second_send, 1))
+    tokio::time::timeout(HANG_LIMIT, write(&mut second_send, 1))
         .await
         .unwrap();
     drop((first_response, first_send, second_response, second_send));
@@ -746,7 +744,7 @@ async fn admission_permits_are_released_on_reset_and_owner_drop() {
         assert!(other.open(connect("pending.test:443")).await.is_err());
         assert_eq!(resources::snapshot().streams.active, 1);
     }
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while resources::snapshot().streams.active != 0 {
             tokio::task::yield_now().await;
         }
@@ -762,7 +760,7 @@ async fn admission_permits_are_released_on_reset_and_owner_drop() {
         }
         peer.server.abort();
     }
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while resources::snapshot().streams.active != 0 {
             tokio::task::yield_now().await;
         }
@@ -790,7 +788,7 @@ async fn non_connect_and_failed_dial_do_not_receive_success() {
 
 #[tokio::test]
 async fn concurrent_tunnels_preserve_banners_half_close_and_reset_isolation() {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let target = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         let server = tokio::spawn(async move {
@@ -905,12 +903,9 @@ async fn reset_and_connection_teardown_cancel_pending_setup() {
                 peer.server.abort();
             }
         }
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            resolver.dropped.notified(),
-        )
-        .await
-        .unwrap();
+        tokio::time::timeout(HANG_LIMIT, resolver.dropped.notified())
+            .await
+            .unwrap();
     }
 }
 
@@ -998,7 +993,7 @@ async fn reset_cancels_both_sniff_probe_and_post_sniff_dial() {
 
 #[tokio::test]
 async fn concurrent_streams_keep_independent_http_host_routes() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let mut upstreams = JoinSet::new();

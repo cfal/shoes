@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -66,7 +67,7 @@ async fn duplex_and_half_closes_ipv4_ipv6() {
             let (b, right) = pair(ipv6).await;
             let up = payload(left_size, 17);
             let down = payload(right_size, 239);
-            timeout(Duration::from_secs(10), async {
+            timeout(HANG_LIMIT, async {
                 let (result, (), ()) = tokio::join!(
                     copy_bidirectional(&a, &b),
                     exchange(left, &up, &down),
@@ -84,7 +85,7 @@ async fn duplex_and_half_closes_ipv4_ipv6() {
 async fn response_after_request_eof() {
     let (mut left, a) = pair(false).await;
     let (b, mut right) = pair(false).await;
-    timeout(Duration::from_secs(10), async {
+    timeout(HANG_LIMIT, async {
         let (result, (), ()) = tokio::join!(
             copy_bidirectional(&a, &b),
             async {
@@ -153,7 +154,7 @@ fn saturated_pipe_budget_falls_back_and_recovers() {
             let request = payload(256_123, 17);
             let response = payload(300_007, 239);
             let operations = Saturated(AtomicUsize::new(0));
-            timeout(Duration::from_secs(10), async {
+            timeout(HANG_LIMIT, async {
                 left.write_all(&request[..BUFFER_SIZE]).await.unwrap();
                 let (result, (), ()) = tokio::join!(
                     async {
@@ -298,7 +299,7 @@ async fn interrupted_partial_and_unsupported_io_preserves_bytes() {
         let data = payload(256_123, 81);
         let source = crate::control::flows::test_guard();
         let destination = crate::control::flows::test_guard();
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let (result, (), received) = tokio::join!(
                 copy_direction_tracked(
                     &a,
@@ -405,7 +406,7 @@ async fn cancellation_and_destination_errors_release_occupied_pipes() {
     assert!(operations.pending.load(Ordering::Relaxed) > 0);
     shutdown_write(&b).unwrap();
     let mut remaining = Vec::new();
-    timeout(Duration::from_secs(2), right.read_to_end(&mut remaining))
+    timeout(HANG_LIMIT, right.read_to_end(&mut remaining))
         .await
         .unwrap()
         .unwrap();
@@ -505,7 +506,7 @@ async fn urgent_marks_do_not_stall_or_truncate_normal_data() {
             left.shutdown().await.unwrap();
         }
         let relay = tokio::spawn(async move { copy_direction(&a, &b, &Native).await });
-        timeout(Duration::from_secs(2), async {
+        timeout(HANG_LIMIT, async {
             let mut received = vec![0; prefix.len() + 4];
             right.read_exact(&mut received).await.unwrap();
             assert_eq!(&received[..prefix.len()], &prefix);

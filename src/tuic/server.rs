@@ -31,7 +31,7 @@ use crate::resolver::Resolver;
 use crate::routing::udp_relay::UdpRelay;
 use crate::stream_reader::StreamReader;
 use crate::tcp::ingress::PreparedTcp;
-use crate::tcp::relay::{Interrupted, exchange_initial, relay_buffered};
+use crate::tcp::relay::{exchange_initial, relay_buffered};
 use crate::udp_fragments::UdpFragments;
 use crate::util::write_all;
 
@@ -386,7 +386,6 @@ pub(crate) async fn relay_tcp_stream(
     crate::control::tracked_stream::during_flow(
         flow.as_deref(),
         crate::util::timeout_stream_setup(exchange_initial(
-            Interrupted::Propagate,
             &mut server_stream,
             &mut client_stream,
             early_data,
@@ -879,10 +878,11 @@ pub fn start_tuic_server(
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[tokio::test]
     async fn udp_session_keeps_first_reply_mode_and_releases_real_tasks() {
-        timeout(Duration::from_secs(10), async {
+        timeout(HANG_LIMIT, async {
             for initial_stream_mode in [false, true] {
                 let (server, client) = crate::quic_endpoint::test_endpoints_with_config(|config| {
                     configure_transport(config, crate::config::GlobalLimits::default());
@@ -978,7 +978,7 @@ mod lifecycle_tests {
     async fn fake_dns_adapter_contract() {
         use crate::tcp::ingress::tests::FakeTcpCase;
         use tokio::io::AsyncReadExt;
-        timeout(Duration::from_secs(10), async {
+        timeout(HANG_LIMIT, async {
             for case in [
                 FakeTcpCase::Dns,
                 FakeTcpCase::Tls,
@@ -1018,7 +1018,7 @@ mod lifecycle_tests {
     #[tokio::test]
     async fn sniff_replays_header_tail_without_an_ack_frame() {
         use tokio::io::AsyncReadExt;
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let mut tasks = JoinSet::new();
             let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
             let (selector, resolver) =
@@ -1105,6 +1105,7 @@ mod lifecycle_tests {
 mod auth_tests {
     use super::*;
     use crate::tcp_factory::tcp_client_handler_factory::create_test_selector;
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const UUID: [u8; 16] = [0x55; 16];
@@ -1222,7 +1223,7 @@ mod auth_tests {
 
     #[tokio::test]
     async fn largest_early_packets_release_receive_credit_without_fin() {
-        timeout(Duration::from_secs(20), async {
+        timeout(HANG_LIMIT, async {
             for stream_window in [16384, 65536] {
                 for limit in [Some(1), Some(4), None] {
                     for bind in ["127.0.0.1:0", "[::1]:0"] {
@@ -1265,7 +1266,7 @@ mod auth_tests {
 
     #[tokio::test]
     async fn delayed_auth_is_not_evicted_by_higher_stream_ids() {
-        timeout(Duration::from_secs(10), async {
+        timeout(HANG_LIMIT, async {
             for limit in [1, 2] {
                 for prefix_len in [0, 1] {
                     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1305,7 +1306,7 @@ mod auth_tests {
 
     #[tokio::test]
     async fn stalled_headers_and_split_auth_keep_a_control_slot() {
-        timeout(Duration::from_secs(15), async {
+        timeout(HANG_LIMIT, async {
             for limit in [1, 4] {
                 for auth_first in [false, true] {
                     let peer = direct_peer(crate::config::GlobalLimits {
@@ -1362,7 +1363,7 @@ mod auth_tests {
 
     #[tokio::test]
     async fn early_tcp_returns_credit_and_rejects_whole_streams_on_overflow() {
-        timeout(Duration::from_secs(15), async {
+        timeout(HANG_LIMIT, async {
             for (overflow, finish_early) in [(false, false), (false, true), (true, false)] {
                 let peer = direct_peer(crate::config::GlobalLimits {
                     max_streams_per_connection: Some(1),
@@ -1403,7 +1404,7 @@ mod auth_tests {
                 .await;
                 if overflow {
                     assert!(
-                        timeout(Duration::from_secs(1), recv.read_to_end(100))
+                        timeout(HANG_LIMIT, recv.read_to_end(100))
                             .await
                             .expect("overflow stream must reset")
                             .is_err()
@@ -1430,7 +1431,7 @@ mod auth_tests {
                 }
                 // STOP_SENDING returns data credit; the sender must reset to release its slot.
                 drop(send);
-                timeout(Duration::from_secs(2), tcp_roundtrip(&peer))
+                timeout(HANG_LIMIT, tcp_roundtrip(&peer))
                     .await
                     .expect("subsequent TCP stream must work");
                 peer.connection.close(0u32.into(), b"done");
@@ -1451,7 +1452,7 @@ mod auth_tests {
                 Box::pin(async move { Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]) })
             }
         }
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for stream_mode in [true, false] {
                 let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1545,7 +1546,7 @@ mod auth_tests {
 
     #[tokio::test]
     async fn authenticated_clients_can_connect_after_earlier_commands() {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = echo.local_addr().unwrap().port();
             let echo_task = tokio::spawn(async move {
@@ -1595,7 +1596,7 @@ mod auth_tests {
 
     #[tokio::test]
     async fn packet_before_auth_is_retained_without_pre_auth_dispatch() {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let echo = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
             let target = NetLocation::from_str(
                 &format!("127.0.0.1:{}", echo.local_addr().unwrap().port()),
@@ -1695,7 +1696,7 @@ mod auth_tests {
             .build()
             .unwrap()
             .block_on(async {
-                timeout(Duration::from_secs(15), async {
+                timeout(HANG_LIMIT, async {
                     let configured = crate::resources::limits();
                     crate::resources::configure(crate::config::GlobalLimits {
                         max_streams: Some(1),
@@ -1806,7 +1807,7 @@ mod auth_tests {
                         for id in 0..8 {
                             send_uni(&peer.connection, &[5, COMMAND_TYPE_DISSOCIATE, 0, id]).await;
                         }
-                        timeout(Duration::from_secs(1), async {
+                        timeout(HANG_LIMIT, async {
                             while crate::resources::snapshot().quic_buffer_bytes.active == 0 {
                                 tokio::task::yield_now().await;
                             }
@@ -1846,7 +1847,7 @@ mod auth_tests {
                         }
                         if case == "success" {
                             tcp_roundtrip(&peer).await;
-                            timeout(Duration::from_secs(1), async {
+                            timeout(HANG_LIMIT, async {
                                 while crate::resources::snapshot().streams.active != 0 {
                                     tokio::task::yield_now().await;
                                 }

@@ -4,6 +4,7 @@ use aws_lc_rs::signature::{self, KeyPair};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use shoes_test_support::{
+    HANG_LIMIT,
     socks5::Socks5UdpAssociation,
     test_fixture::{generate_reality_keypair, start_shoes_server},
     test_servers::{start_tcp_stream_echo_server, start_udp_echo_server_with_suffix},
@@ -186,7 +187,7 @@ async fn shoes_default_http_versions_follow_the_transport() -> fixture::Result {
             )
             .await?;
         tokio::time::timeout(
-            Duration::from_secs(10),
+            HANG_LIMIT,
             exchange(
                 pair.socks,
                 ([127, 0, 0, 1], echo.local_addr().port()).into(),
@@ -215,7 +216,7 @@ async fn udp_datagrams_cross_post_boundaries_without_mixing_associations() -> fi
         let pair = fixture
             .start(peer, shoes_client, "vless", "h2", "packet-up")
             .await?;
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let a = Socks5UdpAssociation::connect("127.0.0.1", pair.socks.port()).await?;
             let b = Socks5UdpAssociation::connect("127.0.0.1", pair.socks.port()).await?;
             let exercise = async |association: &Socks5UdpAssociation, session| {
@@ -288,7 +289,7 @@ async fn tcp_prefix_and_quic_suffix_chains_carry_tcp_and_udp() -> fixture::Resul
                 },
             )
             .await?;
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             exchange(pair.socks, target, 42).await?;
             let association = Socks5UdpAssociation::connect("127.0.0.1", pair.socks.port()).await?;
             assert_eq!(
@@ -544,7 +545,7 @@ async fn xray_h2_packet_inactivity_bounds_permanent_stalls() -> fixture::Result 
     );
     let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
     tokio::time::timeout(
-        Duration::from_secs(10),
+        HANG_LIMIT,
         exchange(
             pair.socks,
             ([127, 0, 0, 1], echo.local_addr().port()).into(),
@@ -891,7 +892,7 @@ async fn wrong_credentials_never_reach_the_destination() -> fixture::Result {
                 .start(peer, shoes_client, "vless", "h2", mode)
                 .await?;
             tokio::time::timeout(
-                Duration::from_secs(5),
+                HANG_LIMIT,
                 exchange(
                     good.socks,
                     ([127, 0, 0, 1], echo.local_addr().port()).into(),
@@ -1255,8 +1256,7 @@ async fn shoes_reality_client_and_udp_through_a_tcp_prefix()
         let _server = start_shoes_server(&serde_yaml::to_string(&config)?)?;
         let address: SocketAddr = ([127, 0, 0, 1], socks).into();
         xray::wait_socks(address).await?;
-        let connected =
-            tokio::time::timeout(Duration::from_secs(15), xray::connect(address, target)).await?;
+        let connected = tokio::time::timeout(HANG_LIMIT, xray::connect(address, target)).await?;
         if !accepted {
             assert!(
                 connected.is_err(),
@@ -1265,7 +1265,7 @@ async fn shoes_reality_client_and_udp_through_a_tcp_prefix()
             continue;
         }
         let mut stream = connected?;
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let payload = vec![71; 300_000];
             let mut response = vec![0; payload.len()];
             let (mut read, mut write) = stream.split();
@@ -1306,7 +1306,7 @@ async fn xray_packet_upload_survives_a_slow_consumer() -> Result<(), Box<dyn std
         {"address":format!("0.0.0.0:{remote}"),"protocol":{"type":"xhttp","path":"/slow",
             "protocol":{"type":"vless","user_id":UUID}}}
     ]))?)?;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while tokio::net::TcpStream::connect(("127.0.0.1", remote))
             .await
             .is_err()
@@ -1394,7 +1394,7 @@ async fn xhttp_tls_and_quic_enforce_key_exchange_allowlists()
             "{version}: {client_group} client / {server_group} server: {connected:?}"
         );
         if let Ok(mut stream) = connected {
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 stream.write_all(b"allowlisted").await?;
                 let mut response = [0; 11];
                 stream.read_exact(&mut response).await?;

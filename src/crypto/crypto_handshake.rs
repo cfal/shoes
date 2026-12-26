@@ -46,6 +46,7 @@ mod tests {
     use super::*;
     use crate::crypto::tls_deframer::TlsDeframer;
     use crate::crypto::{TlsConnection, TlsReadMode};
+    use shoes_test_support::HANG_LIMIT;
     use std::sync::Arc;
 
     #[tokio::test]
@@ -101,7 +102,7 @@ mod tests {
                 TlsReadMode::Stream
             };
             let stream = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
+                HANG_LIMIT,
                 CryptoTlsStream::handshake(io, client, mode, &[]),
             )
             .await

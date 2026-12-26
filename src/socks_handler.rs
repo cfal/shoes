@@ -724,6 +724,7 @@ mod tests {
     use super::*;
     use crate::async_stream::test_streams::FlushGatedStream;
     use crate::resolver::NativeResolver;
+    use shoes_test_support::HANG_LIMIT;
     use std::io;
     use std::time::Duration;
     use tokio::io::DuplexStream;
@@ -744,7 +745,7 @@ mod tests {
 
     #[tokio::test]
     async fn wildcard_udp_replies_use_control_local_address_through_wrappers() {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for (ipv6, dual_stack) in [(false, false), (true, false), (false, true)] {
                 for wrapped in [false, true] {
                     let wildcard: IpAddr = if ipv6 || dual_stack { "::" } else { "0.0.0.0" }
@@ -869,7 +870,7 @@ mod tests {
 
     /// Fails the test instead of hanging when a handshake step stalls.
     async fn bounded<F: std::future::Future>(future: F) -> F::Output {
-        tokio::time::timeout(Duration::from_secs(1), future)
+        tokio::time::timeout(HANG_LIMIT, future)
             .await
             .expect("handshake step stalled")
     }

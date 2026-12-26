@@ -34,7 +34,7 @@ use crate::quic_stream::QuicStream;
 use crate::resolver::Resolver;
 use crate::routing::udp_relay::UdpRelay;
 use crate::tcp::ingress::PreparedTcp;
-use crate::tcp::relay::{Interrupted, relay_buffered, send_initial, send_prefix};
+use crate::tcp::relay::{relay_buffered, send_initial, send_prefix};
 use crate::tcp::tcp_handler::{ConnectFailure, TcpClientSetupResult};
 use crate::udp_fragments::UdpFragments;
 use crate::util::{timeout_stream_setup, write_all};
@@ -507,14 +507,7 @@ async fn finish_tcp_setup(
                 timeout_stream_setup(async {
                     // An optimistic success still needs a flush after the dial.
                     let response = (!success_sent).then(|| tcp_response(true, ""));
-                    send_initial(
-                        Interrupted::Propagate,
-                        server,
-                        response.as_deref(),
-                        early_data,
-                        true,
-                    )
-                    .await
+                    send_initial(server, response.as_deref(), early_data, true).await
                 }),
             )
             .await?;
@@ -617,12 +610,7 @@ pub(crate) async fn relay_tcp_stream(
     };
 
     if !prefix.is_empty() {
-        timeout_stream_setup(send_prefix(
-            Interrupted::Propagate,
-            &mut client_stream,
-            &prefix,
-        ))
-        .await?;
+        timeout_stream_setup(send_prefix(&mut client_stream, &prefix)).await?;
     }
     drop(prefix);
 
@@ -699,12 +687,13 @@ mod datagram_tests {
 #[cfg(test)]
 mod tcp_tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::AsyncReadExt;
 
     #[tokio::test]
     async fn fake_dns_adapter_contract() {
         use crate::tcp::ingress::tests::FakeTcpCase;
-        timeout(Duration::from_secs(10), async {
+        timeout(HANG_LIMIT, async {
             for case in [
                 FakeTcpCase::Dns,
                 FakeTcpCase::Tls,
@@ -753,7 +742,7 @@ mod tcp_tests {
 
     #[tokio::test]
     async fn sniff_reply_gates_payload_and_is_not_repeated() {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let mut tasks = tokio::task::JoinSet::new();
             let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
             let (selector, resolver) =
@@ -915,6 +904,7 @@ mod tcp_tests {
 #[cfg(test)]
 mod auth_tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[tokio::test]
     async fn hostname_first_association_routes_each_datagram_and_preserves_reply_sources() {
@@ -928,7 +918,7 @@ mod auth_tests {
                 )
             }
         }
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let resolver: Arc<dyn Resolver> = Arc::new(LocalResolver);
@@ -1019,7 +1009,7 @@ mod auth_tests {
 
     #[tokio::test]
     async fn rejected_auth_gets_404_and_a_corrected_retry_is_accepted() {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let (server, client) = crate::quic_endpoint::test_endpoints();
             let address = server.local_addr().unwrap();
             let serving = tokio::spawn(async move {

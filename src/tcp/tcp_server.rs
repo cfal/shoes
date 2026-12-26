@@ -12,7 +12,7 @@ use crate::tcp_factory::tcp_client_handler_factory::create_tcp_client_proxy_sele
 #[cfg(unix)]
 use crate::tcp_factory::tcp_server_handler_factory::create_tcp_server_handler;
 
-use super::relay::{Interrupted, send_initial, send_prefix};
+use super::relay::{send_initial, send_prefix};
 use crate::async_stream::{AsyncFlushMessage, AsyncMessageStream, AsyncStream};
 use crate::config::{BindLocation, ResolvedConfig, ResolvedServerConfig, TcpConfig, Transport};
 use crate::copy_bidirectional::copy_spliceable;
@@ -284,7 +284,6 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
                 flow.as_deref(),
                 crate::util::timeout_stream_setup(async {
                     send_initial(
-                        Interrupted::Propagate,
                         &mut server_stream,
                         connection_success_response.as_deref(),
                         early_data,
@@ -299,7 +298,7 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
                             Some(routed.prefix.into_boxed_slice()),
                         )) as Box<dyn AsyncStream>);
                     }
-                    send_prefix(Interrupted::Propagate, &mut client_stream, &routed.prefix).await?;
+                    send_prefix(&mut client_stream, &routed.prefix).await?;
                     Ok(server_stream)
                 }),
             )

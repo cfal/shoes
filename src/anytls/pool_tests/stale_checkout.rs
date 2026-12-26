@@ -3,12 +3,12 @@ use crate::anytls::anytls_stream::STREAM_CHANNEL_BUFFER;
 use crate::anytls::anytls_types::{Command, FRAME_HEADER_SIZE, Frame, FrameCodec};
 use crate::tcp::carrier_dialer::{CarrierDialer, RouteKey};
 use bytes::BytesMut;
+use shoes_test_support::HANG_LIMIT;
 use std::{
     io,
     pin::Pin,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll},
-    time::Duration,
 };
 use tokio::io::{AsyncReadExt, DuplexStream, ReadBuf};
 
@@ -128,7 +128,7 @@ async fn stale_handler() -> (AnyTlsClientHandler, Arc<AtomicBool>, Peer) {
 
 #[tokio::test]
 async fn stale_checkout_falls_back_to_wrapped_transport_once_for_tcp_and_udp() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for udp in [false, true] {
             let (handler, reusable_at_take, mut old_peer) = stale_handler().await;
             let (io, peer) = tokio::io::duplex(4096);
@@ -163,7 +163,7 @@ async fn stale_checkout_falls_back_to_wrapped_transport_once_for_tcp_and_udp() {
                 assert_eq!(received, request);
             } else {
                 let mut stream = handler
-                    .connect_client_tcp(transport.into(), target())
+                    .connect_client_tcp(transport, target())
                     .await
                     .unwrap();
                 stream.client_stream.flush().await.unwrap();
@@ -185,7 +185,7 @@ async fn stale_checkout_falls_back_to_wrapped_transport_once_for_tcp_and_udp() {
 
 #[tokio::test]
 async fn stale_checkout_propagates_fresh_dial_failure_without_retrying_again() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for udp in [false, true] {
             let (handler, reusable_at_take, _peer) = stale_handler().await;
             let calls = AtomicUsize::new(0);
@@ -202,10 +202,7 @@ async fn stale_checkout_propagates_fresh_dial_failure_without_retrying_again() {
             let error = if udp {
                 handler.connect_client_udp(transport, target()).await.err()
             } else {
-                handler
-                    .connect_client_tcp(transport.into(), target())
-                    .await
-                    .err()
+                handler.connect_client_tcp(transport, target()).await.err()
             }
             .unwrap();
             assert!(reusable_at_take.load(Ordering::SeqCst));
@@ -302,7 +299,7 @@ impl crate::async_stream::AsyncPing for RecoveryIo {
 impl AsyncStream for RecoveryIo {}
 
 async fn check_failed_recovery(cancel: bool) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for phase in [
             RecoveryPhase::Wrapper,
             RecoveryPhase::AuthWrite,
@@ -347,7 +344,7 @@ async fn check_failed_recovery(cancel: bool) {
                             .map(|_| ())
                     } else {
                         handler
-                            .connect_client_tcp(transport.into(), target())
+                            .connect_client_tcp(transport, target())
                             .await
                             .map(|_| ())
                     }
@@ -404,7 +401,7 @@ async fn check_failed_recovery(cancel: bool) {
                         .await;
                 } else {
                     let mut stream = handler
-                        .connect_client_tcp(transport.into(), target())
+                        .connect_client_tcp(transport, target())
                         .await
                         .unwrap();
                     stream.client_stream.flush().await.unwrap();
@@ -431,7 +428,7 @@ async fn stale_recovery_cancellation_disposes_wrapped_and_authenticating_transpo
 
 #[tokio::test]
 async fn pooled_open_error_after_syn_admission_never_dials_fresh() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for udp in [false, true] {
             let handler = AnyTlsClientHandler::with_options(
                 "test".into(),
@@ -485,7 +482,7 @@ async fn pooled_open_error_after_syn_admission_never_dials_fresh() {
                         .map(|_| ())
                 } else {
                     handler
-                        .connect_client_tcp(transport.into(), target())
+                        .connect_client_tcp(transport, target())
                         .await
                         .map(|_| ())
                 }

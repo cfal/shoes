@@ -1,6 +1,7 @@
 use super::*;
 use crate::control::catalog::CatalogNode;
 use crate::option_util::OneOrSome;
+use shoes_test_support::HANG_LIMIT;
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -117,7 +118,7 @@ async fn network_reset_cancels_a_connected_stalled_probe() {
 
 #[tokio::test]
 async fn automatic_probes_use_declared_chains_not_callers_and_keep_group_settings_separate() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let address = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         let catalog = crate::config::create_server_configs(
@@ -890,7 +891,7 @@ async fn url_test_waiting_checks_use_current_choices_and_fence_inflight_results(
 
 #[tokio::test]
 async fn queued_api_success_uses_admitted_selection_but_cannot_restore_stale_health() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let a = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let b = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let address = |listener: &tokio::net::TcpListener| format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -1303,7 +1304,7 @@ struct TrackedAnswers {
 impl TrackedAnswers {
     async fn wait(&self, started: usize, active: usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while self.started.load(Relaxed) != started || self.active.load(Relaxed) != active {
                 self.changed.notified().await;
             }
@@ -1616,7 +1617,7 @@ async fn url_test_automatic_real_proxy_probes_select_fast_sticky_recovered_membe
         }));
         (address, delay, fail, task)
     }
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (a, a_delay, a_fail, _a_task) = peer().await;
         let (b, b_delay, b_fail, _b_task) = peer().await;
         let configs = serde_json::from_value(json!([
@@ -2111,7 +2112,7 @@ async fn group_capacity_exhaustion_does_not_record_probe_failures() {
 #[cfg(unix)]
 #[tokio::test]
 async fn inactive_wireguard_member_only_fails_when_selected() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let proxy = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         let peer = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
@@ -2182,7 +2183,7 @@ async fn inactive_wireguard_member_only_fails_when_selected() {
 
 #[tokio::test]
 async fn trusted_https_probe_sends_head_and_checks_status_without_following_redirects() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let certificate = rcgen::generate_simple_self_signed(vec!["probe.invalid".into()]).unwrap();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -2303,7 +2304,7 @@ async fn trusted_https_probe_sends_head_and_checks_status_without_following_redi
 
 #[tokio::test]
 async fn https_probe_rejects_untrusted_certificates_through_proxy() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let proxy = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         let certificate = rcgen::generate_simple_self_signed(vec!["probe.invalid".into()]).unwrap();
@@ -2444,7 +2445,7 @@ async fn cached_connectors_reject_forbidden_hostname_candidates() {
             .unwrap();
         for _ in 0..2 {
             assert_eq!(
-                tokio::time::timeout(Duration::from_secs(1), request(&generation, name, &query()))
+                tokio::time::timeout(HANG_LIMIT, request(&generation, name, &query()))
                     .await
                     .unwrap()
                     .unwrap_err()
@@ -2530,7 +2531,7 @@ async fn cached_http2_reuse_checks_each_requests_resolver() {
             Box::pin(async move { Ok(addresses) })
         }
     }
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
             let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
             let local = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
             let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2598,13 +2599,10 @@ async fn guarded_direct_resolution_keeps_fallback_candidates() {
         base,
     )
     .unwrap();
-    let mut setup = tokio::time::timeout(
-        Duration::from_secs(2),
-        chain.connect_tcp(target.into(), &resolver),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let mut setup = tokio::time::timeout(HANG_LIMIT, chain.connect_tcp(target.into(), &resolver))
+        .await
+        .unwrap()
+        .unwrap();
     let (mut accepted, _) = listener.accept().await.unwrap();
     setup.client_stream.write_all(b"ok").await.unwrap();
     let mut response = [0; 2];

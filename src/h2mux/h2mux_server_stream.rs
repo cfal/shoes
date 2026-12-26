@@ -124,10 +124,11 @@ impl AsyncStream for H2MuxServerStream {
 mod tests {
     use super::*;
     use bytes::Bytes;
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::AsyncWriteExt;
     use tokio::sync::oneshot;
     use tokio::task::JoinSet;
-    use tokio::time::{Duration, timeout};
+    use tokio::time::timeout;
 
     async fn stream_pair(
         receive_window: u32,
@@ -184,7 +185,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_only_write_waits_for_payload_credit() {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let mut drivers = JoinSet::new();
             let (mut stream, mut response, _request) = stream_pair(1, &mut drivers).await;
             let payload = b"first response";
@@ -213,7 +214,7 @@ mod tests {
 
     #[tokio::test]
     async fn reset_while_waiting_for_response_credit_is_an_error() {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let mut drivers = JoinSet::new();
             let (mut stream, mut response, mut request) = stream_pair(1, &mut drivers).await;
             assert!(futures::poll!(std::pin::pin!(stream.write(b"payload"))).is_pending());
@@ -231,7 +232,7 @@ mod tests {
 
     #[tokio::test]
     async fn zero_credit_does_not_mark_response_written() {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let mut drivers = JoinSet::new();
             let (mut stream, _response, mut request) = stream_pair(0, &mut drivers).await;
             assert!(futures::poll!(std::pin::pin!(stream.write(b"payload"))).is_pending());
@@ -247,7 +248,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_first_write_sends_only_status() {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let mut drivers = JoinSet::new();
             let (mut stream, mut response, _request) = stream_pair(1, &mut drivers).await;
             assert_eq!(stream.write(&[]).await.unwrap(), 0);
@@ -268,7 +269,7 @@ mod tests {
 
     #[tokio::test]
     async fn first_response_preserves_payload_with_partial_and_full_credit() {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             for window in [2, 65535] {
                 let mut drivers = JoinSet::new();
                 let (mut stream, mut response, _request) = stream_pair(window, &mut drivers).await;

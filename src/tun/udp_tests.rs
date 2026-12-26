@@ -2,6 +2,7 @@ use super::*;
 use crate::tcp_factory::tcp_client_handler_factory::create_test_selector;
 use etherparse::PacketBuilder;
 use futures::FutureExt;
+use shoes_test_support::HANG_LIMIT;
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, Ipv6Packet, UdpPacket};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::AsRawFd;
@@ -11,13 +12,11 @@ use std::time::Duration;
 use tokio::net::{UdpSocket, UnixDatagram as AsyncDatagram};
 use tokio::time::timeout;
 
-const TEST_TIMEOUT: Duration = Duration::from_secs(10);
-
 #[tokio::test]
 async fn raw_fd_udp_protocol_routes_and_media_stays_on_selected_outbound() {
     use crate::client_proxy_selector::{ConnectAction, ConnectRule};
     use crate::rules::{Compiler, Expression};
-    timeout(TEST_TIMEOUT, async {
+    timeout(HANG_LIMIT, async {
         let (wire, tun) = UnixDatagram::pair().unwrap();
         wire.set_nonblocking(true).unwrap();
         let wire = AsyncDatagram::from_std(wire).unwrap();
@@ -176,7 +175,7 @@ async fn roundtrips(ipv6: bool, framed: bool) {
     let mut tasks = JoinSet::new();
     tasks.spawn(run_tun_server(config, selector, resolver, shutdown_rx));
 
-    let outcome = AssertUnwindSafe(timeout(TEST_TIMEOUT, async {
+    let outcome = AssertUnwindSafe(timeout(HANG_LIMIT, async {
         let bind = if ipv6 { "[::]:0" } else { "0.0.0.0:0" };
         let destinations = [
             UdpSocket::bind(bind).await.unwrap(),
@@ -226,11 +225,11 @@ async fn roundtrips(ipv6: bool, framed: bool) {
     .await;
 
     let _ = shutdown.send(());
-    let stopped = timeout(TEST_TIMEOUT, tasks.join_next()).await;
+    let stopped = timeout(HANG_LIMIT, tasks.join_next()).await;
     // A rescue packet is allowed only after the liveness check has failed.
     if stopped.is_err() {
         let _ = wire.send(&[0]).await;
-        let _ = timeout(TEST_TIMEOUT, tasks.join_next()).await;
+        let _ = timeout(HANG_LIMIT, tasks.join_next()).await;
     }
     match outcome {
         Ok(result) => result.expect("raw-FD UDP pipeline stalled"),
@@ -314,7 +313,7 @@ async fn raw_fd_fake_dns_and_restored_application_udp_preserve_sources() {
     let (shutdown, shutdown_rx) = oneshot::channel();
     let mut tasks = JoinSet::new();
     tasks.spawn(run_tun_server(config, selector, resolver, shutdown_rx));
-    let outcome = AssertUnwindSafe(timeout(TEST_TIMEOUT, async {
+    let outcome = AssertUnwindSafe(timeout(HANG_LIMIT, async {
         let source = "10.23.0.2:12001".parse().unwrap();
         let dns_target = "198.18.0.1:53".parse().unwrap();
         let mut packet = [0; 4096];
@@ -365,7 +364,7 @@ async fn raw_fd_fake_dns_and_restored_application_udp_preserve_sources() {
     .catch_unwind()
     .await;
     let _ = shutdown.send(());
-    timeout(TEST_TIMEOUT, tasks.join_next())
+    timeout(HANG_LIMIT, tasks.join_next())
         .await
         .unwrap()
         .unwrap()

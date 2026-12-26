@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 
 #[test]
 fn file_logging_check_drains_without_enabling_stderr_or_leaking_credentials() {
@@ -60,7 +61,7 @@ async fn file_logging_flushes_both_sinks_on_sigterm() {
     std::thread::scope(|scope| {
         let pid = process.child.id();
         scope.spawn(|| tx.send(process.child.wait().unwrap()).unwrap());
-        let status = rx.recv_timeout(Duration::from_secs(8));
+        let status = rx.recv_timeout(HANG_LIMIT);
         if status.is_err() {
             unsafe {
                 libc::kill(pid as i32, libc::SIGKILL);

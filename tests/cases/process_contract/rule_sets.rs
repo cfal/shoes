@@ -1,5 +1,6 @@
 use crate::{Process, available_address, reserve_address, roundtrip};
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 use std::{path::Path, process::Command, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -17,7 +18,7 @@ fn source(path: &Path, blocked: bool) {
 }
 
 async fn blocked(address: std::net::SocketAddr) {
-    timeout(Duration::from_secs(2), async {
+    timeout(HANG_LIMIT, async {
         let mut stream = TcpStream::connect(address).await.unwrap();
         let _ = stream.write_all(b"denied").await;
         assert!(stream.read_u8().await.is_err());

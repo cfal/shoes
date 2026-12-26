@@ -320,6 +320,7 @@ impl Drop for Socks5UdpRelayStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[tokio::test]
     async fn only_a_valid_nonempty_packet_can_claim_an_association() {
@@ -386,7 +387,7 @@ mod tests {
         let reader = relay.reader_task.as_ref().unwrap().abort_handle();
         tokio::task::yield_now().await;
         drop(relay);
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while !reader.is_finished() {
                 tokio::task::yield_now().await;
             }

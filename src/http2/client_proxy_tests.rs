@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
@@ -48,7 +49,7 @@ async fn warm_reuse_miss_never_waits_for_cold_handshake() {
         .unwrap()
         .into();
     let (client, _stalled) = tokio::io::duplex(1);
-    let cold = handler.connect_client_tcp(transport(1, Some(client)).into(), target.clone());
+    let cold = handler.connect_client_tcp(transport(1, Some(client)), target.clone());
     tokio::pin!(cold);
     assert!(
         tokio::time::timeout(Duration::from_millis(10), &mut cold)
@@ -56,7 +57,7 @@ async fn warm_reuse_miss_never_waits_for_cold_handshake() {
             .is_err()
     );
     assert!(
-        tokio::time::timeout(Duration::from_secs(1), probe(&handler, &target, 1))
+        tokio::time::timeout(HANG_LIMIT, probe(&handler, &target, 1))
             .await
             .unwrap()
             .unwrap()
@@ -66,7 +67,7 @@ async fn warm_reuse_miss_never_waits_for_cold_handshake() {
 
 #[tokio::test]
 async fn warm_tunnels_share_a_carrier_and_rejection_does_not_replay_or_truncate() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let (client, peer) = tokio::io::duplex(8192);
         let server = tokio::spawn(async move {
             let mut connection = h2::server::handshake(peer).await.unwrap();
@@ -100,7 +101,7 @@ async fn warm_tunnels_share_a_carrier_and_rejection_does_not_replay_or_truncate(
         let handler = HttpTcpClientHandler::new(Some(("user".into(), "pass".into())), None, HttpVersion::H2);
         let target: ResolvedLocation = NetLocation::from_str("example.com:443", None).unwrap().into();
         assert!(probe(&handler, &target, 1).await.unwrap().is_none());
-        let mut first = handler.connect_client_tcp(transport(1,Some(client)).into(), target.clone()).await.unwrap().client_stream;
+        let mut first = handler.connect_client_tcp(transport(1,Some(client)), target.clone()).await.unwrap().client_stream;
         let mut second = probe(&handler, &target, 1).await.unwrap().unwrap().client_stream;
         let rejected = NetLocation::from_str("reject.test:443", None).unwrap().into();
         assert!(probe(&handler, &rejected, 1).await.err().unwrap().to_string().contains("403"));
@@ -229,7 +230,7 @@ async fn cold_only_handler_releases_the_carrier_after_its_tunnel() {
     stream.shutdown().await.unwrap();
     assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
     drop(stream);
-    tokio::time::timeout(Duration::from_secs(1), server)
+    tokio::time::timeout(HANG_LIMIT, server)
         .await
         .expect("a non-reusable carrier must not retain its prefix tunnel")
         .unwrap();
@@ -246,7 +247,7 @@ async fn every_success_status_establishes_cold_and_warm_connect_tunnels() {
             .into();
         assert!(probe(&handler, &target, 1).await.unwrap().is_none());
         let mut cold = handler
-            .connect_client_tcp(transport(1, Some(client)).into(), target.clone())
+            .connect_client_tcp(transport(1, Some(client)), target.clone())
             .await
             .unwrap()
             .client_stream;
@@ -274,7 +275,7 @@ async fn refused_stream_does_not_retire_or_replay_the_carrier() {
         .into();
     assert!(probe(&handler, &target, 1).await.unwrap().is_none());
     let first = handler
-        .connect_client_tcp(transport(1, Some(client)).into(), target.clone())
+        .connect_client_tcp(transport(1, Some(client)), target.clone())
         .await
         .unwrap();
     let generation = handler.sessions.lock()[0].session.clone();
@@ -307,14 +308,14 @@ async fn a_carrier_failure_before_submission_is_a_warm_miss() {
         .into();
     assert!(probe(&handler, &target, 1).await.unwrap().is_none());
     let first = handler
-        .connect_client_tcp(transport(1, Some(client)).into(), target.clone())
+        .connect_client_tcp(transport(1, Some(client)), target.clone())
         .await
         .unwrap();
     let generation = handler.sessions.lock()[0].session.clone();
     let reservation = generation.try_reserve().unwrap();
     server.abort();
     let _ = server.await;
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while generation.is_ready() {
             tokio::task::yield_now().await;
         }
@@ -342,12 +343,12 @@ async fn full_and_draining_carriers_are_warm_misses_without_breaking_existing_tu
             .into();
         assert!(probe(&handler, &target, 1).await.unwrap().is_none());
         let mut first = handler
-            .connect_client_tcp(transport(1, Some(client)).into(), target.clone())
+            .connect_client_tcp(transport(1, Some(client)), target.clone())
             .await
             .unwrap()
             .client_stream;
         if goaway {
-            tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 while handler.sessions.lock()[0].session.is_ready() {
                     tokio::task::yield_now().await;
                 }
@@ -356,7 +357,7 @@ async fn full_and_draining_carriers_are_warm_misses_without_breaking_existing_tu
             .unwrap();
         }
         assert!(
-            tokio::time::timeout(Duration::from_secs(1), probe(&handler, &target, 1))
+            tokio::time::timeout(HANG_LIMIT, probe(&handler, &target, 1))
                 .await
                 .unwrap()
                 .unwrap()
@@ -364,7 +365,7 @@ async fn full_and_draining_carriers_are_warm_misses_without_breaking_existing_tu
         );
         let (replacement, other_server) = marker_carrier(10, b'B', false);
         let mut second = handler
-            .connect_client_tcp(transport(1, Some(replacement)).into(), target)
+            .connect_client_tcp(transport(1, Some(replacement)), target)
             .await
             .unwrap()
             .client_stream;
@@ -420,7 +421,7 @@ async fn selected_routes_reuse_only_their_own_carrier() {
         (2, None, b'B'),
     ] {
         let mut result = handler
-            .connect_client_tcp(transport(id, client).into(), target.clone())
+            .connect_client_tcp(transport(id, client), target.clone())
             .await
             .unwrap();
         assert_eq!(result.client_stream.read_u8().await.unwrap(), expected);
@@ -433,7 +434,7 @@ pub(crate) async fn probe(
     route: usize,
 ) -> std::io::Result<Option<TcpClientSetupResult>> {
     match handler
-        .connect_client_tcp(transport(route, None).into(), target.clone())
+        .connect_client_tcp(transport(route, None), target.clone())
         .await
     {
         Err(e) if e.to_string() == "cold dial" => Ok(None),
@@ -449,14 +450,14 @@ async fn stale_failure_preserves_replacement() {
         .into();
     let (a, server) = marker_carrier(10, b'A', false);
     let first = handler
-        .connect_client_tcp(transport(1, Some(a)).into(), target.clone())
+        .connect_client_tcp(transport(1, Some(a)), target.clone())
         .await
         .unwrap();
     let old = handler.sessions.lock()[0].session.clone();
     let reservation = old.try_reserve().unwrap();
     server.abort();
     let _ = server.await;
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while old.is_ready() {
             tokio::task::yield_now().await;
         }
@@ -465,7 +466,7 @@ async fn stale_failure_preserves_replacement() {
     .unwrap();
     let (b, _server) = marker_carrier(10, b'B', false);
     let second = handler
-        .connect_client_tcp(transport(1, Some(b)).into(), target.clone())
+        .connect_client_tcp(transport(1, Some(b)), target.clone())
         .await
         .unwrap();
     assert!(
@@ -476,7 +477,7 @@ async fn stale_failure_preserves_replacement() {
             .is_none()
     );
     let mut warm = handler
-        .connect_client_tcp(transport(1, None).into(), target)
+        .connect_client_tcp(transport(1, None), target)
         .await
         .unwrap();
     assert_eq!(warm.client_stream.read_u8().await.unwrap(), b'B');

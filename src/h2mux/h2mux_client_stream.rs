@@ -17,9 +17,10 @@ use crate::address::NetLocation;
 use crate::async_stream::{AsyncPing, AsyncStream};
 use crate::http2::stream::credit;
 
+use super::h2mux_client_pool::Lease;
 use super::h2mux_client_session::H2MuxClientSession;
 use super::h2mux_protocol::{
-    MAX_ERROR_RESPONSE_LEN, STATUS_ERROR, STATUS_SUCCESS, StreamRequest, decode_error_length,
+    MAX_ERROR_RESPONSE_LEN, STATUS_ERROR, STATUS_SUCCESS, decode_error_length,
 };
 
 /// Client stream that wraps h2 streams with sing-mux protocol handling.
@@ -32,7 +33,8 @@ pub struct H2MuxClientStream {
     send: h2::SendStream<Bytes>,
     /// Resolved RecvStream (set after first read resolves recv_pending)
     recv: Option<h2::RecvStream>,
-    /// Pending receiver for lazy response resolution
+    /// Pending receiver for lazy response resolution. It has no deadline: sing-mux servers can send
+    /// the response with the target's first data, so a slow target looks like a missing response.
     recv_pending: Option<ResponseFuture>,
     /// Buffered received data
     recv_buf: Bytes,
@@ -46,6 +48,8 @@ pub struct H2MuxClientStream {
     /// Whether we've read the status response
     response_read: bool,
     session: H2MuxClientSession,
+    /// Set for streams of pooled connections
+    _lease: Option<Lease>,
 }
 
 impl H2MuxClientStream {
@@ -55,18 +59,12 @@ impl H2MuxClientStream {
     pub fn new(
         send: h2::SendStream<Bytes>,
         response_future: ResponseFuture,
+        request_bytes: Bytes,
         destination: NetLocation,
         is_tcp: bool,
         session: H2MuxClientSession,
-    ) -> io::Result<Self> {
-        let request = if is_tcp {
-            StreamRequest::tcp(destination.clone())
-        } else {
-            StreamRequest::udp(destination.clone(), false)
-        };
-        let request_bytes = Bytes::from(request.encode()?);
-
-        Ok(Self {
+    ) -> Self {
+        Self {
             send,
             recv: None,
             recv_pending: Some(response_future),
@@ -77,7 +75,13 @@ impl H2MuxClientStream {
             destination,
             response_read: false,
             session,
-        })
+            _lease: None,
+        }
+    }
+
+    pub(super) fn with_lease(mut self, lease: Lease) -> Self {
+        self._lease = Some(lease);
+        self
     }
 
     /// Resolve the pending receiver into a RecvStream.
@@ -401,6 +405,7 @@ mod tests {
     use super::*;
     use crate::h2mux::H2MuxOptions;
     use crate::h2mux::h2mux_protocol::{SessionRequest, encode_error_response};
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::AsyncReadExt;
 
     async fn read_response(frames: Vec<Bytes>) -> io::Result<Vec<u8>> {
@@ -418,7 +423,7 @@ mod tests {
             send.send_data(Bytes::new(), true).unwrap();
             while connection.accept().await.is_some() {}
         });
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let result = tokio::time::timeout(HANG_LIMIT, async {
             let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
                 .await
                 .unwrap();
@@ -432,6 +437,32 @@ mod tests {
         peer.abort();
         let _ = peer.await;
         result.expect("response parsing stalled")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_response_that_waits_for_the_target_is_not_a_timeout() {
+        let (client, mut peer) = tokio::io::duplex(65536);
+        tokio::spawn(async move {
+            SessionRequest::decode(&mut peer).await.unwrap();
+            let mut connection = h2::server::handshake(peer).await.unwrap();
+            let (_request, mut respond) = connection.accept().await.unwrap().unwrap();
+            tokio::select! {
+                _ = connection.accept() => panic!("the client gave up"),
+                () = tokio::time::sleep(std::time::Duration::from_secs(600)) => {}
+            }
+            let mut send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            send.send_data(Bytes::from_static(&[STATUS_SUCCESS, b'k']), true)
+                .unwrap();
+            while connection.accept().await.is_some() {}
+        });
+        let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
+            .await
+            .unwrap();
+        let destination = NetLocation::from_str("example.com:443", None).unwrap();
+        let mut stream = session.open_stream(&destination, true).unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'k');
     }
 
     #[tokio::test]
@@ -485,7 +516,7 @@ mod tests {
             .await
             .unwrap();
         let dest = NetLocation::from_str("example.com:443", None).unwrap();
-        let mut stream = session.open_stream(&dest, true).await.unwrap();
+        let mut stream = session.open_stream(&dest, true).unwrap();
         let (client, peer) = tokio::io::duplex(65536);
         let (client, driver) = h2::client::Builder::new()
             .initial_window_size(window)
@@ -542,18 +573,15 @@ mod tests {
     #[tokio::test]
     async fn split_window_credit_coalesced_success() {
         for window in [4, 6, 8] {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                check_response_credit(window),
-            )
-            .await
-            .unwrap();
+            tokio::time::timeout(HANG_LIMIT, check_response_credit(window))
+                .await
+                .unwrap();
         }
     }
 
     #[tokio::test]
     async fn split_window_credit_fragmented_rejection() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), check_response_credit(1))
+        tokio::time::timeout(HANG_LIMIT, check_response_credit(1))
             .await
             .unwrap();
     }
@@ -610,8 +638,12 @@ mod tests {
 #[cfg(test)]
 mod write_tests {
     use super::*;
-    use crate::h2mux::{H2MuxOptions, h2mux_protocol::SessionRequest};
+    use crate::h2mux::{
+        H2MuxOptions,
+        h2mux_protocol::{SessionRequest, StreamRequest},
+    };
     use crate::http2::transport::tests::Fault;
+    use shoes_test_support::HANG_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
     use tokio::time::{Duration, timeout};
@@ -630,7 +662,7 @@ mod write_tests {
     async fn exercise(scenario: Scenario, split: isize) {
         let tcp = !matches!(scenario, Scenario::Udp);
         let credit = matches!(scenario, Scenario::CancelReservation);
-        timeout(Duration::from_secs(3), async {
+        timeout(HANG_LIMIT, async {
             let dest = NetLocation::from_str("example.com:443", None).unwrap();
             let mut expected = if tcp {
                 StreamRequest::tcp(dest.clone())
@@ -664,7 +696,7 @@ mod write_tests {
             let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
                 .await
                 .unwrap();
-            let mut stream = session.open_stream(&dest, tcp).await.unwrap();
+            let mut stream = session.open_stream(&dest, tcp).unwrap();
             let (mut recv, mut ping) = rx.await.unwrap();
             ping.ping(h2::Ping::opaque()).await.unwrap();
             if !tcp {
@@ -807,7 +839,9 @@ mod write_tests {
     async fn banner(half_close: bool) {
         use std::sync::Arc;
         use tokio::task::JoinSet;
-        timeout(Duration::from_secs(5), async {
+        // SHUTDOWN_TIMEOUT would end this relay's copy on its own.
+        let limit = crate::util::SHUTDOWN_TIMEOUT - Duration::from_secs(1);
+        timeout(limit, async {
             let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let dest =
                 NetLocation::from_str(&target.local_addr().unwrap().to_string(), None).unwrap();
@@ -908,7 +942,7 @@ mod write_tests {
             .await
             .unwrap();
         let dest = NetLocation::from_str("example.com:443", None).unwrap();
-        let stream = session.open_stream(&dest, true).await.unwrap();
+        let stream = session.open_stream(&dest, true).unwrap();
         let (response, recv, mut ping) = rx.await.unwrap();
         ping.ping(h2::Ping::opaque()).await.unwrap();
         (stream, response, recv, grant, fault)
@@ -916,7 +950,7 @@ mod write_tests {
 
     #[tokio::test]
     async fn rejection_does_not_wait_for_send_credit() {
-        timeout(Duration::from_secs(3), async {
+        timeout(HANG_LIMIT, async {
             for forbidden in [true, false] {
                 let (mut stream, mut response, _recv, _grant, _fault) = zero_window().await;
                 let mut send = response
@@ -949,7 +983,7 @@ mod write_tests {
 
     #[tokio::test]
     async fn failed_connection_preserves_transport_error_before_first_write() {
-        timeout(Duration::from_secs(3), async {
+        timeout(HANG_LIMIT, async {
             let (mut stream, _response, _recv, _grant, fault) = zero_window().await;
             fault.inject();
             while stream.session.is_ready() {
@@ -969,7 +1003,7 @@ mod write_tests {
     }
 
     async fn split_write(empty_first: bool) {
-        timeout(Duration::from_secs(3), async {
+        timeout(HANG_LIMIT, async {
             let (stream, mut response, mut recv, grant, _fault) = zero_window().await;
             let mut expected = stream.request_bytes.clone().unwrap().to_vec();
             expected.extend_from_slice(b"hello");

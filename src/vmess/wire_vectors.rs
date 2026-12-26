@@ -6,6 +6,7 @@ use aws_lc_rs::aead::{
 };
 use shake::Shake128;
 use shake::digest::{ExtendableOutput, Update};
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 use super::md5::create_chacha_key;
@@ -410,13 +411,10 @@ async fn reference_body_vectors_match_encoders_and_decoders() {
             offset += wire.len();
             peer.write_all(&wire).await.unwrap();
             // The peer stays open so the last read must observe the closing chunk.
-            let got = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                read_frame(case, &mut receiver),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let got = tokio::time::timeout(HANG_LIMIT, read_frame(case, &mut receiver))
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(got, data, "{}", case.name);
         }
         assert_eq!(encoded.len(), offset);

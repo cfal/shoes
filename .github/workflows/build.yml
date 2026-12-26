@@ -5,7 +5,6 @@ on:
     branches: [ master ]
     tags: [ 'v*' ]
   pull_request:
-    branches: [ master ]
   workflow_dispatch:
 
 permissions:
@@ -122,11 +121,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes qemu-user-static zstd
-          sdk=openwrt-toolchain-25.12.6-ath79-generic_gcc-14.3.0_musl.Linux-x86_64
+          sdk=openwrt-toolchain-25.12.7-ath79-generic_gcc-14.3.0_musl.Linux-x86_64
           curl --fail --location --retry 3 \
-            "https://downloads.openwrt.org/releases/25.12.6/targets/ath79/generic/$sdk.tar.zst" \
+            "https://downloads.openwrt.org/releases/25.12.7/targets/ath79/generic/$sdk.tar.zst" \
             --output "$RUNNER_TEMP/mips-toolchain.tar.zst"
-          echo "8f2bbebf20dc4d297f6419291268fbc22d6df0cdc224c0e7b68b42cce37c7492  $RUNNER_TEMP/mips-toolchain.tar.zst" | sha256sum --check --strict
+          echo "2bf7edd6dcacbd7e2b604892fa41fc20885605bd941104fe6bd720962a21ff9c  $RUNNER_TEMP/mips-toolchain.tar.zst" | sha256sum --check --strict
           tar --zstd -xf "$RUNNER_TEMP/mips-toolchain.tar.zst" -C "$RUNNER_TEMP"
           staging="$RUNNER_TEMP/$sdk/toolchain-mips_24kc_gcc-14.3.0_musl"
           mkdir -p "$RUNNER_TEMP/mips-native"
@@ -301,7 +300,7 @@ jobs:
           subject-path: release-artifacts/*
 
       - name: Create Draft Release
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           files: release-artifacts/*
           fail_on_unmatched_files: true

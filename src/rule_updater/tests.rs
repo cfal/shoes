@@ -1,5 +1,6 @@
 use super::install::{FAIL_RENAME, Outcome};
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use std::fs::{File, Metadata};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -212,7 +213,7 @@ async fn bootstrap_budget_counts_retained_cached_and_downloaded_sources_before_s
     ];
     let fixture = tokio::spawn(async move {
         for body in [body.as_slice(), b"payload: [new.example]\n"] {
-            let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
+            let (mut stream, _) = timeout(HANG_LIMIT, listener.accept())
                 .await
                 .unwrap()
                 .unwrap();
@@ -456,14 +457,14 @@ async fn bootstrap_can_replace_a_safe_cache_created_while_downloading() {
     let mut config = configs(&first);
     config.extend(configs(&second).into_iter().skip(1));
     let task = tokio::spawn(bootstrap(config, &[]));
-    let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
+    let (mut stream, _) = timeout(HANG_LIMIT, listener.accept())
         .await
         .unwrap()
         .unwrap();
     request(&mut stream).await;
     write_rule(&second.path, OLD);
     stream.write_all(&response(200, "", VALID)).await.unwrap();
-    let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
+    let (mut stream, _) = timeout(HANG_LIMIT, listener.accept())
         .await
         .unwrap()
         .unwrap();
@@ -534,7 +535,7 @@ async fn bootstrap_preserves_inline_tls_names_and_loads_local_pems() {
         stream.write_all(&response(200, "", VALID)).await.unwrap();
         stream.flush().await.unwrap();
     });
-    let config = timeout(Duration::from_secs(5), bootstrap(config, &[]))
+    let config = timeout(HANG_LIMIT, bootstrap(config, &[]))
         .await
         .unwrap()
         .unwrap();
@@ -587,7 +588,7 @@ async fn bootstrap_preflights_later_synthetic_endpoints_before_any_download() {
                 );
                 Vec::new()
             };
-            let error = timeout(Duration::from_secs(3), bootstrap(config, &ranges))
+            let error = timeout(HANG_LIMIT, bootstrap(config, &ranges))
                 .await
                 .unwrap()
                 .unwrap_err();
@@ -1063,7 +1064,7 @@ async fn cancelled_cache_save_does_not_lose_the_reload_notification() {
         tokio::pin!(refresh);
         tokio::select! {
             result = &mut refresh => panic!("cache save did not pause: {result:?}"),
-            result = tokio::time::timeout(Duration::from_secs(3), entered.notified()) => result.unwrap(),
+            result = tokio::time::timeout(HANG_LIMIT, entered.notified()) => result.unwrap(),
         }
     }
     assert_eq!(memory[&path].digest, blake3::hash(OLD));
@@ -1320,7 +1321,7 @@ async fn serve(bytes: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
         listener.local_addr().unwrap()
     );
     let task = tokio::spawn(async move {
-        let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
+        let (mut stream, _) = timeout(HANG_LIMIT, listener.accept())
             .await
             .unwrap()
             .unwrap();
@@ -1991,7 +1992,7 @@ async fn stalled_url_address_does_not_block_another_guarded_candidate() {
     });
     drop(
         timeout(
-            Duration::from_secs(2),
+            HANG_LIMIT,
             download_source(
                 &inline_source(&source),
                 None,
@@ -2006,10 +2007,7 @@ async fn stalled_url_address_does_not_block_another_guarded_candidate() {
         .unwrap()
         .unwrap(),
     );
-    timeout(Duration::from_secs(2), fixture)
-        .await
-        .unwrap()
-        .unwrap();
+    timeout(HANG_LIMIT, fixture).await.unwrap().unwrap();
 }
 
 #[test]
@@ -2048,7 +2046,7 @@ async fn ipv6_literal_download_preserves_port_and_encodes_path() {
     let listener = TcpListener::bind("[::1]:0").await.unwrap();
     let url = format!("http://{}/a^b/rules?v=1", listener.local_addr().unwrap());
     let fixture = tokio::spawn(async move {
-        let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
+        let (mut stream, _) = timeout(HANG_LIMIT, listener.accept())
             .await
             .unwrap()
             .unwrap();
@@ -2206,13 +2204,10 @@ async fn url_test_downloads_stay_background_after_success_and_failure() {
     let remote = &validated.remote_rules[0];
     let mut memory = cached_sources(std::slice::from_ref(remote));
     assert!(
-        timeout(
-            Duration::from_secs(5),
-            refresh_once(remote, &config, &mut memory, None)
-        )
-        .await
-        .unwrap()
-        .unwrap()
+        timeout(HANG_LIMIT, refresh_once(remote, &config, &mut memory, None))
+            .await
+            .unwrap()
+            .unwrap()
     );
     assert!(group.due_members(Instant::now()).is_none());
     assert!(
@@ -2225,10 +2220,7 @@ async fn url_test_downloads_stay_background_after_success_and_failure() {
         .is_err()
     );
     assert!(group.due_members(Instant::now()).is_none());
-    timeout(Duration::from_secs(5), fixture)
-        .await
-        .unwrap()
-        .unwrap();
+    timeout(HANG_LIMIT, fixture).await.unwrap().unwrap();
     automatic.touch("auto", false);
     assert!(group.due_members(Instant::now()).is_some());
     assert!(
@@ -2346,7 +2338,7 @@ async fn refresh_routes_rotate_after_success_failure_and_generation_replacement(
                 let mut stalled = None;
                 let mut accepted = Some(accepted);
                 for attempt in 0..attempts {
-                    let (index, mut stream) = timeout(Duration::from_secs(5), async {
+                    let (index, mut stream) = timeout(HANG_LIMIT, async {
                         tokio::select! {
                             result = a.accept() => (0, result.unwrap().0),
                             result = b.accept() => (1, result.unwrap().0),
@@ -2393,7 +2385,7 @@ async fn refresh_routes_rotate_after_success_failure_and_generation_replacement(
                 }
                 if let Some(mut stream) = stalled {
                     assert_eq!(
-                        timeout(Duration::from_secs(5), stream.read(&mut [0]))
+                        timeout(HANG_LIMIT, stream.read(&mut [0]))
                             .await
                             .unwrap()
                             .unwrap(),
@@ -2431,7 +2423,7 @@ async fn refresh_routes_rotate_after_success_failure_and_generation_replacement(
                 if outcome == "cancelled" && attempt == outcome_attempt {
                     tokio::select! {
                         result = future => panic!("download completed before cancellation: {result:?}"),
-                        result = timeout(Duration::from_secs(5), &mut admission) => result.unwrap().unwrap(),
+                        result = timeout(HANG_LIMIT, &mut admission) => result.unwrap().unwrap(),
                     }
                     assert_eq!(std::fs::read(&path).unwrap(), cached);
                 } else if outcome == "failure" && attempt == outcome_attempt {
@@ -2526,7 +2518,7 @@ fn refresh_inherits_schedule_and_backoff_only_for_identical_deliveries() {
 
 #[tokio::test]
 async fn changed_download_chain_shape_resets_rotation_before_the_next_attempt() {
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         let dir = directory();
         let path = dir.path().join("cache.json");
         write_rule(&path, OLD);
@@ -2876,10 +2868,7 @@ async fn multihop_download_pins_bootstrap_answers_and_preserves_proxy_tls_names(
         .await
         .unwrap();
         drop(downloaded);
-        timeout(Duration::from_secs(5), fixture)
-            .await
-            .unwrap()
-            .unwrap();
+        timeout(HANG_LIMIT, fixture).await.unwrap().unwrap();
         assert_eq!(
             *resolver.calls.lock().unwrap(),
             [
@@ -3006,7 +2995,7 @@ async fn first_download_proxy_retains_bootstrap_address_fallback() {
         source.download.as_mut().unwrap().client_chain = serde_json::from_value(hops).unwrap();
         source.download.as_mut().unwrap().bootstrap_url = "bootstrap".into();
         let fixture = tokio::spawn(async move {
-            let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
+            let (mut stream, _) = timeout(HANG_LIMIT, listener.accept())
                 .await
                 .unwrap()
                 .unwrap();

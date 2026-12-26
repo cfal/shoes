@@ -121,13 +121,12 @@ impl ProxyConnector for Client {
         true
     }
 
-    async fn connect_tcp_with_prefix(
+    async fn connect_tcp_with_dialer(
         &self,
-        _: &(dyn for<'k> Fn(&'k [usize]) -> bool + Sync),
-        dial: &(dyn Fn() -> Arc<dyn CarrierDialer> + Sync),
+        dialer: Arc<dyn CarrierDialer>,
         target: &ResolvedLocation,
     ) -> io::Result<TcpClientSetupResult> {
-        let generation = self.sessions.get(dial(), &self.protocol, false).await?;
+        let generation = self.sessions.get(dialer, &self.protocol, false).await?;
         match &self.protocol {
             Protocol::Hysteria2(_) => hysteria2::connect(generation, target).await,
             Protocol::Tuic(_) => tuic::connect(generation, target).await,

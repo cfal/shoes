@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::address::NetLocation;
-use crate::h2mux::H2MuxOptions;
+use crate::h2mux::{H2MuxOptions, ReuseLimits};
 use crate::option_util::{NoneOrOne, NoneOrSome};
 
 use super::common::{
@@ -41,6 +41,19 @@ fn masque_mtu() -> usize {
 #[derive(PartialEq, Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct H2MuxConfig {
+    /// Maximum number of connections (default: 4)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<u32>,
+
+    /// Minimum number of streams per connection before opening another one (default: 4)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_streams: Option<u32>,
+
+    /// Maximum number of streams per connection before opening another one (0 = unset).
+    /// Replaces the two limits above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_streams: Option<u32>,
+
     /// Enable padding for traffic obfuscation
     #[serde(default, skip_serializing_if = "is_false")]
     pub padding: bool,
@@ -51,6 +64,22 @@ impl H2MuxConfig {
     pub fn to_options(&self) -> H2MuxOptions {
         H2MuxOptions {
             padding: self.padding,
+        }
+    }
+
+    /// Validates the connection limits and applies their defaults.
+    pub(crate) fn reuse_limits(&self) -> std::io::Result<ReuseLimits> {
+        let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
+        match (self.max_connections, self.min_streams, self.max_streams) {
+            (Some(0), _, _) => Err(invalid("h2mux max_connections must be at least 1")),
+            (max, min_streams, None | Some(0)) => Ok(ReuseLimits::Connections {
+                max: max.unwrap_or(4) as usize,
+                min_streams: min_streams.unwrap_or(4) as usize,
+            }),
+            (None, None, Some(max)) => Ok(ReuseLimits::Streams { max: max as usize }),
+            _ => Err(invalid(
+                "h2mux max_streams cannot be combined with max_connections or min_streams",
+            )),
         }
     }
 }
@@ -901,16 +930,48 @@ protocol:
     }
 
     #[test]
-    fn h2mux_rejects_removed_connection_options() {
-        for protocol in ["vless", "vmess", "trojan"] {
-            for option in ["max_connections", "min_streams", "max_streams"] {
-                let error = serde_yaml::from_str::<ClientProxyConfig>(&protocol_with_h2mux(
-                    protocol,
-                    &format!("{{{option}: 1}}"),
-                ))
-                .unwrap_err()
-                .to_string();
-                assert!(error.contains(option), "{protocol}: {error}");
+    fn h2mux_connection_limits() {
+        let connections = |max, min_streams| Ok(ReuseLimits::Connections { max, min_streams });
+        let conflict = "h2mux max_streams cannot be combined with max_connections or min_streams";
+        for (value, expected) in [
+            ("{}", connections(4, 4)),
+            ("{max_connections: 1}", connections(1, 4)),
+            ("{min_streams: 8}", connections(4, 8)),
+            (
+                "{max_connections: 2, min_streams: 0, max_streams: 0}",
+                connections(2, 0),
+            ),
+            ("{max_streams: 8}", Ok(ReuseLimits::Streams { max: 8 })),
+            ("{max_connections: 4, max_streams: 8}", Err(conflict)),
+            ("{min_streams: 4, max_streams: 8}", Err(conflict)),
+            (
+                "{max_connections: 0}",
+                Err("h2mux max_connections must be at least 1"),
+            ),
+        ] {
+            for protocol in ["vless", "vmess", "trojan"] {
+                let protocol: serde_yaml::Value =
+                    serde_yaml::from_str(&protocol_with_h2mux(protocol, value)).unwrap();
+                let config = serde_yaml::from_value(protocol.clone()).unwrap();
+                let limits = h2mux(&config).as_ref().unwrap().reuse_limits();
+                assert_eq!(
+                    limits.map_err(|error| error.to_string()),
+                    expected.map_err(str::to_owned),
+                    "{value}"
+                );
+
+                let configs = serde_json::from_value(serde_json::json!([{
+                    "client_group": "exit",
+                    "client_chains": [{"address": "127.0.0.1:443", "protocol": protocol}],
+                }]))
+                .unwrap();
+                assert_eq!(
+                    crate::config::create_server_configs(configs)
+                        .err()
+                        .map(|error| error.to_string()),
+                    expected.err().map(str::to_owned),
+                    "{value}"
+                );
             }
         }
     }

@@ -152,7 +152,7 @@ async fn wrapped_case(
     let data: Vec<_> = (0..32769).map(|n| (n % 251) as u8).collect();
     for _ in 0..2 {
         if vision {
-            let result = timeout(LIMIT, async {
+            let result = timeout(HANG_LIMIT, async {
                 let socket = socks_connect(client_port, cover).await?;
                 let mut stream = connector
                     .connect("localhost".try_into().unwrap(), socket)
@@ -207,7 +207,7 @@ async fn wrapped_case(
     let destination = (std::net::Ipv4Addr::LOCALHOST, udp.local_addr().port()).into();
     for _ in 0..2 {
         let association = timeout(
-            LIMIT,
+            HANG_LIMIT,
             Socks5UdpAssociation::connect("127.0.0.1", client_port),
         )
         .await

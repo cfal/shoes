@@ -2,8 +2,8 @@ crate::stream_contract::contract!(
     stream_contract,
     crate::stream_contract::bounded(async {
         use crate::h2mux::{
-            H2MuxOptions, h2mux_protocol::SessionRequest, h2mux_server_stream::H2MuxServerStream,
-            h2mux_stream::H2MuxStream,
+            H2MuxOptions, h2mux_protocol::{SessionRequest, StreamRequest},
+            h2mux_server_stream::H2MuxServerStream, h2mux_stream::H2MuxStream,
         };
         use tokio::io::AsyncWriteExt;
         let (client, mut peer) = crate::stream_contract::pair();

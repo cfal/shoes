@@ -14,6 +14,7 @@ use crate::{
     },
 };
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 use tokio::{
     net::{TcpListener, UdpSocket},
     task::JoinSet,
@@ -21,7 +22,7 @@ use tokio::{
 
 #[tokio::test]
 async fn h1_stream_one_reuses_a_live_carrier_for_tcp_and_uot() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for disable_reuse in [false, true] {
             check_reuse(disable_reuse).await;
         }
@@ -154,11 +155,7 @@ async fn check_reuse(disable_reuse: bool) {
     let exchange = async {
         for marker in 0..4 {
             let mut tcp = proxy
-                .connect_tcp_with_prefix(
-                    &|key| key == dialer.route_key().0,
-                    &|| dialer.clone(),
-                    &tcp_target,
-                )
+                .connect_tcp_with_dialer(dialer.clone(), &tcp_target)
                 .await
                 .unwrap()
                 .client_stream;
@@ -183,11 +180,7 @@ async fn check_reuse(disable_reuse: bool) {
         assert_eq!(accepted.load(Ordering::Relaxed), expected);
         assert_eq!(dialer.calls.load(Ordering::Relaxed), expected);
         let mut busy = proxy
-            .connect_tcp_with_prefix(
-                &|key| key == dialer.route_key().0,
-                &|| dialer.clone(),
-                &tcp_target,
-            )
+            .connect_tcp_with_dialer(dialer.clone(), &tcp_target)
             .await
             .unwrap()
             .client_stream;

@@ -3,6 +3,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
@@ -582,7 +583,7 @@ path_tests! {
 #[tokio::test]
 async fn plain_tcp_splices() {
     use tokio::net::{TcpListener, TcpStream};
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         let inbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let outbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut peer = TcpStream::connect(inbound.local_addr().unwrap())
@@ -715,7 +716,7 @@ async fn stack_errors_request_reset() {
 
 #[tokio::test]
 async fn quic_rejections_finish_and_release_admission() {
-    timeout(Duration::from_secs(10), async {
+    timeout(HANG_LIMIT, async {
         for path in [Tuic, Hy2] {
             let (server, client) = crate::quic_endpoint::test_endpoints();
             let (peer, accepted) = crate::quic_client::test_connection_pair(&server, &client).await;

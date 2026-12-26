@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 
 #[cfg(unix)]
 use hickory_resolver::proto::{
@@ -108,7 +109,7 @@ async fn ntp_initial_sync_precedes_deferred_certificate_binds() {
     let error = running.start(&mut candidate).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
     assert!(error.to_string().contains("HTTP-01 bind"), "{error}");
-    tokio::time::timeout(Duration::from_secs(1), ntp.recv_from(&mut packet))
+    tokio::time::timeout(HANG_LIMIT, ntp.recv_from(&mut packet))
         .await
         .unwrap()
         .unwrap();
@@ -121,7 +122,7 @@ async fn network_reconciliation_does_not_cancel_inflight_refresh() {
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let cache = root.join("cache");
@@ -212,7 +213,7 @@ async fn reconnect_loop_defers_offline_reload_and_accepts_repairs_after_failed_s
     }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.json");
         let unix = directory.path().join("listener.sock");
@@ -435,7 +436,7 @@ async fn reconnect_restarts_certificate_workers_retired_by_a_rejected_candidate(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn challenge(address: std::net::SocketAddr) {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
             stream
                 .write_all(b"GET / HTTP/1.1\r\nHost: proxy.test\r\n\r\n")
@@ -506,7 +507,7 @@ async fn reconnect_restarts_certificate_workers_retired_by_a_rejected_candidate(
         .await
         .unwrap();
     let mut response = String::new();
-    tokio::time::timeout(Duration::from_secs(2), queued.read_to_string(&mut response))
+    tokio::time::timeout(HANG_LIMIT, queued.read_to_string(&mut response))
         .await
         .unwrap()
         .unwrap();
@@ -527,7 +528,7 @@ async fn recovery_retry_restores_runtime_before_dns_bootstrap() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_util::task::AbortOnDropHandle;
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let dns_address = dns.local_addr().unwrap();
         let (observed, mut observations) = mpsc::unbounded_channel();
@@ -727,7 +728,7 @@ async fn repair_reload_restores_runtime_and_checks_underlay_before_publication()
     use std::sync::{Arc, atomic::Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.json");
         let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -880,7 +881,7 @@ async fn reconnect_uses_memory_and_cancels_current_and_draining_connections() {
         return;
     }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0).await.unwrap();
         let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let listen = reserved.local_addr().unwrap();
@@ -1019,7 +1020,7 @@ async fn validation_errors_preserve_io_kind_and_file_context() {
 #[tokio::test]
 async fn unchanged_tcp_socket_queues_connections_between_generations() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
         let attempt = || async {
@@ -1207,7 +1208,7 @@ async fn unix_listener_survives_handler_change_and_activation_rollback() -> io::
         Ok((metadata.dev(), metadata.ino(), metadata.mode()))
     }
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for reject in [false, true] {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("config.json");
@@ -1362,7 +1363,7 @@ async fn wireguard_region_rotation_preserves_live_flows_and_rolls_back() {
         );
         return;
     }
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         // Keep all three remote peers alive independently of the reloading client.
         let reservations = [(); 3].map(|_| std::net::UdpSocket::bind("0.0.0.0:0").unwrap());
         let ports = reservations
@@ -1496,7 +1497,7 @@ async fn wireguard_region_rotation_preserves_live_flows_and_rolls_back() {
 async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for shutdown in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("config.yaml");
@@ -1591,7 +1592,7 @@ async fn rejected_or_cancelled_activation_does_not_admit_candidate_dns_flows() {
 
 #[tokio::test]
 async fn activation_discards_candidate_identity_events_but_preserves_reload_events() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("config.yaml");
         let cert = directory.path().join("cert.pem");
@@ -1729,7 +1730,7 @@ async fn rejected_candidate_and_recovery_watches_exclude_managed_caches() {
         Some(&root),
     );
     // FSEvents can deliver fixture-creation events after watch registration.
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         std::fs::write(&config, "ready").unwrap();
         changes.recv().await.unwrap();
         while tokio::time::timeout(Duration::from_millis(100), watches.changed(&mut changes))
@@ -1746,7 +1747,7 @@ async fn rejected_candidate_and_recovery_watches_exclude_managed_caches() {
             .is_err()
     );
     std::fs::write(&config, "changed").unwrap();
-    tokio::time::timeout(Duration::from_secs(3), watches.changed(&mut changes))
+    tokio::time::timeout(HANG_LIMIT, watches.changed(&mut changes))
         .await
         .unwrap();
 }

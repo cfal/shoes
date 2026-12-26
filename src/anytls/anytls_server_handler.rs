@@ -211,8 +211,8 @@ mod tests {
     use super::*;
     use crate::address::Address;
     use crate::resolver::NativeResolver;
+    use shoes_test_support::HANG_LIMIT;
     use std::io::ErrorKind;
-    use std::time::Duration;
     use tokio::io::AsyncReadExt;
 
     fn compute_password_hash(password: &str) -> [u8; 32] {
@@ -241,14 +241,12 @@ mod tests {
             let (io, mut peer) = tokio::io::duplex(1024);
             let offered = if corrupt_index == 0 { 8 } else { 32 };
             peer.write_all(&auth[..offered]).await.unwrap();
-            let error = tokio::time::timeout(
-                Duration::from_secs(2),
-                handler(None).setup_server_stream(Box::new(io)),
-            )
-            .await
-            .expect("authentication waited for more bytes")
-            .err()
-            .expect("invalid credentials created a session");
+            let error =
+                tokio::time::timeout(HANG_LIMIT, handler(None).setup_server_stream(Box::new(io)))
+                    .await
+                    .expect("authentication waited for more bytes")
+                    .err()
+                    .expect("invalid credentials created a session");
             assert_eq!(error.kind(), ErrorKind::PermissionDenied);
         }
     }
@@ -271,18 +269,16 @@ mod tests {
 
         let (io, mut peer) = tokio::io::duplex(1024);
         peer.write_all(&auth).await.unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            handler(None).setup_server_stream(Box::new(io)),
-        )
-        .await
-        .expect("complete authentication stalled")
-        .unwrap();
+        let result =
+            tokio::time::timeout(HANG_LIMIT, handler(None).setup_server_stream(Box::new(io)))
+                .await
+                .expect("complete authentication stalled")
+                .unwrap();
         let TcpServerSetupResult::Session(session) = result else {
             panic!("valid credentials did not create a session");
         };
         drop(session);
-        let read = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut [0; 1]))
+        let read = tokio::time::timeout(HANG_LIMIT, peer.read(&mut [0; 1]))
             .await
             .expect("unpolled session retained the stream");
         assert_eq!(read.unwrap(), 0);
@@ -292,7 +288,7 @@ mod tests {
     async fn fallback_preserves_bytes_and_session_owns_both_connections() {
         for corrupt_index in [0, 8] {
             for start_session in [false, true] {
-                tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::time::timeout(HANG_LIMIT, async {
                     let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
                     let fallback = NetLocation::new(
                         Address::Ipv4(std::net::Ipv4Addr::LOCALHOST),
@@ -344,7 +340,7 @@ mod tests {
 
     #[tokio::test]
     async fn authentication_accepts_full_u16_padding_with_fragmented_input() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let (io, mut peer) = tokio::io::duplex(127);
             let sending = tokio::spawn(async move {
                 peer.write_all(&compute_password_hash("secret123"))
@@ -373,6 +369,7 @@ mod decoy_tests {
     use super::*;
     use crate::address::Address;
     use crate::vless::vless_server_handler::VlessTcpServerHandler;
+    use shoes_test_support::HANG_LIMIT;
     use std::net::SocketAddr;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpSocket;
@@ -423,7 +420,7 @@ mod decoy_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn fallback_splices_after_prefix_and_keeps_reverse_half_open() {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             for vless in [true, false] {
                 let inbound = bound().listen(1).unwrap();
                 let outbound = bound().listen(1).unwrap();
@@ -516,7 +513,7 @@ mod decoy_tests {
                 assert_eq!(bytes, FLIGHT);
                 Ok::<_, std::io::Error>(())
             };
-            timeout(Duration::from_secs(4), async {
+            timeout(HANG_LIMIT, async {
                 tokio::try_join!(setup(vless, addresses, Duration::from_secs(2)), receive)
             })
             .await
@@ -538,7 +535,7 @@ mod decoy_tests {
         while let Ok(connection) = timeout(Duration::from_millis(100), second.accept()).await {
             let (mut stream, _) = connection.unwrap();
             let mut byte = [0];
-            let count = timeout(Duration::from_secs(2), stream.read(&mut byte))
+            let count = timeout(HANG_LIMIT, stream.read(&mut byte))
                 .await
                 .unwrap()
                 .unwrap();

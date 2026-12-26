@@ -5,6 +5,7 @@ use super::*;
 use crate::vless::encryption::{
     ClientEncryption, EncryptionStream, ServerEncryption, tests::fixture_pair,
 };
+use shoes_test_support::HANG_LIMIT;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     time::{Duration, timeout},
@@ -18,7 +19,7 @@ async fn pair(
     resumed: bool,
 ) -> (NativeVision, NativeVision) {
     let (a, b) = tokio::io::duplex(65536);
-    let (a, b) = timeout(Duration::from_secs(3), async {
+    let (a, b) = timeout(HANG_LIMIT, async {
         tokio::join!(
             async {
                 let mut stream = client.handshake(a).await?;

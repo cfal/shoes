@@ -404,6 +404,7 @@ mod ntp_tests;
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixDatagram;
     use std::sync::atomic::AtomicUsize;
@@ -538,7 +539,7 @@ mod tests {
             old_fd.as_raw_fd(),
         );
         let (old_running, old_task) = start_test_service(old_config, old_protector);
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_rx.recv_timeout(HANG_LIMIT).unwrap();
         let started = Instant::now();
         stop_service();
         assert!(started.elapsed() >= Duration::from_secs(9));
@@ -559,7 +560,7 @@ mod tests {
         let (new_running, _) = start_test_service(config, protector);
         crate::tun::protect_socket(-1).unwrap();
         release_tx.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + HANG_LIMIT;
         while !old_task.is_finished() {
             assert!(
                 Instant::now() < deadline,

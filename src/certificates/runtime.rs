@@ -414,6 +414,7 @@ async fn watch_files(source: &Source) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[test]
     fn deferred_binds_require_a_known_covering_proxy_binding() {
@@ -506,7 +507,7 @@ mod tests {
     async fn http_shutdown_allows_immediate_rebind_and_restart() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let directory = tempfile::tempdir().unwrap();
             let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let address = reserved.local_addr().unwrap();
@@ -578,7 +579,7 @@ mod tests {
             second.signing_key.serialize_pem(),
         )
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while validated.certificates[0].current().unwrap().cert[0] != *second.cert.der() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -600,7 +601,7 @@ mod tests {
     #[cfg(unix)]
     async fn file_watches_follow_symlink_replacement_and_release_on_stop() {
         use std::os::unix::fs::symlink;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let dir = tempfile::tempdir().unwrap();
             let a = dir.path().join("a");
             let b = dir.path().join("b");
@@ -625,7 +626,7 @@ mod tests {
             symlink(&b, dir.path().join("next")).unwrap();
             std::fs::rename(dir.path().join("next"), &current).unwrap();
             let source = &validated.certificates[0];
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 while source.current().unwrap().cert[0] != *second.cert.der() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -642,7 +643,7 @@ mod tests {
             assert!(Arc::ptr_eq(&source.current().unwrap(), &unchanged));
             std::fs::write(b.join("new.key"), first.signing_key.serialize_pem()).unwrap();
             std::fs::rename(b.join("new.key"), b.join("key.pem")).unwrap();
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 while source.current().unwrap().cert[0] != *first.cert.der() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -704,7 +705,7 @@ mod tests {
 
     #[tokio::test]
     async fn acme_preparation_rollback_and_storage_handoff() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let directory = tempfile::tempdir().unwrap();
             let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = reserved.local_addr().unwrap();

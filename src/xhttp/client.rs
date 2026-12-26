@@ -1055,12 +1055,11 @@ mod tests {
     use super::*;
     use rustls::NamedGroup;
     use serde_json::json;
+    use shoes_test_support::HANG_LIMIT;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     async fn uploader_case(case: impl Future<Output = ()>) {
-        tokio::time::timeout(Duration::from_secs(10), case)
-            .await
-            .unwrap();
+        tokio::time::timeout(HANG_LIMIT, case).await.unwrap();
     }
 
     #[tokio::test]
@@ -1213,7 +1212,7 @@ mod tests {
 
     #[tokio::test]
     async fn completed_download_failure_keeps_separate_stream_up_upload_alive() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
             let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
             let fail = tokio_util::sync::CancellationToken::new();
@@ -1302,7 +1301,7 @@ mod tests {
     #[tokio::test]
     async fn failed_h2_carrier_releases_slots_even_when_download_pipe_is_full() {
         for (buffer_limit, end_stream) in [(16384, false), (262144, false), (262144, true)] {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
                 let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
                 let fail = tokio_util::sync::CancellationToken::new();
@@ -1574,7 +1573,7 @@ mod tests {
 
     #[tokio::test]
     async fn h3_retired_packet_lane_releases_its_slot_before_replacement() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let mut endpoints = Vec::new();
             let mut carriers = std::collections::VecDeque::new();
             let peer = Tasks::new();

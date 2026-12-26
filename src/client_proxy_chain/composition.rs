@@ -554,6 +554,7 @@ impl Node {
 mod tests {
     use super::*;
     use serde_json::json;
+    use shoes_test_support::HANG_LIMIT;
 
     fn build(
         mut config: serde_json::Value,
@@ -924,7 +925,7 @@ mod tests {
             assert_eq!(greeting, [5, 1, 0]);
             stream.shutdown().await.unwrap();
         };
-        let (_, result) = timeout(Duration::from_secs(5), async {
+        let (_, result) = timeout(HANG_LIMIT, async {
             tokio::join!(peer, chain.connect_tcp(target.into(), &resolver))
         })
         .await
@@ -1032,7 +1033,7 @@ mod tests {
         use std::time::Duration;
         use tokio::time::Instant;
 
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for activity in ["tcp", "udp", "carrier"] {
                 let (chain, catalog) = build(json!([
                     {"client_group":"inner", "type":"url-test", "url":"http://probe.invalid/", "interval":10,
@@ -1358,7 +1359,7 @@ mod tests {
     async fn pinned_chain_keeps_connectors_after_composition_is_dropped() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
             let (chain, _) = build(
                 json!([{"client_group":"out", "type":"selector", "client_chains":[

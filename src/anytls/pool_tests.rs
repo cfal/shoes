@@ -10,6 +10,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
+use shoes_test_support::HANG_LIMIT;
 use std::{
     io,
     pin::Pin,
@@ -102,7 +103,7 @@ async fn connect<D: CarrierDialer + 'static>(
     dialer: &Arc<D>,
 ) -> Box<dyn AsyncStream> {
     handler
-        .connect_client_tcp(transport(dialer).into(), target())
+        .connect_client_tcp(transport(dialer), target())
         .await
         .unwrap()
         .client_stream
@@ -125,7 +126,7 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Peer<T> {
         }
     }
     async fn frame(&mut self) -> Frame {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             loop {
                 if let Some(frame) = FrameCodec::decode(&mut self.buffer).unwrap() {
                     return frame;
@@ -215,7 +216,7 @@ async fn transport_wrappers_run_in_order_only_on_pool_miss() {
     assert!(order.lock().is_empty());
     assert_eq!(dialer.calls.load(Ordering::Relaxed), 0);
     let stream = handler
-        .connect_client_tcp(transport.into(), target())
+        .connect_client_tcp(transport, target())
         .await
         .unwrap();
     let mut peer = Peer::new(peers.recv().await.unwrap()).await;
@@ -224,13 +225,7 @@ async fn transport_wrappers_run_in_order_only_on_pool_miss() {
     drop(stream);
     assert_eq!(peer.frame().await.cmd, Command::Fin);
     let _next = handler
-        .connect_client_tcp(
-            crate::tcp::tcp_handler::TcpTransport::Deferred {
-                matches: &|key| key == dialer.route_key().0,
-                build: &|| panic!("warm checkout built a transport"),
-            },
-            target(),
-        )
+        .connect_client_tcp(wrapped_transport(), target())
         .await
         .unwrap();
     peer.opened(2).await;
@@ -250,7 +245,7 @@ async fn invalid_destination_does_not_consume_an_idle_session() {
     let invalid: ResolvedLocation =
         NetLocation::new(crate::address::Address::Hostname("x".repeat(256)), 443).into();
     let tcp_error = handler
-        .connect_client_tcp(transport(&dialer).into(), invalid.clone())
+        .connect_client_tcp(transport(&dialer), invalid.clone())
         .await
         .err()
         .unwrap();
@@ -288,7 +283,7 @@ impl std::task::Wake for WakeCount {
 async fn attachment_after_writer_disposal_returns_exactly_one_lease() {
     use super::{anytls_client_pool::SessionPool, anytls_client_session::AnyTlsClientSession};
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let pool = SessionPool::new(PoolOptions::default());
         let (dialer, mut peers) = dialer(1);
         let session = AnyTlsClientSession::new(
@@ -359,7 +354,7 @@ async fn retained_terminal_streams_release_cancelled_write_reservations() {
         for _ in 0..=queued {
             assert_eq!(peer.frame().await.cmd, Command::Psh);
         }
-        stream = tokio::time::timeout(Duration::from_secs(1), connect(&handler, &dialer))
+        stream = tokio::time::timeout(HANG_LIMIT, connect(&handler, &dialer))
             .await
             .expect("completed handles exhausted the shared queue permits");
     }
@@ -510,7 +505,7 @@ fn terminal_completion_disposes_stale_waker_outside_lifecycle_lock() {
     });
     assert!(
         !matches!(
-            completed.recv_timeout(Duration::from_secs(5)),
+            completed.recv_timeout(HANG_LIMIT),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         ),
         "stale flush waker disposal re-entered the lifecycle lock"
@@ -627,7 +622,7 @@ async fn terminal_uot_shutdown_does_not_flush_a_new_lease() {
     next.write_all(&[7; 32000]).await.unwrap();
     settle().await;
     let mut udp = VlessMessageStream::new(stream);
-    tokio::time::timeout(Duration::from_secs(1), udp.shutdown_message())
+    tokio::time::timeout(HANG_LIMIT, udp.shutdown_message())
         .await
         .expect("terminal UoT shutdown waited on a different lease")
         .unwrap();
@@ -639,7 +634,7 @@ async fn peer_fin_preserves_buffered_response_during_a_relay_upload() {
     use std::future::Future;
     use std::task::{Context, Waker};
 
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let handler = handler(PoolOptions::default());
         let (dialer, mut peers) = dialer(1);
         let mut stream = connect(&handler, &dialer).await;
@@ -774,7 +769,7 @@ async fn warm_v2_uot_header_precedes_ack_and_pool_is_shared_with_tcp() {
     drop(stream);
     assert_eq!(peer.frame().await.cmd, Command::Fin);
     let mut udp = tokio::time::timeout(
-        Duration::from_secs(1),
+        HANG_LIMIT,
         handler.connect_client_udp(transport(&dialer), target()),
     )
     .await
@@ -1106,7 +1101,7 @@ async fn disable_reuse_and_closed_idle_require_fresh_dials() {
         let mut peer = peers.recv().await.unwrap();
         drop(stream);
         if disabled {
-            tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut Vec::new()))
+            tokio::time::timeout(HANG_LIMIT, peer.read_to_end(&mut Vec::new()))
                 .await
                 .expect("disabled reuse must close a live carrier")
                 .unwrap();
@@ -1282,7 +1277,7 @@ async fn chains_reuse_tls_once_per_selected_prefix_for_tcp_and_udp() {
                 vec![],
             )
         };
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for _ in 0..4 {
                 let mut stream = chain
                     .connect_tcp(target(), &resolver)
@@ -1331,7 +1326,7 @@ async fn dropping_chained_idle_pools_closes_every_carrier() {
         tcp_factory::proxy_connector_impl::ProxyConnectorImpl,
     };
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for two_hops in [false, true] {
             let resolver: Arc<dyn crate::resolver::Resolver> =
                 Arc::new(crate::resolver::NativeResolver::new());
@@ -1471,7 +1466,7 @@ async fn check_negotiated_padding(stop: &str) {
 
 #[tokio::test]
 async fn negotiated_padding_updates_live_writers_without_resetting_counters() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let handler = AnyTlsClientHandler::with_options(
             "test".into(),
             Arc::new(PaddingFactory::new(b"stop=100\n0=0-0").unwrap()),

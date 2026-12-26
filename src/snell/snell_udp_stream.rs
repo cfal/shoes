@@ -450,8 +450,9 @@ mod tests {
 
     use crate::shadowsocks::{DefaultKey, ShadowsocksStream, ShadowsocksStreamType};
     use futures::future::poll_fn;
+    use shoes_test_support::HANG_LIMIT;
     use std::sync::Arc;
-    use tokio::time::{Duration, timeout};
+    use tokio::time::timeout;
 
     fn encrypted(io: tokio::io::DuplexStream) -> ShadowsocksStream {
         ShadowsocksStream::new(
@@ -499,7 +500,7 @@ mod tests {
                 }
             }
         };
-        timeout(Duration::from_secs(3), async {
+        timeout(HANG_LIMIT, async {
             tokio::join!(send, receive);
         })
         .await
@@ -539,7 +540,7 @@ mod tests {
                 }
             }
         };
-        timeout(Duration::from_secs(3), async {
+        timeout(HANG_LIMIT, async {
             tokio::join!(send, receive);
         })
         .await

@@ -51,15 +51,13 @@ pub trait ProxyConnector: Send + Sync + Debug {
         false
     }
 
-    /// Connects through the hops before this one. `matches` tells whether a pooled session's
-    /// route is this prefix, and `dial` builds the dialer for a new connection over it.
-    async fn connect_tcp_with_prefix(
+    /// Connects through the hops before this one, which `dialer` reaches.
+    async fn connect_tcp_with_dialer(
         &self,
-        _matches: &(dyn for<'k> Fn(&'k [usize]) -> bool + Sync),
-        dial: &(dyn Fn() -> Arc<dyn CarrierDialer> + Sync),
+        dialer: Arc<dyn CarrierDialer>,
         target: &ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
-        self.setup_tcp_stream(dial().open_stream().await?, target)
+        self.setup_tcp_stream(dialer.open_stream().await?, target)
             .await
     }
 

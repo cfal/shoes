@@ -3,6 +3,7 @@ use std::{io, net::SocketAddr, time::Duration};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use shoes_test_support::{
+    HANG_LIMIT,
     certs::generate_test_cert_files,
     port_helper::PortHelper,
     process::{ProcessGuard, start_mihomo_server_with_env, start_singbox_server},
@@ -435,7 +436,7 @@ async fn run_case(
                 let data: Vec<_> = (0..size).map(|i| (i * 131 + 255) as u8).collect();
                 let mut response = vec![0; data.len()];
                 let (mut read, mut write) = stream.split();
-                tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::time::timeout(HANG_LIMIT, async {
                     tokio::try_join!(write.write_all(&data), read.read_exact(&mut response))
                 })
                 .await
@@ -458,10 +459,9 @@ async fn run_case(
         let association = Socks5UdpAssociation::connect("127.0.0.1", socks_port).await?;
         let target = ([127, 0, 0, 1], udp.local_addr().port()).into();
         for data in [b"first UDP\0\xff".as_slice(), &[0xa5; 4096]] {
-            let response =
-                tokio::time::timeout(Duration::from_secs(10), association.send_to(target, data))
-                    .await
-                    .map_err(|_| io::Error::other("UDP echo timed out"))??;
+            let response = tokio::time::timeout(HANG_LIMIT, association.send_to(target, data))
+                .await
+                .map_err(|_| io::Error::other("UDP echo timed out"))??;
             assert_eq!(response, data);
         }
         if !tls {
@@ -512,7 +512,7 @@ async fn vless_mixed_configuration_accepts_plain_and_automatic_but_rejects_other
                 eprintln!(
                     "WS mixed configuration: tls={tls}, header={header:?}, client_enabled={client_enabled}"
                 );
-                tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::time::timeout(HANG_LIMIT, async {
                     let mut ports = PortHelper::new();
                     let (_, server_port) = ports.get_localhost_listener_port();
                     let (cert, key) = generate_test_cert_files()?;
@@ -557,7 +557,7 @@ async fn vless_mixed_configuration_accepts_plain_and_automatic_but_rejects_other
                     let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
                     let target: SocketAddr = ([127, 0, 0, 1], echo.local_addr().port()).into();
                     let socks = ([127, 0, 0, 1], socks_port).into();
-                    let result = tokio::time::timeout(Duration::from_secs(5), async {
+                    let result = tokio::time::timeout(HANG_LIMIT, async {
                         let mut stream = xray::connect(socks, target).await?;
                         stream.write_all(b"mixed enablement").await?;
                         let mut response = [0; 16];

@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use crate::address::ResolvedLocation;
 use crate::async_stream::AsyncStream;
 use crate::tcp::carrier_dialer::CarrierDialer;
-use crate::tcp::tcp_handler::{TcpClientHandler, TcpClientSetupResult, TcpTransport};
+use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupResult};
 
 use super::naive_client_session::NaiveClientSession;
 
@@ -69,7 +69,7 @@ impl TcpClientHandler for NaiveProxyTcpClientHandler {
 
     async fn connect_client_tcp(
         &self,
-        transport: TcpTransport<'_>,
+        transport: ClientTransport<'_>,
         target: ResolvedLocation,
     ) -> io::Result<TcpClientSetupResult> {
         let session = self.session_for(transport).await?;
@@ -116,15 +116,11 @@ impl NaiveProxyTcpClientHandler {
             early_data: None,
         })
     }
-    async fn session_for<'a>(
-        &self,
-        transport: impl Into<TcpTransport<'a>>,
-    ) -> io::Result<NaiveClientSession> {
-        let transport = transport.into();
+    async fn session_for(&self, transport: ClientTransport<'_>) -> io::Result<NaiveClientSession> {
         let cached = {
             let mut sessions = self.sessions.lock();
             let index = sessions.iter().position(|cached| {
-                transport.matches(&cached.route.route_key().0) && cached.session.is_ready()
+                cached.route.route_key() == transport.route.route_key() && cached.session.is_ready()
             });
             index.map(|index| {
                 let session = sessions[index].session.clone();
@@ -142,7 +138,6 @@ impl NaiveProxyTcpClientHandler {
 
         // Dialing stays outside the lock so a stalled prefix cannot block others.
         // Each cold flow uses its own transport, even if another flow publishes first.
-        let transport = transport.build();
         let session = NaiveClientSession::new(transport.open.await?).await?;
         let mut retired = Vec::new();
         {
@@ -169,7 +164,7 @@ impl NaiveProxyTcpClientHandler {
 mod tests {
     use super::*;
     use crate::tcp::carrier_dialer::RouteKey;
-    use crate::tcp::tcp_handler::ClientTransport;
+    use shoes_test_support::HANG_LIMIT;
     use std::time::Duration;
 
     #[derive(Debug)]
@@ -217,15 +212,7 @@ mod tests {
         }
         assert_eq!(handler.sessions.lock().len(), 16);
         assert!(
-            sessions[0].same_generation(
-                &handler
-                    .session_for(TcpTransport::Deferred {
-                        matches: &|key| key == [0],
-                        build: &|| panic!("warm acquisition built a transport")
-                    })
-                    .await
-                    .unwrap()
-            )
+            sessions[0].same_generation(&handler.session_for(transport(0, None)).await.unwrap())
         );
         let (client, peer) = tokio::io::duplex(8192);
         peers.push(peer);
@@ -292,7 +279,7 @@ mod tests {
         }
         drop(peers[4].take());
         drop(peers[15].take());
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while sessions[4].is_ready() || sessions[15].is_ready() {
                 tokio::task::yield_now().await;
             }
@@ -350,7 +337,7 @@ mod tests {
         let route = transport(0, Some(client));
         let weak = Arc::downgrade(&route.route);
         let mut stream = handler
-            .connect_client_tcp(route.into(), target())
+            .connect_client_tcp(route, target())
             .await
             .unwrap()
             .client_stream;
@@ -364,7 +351,7 @@ mod tests {
                 .unwrap();
         }
         assert!(weak.upgrade().is_none());
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             stream.write_all(b"after eviction").await.unwrap();
             stream.shutdown().await.unwrap();
             let mut echoed = Vec::new();
@@ -396,7 +383,7 @@ mod tests {
             _ = starting => {},
             _ = &mut opening => panic!("B should remain pending"),
         }
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let warm = handler.session_for(transport(1, None)).await.unwrap();
             assert!(first.same_generation(&warm));
             let (c, _peer_c) = tokio::io::duplex(8192);
@@ -441,9 +428,7 @@ mod tests {
             let target = crate::address::NetLocation::from_str("example.com:443", None)
                 .unwrap()
                 .into();
-            opener
-                .connect_client_tcp(transport(1, None).into(), target)
-                .await
+            opener.connect_client_tcp(transport(1, None), target).await
         });
         arrival.await.unwrap();
         assert!(handler.sessions.try_lock().is_some());
@@ -527,14 +512,14 @@ mod tests {
         let handler = NaiveProxyTcpClientHandler::new("user", "pass", false);
         let target = crate::address::NetLocation::from_str("example.com:443", None).unwrap();
         let mut stream = handler
-            .connect_client_tcp(transport(1, Some(client)).into(), target.clone().into())
+            .connect_client_tcp(transport(1, Some(client)), target.clone().into())
             .await
             .unwrap()
             .client_stream;
         stream.write_all(b"warmup").await.unwrap();
         stream.read_to_end(&mut Vec::new()).await.unwrap();
         let result = handler
-            .connect_client_tcp(transport(1, None).into(), target.into())
+            .connect_client_tcp(transport(1, None), target.into())
             .await;
         assert!(result.is_err());
         assert!(handler.sessions.lock().is_empty());
@@ -542,7 +527,7 @@ mod tests {
         stream.flush().await.unwrap();
         stream.shutdown().await.unwrap();
         drop(stream);
-        let tail = tokio::time::timeout(std::time::Duration::from_secs(1), peer)
+        let tail = tokio::time::timeout(HANG_LIMIT, peer)
             .await
             .unwrap()
             .unwrap();
@@ -558,7 +543,7 @@ mod tests {
             .await
             .unwrap();
         drop(peer);
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while first.is_ready() {
                 tokio::task::yield_now().await;
             }
@@ -696,7 +681,7 @@ mod tests {
                 while connection.accept().await.is_some() {}
             });
             let result = tokio::time::timeout(
-                Duration::from_secs(1),
+                HANG_LIMIT,
                 handler.setup_client_tcp_stream(Box::new(b), target()),
             )
             .await

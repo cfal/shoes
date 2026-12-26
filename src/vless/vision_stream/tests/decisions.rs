@@ -1,7 +1,8 @@
 use super::*;
 use crate::vless::vision_pad::pad_with_uuid_and_command;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use tokio::time::{Duration, timeout};
+use tokio::time::timeout;
 
 type LegacyVision = VisionStream<CryptoTlsStream<DuplexStream>>;
 
@@ -100,7 +101,7 @@ async fn large_unknown_prefix_writes_drain_before_immediate_shutdown() {
         let (mut client, mut server) = pair(backend).await;
         let payload = vec![42; 150000];
         let expected = payload.clone();
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let writer = tokio::spawn(async move {
                 client.write_all(&payload).await.unwrap();
                 client.shutdown().await.unwrap();
@@ -120,7 +121,7 @@ pub(super) async fn transfer<S: VisionTransport>(
     receiver: &mut VisionStream<S>,
     data: &[u8],
 ) {
-    timeout(Duration::from_secs(2), async {
+    timeout(HANG_LIMIT, async {
         sender.write_all(data).await.unwrap();
         sender.flush().await.unwrap();
         let mut received = vec![0; data.len()];
@@ -346,7 +347,7 @@ async fn legacy_server_hello_write_splits_preserve_the_decision() {
                 server.write_all(&hello[split..]).await.unwrap();
                 server.flush().await.unwrap();
                 let mut received = vec![0; hello.len()];
-                timeout(Duration::from_secs(2), client.read_exact(&mut received))
+                timeout(HANG_LIMIT, client.read_exact(&mut received))
                     .await
                     .unwrap()
                     .unwrap();
@@ -389,7 +390,7 @@ async fn legacy_server_hello_across_incoming_vision_frames_preserves_the_decisio
                     padded.extend_from_slice(fragment);
                     wire.write_all(&encrypt(&mut peer, &padded)).await.unwrap();
                     let mut received = vec![0; fragment.len()];
-                    timeout(Duration::from_secs(2), client.read_exact(&mut received))
+                    timeout(HANG_LIMIT, client.read_exact(&mut received))
                         .await
                         .unwrap()
                         .unwrap();
@@ -488,7 +489,7 @@ async fn legacy_application_splits_and_coalesced_tail_preserve_the_decision() {
                     sender.write_all(&rest).await.unwrap();
                     sender.flush().await.unwrap();
                     let mut received = vec![0; APPLICATION.len() + tail.len()];
-                    timeout(Duration::from_secs(2), receiver.read_exact(&mut received))
+                    timeout(HANG_LIMIT, receiver.read_exact(&mut received))
                         .await
                         .unwrap()
                         .unwrap();

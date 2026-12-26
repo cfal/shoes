@@ -17,7 +17,7 @@ use crate::socks_handler::read_location_direct;
 use crate::special_destination::{
     SpecialDestinationAction as Action, SpecialDestinationProtocol, special_destination_action,
 };
-use crate::tcp::relay::{Interrupted, send_initial, send_prefix};
+use crate::tcp::relay::{send_initial, send_prefix};
 use crate::uot::UotV1ServerStream;
 use crate::vless::VlessMessageStream;
 use bytes::{Bytes, BytesMut};
@@ -657,24 +657,14 @@ impl AnyTlsSession {
                     if let Some(data) = client_result.early_data {
                         crate::control::tracked_stream::during_flow(
                             flow.as_deref(),
-                            setup_timeout(send_initial(
-                                Interrupted::Retry,
-                                &mut stream,
-                                None,
-                                Some(data),
-                                false,
-                            )),
+                            setup_timeout(send_initial(&mut stream, None, Some(data), false)),
                         )
                         .await?;
                     }
                     if !routed.prefix.is_empty() {
                         crate::control::tracked_stream::during_flow(
                             flow.as_deref(),
-                            setup_timeout(send_prefix(
-                                Interrupted::Retry,
-                                &mut client_stream,
-                                &routed.prefix,
-                            )),
+                            setup_timeout(send_prefix(&mut client_stream, &routed.prefix)),
                         )
                         .await?;
                     }

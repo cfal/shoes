@@ -8,6 +8,7 @@ use std::sync::{
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::async_stream::test_streams::FlushGatedStream;
@@ -113,7 +114,7 @@ impl AsyncWrite for Script {
 }
 
 pub(crate) async fn bounded(f: impl Future<Output = io::Result<()>>) {
-    tokio::time::timeout(Duration::from_secs(20), f)
+    tokio::time::timeout(HANG_LIMIT, f)
         .await
         .expect("stream stalled")
         .unwrap()

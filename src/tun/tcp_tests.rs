@@ -2,6 +2,7 @@ use super::*;
 use crate::tcp_factory::tcp_client_handler_factory::create_test_selector;
 use etherparse::PacketBuilder;
 use futures::FutureExt;
+use shoes_test_support::HANG_LIMIT;
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixDatagram;
@@ -67,7 +68,7 @@ async fn raw_fd_tcp_sniffs_http_and_replays_through_packet_ingress() {
     let (shutdown, shutdown_rx) = oneshot::channel();
     wire.send(&packet(100, None, false, &[])).await.unwrap();
     let server = tokio::spawn(run_tun_server(config, selector, resolver, shutdown_rx));
-    let outcome = AssertUnwindSafe(timeout(Duration::from_secs(10), async {
+    let outcome = AssertUnwindSafe(timeout(HANG_LIMIT, async {
         let payload = crate::sniff::tests::http_request();
         let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
         let upstream = async {
@@ -131,7 +132,7 @@ async fn raw_fd_tcp_sniffs_http_and_replays_through_packet_ingress() {
     .catch_unwind()
     .await;
     let _ = shutdown.send(());
-    timeout(Duration::from_secs(10), server)
+    timeout(HANG_LIMIT, server)
         .await
         .expect("TUN shutdown stalled")
         .unwrap()
@@ -175,7 +176,7 @@ fn is_reset(bytes: &[u8]) -> bool {
 
 #[tokio::test]
 async fn relay_tests_wireguard_stack_resets_on_upstream_error() {
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         let (selector, resolver, exit) = reset_upstream().await;
         let mut stack = crate::ip_stack::driver::PacketStack::new(
             vec!["10.23.0.1".parse().unwrap()],
@@ -227,7 +228,7 @@ async fn relay_tests_raw_tun_resets_on_upstream_error() {
         .packet_information(false);
     let (shutdown, rx) = oneshot::channel();
     let server = tokio::spawn(run_tun_server(config, selector, resolver, rx));
-    let result = timeout(Duration::from_secs(5), async {
+    let result = timeout(HANG_LIMIT, async {
         wire.send(&packet(100, None, false, &[])).await.unwrap();
         let mut bytes = [0; 2048];
         let n = wire.recv(&mut bytes).await.unwrap();
@@ -248,10 +249,6 @@ async fn relay_tests_raw_tun_resets_on_upstream_error() {
     })
     .await;
     let _ = shutdown.send(());
-    timeout(Duration::from_secs(5), server)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    timeout(HANG_LIMIT, server).await.unwrap().unwrap().unwrap();
     result.unwrap();
 }

@@ -386,11 +386,12 @@ mod tests {
     use crate::control::flows::{FlowContext, FlowInfo};
     use crate::control::runtime::ControlService;
     use futures::FutureExt;
+    use shoes_test_support::HANG_LIMIT;
 
     #[tokio::test]
     async fn connection_notes_reach_http_and_websocket_snapshots() {
         use crate::control::connection_notes::Phase;
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for enabled in [false, true] {
                 let config = crate::config::ControlConfig {
                     listeners: vec![
@@ -583,7 +584,7 @@ mod tests {
     async fn oversized_snapshot_closes_websocket_with_size_reason() {
         let error = json_bytes(&"x".repeat(32 * 1024 * 1024)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let service = ControlService::new(Default::default()).unwrap();
             let (sender, samples) = watch::channel(Sample::initial());
             let state = Arc::new(ApiState {

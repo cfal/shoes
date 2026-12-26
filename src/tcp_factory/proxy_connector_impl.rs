@@ -15,9 +15,7 @@ use crate::config::ResolvedClientConfig;
 use crate::resolver::Resolver;
 use crate::tcp::carrier_dialer::CarrierDialer;
 use crate::tcp::proxy_connector::ProxyConnector;
-use crate::tcp::tcp_handler::{
-    ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpTransport,
-};
+use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupResult};
 
 pub(crate) fn create_proxy_connector(
     config: ResolvedClientConfig,
@@ -106,21 +104,13 @@ impl ProxyConnector for ProxyConnectorImpl {
         self.xhttp.is_some() || self.client_handler.has_session_pool()
     }
 
-    async fn connect_tcp_with_prefix(
+    async fn connect_tcp_with_dialer(
         &self,
-        matches: &(dyn for<'k> Fn(&'k [usize]) -> bool + Sync),
-        dial: &(dyn Fn() -> Arc<dyn CarrierDialer> + Sync),
+        dialer: Arc<dyn CarrierDialer>,
         target: &ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
-        let build = || self.client_transport(dial());
         self.client_handler
-            .connect_client_tcp(
-                TcpTransport::Deferred {
-                    matches,
-                    build: &build,
-                },
-                target.clone(),
-            )
+            .connect_client_tcp(self.client_transport(dialer), target.clone())
             .await
     }
 
@@ -189,6 +179,7 @@ mod tests {
     use crate::config::ResolvedClientProxyConfig;
     use crate::resolver::NativeResolver;
     use crate::tcp::carrier_dialer::RouteKey;
+    use shoes_test_support::HANG_LIMIT;
     use std::net::{IpAddr, Ipv4Addr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -237,10 +228,10 @@ mod tests {
 
         async fn connect_client_tcp(
             &self,
-            transport: TcpTransport<'_>,
+            transport: ClientTransport<'_>,
             _: ResolvedLocation,
         ) -> std::io::Result<TcpClientSetupResult> {
-            self.probe(transport.build()).await?;
+            self.probe(transport).await?;
             Err(std::io::Error::other("TCP pool reached"))
         }
 
@@ -271,7 +262,7 @@ mod tests {
             .into();
         assert_eq!(
             connector
-                .connect_tcp_with_prefix(&|key| key == [1], &|| dialer.clone(), &target)
+                .connect_tcp_with_dialer(dialer.clone(), &target)
                 .await
                 .err()
                 .unwrap()
@@ -368,7 +359,7 @@ mod tests {
     async fn every_wrapper_wraps_the_transport_on_pool_misses() {
         for udp in [false, true] {
             for (name, handler) in wrapper_handlers(true) {
-                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::time::timeout(HANG_LIMIT, async {
                     let (client, mut peer) = tokio::io::duplex(4096);
                     let transport = ClientTransport {
                         route: Arc::new(UnopenedDialer(RouteKey(vec![1]))),
@@ -381,7 +372,7 @@ mod tests {
                         if udp {
                             let _ = handler.connect_client_udp(transport, target).await;
                         } else {
-                            let _ = handler.connect_client_tcp(transport.into(), target).await;
+                            let _ = handler.connect_client_tcp(transport, target).await;
                         }
                     };
                     let inspect = async {
@@ -452,17 +443,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn warm_connect_skips_dialer_construction() {
+    async fn warm_connect_does_not_open_the_dialer() {
         use crate::http_handler::{HttpTcpClientHandler, h2_tests::marker_carrier};
         #[derive(Debug)]
-        struct Marker(RouteKey);
+        struct Marker {
+            key: RouteKey,
+            opened: Arc<std::sync::atomic::AtomicBool>,
+        }
         #[async_trait]
         impl CarrierDialer for Marker {
             fn route_key(&self) -> &RouteKey {
-                &self.0
+                &self.key
             }
             async fn open_stream(&self) -> std::io::Result<Box<dyn AsyncStream>> {
-                Ok(Box::new(marker_carrier(10, self.0.0[0] as u8, false).0))
+                self.opened
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(Box::new(marker_carrier(10, self.key.0[0] as u8, false).0))
             }
         }
         let proxy = ProxyConnectorImpl {
@@ -478,17 +474,16 @@ mod tests {
             .unwrap()
             .into();
         let request = async |id: usize, cold: bool| {
-            let built = std::sync::atomic::AtomicBool::new(false);
-            let build = || -> Arc<dyn CarrierDialer> {
-                built.store(true, std::sync::atomic::Ordering::Relaxed);
-                assert!(cold, "built dialer on hit for route {id}");
-                Arc::new(Marker(RouteKey(vec![id])))
-            };
+            let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let dialer = Arc::new(Marker {
+                key: RouteKey(vec![id]),
+                opened: opened.clone(),
+            });
             let mut tunnel = proxy
-                .connect_tcp_with_prefix(&|key| key == [id], &build, &target)
+                .connect_tcp_with_dialer(dialer, &target)
                 .await
                 .unwrap();
-            assert_eq!(built.load(std::sync::atomic::Ordering::Relaxed), cold);
+            assert_eq!(opened.load(std::sync::atomic::Ordering::Relaxed), cold);
             assert_eq!(tunnel.client_stream.read_u8().await.unwrap(), id as u8);
         };
         for id in 1..=16 {
@@ -644,7 +639,7 @@ mod tests {
                     });
                 }
             });
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 for port in [80u8, 81] {
                     let target =
                         NetLocation::from_str(&format!("example.com:{port}"), None).unwrap();
@@ -815,7 +810,7 @@ mod tests {
             });
         }
         let chain = ClientProxyChain::new(entries, vec![]);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for (index, payload) in [b"cold request".as_slice(), b"warm request"]
                 .into_iter()
                 .enumerate()

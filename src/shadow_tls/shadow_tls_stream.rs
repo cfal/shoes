@@ -402,6 +402,7 @@ impl AsyncStream for ShadowTlsStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
@@ -538,7 +539,7 @@ mod tests {
 
     #[tokio::test]
     async fn buffered_payload_is_drained_before_alert_or_eof() {
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for alert in [false, true] {
                 for preread in [false, true] {
                     let (mut io, peer) = tokio::io::duplex(1024);
@@ -585,7 +586,7 @@ mod tests {
         client.write_all(b"hello").await.unwrap();
 
         let mut received = [0; 5];
-        tokio::time::timeout(Duration::from_secs(1), server.read_exact(&mut received))
+        tokio::time::timeout(HANG_LIMIT, server.read_exact(&mut received))
             .await
             .expect("frame was not sent")
             .unwrap();
@@ -604,7 +605,7 @@ mod tests {
         });
 
         let mut received = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), server.read_to_end(&mut received))
+        tokio::time::timeout(HANG_LIMIT, server.read_to_end(&mut received))
             .await
             .expect("transfer stalled")
             .unwrap();

@@ -1,6 +1,7 @@
 use super::*;
 use bytes::{BufMut, BytesMut};
 use futures::task::noop_waker;
+use shoes_test_support::HANG_LIMIT;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Mutex;
@@ -18,7 +19,7 @@ use crate::xudp::message_stream::MAX_XUDP_ROUTES;
 async fn protocol_blocks_are_not_destination_cached_and_active_flows_stay_pinned() {
     use crate::client_proxy_selector::{ConnectAction, ConnectRule};
     use crate::rules::{Compiler, Expression};
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for (allow_stun, session) in [(true, false), (false, false), (true, true), (false, true)] {
             let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
@@ -118,7 +119,7 @@ async fn protocol_blocks_are_not_destination_cached_and_active_flows_stay_pinned
 async fn oversized_xudp_packets_do_not_disable_the_router_destination() {
     use tokio::io::AsyncReadExt;
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let destination = NetLocation::from_str("127.0.0.1:443", None).unwrap();
         let source = PacketSource::default();
         let mut server = ServerStream::Targeted(Box::new(source.clone()));
@@ -250,7 +251,7 @@ async fn fake_unknown_and_blocked_routes_recover_without_poisoning_wire_cache() 
         b"first",
     );
     tokio::time::timeout(
-        Duration::from_secs(1),
+        HANG_LIMIT,
         futures::future::poll_fn(|cx| {
             router.poll_pending_creates(cx);
             if router.pending_creates.is_empty() {
@@ -276,7 +277,7 @@ async fn fake_unknown_and_blocked_routes_recover_without_poisoning_wire_cache() 
         .unwrap()
         .push_back((wire, b"pinned".to_vec()));
     tokio::time::timeout(
-        Duration::from_secs(1),
+        HANG_LIMIT,
         futures::future::poll_fn(|cx| {
             router.poll_outbound(cx, false);
             if router.remote_write_queue.is_empty() {
@@ -290,7 +291,7 @@ async fn fake_unknown_and_blocked_routes_recover_without_poisoning_wire_cache() 
     .unwrap();
     for expected in [b"first".as_slice(), b"pinned".as_slice()] {
         let mut bytes = [0; 32];
-        let (len, _) = tokio::time::timeout(Duration::from_secs(1), socket.recv_from(&mut bytes))
+        let (len, _) = tokio::time::timeout(HANG_LIMIT, socket.recv_from(&mut bytes))
             .await
             .unwrap()
             .unwrap();
@@ -307,7 +308,7 @@ async fn empty_router_finishes_on_peer_eof() {
     let selector = Arc::new(ClientProxySelector::new(Vec::new()));
     let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
     tokio::time::timeout(
-        Duration::from_secs(1),
+        HANG_LIMIT,
         UdpRouter::new(&mut server, selector, resolver, false),
     )
     .await
@@ -1376,7 +1377,7 @@ async fn xudp_isolates_direct_lookups_and_leaves_proxy_names_unresolved() {
     };
     tokio::select! {
         result = router => panic!("router stopped early: {result:?}"),
-        result = tokio::time::timeout(Duration::from_secs(5),exchange) => result.unwrap(),
+        result = tokio::time::timeout(HANG_LIMIT,exchange) => result.unwrap(),
     }
     let mut names = lookups.0.lock().unwrap().clone();
     names.sort();
