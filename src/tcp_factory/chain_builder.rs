@@ -201,7 +201,7 @@ mod tests {
     use crate::resolver::NativeResolver;
     use std::net::{IpAddr, Ipv4Addr};
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn socket_initialization_failure_is_returned() {
         let config: ResolvedClientConfig = crate::config::test_support::from_yaml("address: '127.0.0.1:443'\ntransport: quic\nbind_interface: shoes-missing-interface\nprotocol: {type: socks}\n").unwrap();

@@ -106,11 +106,16 @@ pub(in crate::config) fn resolve_client_config(
         )?;
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "fuchsia",
+        target_os = "linux",
+        target_os = "macos"
+    )))]
     if client_config.bind_interface.is_one() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "bind_interface is only available on Android, Fuchsia, or Linux.",
+            "bind_interface is only available on Android, Fuchsia, Linux, or macOS.",
         ));
     }
 

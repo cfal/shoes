@@ -590,7 +590,12 @@ fn conflicting_copies_reject_every_device_setting_without_disclosing_keys() {
         );
         assert!(!error.contains(&key(42)) && !error.contains(&key(99)));
     }
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "fuchsia",
+        target_os = "macos"
+    ))]
     {
         let mut second = client();
         second["bind_interface"] = json!("lo");
