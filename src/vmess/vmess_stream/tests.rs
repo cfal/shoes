@@ -194,15 +194,7 @@ async fn check_response_flushes(payload: &[u8]) {
                         capture.bytes_before_shutdown,
                         if payload.is_empty() { 0 } else { frame_start }
                     );
-                    if let Some(key) = &mut decoder.opening_key {
-                        let mut eof_tag =
-                            capture.data[frame_start + 2..frame_end - padding_len].to_vec();
-                        assert!(
-                            key.open_in_place(Aad::empty(), &mut eof_tag)
-                                .unwrap()
-                                .is_empty()
-                        );
-                    }
+                    assert!(decoder.is_eof);
                 }
                 frame_start = frame_end;
             }

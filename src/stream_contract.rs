@@ -191,7 +191,7 @@ pub(crate) async fn delivered(
     rx.read_to_end(&mut actual).await?;
     assert_eq!(actual, b"tail");
     assert_eq!(rx.read(&mut [0]).await?, 0);
-    if !matches!(close, Close::Deferred) {
+    if !matches!(close, Close::Deferred | Close::DeferredTruncatedHeader) {
         assert!(tx.write(b"x").await.is_err());
     } else {
         assert_eq!(tx.write(b"x").await?, 1);
@@ -213,8 +213,10 @@ pub(crate) enum Close {
     TruncatedHeader,
     // Records the loss of incomplete headers at EOF as a known failure.
     DiscardedHeader,
-    // Known failure: ShadowTLS and VMess accept late data and report the error at flush.
+    // ShadowTLS reports late writes at flush and discards incomplete headers.
     Deferred,
+    // VMess reports late writes at flush and rejects incomplete headers.
+    DeferredTruncatedHeader,
 }
 pub(crate) async fn byte_cases<A: AsyncStream, B: AsyncStream>(
     make: impl Fn(Script, Script) -> (A, B),
@@ -237,7 +239,7 @@ pub(crate) async fn byte_cases<A: AsyncStream, B: AsyncStream>(
             writer.flush().await?;
             let result = reader.read(&mut [0]).await;
             match close {
-                Close::TruncatedHeader => {
+                Close::TruncatedHeader | Close::DeferredTruncatedHeader => {
                     assert_eq!(result.unwrap_err().kind(), ErrorKind::UnexpectedEof)
                 }
                 Close::DiscardedHeader | Close::Deferred => {
