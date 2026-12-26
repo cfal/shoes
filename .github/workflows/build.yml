@@ -306,6 +306,7 @@ jobs:
 
       - name: Verify notices and checksum final archives
         run: |
+          shopt -s nullglob
           archives=(release-artifacts/shoes-*.tar.gz release-artifacts/shoes-*.zip)
           test "${#archives[@]}" -eq "${{ needs.build.outputs.archives }}"
           for archive in "${archives[@]}"; do
