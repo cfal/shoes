@@ -117,7 +117,7 @@ async fn open(
     transport: ClientTransport<'static>,
 ) -> io::Result<Box<dyn AsyncStream>> {
     client
-        .connect_client_tcp(transport.into(), target())
+        .connect_client_tcp(transport, target())
         .await
         .map(|result| result.client_stream)
 }
@@ -435,7 +435,7 @@ async fn a_request_that_was_not_sent_moves_to_a_new_connection() {
     timeout(HANG_LIMIT, async {
         let server = Server::new();
         let client = client(ONE_CONNECTION);
-        let (lease, _transport) = client.pool.checkout(server.transport(1).into());
+        let lease = client.pool.checkout(&server.transport(1).route);
         let (stream, peer) = tokio::io::duplex(65536);
         let session = H2MuxClientSession::new(stream, &H2MuxOptions::default())
             .await
@@ -456,39 +456,6 @@ async fn a_request_that_was_not_sent_moves_to_a_new_connection() {
         release_tx.send(()).unwrap();
         dialing.await.unwrap();
         echo(&mut waiter.await.unwrap()).await;
-        assert_eq!(server.dials(), 1);
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn warm_reuse_does_not_build_a_deferred_transport() {
-    timeout(HANG_LIMIT, async {
-        let server = Server::new();
-        let client = client(ONE_CONNECTION);
-        echo(&mut open(&client, server.transport(1)).await.unwrap()).await;
-        let builds = AtomicUsize::new(0);
-        let matches = |key: &[usize]| key == [1];
-        let build = || {
-            builds.fetch_add(1, Ordering::SeqCst);
-            server.transport(1)
-        };
-        let mut stream = client
-            .connect_client_tcp(
-                TcpTransport::Deferred {
-                    matches: &matches,
-                    build: &build,
-                },
-                target(),
-            )
-            .await
-            .unwrap()
-            .client_stream;
-        assert_eq!(builds.load(Ordering::SeqCst), 0);
-        assert_eq!(server.dials(), 1);
-        echo(&mut stream).await;
-        assert_eq!(builds.load(Ordering::SeqCst), 0);
         assert_eq!(server.dials(), 1);
     })
     .await

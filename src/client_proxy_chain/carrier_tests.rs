@@ -402,15 +402,13 @@ impl ProxyConnector for Proxy {
             .push(format!("prepare {} -> {}", self.location, target));
         Ok(target)
     }
-    async fn connect_tcp_with_prefix(
+    async fn connect_tcp_with_dialer(
         &self,
-        _: &(dyn for<'k> Fn(&'k [usize]) -> bool + Sync),
-        dial: &(dyn Fn() -> Arc<dyn CarrierDialer> + Sync),
+        dialer: Arc<dyn CarrierDialer>,
         target: &ResolvedLocation,
     ) -> std::io::Result<TcpClientSetupResult> {
         private_targets::assert_public(target);
         if !self.reusable {
-            let dialer = dial();
             if self.lazy {
                 drop(dialer.open_stream().await?);
             }

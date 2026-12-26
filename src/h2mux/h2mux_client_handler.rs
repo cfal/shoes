@@ -17,9 +17,7 @@ use crate::async_stream::{
     AsyncFlushMessage, AsyncMessageStream, AsyncPing, AsyncReadMessage, AsyncShutdownMessage,
     AsyncStream, AsyncWriteMessage,
 };
-use crate::tcp::tcp_handler::{
-    ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpTransport,
-};
+use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupResult};
 
 use super::h2mux_client_pool::SessionPool;
 use super::h2mux_client_session::H2MuxClientSession;
@@ -72,18 +70,18 @@ impl H2MuxClientHandler {
 
     async fn open_pooled(
         &self,
-        mut transport: TcpTransport<'_>,
+        transport: ClientTransport<'_>,
         target: &NetLocation,
         is_tcp: bool,
     ) -> io::Result<H2MuxClientStream> {
+        let ClientTransport { route, open } = transport;
+        let mut unused = Some(open);
         loop {
-            let (lease, checkout) = self.pool.checkout(transport);
-            let mut unused = Some(checkout);
+            let lease = self.pool.checkout(&route);
             let mut session = self
                 .pool
                 .session(&lease, async {
-                    let ClientTransport { open, .. } = unused.take().unwrap().build();
-                    self.create_session(open.await?).await
+                    self.create_session(unused.take().unwrap().await?).await
                 })
                 .await?;
             // A request that joined a dial did not know the server's stream limit yet.
@@ -95,7 +93,6 @@ impl H2MuxClientHandler {
                     Err(_) => {}
                 }
             }
-            transport = unused.take().unwrap();
         }
     }
 }
@@ -108,7 +105,7 @@ impl TcpClientHandler for H2MuxClientHandler {
 
     async fn connect_client_tcp(
         &self,
-        transport: TcpTransport<'_>,
+        transport: ClientTransport<'_>,
         target: ResolvedLocation,
     ) -> io::Result<TcpClientSetupResult> {
         let stream = self.open_pooled(transport, target.location(), true).await?;
@@ -124,7 +121,7 @@ impl TcpClientHandler for H2MuxClientHandler {
         target: ResolvedLocation,
     ) -> io::Result<Box<dyn AsyncMessageStream>> {
         let stream = self
-            .open_pooled(transport.into(), target.location(), false)
+            .open_pooled(transport, target.location(), false)
             .await?;
         Ok(Box::new(H2MuxUdpMessageStream::new(Box::new(stream))))
     }

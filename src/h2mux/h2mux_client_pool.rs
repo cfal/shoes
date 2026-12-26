@@ -14,7 +14,6 @@ use tokio::time::Instant;
 
 use crate::http2::transport::TransportErrors;
 use crate::tcp::carrier_dialer::CarrierDialer;
-use crate::tcp::tcp_handler::TcpTransport;
 
 use super::ReuseLimits;
 use super::h2mux_client_session::{H2MuxClientSession, INITIAL_MAX_STREAMS};
@@ -103,9 +102,9 @@ impl SessionPool {
         }
     }
 
-    /// Picks a connection of the transport's route or reserves a new one, which then counts
-    /// towards the limits while it is being dialed.
-    pub(super) fn checkout<'a>(&self, transport: TcpTransport<'a>) -> (Lease, TcpTransport<'a>) {
+    /// Picks a connection of the route or reserves a new one, which then counts towards the
+    /// limits while it is being dialed.
+    pub(super) fn checkout(&self, route: &Arc<dyn CarrierDialer>) -> Lease {
         let mut slots = self.slots.lock();
         let now = Instant::now();
         let mut connections = 0;
@@ -121,7 +120,7 @@ impl SessionPool {
             {
                 return false;
             }
-            if transport.matches(&slot.route.route_key().0) {
+            if slot.route.route_key() == route.route_key() {
                 connections += 1;
                 if usage.streams < capacity
                     && least_loaded
@@ -142,21 +141,20 @@ impl SessionPool {
                 ReuseLimits::Streams { max } => streams < max,
             };
             if reuse {
-                return (Lease::new(slot), transport);
+                return Lease::new(slot);
             }
         }
 
-        let transport = transport.build();
         let slot = Arc::new(Slot {
             session: OnceCell::new(),
             usage: Mutex::new(Usage {
                 streams: 0,
                 idle_since: now,
             }),
-            route: transport.route.clone(),
+            route: route.clone(),
         });
         slots.push(slot.clone());
-        (Lease::new(slot), transport.into())
+        Lease::new(slot)
     }
 
     /// Returns the leased connection and dials it unless another request already does.
