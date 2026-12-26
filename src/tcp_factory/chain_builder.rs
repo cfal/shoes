@@ -97,6 +97,8 @@ pub(crate) fn build_client_proxy_chain_with_limits(
         {
             InitialHopEntry::Masque(crate::masque::connector(
                 config.address.clone(),
+                config.bind_interface.clone().into_option(),
+                limits,
                 resolver.clone(),
                 (**settings).clone(),
             )?)

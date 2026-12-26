@@ -115,14 +115,7 @@ pub(super) fn client_config(
     let tls = tls_config(private_key, peer_public_key, b"h3")?;
     let crypto =
         quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
-    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-    let mut transport = quinn::TransportConfig::default();
-    // Leave room for a 1280-byte inner IP packet and HTTP/3 DATAGRAM framing.
-    transport
-        .initial_mtu(1350)
-        .keep_alive_interval(Some(Duration::from_secs(15)));
-    config.transport_config(Arc::new(transport));
-    Ok(config)
+    Ok(quinn::ClientConfig::new(Arc::new(crypto)))
 }
 
 pub(super) async fn connect(
@@ -130,16 +123,34 @@ pub(super) async fn connect(
     sni: &str,
     private_key: &str,
     peer_public_key: &str,
+    bind_interface: Option<String>,
+    limits: crate::config::GlobalLimits,
 ) -> io::Result<quinn::Connection> {
-    let config = client_config(private_key, peer_public_key)?;
+    let mut config = client_config(private_key, peer_public_key)?;
+    let mut transport = quinn::TransportConfig::default();
+    let memory = crate::resources::configure_quic_transport_with_limits(&mut transport, limits);
+    // Leave room for a 1280-byte inner IP packet and HTTP/3 DATAGRAM framing.
+    transport
+        .initial_mtu(1350)
+        .keep_alive_interval(Some(Duration::from_secs(15)));
+    config.transport_config(Arc::new(transport));
     let bind = if endpoint.is_ipv4() {
         SocketAddr::from(([0; 4], 0))
     } else {
         SocketAddr::from(([0; 16], 0))
     };
-    quinn::Endpoint::client(bind)?
-        .connect_with(config, endpoint, sni)
-        .map_err(io::Error::other)?
+    let socket = crate::socket_util::new_outbound_socket2_udp_socket_with_buffers(
+        endpoint.is_ipv6(),
+        bind_interface,
+        Some(bind),
+        Some(crate::socket_util::UdpBufferSizes::symmetric(
+            limits.quic_socket_buffer,
+        )),
+    )?;
+    let mut client = crate::quic_endpoint::QuicEndpoint::new(None, socket.into(), memory)?;
+    client.set_default_client_config(config);
+    client
+        .connect(endpoint, sni)?
         .await
         .map_err(io::Error::other)
 }
@@ -205,7 +216,14 @@ pub(super) mod tests {
             (pair.public_key_pem(), true),
             (other.public_key_pem(), false),
         ] {
-            let client = connect(addr, "unrelated.test", &key, &peer);
+            let client = connect(
+                addr,
+                "unrelated.test",
+                &key,
+                &peer,
+                None,
+                Default::default(),
+            );
             let accept = async { server.accept().await.unwrap().await };
             let (result, remote) = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(client, accept)

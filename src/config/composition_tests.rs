@@ -570,6 +570,21 @@ fn masque_requires_a_valid_first_hop() {
     let parsed: crate::config::ClientConfig = serde_json::from_value(h2.clone()).unwrap();
     assert_eq!(parsed.transport, crate::config::Transport::Tcp);
     validate(json!([server(json!([h2]))])).unwrap();
+    for mut bound in [client.clone(), h2.clone()] {
+        bound["bind_interface"] = json!("eth0");
+        assert_eq!(
+            validate(json!([server(json!([bound]))])).is_ok(),
+            cfg!(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "fuchsia"
+            ))
+        );
+        for invalid in ["", "eth\0other"] {
+            bound["bind_interface"] = json!(invalid);
+            assert!(validate(json!([server(json!([bound]))])).is_err());
+        }
+    }
     h2["transport"] = json!("udp");
     assert!(validate(json!([server(json!([h2]))])).is_err());
     h2["protocol"]["network"] = json!("http2");

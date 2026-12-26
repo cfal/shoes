@@ -41,6 +41,8 @@ async fn setup(alpn: bool) -> (Connector, Peer) {
         tls.alpn_protocols = vec![b"h2".to_vec()];
     }
     let connector = Connector {
+        bind_interface: None,
+        limits: Default::default(),
         endpoint: crate::address::NetLocation::from_str(
             &listener.local_addr().unwrap().to_string(),
             None,
@@ -242,4 +244,61 @@ async fn cancelled_connect_releases_socket() {
         // Keep the request alive so only cancellation can end this connection.
         assert!(!matches!(connection.0.accept().await, Some(Ok(_))));
     }).await.unwrap();
+}
+
+#[cfg(feature = "ffi")]
+const PROTECTION_TEST: &str = "masque::http2_tests::both_transports_require_protection";
+
+#[cfg(all(feature = "ffi", target_os = "linux"))]
+#[test]
+#[ignore = "requires SO_MARK, run with unshare -Urn and --features ffi"]
+fn both_transports_get_managed_mark() {
+    shoes_test_support::isolated::run_isolated(PROTECTION_TEST, "SHOES_MASQUE_PROTECTION", "mark");
+}
+
+#[cfg(feature = "ffi")]
+#[tokio::test]
+async fn both_transports_require_protection() {
+    use crate::socket_protector::{FnSocketProtector, set_global_socket_protector};
+    use std::{io, os::fd::BorrowedFd, sync::mpsc};
+
+    const CHILD: &str = "SHOES_MASQUE_PROTECTION";
+    let Ok(_mode) = std::env::var(CHILD) else {
+        return shoes_test_support::isolated::run_isolated(PROTECTION_TEST, CHILD, "deny");
+    };
+    let (mut client, _peer) = setup(true).await;
+    #[cfg(target_os = "linux")]
+    let _policy = (_mode == "mark").then(|| super::tests::install_policy(client.outer.clone()));
+
+    let (tx, rx) = mpsc::channel();
+    set_global_socket_protector(Arc::new(FnSocketProtector::new(move |fd| {
+        // The socket stays owned by the dialer throughout this callback.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+        let socket = socket2::SockRef::from(&fd);
+        #[cfg(target_os = "linux")]
+        if _mode == "mark" {
+            assert_eq!(socket.mark()?, 0x55);
+        }
+        tx.send(socket.r#type()?).unwrap();
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "VPN rejected socket",
+        ))
+    })));
+    let endpoint = client.endpoint.to_socket_addr_nonblocking().unwrap();
+    for (network, kind) in [
+        (MasqueNetwork::H3, socket2::Type::DGRAM),
+        (MasqueNetwork::H2, socket2::Type::STREAM),
+    ] {
+        client.config.network = network;
+        let error = timeout(Duration::from_secs(2), client.open(endpoint))
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "VPN rejected socket");
+        assert_eq!(rx.try_recv().unwrap(), kind);
+        assert!(rx.try_recv().is_err());
+    }
 }

@@ -4,7 +4,6 @@ use quinn::VarInt;
 use quinn_proto::coding::Codec;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
     time::{sleep, timeout},
 };
 
@@ -19,10 +18,13 @@ use crate::{
 pub(super) async fn connect(
     endpoint: SocketAddr,
     config: &MasqueClientConfig,
+    bind_interface: Option<String>,
 ) -> io::Result<Tunnel> {
     let tls = transport::tls_config(&config.private_key, &config.peer_public_key, b"h2")?;
     let name = config.sni.clone().try_into().map_err(io::Error::other)?;
-    let socket = TcpStream::connect(endpoint).await?;
+    let socket = crate::socket_util::new_tcp_socket(bind_interface, endpoint.is_ipv6())?
+        .connect(endpoint)
+        .await?;
     socket.set_nodelay(true)?;
     let connection =
         rustls::ClientConnection::new(std::sync::Arc::new(tls), name).map_err(io::Error::other)?;

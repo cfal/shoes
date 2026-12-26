@@ -94,7 +94,7 @@ pub(crate) struct QuicEndpoint {
 }
 
 impl QuicEndpoint {
-    #[cfg(test)]
+    #[cfg(any(unix, test))]
     pub fn new(
         config: Option<quinn::ServerConfig>,
         socket: std::net::UdpSocket,

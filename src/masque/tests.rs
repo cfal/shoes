@@ -219,6 +219,8 @@ async fn tunnel_dns_timeout_tcp_retry_cache_and_no_leak() {
     let stack = stack::start(stack::Tunnel::H3(conn), &assigned, 1280).unwrap();
     let resolver: Arc<dyn Resolver> = Arc::new(NoDns);
     let mut connector = super::Connector {
+        bind_interface: None,
+        limits: Default::default(),
         outer: resolver.clone(),
         endpoint: NetLocation::from_str("127.0.0.1:443", None).unwrap(),
         session: tokio::sync::Mutex::new(super::Session {
@@ -380,4 +382,17 @@ async fn ipv6_only_dns_uses_aaaa_and_expires_zero_ttl() {
         .unwrap();
         assert_eq!(ips.unwrap(), vec![std::net::IpAddr::V6(address)]);
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn install_policy(bootstrap: Arc<dyn Resolver>) -> crate::socket_policy::SocketPolicy {
+    crate::socket_policy::SocketPolicy::install(
+        "shoes0".into(),
+        0x55,
+        0xff,
+        vec!["10.233.0.1/30".parse().unwrap()],
+        bootstrap,
+        vec!["192.0.2.53:53".parse().unwrap()],
+    )
+    .unwrap()
 }

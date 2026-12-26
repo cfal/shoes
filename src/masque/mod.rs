@@ -19,13 +19,15 @@ use tokio::{
 use crate::{
     address::{NetLocation, ResolvedLocation},
     async_stream::{AsyncMessageStream, AsyncStream},
-    config::MasqueClientConfig,
+    config::{GlobalLimits, MasqueClientConfig},
     resolver::{Resolver, resolve_addresses},
     tcp::socket_connector::SocketConnector,
 };
 
 struct Connector {
     endpoint: NetLocation,
+    bind_interface: Option<String>,
+    limits: GlobalLimits,
     outer: Arc<dyn Resolver>,
     config: MasqueClientConfig,
     session: Mutex<Session>,
@@ -63,11 +65,15 @@ impl Drop for PendingTunnel {
 
 pub(crate) fn connector(
     endpoint: NetLocation,
+    bind_interface: Option<String>,
+    limits: GlobalLimits,
     outer: Arc<dyn Resolver>,
     config: MasqueClientConfig,
 ) -> io::Result<Arc<dyn SocketConnector>> {
     Ok(Arc::new(Connector {
         endpoint,
+        bind_interface,
+        limits,
         outer,
         cache: Default::default(),
         config,
@@ -113,10 +119,18 @@ impl Connector {
     async fn open(&self, endpoint: SocketAddr) -> io::Result<stack::Stack> {
         let c = &self.config;
         if c.network == crate::config::MasqueNetwork::H2 {
-            let tunnel = http2::connect(endpoint, c).await?;
+            let tunnel = http2::connect(endpoint, c, self.bind_interface.clone()).await?;
             return stack::start(tunnel, &c.addresses, c.mtu);
         }
-        let conn = transport::connect(endpoint, &c.sni, &c.private_key, &c.peer_public_key).await?;
+        let conn = transport::connect(
+            endpoint,
+            &c.sni,
+            &c.private_key,
+            &c.peer_public_key,
+            self.bind_interface.clone(),
+            self.limits,
+        )
+        .await?;
         let mut pending = PendingTunnel(Some(conn.clone()));
         h3::handshake(&conn).await?;
         let stack = stack::start(stack::Tunnel::H3(conn), &c.addresses, c.mtu)?;
