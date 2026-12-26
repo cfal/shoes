@@ -1,3 +1,4 @@
+pub(crate) mod capsules;
 mod carrier;
 #[cfg(test)]
 mod carrier_tests;

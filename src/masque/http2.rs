@@ -1,9 +1,9 @@
 use std::{io, net::SocketAddr, time::Duration};
 
-use quinn::VarInt;
-use quinn_proto::coding::Codec;
+pub(super) use super::capsules::MAX_CAPSULE;
+use super::capsules::{self, Capsule};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     time::{sleep, timeout},
 };
 
@@ -111,45 +111,23 @@ pub(super) async fn connect(
     ))
 }
 
-pub(super) const MAX_CAPSULE: usize = 65535;
-
-async fn varint(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<u64> {
-    let mut bytes = [0; 8];
-    bytes[0] = reader.read_u8().await?;
-    let width = 1 << (bytes[0] >> 6);
-    reader.read_exact(&mut bytes[1..width]).await?;
-    Ok(VarInt::decode(&mut &bytes[..width]).unwrap().into_inner())
-}
-
 pub(super) async fn receive(
     reader: &mut (impl AsyncRead + Unpin),
     mtu: usize,
 ) -> io::Result<PacketBuffer> {
     loop {
-        let kind = varint(reader).await?;
-        let len = varint(reader).await?;
-        if len > MAX_CAPSULE as u64 || (kind == 0 && len > mtu as u64) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "oversized MASQUE capsule",
-            ));
+        if let Capsule::Datagram(packet) = Capsule::read(reader, false).await? {
+            if packet.len() > mtu {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "oversized MASQUE packet",
+                ));
+            }
+            return Ok(PacketBuffer::copy_from_slice(&packet));
         }
-        if kind != 0 {
-            tokio::io::copy(&mut reader.take(len), &mut tokio::io::sink()).await?;
-            continue;
-        }
-        let mut packet = PacketBuffer::with_capacity(len as usize);
-        packet.resize(len as usize);
-        reader.read_exact(&mut packet).await?;
-        return Ok(packet);
     }
 }
 
 pub(super) async fn send(writer: &mut (impl AsyncWrite + Unpin), packet: &[u8]) -> io::Result<()> {
-    // Unlike HTTP/3 datagrams, type zero carries the IP packet without a context ID.
-    let mut frame = Vec::with_capacity(packet.len() + 3);
-    frame.push(0);
-    VarInt::from_u32(packet.len() as u32).encode(&mut frame);
-    frame.extend_from_slice(packet);
-    writer.write_all(&frame).await
+    writer.write_all(&capsules::datagram(packet, false)?).await
 }
