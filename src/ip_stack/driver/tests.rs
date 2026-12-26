@@ -2294,3 +2294,33 @@ async fn oversized_datagrams_report_mtu_and_quote_invoking_packet() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn tunnel_mtu_update_limits_existing_udp_and_new_tcp_sockets() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        let local = "10.77.0.1:80".parse::<SocketAddr>().unwrap();
+        let remote = "10.77.0.2:1234".parse().unwrap();
+        let mut stack =
+            PacketStack::new(vec![local.ip()], 1408, true, TunResourceLimits::default()).unwrap();
+        let mut output = stack.output.take().unwrap();
+        let mut udp = stack.handle.open_udp(remote).await.unwrap();
+        stack.handle.set_mtu(1200).await.unwrap();
+        stack.handle.set_mtu(1450).await.unwrap();
+        let next = stack.handle.open_udp(remote).await.unwrap();
+        assert_eq!(next.mtu, 1200);
+        write_datagram(&mut udp, &[0; 1173]).await;
+        write_datagram(&mut udp, &[0; 1172]).await;
+        assert_eq!(output.recv().await.unwrap().len(), 1200);
+        assert_eq!(stack.drops.mtu_exceeded.load(Ordering::Relaxed), 1);
+        stack
+            .input
+            .send(tcp_segment(remote, local, 42, TcpControl::Syn, None))
+            .await
+            .unwrap();
+        stack.handle.wake.notify();
+        let reply = output.recv().await.unwrap();
+        assert_eq!(tcp_repr(&reply).1.max_seg_size, Some(1160));
+    })
+    .await
+    .unwrap();
+}

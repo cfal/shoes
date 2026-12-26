@@ -53,6 +53,7 @@ fn connect_timeout() -> io::Error {
 }
 
 enum Command {
+    SetMtu(u16),
     Tcp(SocketAddr, oneshot::Sender<io::Result<TcpConnection>>),
     Udp(SocketAddr, oneshot::Sender<io::Result<UdpConnection>>),
 }
@@ -83,6 +84,11 @@ impl StackHandle {
         self.wake.notify();
         Ok(())
     }
+    /// Queue a lower tunnel MTU before subsequent socket commands.
+    pub async fn set_mtu(&self, mtu: u16) -> io::Result<()> {
+        self.send(Command::SetMtu(mtu)).await
+    }
+
     pub async fn connect(&self, target: SocketAddr) -> io::Result<TcpConnection> {
         let (tx, rx) = oneshot::channel();
         let _cancel = WakeOnDrop(self.wake.clone());
@@ -682,6 +688,28 @@ fn allocate_local(
     ))
 }
 
+fn make_interface(device: &mut QueueDevice, addresses: &[IpAddr], inbound: bool) -> Interface {
+    let mut config = Config::new(HardwareAddress::Ip);
+    config.random_seed = rand::random();
+    let mut iface = Interface::new(config, device, now());
+    // /0 routes and any_ip allow transparent inbound targets; active dials always bind an explicit local address.
+    for address in addresses {
+        iface.update_ip_addrs(|list| {
+            list.push(IpCidr::new((*address).into(), 0)).unwrap();
+        });
+        match address {
+            IpAddr::V4(ip) => {
+                iface.routes_mut().add_default_ipv4_route(*ip).unwrap();
+            }
+            IpAddr::V6(ip) => {
+                iface.routes_mut().add_default_ipv6_route(*ip).unwrap();
+            }
+        }
+    }
+    iface.set_any_ip(inbound);
+    iface
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     mut device: QueueDevice,
@@ -698,24 +726,22 @@ fn run(
     inbound_udp: mpsc::Sender<PacketBuffer>,
     counts: Arc<FlowCounts>,
 ) {
-    let mut config = Config::new(HardwareAddress::Ip);
-    config.random_seed = rand::random();
-    let mut iface = Interface::new(config, &mut device, now());
-    // /0 routes and any_ip allow transparent inbound targets; active dials always bind an explicit local address.
-    for address in &addresses {
-        iface.update_ip_addrs(|list| {
-            list.push(IpCidr::new((*address).into(), 0)).unwrap();
-        });
-        match address {
-            IpAddr::V4(ip) => {
-                iface.routes_mut().add_default_ipv4_route(*ip).unwrap();
-            }
-            IpAddr::V6(ip) => {
-                iface.routes_mut().add_default_ipv6_route(*ip).unwrap();
-            }
+    let mut iface = make_interface(&mut device, &addresses, inbound);
+    // Both families share one smoltcp device. Keep IPv6 usable on dual-stack tunnels.
+    let floor = if addresses.iter().any(IpAddr::is_ipv6) {
+        1280
+    } else {
+        576
+    };
+    let lower_mtu = |mtu: usize, device: &mut QueueDevice, iface: &mut Interface| {
+        let mtu = mtu.max(floor);
+        if mtu < device.mtu {
+            device.mtu = mtu;
+            // smoltcp caches DeviceCapabilities at construction. Keep the SocketSet
+            // (including live flows and retransmit queues) across the refresh.
+            *iface = make_interface(device, &addresses, inbound);
         }
-    }
-    iface.set_any_ip(inbound);
+    };
     let mut sockets = SocketSet::new(vec![]);
     let mut tcp = TcpFlows::default();
     let mut udp: HashMap<SocketAddr, UdpEntry> = HashMap::new();
@@ -763,14 +789,15 @@ fn run(
                     break;
                 }
             }
-            let target = match &command {
-                Command::Tcp(target, _) | Command::Udp(target, _) => *target,
+            let mut allocate = |target| {
+                // Release dropped UDP flows before replacement opens can hit stale limits.
+                udp.retain(|_, entry| !entry.0.lock().closed);
+                allocate_local(&addresses, target, &mut next_port, &tcp, &udp)
             };
-            // Releases dropped UDP flows before replacement opens can hit stale limits.
-            udp.retain(|_, entry| !entry.0.lock().closed);
-            let local = allocate_local(&addresses, target, &mut next_port, &tcp, &udp);
             match command {
+                Command::SetMtu(mtu) => lower_mtu(usize::from(mtu), &mut device, &mut iface),
                 Command::Tcp(target, result) => {
+                    let local = allocate(target);
                     if result.is_closed() {
                         continue;
                     }
@@ -804,6 +831,7 @@ fn run(
                     );
                 }
                 Command::Udp(target, result) => {
+                    let local = allocate(target);
                     if result.is_closed() {
                         continue;
                     }
