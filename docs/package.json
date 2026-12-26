@@ -9,8 +9,8 @@
     "check": "npm run build && node scripts/check-site.mjs"
   },
   "dependencies": {
-    "@astrojs/starlight": "0.43.3",
-    "astro": "7.5.2"
+    "@astrojs/starlight": "0.43.4",
+    "astro": "7.5.3"
   },
   "devDependencies": {
     "linkedom": "0.18.15",
