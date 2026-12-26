@@ -87,19 +87,33 @@ async fn open_endpoint<T, F: Future<Output = io::Result<T>>>(
     dial: impl Fn(SocketAddr) -> F,
 ) -> io::Result<T> {
     let deadline = Instant::now() + Duration::from_secs(15);
-    let addresses = timeout(Duration::from_secs(5), resolve_addresses(outer, endpoint))
-        .await
-        .map_err(io::Error::from)
-        .and_then(|r| r)
-        .map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("MASQUE endpoint lookup for {endpoint} failed: {e}"),
-            )
-        })?;
+    // A configured DNS chain can itself use MASQUE. Pick up the current direct
+    // bootstrap on every reconnect, keeping private names with their local resolver.
+    let bootstrap = crate::socket_policy::bootstrap();
+    let resolver = match (bootstrap.as_ref(), endpoint.address().hostname()) {
+        (Some(direct), Some(host)) if !outer.is_private_name(host)? => direct,
+        _ => outer,
+    };
+    let addresses = timeout(
+        Duration::from_secs(5),
+        resolve_addresses(resolver, endpoint),
+    )
+    .await
+    .map_err(io::Error::from)
+    .and_then(|r| r)
+    .map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("MASQUE endpoint lookup for {endpoint} failed: {e}"),
+        )
+    })?;
     let mut addresses = addresses.into_iter();
     let mut last = io::Error::other("no MASQUE endpoint");
     while let Some(addr) = addresses.next() {
+        if let Err(error) = crate::socket_policy::check_outbound_address(addr.ip()) {
+            last = error;
+            continue;
+        }
         // Divide the remaining budget so a black hole cannot starve later answers.
         let budget =
             deadline.saturating_duration_since(Instant::now()) / (addresses.len() as u32 + 1);

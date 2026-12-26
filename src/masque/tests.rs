@@ -396,3 +396,62 @@ pub(super) fn install_policy(bootstrap: Arc<dyn Resolver>) -> crate::socket_poli
     )
     .unwrap()
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn managed_endpoint_refreshes_bootstrap_and_skips_tun_addresses() {
+    const CHILD: &str = "SHOES_MASQUE_BOOTSTRAP";
+    if std::env::var_os(CHILD).is_none() {
+        return shoes_test_support::isolated::run_isolated(
+            "masque::tests::managed_endpoint_refreshes_bootstrap_and_skips_tun_addresses",
+            CHILD,
+            "1",
+        );
+    }
+
+    #[derive(Debug)]
+    struct Bootstrap(SocketAddr);
+    impl Resolver for Bootstrap {
+        fn resolve_location(&self, _: &NetLocation) -> ResolveFuture {
+            let endpoint = self.0;
+            Box::pin(async move { Ok(vec!["10.233.0.2:443".parse().unwrap(), endpoint]) })
+        }
+    }
+
+    #[derive(Debug)]
+    struct Local(SocketAddr);
+    impl Resolver for Local {
+        fn is_private_name(&self, host: &str) -> std::io::Result<bool> {
+            Ok(host == "private.test")
+        }
+
+        fn resolve_location(&self, location: &NetLocation) -> ResolveFuture {
+            assert_eq!(location.address().hostname(), Some("private.test"));
+            let endpoint = self.0;
+            Box::pin(async move { Ok(vec![endpoint]) })
+        }
+    }
+
+    let local = "192.0.2.3:443".parse().unwrap();
+    let outer: Arc<dyn Resolver> = Arc::new(Local(local));
+    let private = NetLocation::from_str("private.test:443", None).unwrap();
+    let name = NetLocation::from_str("peer.test:443", None).unwrap();
+    let blocked = NetLocation::from_str("10.233.0.2:443", None).unwrap();
+    for address in ["192.0.2.1:443", "192.0.2.2:443"] {
+        let address = address.parse().unwrap();
+        let _policy = install_policy(Arc::new(Bootstrap(address)));
+        let dial = |addr| async move {
+            assert_eq!(addr, address);
+            Ok(())
+        };
+        super::open_endpoint(&outer, &name, dial).await.unwrap();
+        let addr = super::open_endpoint(&outer, &private, |addr| async move { Ok(addr) })
+            .await
+            .unwrap();
+        assert_eq!(addr, local);
+        let err = super::open_endpoint(&outer, &blocked, dial)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}

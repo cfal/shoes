@@ -44,8 +44,10 @@ pinned public key. The SNI shown above is the default. The only supported MTU is
 
 `address` also accepts a hostname and port such as `warp.example.net:443`.
 On each new tunnel, including reconnects, Shoes resolves the endpoint outside
-the tunnel with its configured resolver and tries the returned addresses
-within a 15-second setup budget. Existing flows must reconnect.
+the tunnel and tries the returned addresses within a 15-second setup budget.
+Shoes uses its configured resolver by default. With managed Linux TUN, it uses
+`bootstrap_dns` for public endpoint names and keeps private names with the
+local resolver. Existing flows must reconnect.
 
 On Linux, Android and Fuchsia, set `bind_interface` alongside `address` to
 bind the outer UDP (h3) or TCP (h2) socket to a network interface. Choose an

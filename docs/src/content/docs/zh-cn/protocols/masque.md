@@ -31,7 +31,7 @@ protocol:
 
 如果已有 [usque](https://github.com/Diniboy1123/usque) 注册信息，请将 `endpoint_v4` 或用方括号括起的 `endpoint_v6` 与所选协议的端口组合为 `address`。原样复制 `private_key`，将 `endpoint_pub_key` 解码后的多行 PEM 填入 `peer_public_key`，并在 `addresses` 中列出分配的 `ipv4` 和/或 `ipv6` 地址。Shoes 使用固定的公钥验证对端身份。上例中的 SNI 是默认值。仅支持 1280 的 MTU。
 
-`address` 也可以是域名和端口（例如 `warp.example.net:443`）。每次建立或重建隧道时，Shoes 都会在隧道外使用配置的解析器解析端点，并在 15 秒内依次尝试返回的地址。现有连接需要重连。
+`address` 也可以是域名和端口（例如 `warp.example.net:443`）。每次建立或重建隧道时，Shoes 都会在隧道外解析端点，并在 15 秒内依次尝试返回的地址。默认使用配置的解析器。启用 Linux 托管 TUN 后，Shoes 使用 `bootstrap_dns` 解析端点的公共域名，私有域名仍由本地解析器处理。现有连接需要重连。
 
 在 Linux、Android 和 Fuchsia 上，可以在与 `address` 同级的位置设置 `bind_interface`，将外层 UDP（h3）或 TCP（h2）套接字绑定到指定的网络接口。请勿选择托管的 TUN 接口。
 
