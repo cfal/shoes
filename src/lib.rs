@@ -74,6 +74,7 @@ mod process;
 mod quic_client;
 mod quic_endpoint;
 mod quic_server;
+pub mod masque_server;
 mod quic_stream;
 mod reality;
 pub mod resolver;

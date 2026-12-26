@@ -128,6 +128,7 @@ impl Inline for ResolvedServerProxyConfig {
                     protocol: Box::new(Self::inline(*config.protocol)),
                 })
             }
+            ServerProxyConfig::Masque(config) => Self::Masque(config),
             ServerProxyConfig::Wireguard(config) => {
                 Self::Wireguard(Box::new(ResolvedWireguardServerConfig {
                     wireguard_name: config.wireguard_name,

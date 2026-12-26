@@ -148,6 +148,7 @@ pub fn inbound_type(protocol: &ResolvedServerProxyConfig) -> &'static str {
         ResolvedServerProxyConfig::Tls { .. } => "TLS",
         ResolvedServerProxyConfig::Websocket { .. } => "WebSocket",
         ResolvedServerProxyConfig::SudokuMask(config) => inbound_type(&config.protocol),
+        ResolvedServerProxyConfig::Masque(_) => "MASQUE",
         ResolvedServerProxyConfig::Xhttp(_) => "XHTTP",
         // Port forwarding uses mihomo's tunnel metadata type.
         ResolvedServerProxyConfig::PortForward { .. } => "Tunnel",

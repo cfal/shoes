@@ -121,6 +121,7 @@ fn release_unknown_fields() {
     let (server, mut servers) = protocol_coverage!(
         ServerProxyConfig,
         SudokuMask,
+        Masque,
         Wireguard,
         Xhttp,
         Http,
@@ -165,6 +166,8 @@ fn release_unknown_fields() {
     check(
         "nested",
         r#"
+- address: "127.0.0.1:443"
+  protocol: {type: masque, users: [{bearer_token: secret}]}
 - address: '127.0.0.1:80'
   protocol: {type: trojan, password: p, shadowsocks: {cipher: aes-128-gcm, password: p}}
   rules: [{mask: '0.0.0.0/0', client_chain: {chain: [{pool: [direct]}]}}]

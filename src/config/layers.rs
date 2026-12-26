@@ -52,7 +52,7 @@ macro_rules! server_view {
                 Self::Websocket{targets} => layers.extend(targets.$iter().enumerate().map(|(i,t)|Layer::Websocket(i,t))),
                 Self::SudokuMask(c) => layers.push(Layer::Wrapper("sudoku_mask",c.protocol.$borrow())),
                 Self::Xhttp(c) => layers.push(Layer::Wrapper("xhttp",c.protocol.$borrow())),
-                Self::Wireguard(_)
+                Self::Masque(_) | Self::Wireguard(_)
                 | Self::Http{..}
                 | Self::Socks{..}
                 | Self::Shadowsocks{..}
