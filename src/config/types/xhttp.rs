@@ -334,6 +334,9 @@ pub struct XhttpPool {
     pub max_h1_connections: usize,
     pub idle_timeout_secs: u64,
     pub h2_receive_admission: bool,
+    pub rotate_after_requests: XhttpRange,
+    pub rotate_after_secs: XhttpRange,
+    pub rotate_after_sessions: XhttpRange,
 }
 
 impl Default for XhttpPool {
@@ -343,7 +346,35 @@ impl Default for XhttpPool {
             max_h1_connections: 64,
             idle_timeout_secs: 60,
             h2_receive_admission: false,
+            rotate_after_requests: XhttpRange::Number(0),
+            rotate_after_secs: XhttpRange::Number(0),
+            rotate_after_sessions: XhttpRange::Number(0),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct XhttpRotationBounds {
+    pub requests: (u32, u32),
+    pub seconds: (u32, u32),
+    pub sessions: (u32, u32),
+}
+
+impl XhttpPool {
+    pub(crate) fn rotation_bounds(&self) -> io::Result<XhttpRotationBounds> {
+        let requests = self.rotate_after_requests.bounds((600, 900), true)?;
+        let seconds = self.rotate_after_secs.bounds((1800, 3000), true)?;
+        let sessions = self.rotate_after_sessions.bounds((0, 0), true)?;
+        for bounds in [requests, seconds, sessions] {
+            if bounds.0 == 0 && bounds.1 != 0 {
+                return Err(invalid("XHTTP rotation range minimum must be at least 1"));
+            }
+        }
+        Ok(XhttpRotationBounds {
+            requests,
+            seconds,
+            sessions,
+        })
     }
 }
 
@@ -786,6 +817,7 @@ impl<P> XhttpClientRecord<P> {
     fn validate_settings(&self, inner_direct: bool) -> io::Result<()> {
         validate_path_and_host(&self.path, self.host.as_deref())?;
         self.limits.validate()?;
+        self.pool.rotation_bounds()?;
         if self.download_idle_timeout_secs == 0 {
             return Err(invalid("XHTTP download idle timeout must be positive"));
         }
@@ -1373,6 +1405,52 @@ mod tests {
         assert_eq!(limits.h2_windows(), (16384, 8 * 1024 * 1024));
         limits.h2_connection_window_bytes = Some(i32::MAX as usize + 1);
         assert!(limits.validate().is_err());
+    }
+
+    #[test]
+    fn client_pool_rotation_defaults_validation_and_round_trip() {
+        let defaults = XhttpPool::default().rotation_bounds().unwrap();
+        assert_eq!(defaults.requests, (600, 900));
+        assert_eq!(defaults.seconds, (1800, 3000));
+        assert_eq!(defaults.sessions, (0, 0));
+        for field in [
+            "rotate_after_requests",
+            "rotate_after_secs",
+            "rotate_after_sessions",
+        ] {
+            for (value, valid, expected) in [
+                (serde_json::json!(0), true, None),
+                (serde_json::json!(-1), true, Some((0, 0))),
+                (serde_json::json!(1), true, Some((1, 1))),
+                (serde_json::json!("2-4"), true, Some((2, 4))),
+                (serde_json::json!(-2), false, None),
+                (serde_json::json!("0-2"), false, None),
+                (serde_json::json!("2-1"), false, None),
+            ] {
+                let pool: XhttpPool =
+                    serde_json::from_value(serde_json::json!({field: value.clone()})).unwrap();
+                assert_eq!(pool.rotation_bounds().is_ok(), valid, "{field}={value}");
+                if valid {
+                    let restored: XhttpPool =
+                        serde_json::from_value(serde_json::to_value(&pool).unwrap()).unwrap();
+                    assert_eq!(restored, pool);
+                    if let Some(expected) = expected {
+                        let bounds = pool.rotation_bounds().unwrap();
+                        let selected = match field {
+                            "rotate_after_requests" => bounds.requests,
+                            "rotate_after_secs" => bounds.seconds,
+                            _ => bounds.sessions,
+                        };
+                        assert_eq!(selected, expected);
+                    }
+                }
+                let config: XhttpClientConfig = serde_json::from_value(serde_json::json!({
+                    "pool": {field: value}, "protocol": {"type": "socks"}
+                }))
+                .unwrap();
+                assert_eq!(config.validate().is_ok(), valid, "{field}");
+            }
+        }
     }
 
     #[test]

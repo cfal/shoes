@@ -2,7 +2,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -18,7 +18,9 @@ use tokio_util::sync::CancellationToken;
 use super::stream::{Body, Memory, Reader, Tasks, Upload, UploadSignal, UploadWatch, Writer, pipe};
 use crate::http2::transport::{TransportErrors, pong_overdue};
 use crate::{
-    async_stream::AsyncStream, config::xhttp::XhttpVersion, tcp::carrier_dialer::QuicCarrier,
+    async_stream::AsyncStream,
+    config::xhttp::{XhttpRotationBounds, XhttpVersion},
+    tcp::carrier_dialer::QuicCarrier,
 };
 
 type H3Sender = h3::client::SendRequest<super::h3::Opener, Bytes>;
@@ -26,7 +28,79 @@ type H3Sender = h3::client::SendRequest<super::h3::Opener, Bytes>;
 const H2_RECEIVE_IDLE: Duration = Duration::from_secs(45);
 const H2_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub struct Reservation(Option<super::h3::Bidi>);
+struct Rotation {
+    requests_left: AtomicU64,
+    reusable_until: Option<tokio::time::Instant>,
+}
+
+impl Rotation {
+    fn new(bounds: XhttpRotationBounds) -> Self {
+        let requests = if bounds.requests.0 == 0 {
+            u64::MAX
+        } else {
+            super::wire::sample_exclusive(bounds.requests).into()
+        };
+        let reusable_until = (bounds.seconds.0 != 0).then(|| {
+            tokio::time::Instant::now()
+                + Duration::from_secs(super::wire::sample_exclusive(bounds.seconds).into())
+        });
+        Self {
+            requests_left: AtomicU64::new(requests),
+            reusable_until,
+        }
+    }
+
+    fn rotated(&self) -> bool {
+        self.requests_left.load(Ordering::Relaxed) == 0
+            || self
+                .reusable_until
+                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+    }
+
+    /// Takes one request from the lifetime limit.
+    fn claim(self: &Arc<Self>) -> Option<Arc<Self>> {
+        self.requests_left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| match left {
+                u64::MAX => Some(left),
+                _ => left.checked_sub(1),
+            })
+            .ok()
+            .map(|_| self.clone())
+    }
+
+    fn release(&self) {
+        if self.requests_left.load(Ordering::Relaxed) != u64::MAX {
+            self.requests_left.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+pub struct Reservation {
+    stream: Option<super::h3::Bidi>,
+    rotation: Option<Arc<Rotation>>,
+}
+
+impl Reservation {
+    fn new(stream: Option<super::h3::Bidi>, rotation: Arc<Rotation>) -> Self {
+        Self {
+            stream,
+            rotation: Some(rotation),
+        }
+    }
+
+    fn commit(mut self) -> Option<super::h3::Bidi> {
+        self.rotation.take();
+        self.stream.take()
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(rotation) = &self.rotation {
+            rotation.release();
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct ReceiveGuard {
@@ -127,6 +201,7 @@ enum Sender {
 pub struct Carrier {
     sender: Sender,
     retired: AtomicBool,
+    rotation: Arc<Rotation>,
     _tasks: Tasks,
     _quic: Option<QuicCarrier>,
 }
@@ -143,6 +218,7 @@ impl Carrier {
             version,
             header_limit,
             crate::config::xhttp::XhttpLimits::default().h2_windows(),
+            Default::default(),
         )
         .await
     }
@@ -152,6 +228,7 @@ impl Carrier {
         version: XhttpVersion,
         header_limit: usize,
         (stream_window, connection_window): (u32, u32),
+        rotation: XhttpRotationBounds,
     ) -> io::Result<Arc<Self>> {
         let tasks = Tasks::new();
         let sender = if version == XhttpVersion::H1 {
@@ -225,12 +302,17 @@ impl Carrier {
         Ok(Arc::new(Self {
             sender,
             retired: AtomicBool::new(false),
+            rotation: Arc::new(Rotation::new(rotation)),
             _tasks: tasks,
             _quic: None,
         }))
     }
 
-    pub async fn quic(carrier: QuicCarrier, header_limit: usize) -> io::Result<Arc<Self>> {
+    pub async fn quic(
+        carrier: QuicCarrier,
+        header_limit: usize,
+        rotation: XhttpRotationBounds,
+    ) -> io::Result<Arc<Self>> {
         let connection = super::h3::Connection::new(carrier.connection.clone());
         let opener = connection.opener();
         let (mut driver, sender) = h3::client::builder()
@@ -252,9 +334,14 @@ impl Carrier {
                 headers: tokio::sync::Mutex::new(()),
             },
             retired: AtomicBool::new(false),
+            rotation: Arc::new(Rotation::new(rotation)),
             _tasks: tasks,
             _quic: Some(carrier),
         }))
+    }
+
+    pub fn rotated(&self) -> bool {
+        self.rotation.rotated()
     }
 
     pub fn closed(&self) -> bool {
@@ -318,17 +405,24 @@ impl Carrier {
     }
 
     pub fn try_reserve(&self) -> io::Result<Option<Reservation>> {
-        if self.closed() {
+        if self.closed() || self.rotated() {
             return Ok(None);
         }
+        let Some(credit) = self.rotation.claim() else {
+            return Ok(None);
+        };
+        let mut reservation = Reservation::new(None, credit);
         let Sender::H3 { opener, .. } = &self.sender else {
-            return Ok(Some(Reservation(None)));
+            return Ok(Some(reservation));
         };
         match opener
             .clone()
             .poll_reserve(&mut std::task::Context::from_waker(std::task::Waker::noop()))
         {
-            std::task::Poll::Ready(Ok(stream)) => Ok(Some(Reservation(Some(stream)))),
+            std::task::Poll::Ready(Ok(stream)) => {
+                reservation.stream = Some(stream);
+                Ok(Some(reservation))
+            }
             std::task::Poll::Ready(Err(error)) => {
                 self.retired.store(true, Ordering::Relaxed);
                 Err(io::Error::other(error))
@@ -341,14 +435,20 @@ impl Carrier {
         if self.closed() {
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
+        let Some(credit) = self.rotation.claim() else {
+            return Err(io::Error::other("XHTTP carrier rotated"));
+        };
+        let mut reservation = Reservation::new(None, credit);
         let Sender::H3 { opener, .. } = &self.sender else {
-            return Ok(Reservation(None));
+            return Ok(reservation);
         };
         let mut opener = opener.clone();
-        futures::future::poll_fn(|cx| opener.poll_reserve(cx))
-            .await
-            .map(|stream| Reservation(Some(stream)))
-            .map_err(io::Error::other)
+        reservation.stream = Some(
+            futures::future::poll_fn(|cx| opener.poll_reserve(cx))
+                .await
+                .map_err(io::Error::other)?,
+        );
+        Ok(reservation)
     }
 
     #[cfg(test)]
@@ -378,6 +478,7 @@ impl Carrier {
         timeouts: Timeouts,
         reservation: Reservation,
     ) -> io::Result<Response<Reader>> {
+        let reservation = reservation.commit();
         let (writer, reader) = pipe(memory);
         let (mut upload, watch) = match timeouts.upload_idle {
             Some(_) => {
@@ -516,7 +617,7 @@ impl Carrier {
                 let mut sender = sender.clone();
                 let request = tokio::time::timeout(timeouts.headers, async {
                     let _lock = headers.lock().await;
-                    let _handoff = opener.install(reservation.0.unwrap());
+                    let _handoff = opener.install(reservation.unwrap());
                     sender.send_request(Request::from_parts(parts, ())).await
                 })
                 .await

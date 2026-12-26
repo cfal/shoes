@@ -147,13 +147,21 @@ impl Pair {
             .chain(self._mihomo.iter().map(|process| process.0.id()))
             .collect()
     }
+    pub fn xhttp_connections(&self) -> Option<usize> {
+        self._relay
+            .as_ref()
+            .map(|relay| relay.connections.load(std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
-struct LatencyRelay(tokio::task::JoinHandle<()>);
+struct LatencyRelay {
+    task: tokio::task::JoinHandle<()>,
+    connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
 
 impl Drop for LatencyRelay {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 
@@ -165,14 +173,19 @@ impl LatencyRelay {
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
         let port = listener.local_addr()?.port();
         let delay = std::time::Duration::from_micros(latency_ms * 500);
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted = connections.clone();
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
-                let accepted = tokio::select! {
+                let accepted_socket = tokio::select! {
                     accepted = listener.accept() => accepted,
                     _ = connections.join_next(), if !connections.is_empty() => continue,
                 };
-                let Ok((incoming, _)) = accepted else { break };
+                let Ok((incoming, _)) = accepted_socket else {
+                    break;
+                };
+                accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 connections.spawn(async move {
                     let outgoing =
                         tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, remote))
@@ -187,7 +200,7 @@ impl LatencyRelay {
                 });
             }
         });
-        Ok((port, Some(Self(task))))
+        Ok((port, Some(Self { task, connections })))
     }
 }
 

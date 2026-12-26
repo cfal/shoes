@@ -105,7 +105,7 @@ pub fn sample(range: (u32, u32)) -> u32 {
 }
 
 // Xray's RandBetween excludes the upper endpoint of nonconstant ranges.
-fn sample_layout((min, max): (u32, u32)) -> u32 {
+pub fn sample_exclusive((min, max): (u32, u32)) -> u32 {
     if min == max {
         min
     } else {
@@ -119,7 +119,7 @@ pub fn session_id(config: &ResolvedXhttpClientConfig) -> io::Result<String> {
         return Ok(crate::uuid_util::generate_uuid());
     };
     let table = table.as_bytes();
-    let length = sample_layout(config.session_id_length.bounds((0, 0), false)?) as usize;
+    let length = sample_exclusive(config.session_id_length.bounds((0, 0), false)?) as usize;
     Ok((0..length)
         .map(|_| table[rand::random_range(0..table.len())] as char)
         .collect())
@@ -143,7 +143,7 @@ pub fn request(
     if config.x_padding_obfs_mode {
         let padding = padding::generate(
             config.x_padding_method,
-            sample_layout(bounds).max(1) as usize,
+            sample_exclusive(bounds).max(1) as usize,
         );
         match config.x_padding_placement {
             XhttpPaddingPlacement::QueryInHeader => headers.push((
@@ -237,7 +237,7 @@ pub fn inline_payload(
     let mut rest = encoded.as_str();
     let mut index = 0usize;
     while !rest.is_empty() {
-        let size = (sample_layout(bounds) as usize).min(rest.len());
+        let size = (sample_exclusive(bounds) as usize).min(rest.len());
         let (chunk, tail) = rest.split_at(size);
         if in_cookie {
             cookies.push(format!("{key}_{index}={chunk}"));
