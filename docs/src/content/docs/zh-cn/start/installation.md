@@ -7,6 +7,8 @@ description: "安装 shoes，并确认文档与配置所对应的版本。"
 
 从 [GitHub Releases](https://github.com/cfal/shoes/releases) 下载适合操作系统和架构的压缩包。Unix 压缩包包含 `shoes`；Windows 的 `shoes-x86_64-pc-windows-msvc.zip` 压缩包包含 `shoes.exe`。解压后将可执行文件放入 `PATH`，或直接从解压目录运行。请阅读对应版本的说明，确认支持的平台、校验和与安装要求。
 
+针对 32 位 MIPS 路由器，发行版还提供 `mips-unknown-linux-musl`（大端，自 v0.3.7 起）和 `mipsel-unknown-linux-musl`（小端，适用于 MediaTek MT7621、MT7628 等路由器）。两者都是静态的 MIPS32r2、o32、软浮点 CLI 可执行文件，不支持 MIPS64、pre-R2 或 R6 CPU，且需要 4 KiB 内核页。每个可执行文件约 32 MiB，请检查可用存储空间。验证仅使用 QEMU 用户模式（24Kc CPU），而非物理路由器或 OpenWrt 内核；MIPS TUN 与独立对端 WireGuard 运行尚未验证。不提供 MIPS 共享库或容器镜像。Tier 3 构建使用 Rust 1.100.1 与匹配的 `rust-src`、`RUSTC_BOOTSTRAP=1` 和 `-Z build-std`，并使用固定的 OpenWrt 25.12.7 GCC 14.3.0/musl 1.2.5 工具链（`ath79/generic` 和 `ramips/mt7621`）以及[发布工作流](https://github.com/cfal/shoes/blob/master/.github/workflows/build.yml)中的 GCC unwinder 适配脚本。
+
 ```sh
 shoes --version
 ```

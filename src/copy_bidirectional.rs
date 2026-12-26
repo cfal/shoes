@@ -23,6 +23,7 @@ pub(crate) const MAX_COPY_BYTES_PER_POLL: usize = 1024 * 1024;
 #[derive(Debug)]
 struct CopyBuffer {
     read_done: bool,
+    truncation: Option<io::Error>,
     need_flush: bool,
     need_write_ping: bool,
     start_index: usize,
@@ -41,6 +42,7 @@ impl CopyBuffer {
         let buf = allocate_vec(size);
         Self {
             read_done: false,
+            truncation: None,
             need_flush: need_initial_flush,
             need_write_ping: false,
             start_index: 0,
@@ -87,6 +89,10 @@ impl CopyBuffer {
                 let mut buf =
                     ReadBuf::new(&mut me.buf[unused_start_index..unused_end_index_exclusive]);
                 match reader.as_mut().poll_read(cx, &mut buf) {
+                    Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                        self.read_done = true;
+                        self.truncation = Some(error);
+                    }
                     Poll::Ready(val) => {
                         val?;
                         let n = buf.filled().len();
@@ -176,7 +182,7 @@ impl CopyBuffer {
 
             // If we've written all the data and we've seen EOF, finish the transfer.
             if self.read_done && self.cache_length == 0 {
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(self.truncation.take().map_or(Ok(()), Err));
             }
 
             // Return Pending to prevent task starvation
@@ -356,8 +362,11 @@ where
 /// Copies in both directions until both have ended, and hands plain TCP sockets to the kernel.
 ///
 /// The end of input on one stream shuts down the other, while the opposite direction continues.
-/// Each shutdown is limited by `shutdown_timeout`; an open direction has no time limit.
-/// `flush_a` says that `a` still holds unflushed output. An error can lose bytes already read.
+/// Both clean EOF and `UnexpectedEof` wait without a time limit for the writer to drain
+/// and flush. On clean EOF, `shutdown_timeout` starts only after the drain finishes.
+/// `flush_a` says that `a` still holds unflushed output.
+/// A read returning `UnexpectedEof` drains and flushes buffered bytes before returning
+/// the error. Other errors return immediately and may lose buffered bytes.
 pub(crate) async fn copy_spliceable<A: AsyncStream + ?Sized, B: AsyncStream + ?Sized>(
     a: &mut A,
     b: &mut B,

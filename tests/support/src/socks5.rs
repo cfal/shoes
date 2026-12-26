@@ -205,6 +205,31 @@ impl Socks5UdpAssociation {
         .await
     }
 
+    pub async fn expect_no_reply(
+        &self,
+        target: SocketAddr,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> io::Result<()> {
+        let request = encode_udp_datagram(&SocksDestination::Ip(target), payload)?;
+        self.socket.send_to(&request, self.relay).await?;
+
+        let mut response = vec![0; 65_536];
+        let deadline = tokio::time::Instant::now() + timeout;
+        while let Ok(result) =
+            tokio::time::timeout_at(deadline, self.socket.recv_from(&mut response)).await
+        {
+            let (length, source) = result?;
+            if source == self.relay {
+                return Err(io::Error::other(format!(
+                    "unexpected {length}-byte reply from SOCKS5 relay {source} for {target} (sent {payload:?}): {:?}",
+                    &response[..length]
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn send_to_with_timeout(
         &self,
         target: SocksDestination,

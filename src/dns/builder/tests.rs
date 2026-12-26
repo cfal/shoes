@@ -22,6 +22,7 @@ fn make_spec(url: &str) -> ExpandedDnsSpec {
         connect_timeout_secs: 5,
         attempts: 1,
         native_cache_secs: 0,
+        cache_min_ttl_secs: 0,
     }
 }
 
@@ -1183,6 +1184,25 @@ async fn test_plan_group_falls_back_for_incompatible_specs() {
     );
 }
 
+#[tokio::test]
+async fn test_dns_cache_min_ttl_pool_compatibility() {
+    for (first, second, pooled) in [(60, 60, true), (0, 60, false)] {
+        let mut spec_a = make_spec("udp://192.0.2.1");
+        let mut spec_b = make_spec("udp://192.0.2.2");
+        spec_a.cache_min_ttl_secs = first;
+        spec_b.cache_min_ttl_secs = second;
+        let plans = test_plans(&[spec_a, spec_b]).await;
+        assert_eq!(
+            try_build_hickory_pool_from_plans(&plans)
+                .await
+                .unwrap()
+                .is_some(),
+            pooled,
+            "first={first}, second={second}"
+        );
+    }
+}
+
 async fn assert_hex(resolver: Arc<dyn Resolver>) {
     let location = crate::address::NetLocation::from_str("c0000205.hex.test:443", None).unwrap();
     assert_eq!(
@@ -1251,6 +1271,149 @@ async fn tendns_system_paths_keep_the_policy() {
         assert_hex(entry.bootstrap_resolver).await;
         registry.retire_network();
         assert_hex(registry.get_or_create_default()).await;
+    }
+}
+
+#[tokio::test]
+async fn expanded_specs_enforce_cache_min_ttl_limit() {
+    for seconds in [3600, 3601, 86401] {
+        let mut groups = fake_groups(false);
+        let mut spec = make_spec("udp://192.0.2.1");
+        spec.cache_min_ttl_secs = seconds;
+        groups[0].specs = vec![spec];
+        let result = build_dns_registry(groups).await;
+        if seconds == 3600 {
+            result.unwrap();
+        } else {
+            let error = result.err().unwrap();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "cache_min_ttl_secs must not exceed 3600 seconds"
+            );
+        }
+    }
+}
+
+async fn cache_test_resolver(
+    cache_min_ttl_secs: Option<u32>,
+    response_code: hickory_resolver::proto::op::ResponseCode,
+    positive: bool,
+    include_system: bool,
+) -> (
+    Arc<dyn Resolver>,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio_util::task::AbortOnDropHandle<()>,
+) {
+    use hickory_resolver::proto::{
+        op::Message,
+        rr::{RData, Record, RecordType, rdata::A},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::UdpSocket;
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let cache_option = cache_min_ttl_secs
+        .map(|seconds| format!("      cache_min_ttl_secs: {seconds}\n"))
+        .unwrap_or_default();
+    let system_server = if include_system {
+        "    - url: system\n"
+    } else {
+        ""
+    };
+    let yaml = format!(
+        "- dns_group: test-dns
+  dns_servers:
+    - url: udp://{}
+      ip_strategy: ipv4_only
+      timeout_secs: 2
+      attempts: 1
+{cache_option}{system_server}",
+        socket.local_addr().unwrap()
+    );
+    let validated =
+        crate::config::create_server_configs(serde_yaml::from_str(&yaml).unwrap()).unwrap();
+    let registry = build_dns_registry(validated.dns_groups).await.unwrap();
+    let resolver = registry.get_by_name("test-dns").unwrap();
+
+    let queries = Arc::new(AtomicUsize::new(0));
+    let server_queries = queries.clone();
+    let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut bytes = [0; 2048];
+        loop {
+            let (len, peer) = socket.recv_from(&mut bytes).await.unwrap();
+            let mut reply = Message::from_vec(&bytes[..len]).unwrap().into_response();
+            assert_eq!(reply.queries[0].query_type, RecordType::A);
+            if positive {
+                reply.add_answer(Record::from_rdata(
+                    reply.queries[0].name().clone(),
+                    0,
+                    RData::A(A::new(192, 0, 2, 42)),
+                ));
+            } else {
+                reply.metadata.response_code = response_code;
+            }
+            server_queries.fetch_add(1, Ordering::Relaxed);
+            socket
+                .send_to(&reply.to_vec().unwrap(), peer)
+                .await
+                .unwrap();
+        }
+    }));
+    (resolver, queries, server)
+}
+
+#[tokio::test]
+async fn test_dns_cache_min_ttl_controls_positive_answer_reuse() {
+    use crate::address::NetLocation;
+    use std::sync::atomic::Ordering;
+
+    for (cache_min_ttl_secs, include_system, expected_queries) in [
+        (Some(60), false, 1),
+        (None, false, 2),
+        (Some(60), true, 1),
+        (None, true, 2),
+    ] {
+        let (resolver, queries, _server) = cache_test_resolver(
+            cache_min_ttl_secs,
+            hickory_resolver::proto::op::ResponseCode::NoError,
+            true,
+            include_system,
+        )
+        .await;
+        let location = NetLocation::from_str("cache.test.:443", None).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                resolver.resolve_location(&location).await.unwrap(),
+                ["192.0.2.42:443".parse().unwrap()]
+            );
+        }
+        assert_eq!(
+            queries.load(Ordering::Relaxed),
+            expected_queries,
+            "cache_min_ttl_secs={cache_min_ttl_secs:?}, include_system={include_system}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_dns_cache_min_ttl_does_not_extend_empty_or_failed_answers() {
+    use crate::address::NetLocation;
+    use hickory_resolver::proto::op::ResponseCode;
+    use std::sync::atomic::Ordering;
+
+    for response_code in [ResponseCode::NoError, ResponseCode::NXDomain] {
+        let (resolver, queries, _server) =
+            cache_test_resolver(Some(60), response_code, false, false).await;
+        let location = NetLocation::from_str("negative-cache.test.:443", None).unwrap();
+        for _ in 0..2 {
+            assert!(resolver.resolve_location(&location).await.is_err());
+        }
+        assert_eq!(
+            queries.load(Ordering::Relaxed),
+            2,
+            "response_code={response_code:?}"
+        );
     }
 }
 

@@ -348,15 +348,9 @@ async fn wireguard_reload(detour: bool) {
     std::fs::write(&server_path, serde_yaml::to_string(&servers).unwrap()).unwrap();
     server.signal(libc::SIGHUP);
     server.wait_for("Servers ready").await;
-    assert!(
-        udp.send_to_with_timeout(
-            shoes_test_support::socks5::SocksDestination::Ip(echo.udp()),
-            b"revoked key",
-            Duration::from_secs(2),
-        )
+    udp.expect_no_reply(echo.udp(), b"revoked key", Duration::from_secs(2))
         .await
-        .is_err()
-    );
+        .unwrap();
     let old_flow = async {
         old_stream.write_all(b"revoked key").await?;
         old_stream.read_exact(&mut [0; 11]).await
@@ -371,18 +365,10 @@ async fn wireguard_reload(detour: bool) {
     let revoked = shoes_test_support::socks5::Socks5UdpAssociation::connect("127.0.0.1", entry)
         .await
         .unwrap();
-    assert_eq!(
-        revoked
-            .send_to_with_timeout(
-                shoes_test_support::socks5::SocksDestination::Ip(echo.udp()),
-                b"fresh revoked key",
-                Duration::from_secs(3),
-            )
-            .await
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::TimedOut
-    );
+    revoked
+        .expect_no_reply(echo.udp(), b"fresh revoked key", Duration::from_secs(3))
+        .await
+        .unwrap();
     assert!(!matches!(
         timeout(
             Duration::from_secs(3),

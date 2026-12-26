@@ -181,7 +181,7 @@ impl Connector {
             let socket = if let Some(chain) = &self.carrier {
                 let target = NetLocation::from_ip_addr(endpoint.ip(), endpoint.port()).into();
                 let result = chain.connect_tcp(target, &self.outer).await?;
-                Some(crate::client_proxy_chain::into_next_hop_stream(result))
+                Some(result.into_stream())
             } else {
                 None
             };
