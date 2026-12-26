@@ -1,0 +1,33 @@
+# Local SOCKS listeners for masque_server.yaml. Keep the modes you need.
+# Replace all hostnames and tokens to match the VPS.
+- address: "127.0.0.1:1080"
+  protocol: {type: socks}
+  rules:
+    - conditions: {any_destination: true}
+      client_chain:
+        address: "proxy.example.com:443"
+        protocol:
+          type: masque
+          network: h3
+          protocol_mode: connect-ip  # The VPS assigns the tunnel address.
+          bearer_token: replace-with-a-random-secret
+- address: "127.0.0.1:1081"
+  protocol: {type: socks}
+  rules:
+    - conditions: {any_destination: true}
+      client_chain:
+        address: "proxy.example.com:443"
+        protocol:
+          type: masque
+          network: h3-proxy
+          bearer_token: replace-with-a-random-secret
+- address: "127.0.0.1:1082"
+  protocol: {type: socks}
+  rules:
+    - conditions: {any_destination: true}
+      client_chain:
+        address: "proxy.example.com:443"
+        protocol:
+          type: masque
+          network: h2-proxy
+          bearer_token: replace-with-a-random-secret
