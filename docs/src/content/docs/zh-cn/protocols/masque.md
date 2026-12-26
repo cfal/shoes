@@ -35,7 +35,11 @@ HTTP/3 的 `congestion_controller` 可选 `cubic`（Quinn 默认值）、`new_re
 
 `mtu` 指隧道内 IP 包的最大字节数，默认 1280。HTTP/3 允许 1280 到 1400，HTTP/2 允许 1280 到 1500。HTTP/3 要求 QUIC 数据报容量至少比 MTU 多两个字节。如果路径容量不足，请调低 MTU。
 
-`address` 也可以是域名和端口（例如 `warp.example.net:443`）。每次建立或重建隧道时，Shoes 都会在隧道外解析端点，并在 15 秒内依次尝试返回的地址。默认使用配置的解析器。启用 Linux 托管 TUN 后，Shoes 使用 `bootstrap_dns` 解析端点的公共域名，私有域名仍由本地解析器处理。现有连接需要重连。
+`address` 也可以是域名和端口（例如 `warp.example.net:443`）。每次建立或重建隧道时，Shoes 都会在隧道外解析端点，并在建立连接的时限内依次尝试返回的地址。
+
+`handshake_timeout_secs` 设置建立连接的总时限（正整数秒，默认 15），包含端点解析、前置代理连接、握手和 CONNECT 请求。端点解析最多用时 5 秒。在 `h3-l4proxy` 模式下，每个 CONNECT 请求都有独立的时限。
+
+默认使用配置的解析器。启用 Linux 托管 TUN 后，Shoes 使用 `bootstrap_dns` 解析端点的公共域名，私有域名仍由本地解析器处理。现有连接需要重连。
 
 如需通过其他代理连接 WARP，请将 MASQUE 放在主链首跳，并通过 `protocol.peer_client_chain` 指定前置代理。例如，`peer_client_chain: "relay"` 选择名为 `relay` 的客户端组。也支持内联链和代理池。HTTP/3 需要 UDP，HTTP/2 需要 TCP。使用 h3 时，前置代理必须支持至少 1350 字节的 UDP 载荷，且载荷上限不能低于隧道 MTU 加 52 字节。Shoes 拒绝循环引用，代理连接失败时不会回退到直连。使用此选项时，请在前置链的首跳设置 `bind_interface`。
 

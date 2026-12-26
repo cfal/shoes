@@ -106,6 +106,9 @@ pub(in crate::config) fn resolve_client_config(
                 "MASQUE congestion_controller and cwnd require HTTP/3",
             ));
         }
+        if config.handshake_timeout_secs == 0 {
+            return Err(invalid("MASQUE handshake_timeout_secs must be positive"));
+        }
         if config.cwnd.is_some_and(|n| !(2..=1024).contains(&n)) {
             return Err(invalid("MASQUE cwnd must be between 2 and 1024 packets"));
         }

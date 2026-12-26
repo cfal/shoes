@@ -107,9 +107,10 @@ pub(crate) fn connector(
 async fn open_endpoint<T, F: Future<Output = io::Result<T>>>(
     outer: &Arc<dyn Resolver>,
     endpoint: &NetLocation,
+    setup_timeout: Duration,
     dial: impl Fn(SocketAddr) -> F,
 ) -> io::Result<T> {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + setup_timeout;
     // A configured DNS chain can itself use MASQUE. Pick up the current direct
     // bootstrap on every reconnect, keeping private names with their local resolver.
     let bootstrap = crate::socket_policy::bootstrap();
@@ -153,6 +154,10 @@ async fn open_endpoint<T, F: Future<Output = io::Result<T>>>(
 }
 
 impl Connector {
+    fn setup_timeout(&self) -> Duration {
+        Duration::from_secs(self.config.handshake_timeout_secs.into())
+    }
+
     async fn quic(&self, endpoint: SocketAddr) -> io::Result<quinn::Connection> {
         let socket = if let Some(chain) = &self.carrier {
             let target = NetLocation::from_ip_addr(endpoint.ip(), endpoint.port()).into();
@@ -199,9 +204,12 @@ impl Connector {
             return Ok(client.clone());
         }
         session.l4 = None;
-        let client = open_endpoint(&self.outer, &self.endpoint, |addr| async move {
-            l4::Client::new(self.quic(addr).await?).await
-        })
+        let client = open_endpoint(
+            &self.outer,
+            &self.endpoint,
+            self.setup_timeout(),
+            |addr| async move { l4::Client::new(self.quic(addr).await?).await },
+        )
         .await?;
         session.l4 = Some(client.clone());
         Ok(client)
@@ -223,8 +231,10 @@ impl Connector {
             ));
         }
         match timeout(
-            Duration::from_secs(15),
-            open_endpoint(&self.outer, &self.endpoint, |addr| self.open(addr)),
+            self.setup_timeout(),
+            open_endpoint(&self.outer, &self.endpoint, self.setup_timeout(), |addr| {
+                self.open(addr)
+            }),
         )
         .await
         .map_err(io::Error::from)
@@ -300,7 +310,7 @@ impl SocketConnector for Connector {
             let target = crate::client_proxy_chain::local_target(target.clone(), resolver).await?;
             // Release the session lock before opening a stream. A slow CONNECT
             // must not delay other destinations on this connection.
-            return timeout(Duration::from_secs(15), async {
+            return timeout(self.setup_timeout(), async {
                 self.l4_client()
                     .await?
                     .connect(target.location().authority())

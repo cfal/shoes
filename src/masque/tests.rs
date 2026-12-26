@@ -201,16 +201,20 @@ async fn endpoint_failover_refresh_and_errors() {
     };
     let start = tokio::time::Instant::now();
     assert_eq!(
-        super::open_endpoint(&resolver, &name, dial).await.unwrap(),
+        super::open_endpoint(&resolver, &name, Duration::from_secs(15), dial)
+            .await
+            .unwrap(),
         live
     );
     assert!(start.elapsed() < Duration::from_secs(15));
     assert_eq!(
-        super::open_endpoint(&resolver, &name, dial).await.unwrap(),
+        super::open_endpoint(&resolver, &name, Duration::from_secs(15), dial)
+            .await
+            .unwrap(),
         moved
     );
     assert!(
-        super::open_endpoint(&resolver, &name, dial)
+        super::open_endpoint(&resolver, &name, Duration::from_secs(15), dial)
             .await
             .unwrap_err()
             .to_string()
@@ -218,7 +222,9 @@ async fn endpoint_failover_refresh_and_errors() {
     );
     let ip = NetLocation::from_str("192.0.2.2:443", None).unwrap();
     assert_eq!(
-        super::open_endpoint(&resolver, &ip, dial).await.unwrap(),
+        super::open_endpoint(&resolver, &ip, Duration::from_secs(15), dial)
+            .await
+            .unwrap(),
         live
     );
 }
@@ -249,6 +255,7 @@ async fn tunnel_dns_timeout_tcp_retry_cache_and_no_leak() {
         carrier: None,
         cache: Default::default(),
         config: super::MasqueClientConfig {
+            handshake_timeout_secs: 15,
             network: Default::default(),
             addresses: Some(assigned),
             mtu: Some(1280),
@@ -467,12 +474,19 @@ async fn managed_endpoint_refreshes_bootstrap_and_skips_tun_addresses() {
             assert_eq!(addr, address);
             Ok(())
         };
-        super::open_endpoint(&outer, &name, dial).await.unwrap();
-        let addr = super::open_endpoint(&outer, &private, |addr| async move { Ok(addr) })
+        super::open_endpoint(&outer, &name, Duration::from_secs(15), dial)
             .await
             .unwrap();
+        let addr = super::open_endpoint(
+            &outer,
+            &private,
+            Duration::from_secs(15),
+            |addr| async move { Ok(addr) },
+        )
+        .await
+        .unwrap();
         assert_eq!(addr, local);
-        let err = super::open_endpoint(&outer, &blocked, dial)
+        let err = super::open_endpoint(&outer, &blocked, Duration::from_secs(15), dial)
             .await
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);

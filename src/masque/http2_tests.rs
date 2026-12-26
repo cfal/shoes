@@ -52,6 +52,7 @@ pub(super) async fn setup(alpn: bool) -> (Connector, Peer) {
         carrier: None,
         cache: Default::default(),
         config: super::MasqueClientConfig {
+            handshake_timeout_secs: 15,
             network: MasqueNetwork::H2,
             private_key: usque_key(),
             peer_public_key: pair.public_key_pem(),
@@ -124,6 +125,24 @@ async fn rejects_wrong_pin_and_missing_alpn() {
                 assert!(server.is_ok());
             }
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn setup_timeout_closes_stalled_tls() {
+    timeout(Duration::from_secs(4), async {
+        let (mut client, peer) = setup(true).await;
+        client.config.handshake_timeout_secs = 1;
+        let (result, hello) = tokio::join!(client.stack(), async {
+            let mut socket = peer.listener.accept().await.unwrap().0;
+            let mut hello = Vec::new();
+            socket.read_to_end(&mut hello).await.unwrap();
+            hello
+        });
+        assert!(!hello.is_empty());
+        assert_eq!(result.err().unwrap().kind(), std::io::ErrorKind::TimedOut);
     })
     .await
     .unwrap();

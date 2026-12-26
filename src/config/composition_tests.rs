@@ -564,6 +564,12 @@ fn masque_requires_a_valid_first_hop() {
     };
     assert_eq!(settings.sni(), "consumer-masque.cloudflareclient.com");
     assert_eq!(settings.mtu(), 1280);
+    assert_eq!(settings.handshake_timeout_secs, 15);
+    let mut timed = client.clone();
+    timed["protocol"]["handshake_timeout_secs"] = json!(30);
+    validate(json!([server(json!([timed]))])).unwrap();
+    timed["protocol"]["handshake_timeout_secs"] = json!(0);
+    assert!(validate(json!([server(json!([timed]))])).is_err());
     assert_eq!(settings.network, crate::config::MasqueNetwork::H3);
     let mut l4 = client.clone();
     l4["protocol"]["network"] = json!("h3-l4proxy");

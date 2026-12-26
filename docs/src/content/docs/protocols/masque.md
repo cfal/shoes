@@ -53,7 +53,13 @@ rejects both options. Quinn has no configurable BBR profiles.
 
 `address` also accepts a hostname and port such as `warp.example.net:443`.
 On each new tunnel, including reconnects, Shoes resolves the endpoint outside
-the tunnel and tries the returned addresses within a 15-second setup budget.
+the tunnel and tries the returned addresses within the setup timeout.
+
+`handshake_timeout_secs` sets the setup timeout in whole seconds (positive,
+default 15). It covers endpoint lookup, the carrier, the handshake and CONNECT.
+Endpoint lookup has a separate five-second cap. In `h3-l4proxy` mode each
+CONNECT has its own setup timeout.
+
 Shoes uses its configured resolver by default. With managed Linux TUN, it uses
 `bootstrap_dns` for public endpoint names and keeps private names with the
 local resolver. Existing flows must reconnect.

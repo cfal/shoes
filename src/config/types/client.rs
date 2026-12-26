@@ -48,6 +48,8 @@ pub enum MasqueCongestionController {
 pub struct MasqueClientConfig<C = super::ClientChain> {
     #[serde(default)]
     pub network: MasqueNetwork,
+    #[serde(default = "masque_handshake_timeout")]
+    pub handshake_timeout_secs: u32,
     pub private_key: String,
     pub peer_public_key: String,
     #[serde(
@@ -76,6 +78,10 @@ pub struct MasqueClientConfig<C = super::ClientChain> {
     pub cwnd: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_client_chain: Option<C>,
+}
+
+fn masque_handshake_timeout() -> u32 {
+    15
 }
 
 // An omitted option may depend on the network. Explicit null is still invalid.
