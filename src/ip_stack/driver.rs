@@ -596,13 +596,13 @@ fn packet_info(packet: &[u8]) -> Option<PacketInfo> {
         return None;
     }
     let (sport, dport, syn, synack, length) = match protocol {
-        IpProtocol::Icmp if src.is_ipv4() && payload.starts_with(&[8, 0]) => {
+        IpProtocol::Icmp if src.is_ipv4() && matches!(payload, [8, 0, ..] | [3, 4, ..]) => {
             if !Icmpv4Packet::new_checked(payload).ok()?.verify_checksum() {
                 return None;
             }
             (0, 0, false, false, payload.len())
         }
-        IpProtocol::Icmpv6 if payload.starts_with(&[128, 0]) => {
+        IpProtocol::Icmpv6 if matches!(payload, [128, 0, ..] | [2, 0, ..]) => {
             let (IpAddr::V6(source), IpAddr::V6(target)) = (src, dst) else {
                 return None;
             };
@@ -880,6 +880,18 @@ fn run(
                 device.drops.invalid_packet.fetch_add(1, Ordering::Relaxed);
                 continue;
             };
+            if matches!(info.protocol, IpProtocol::Icmp | IpProtocol::Icmpv6) {
+                if !addresses.contains(&info.target.ip()) {
+                    continue;
+                }
+                let body = &packet[info.transport_offset..info.length];
+                if matches!(body[0], 2 | 3) {
+                    if let Some(mtu) = super::icmp::reported_mtu(info.target.ip(), body) {
+                        lower_mtu(mtu, &mut device, &mut iface);
+                    }
+                    continue;
+                }
+            }
             if packet.len() > device.mtu {
                 device.drops.mtu_exceeded.fetch_add(1, Ordering::Relaxed);
                 if let Some(reply) = super::icmp::too_big(&packet, device.mtu) {
@@ -889,11 +901,8 @@ fn run(
             }
             packet.retain_range(0..info.length);
             if matches!(info.protocol, IpProtocol::Icmp | IpProtocol::Icmpv6) {
-                // Transparent TCP acceptance must not turn every target into a ping responder.
-                if addresses.contains(&info.target.ip()) {
-                    device.packet = Some(packet);
-                    iface.poll_ingress_single(now(), &mut device, &mut sockets);
-                }
+                device.packet = Some(packet);
+                iface.poll_ingress_single(now(), &mut device, &mut sockets);
                 continue;
             }
             if info.protocol == IpProtocol::Udp {

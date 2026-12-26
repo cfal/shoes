@@ -2324,3 +2324,67 @@ async fn tunnel_mtu_update_limits_existing_udp_and_new_tcp_sockets() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn only_valid_local_path_errors_reduce_tcp_mss() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        for (local, remote, mtu, overhead) in [
+            ("10.77.0.1:443", "10.77.0.2:1234", 1100usize, 40),
+            ("[fd77::1]:443", "[fd77::2]:1234", 1300usize, 60),
+        ] {
+            let local: SocketAddr = local.parse().unwrap();
+            let remote: SocketAddr = remote.parse().unwrap();
+            let mut stack =
+                PacketStack::new(vec![local.ip()], 1408, true, TunResourceLimits::default())
+                    .unwrap();
+            let mut output = stack.output.take().unwrap();
+            let mut packet =
+                crate::tun::udp_handler::build_udp_packet(&[1; 1340], local, remote).unwrap();
+            if local.is_ipv4() {
+                let mut ip = Ipv4Packet::new_unchecked(&mut *packet);
+                ip.set_dont_frag(true);
+                ip.fill_checksum();
+            }
+            let error = |mtu| super::super::icmp::too_big(&packet, mtu).unwrap();
+            let valid = error(mtu);
+            let mut corrupt = error(mtu);
+            *corrupt.last_mut().unwrap() ^= 1;
+            stack.input.send(corrupt).await.unwrap();
+            stack
+                .input
+                .send(error(if local.is_ipv4() { 575 } else { 1279 }))
+                .await
+                .unwrap();
+            let offset = packet_info(&valid).unwrap().transport_offset;
+            let body = &valid[offset..];
+            assert_eq!(
+                super::super::icmp::reported_mtu(local.ip(), body),
+                Some(mtu)
+            );
+            assert_eq!(super::super::icmp::reported_mtu(remote.ip(), body), None);
+            assert_eq!(
+                super::super::icmp::reported_mtu(local.ip(), &body[..16]),
+                None
+            );
+            for (port, expected) in [(1234, 1408), (1235, mtu)] {
+                if port == 1235 {
+                    stack.input.send(error(mtu)).await.unwrap();
+                }
+                let peer = SocketAddr::new(remote.ip(), port);
+                stack
+                    .input
+                    .send(tcp_segment(peer, local, 42, TcpControl::Syn, None))
+                    .await
+                    .unwrap();
+                stack.handle.wake.notify();
+                let reply = output.recv().await.unwrap();
+                assert_eq!(
+                    tcp_repr(&reply).1.max_seg_size,
+                    Some((expected - overhead) as u16)
+                );
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
