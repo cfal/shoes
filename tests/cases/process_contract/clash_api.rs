@@ -1639,6 +1639,14 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
             exercise_udp: false,
         },
         ProtocolCase {
+            name: "websocket-socks",
+            server: json!({"type":"websocket", "targets":[{"protocol":{"type":"socks"}}]}),
+            client: json!({"type":"websocket", "protocol":{"type":"socks"}}),
+            tls_alpn: None,
+            quic: false,
+            exercise_udp: false,
+        },
+        ProtocolCase {
             name: "http",
             server: json!({"type":"http"}),
             client: json!({"type":"http"}),
@@ -1686,6 +1694,14 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
             quic: false,
             exercise_udp: false,
         },
+        ProtocolCase {
+            name: "naive-override",
+            server: json!({"type":"tls", "default_tls_target":{"cert":certificate.cert.pem(), "key":certificate.signing_key.serialize_pem(), "alpn_protocols":["h2"], "override_rules":"allow-all-direct", "protocol":{"type":"naiveproxy", "users":[{"name":"test", "username":"test", "password":"test-secret"}]}}}),
+            client: json!({"type":"tls", "sni_hostname":"localhost", "verify":false, "alpn_protocols":["h2"], "protocol":{"type":"naiveproxy", "username":"test", "password":"test-secret"}}),
+            tls_alpn: None,
+            quic: false,
+            exercise_udp: false,
+        },
     ];
     for (name, exercise_udp) in [("shadowsocks", true), ("snell", true), ("trojan", false)] {
         let mut protocol = json!({"type":name, "password":"test-secret"});
@@ -1719,6 +1735,7 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
             exercise_udp: false,
         });
     }
+    let mut wrong_types = Vec::new();
     for ProtocolCase {
         name,
         mut server,
@@ -1728,6 +1745,17 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
         exercise_udp,
     } in protocols
     {
+        let expected_type = match name {
+            "socks" | "websocket-socks" => "Socks5",
+            "http" | "http2" => "HTTP",
+            "vless" | "h2mux" | "h1" | "h2" | "h3" => "VLESS",
+            "anytls" => "AnyTLS",
+            "naive" | "naive-override" => "NaiveProxy",
+            "shadowsocks" => "Shadowsocks",
+            "snell" => "Snell",
+            "trojan" => "Trojan",
+            _ => unreachable!("missing controller type for {name}"),
+        };
         if let Some(alpn) = tls_alpn {
             server = json!({"type":"tls", "default_tls_target":{"cert":certificate.cert.pem(), "key":certificate.signing_key.serialize_pem(), "alpn_protocols":[alpn], "protocol":server}});
             client = json!({"type":"tls", "sni_hostname":"localhost", "verify":false, "alpn_protocols":[alpn], "protocol":client});
@@ -1785,6 +1813,12 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
                 let snapshot = api(controller, "GET", "/connections", Value::Null).await.1;
                 let connections = snapshot["connections"].as_array().unwrap();
                 assert_eq!(connections.len(), 1, "{name}: {snapshot}");
+                let actual_type = connections[0]["metadata"]["type"].as_str().unwrap();
+                if actual_type != expected_type {
+                    wrong_types.push(format!(
+                        "{name} tcp: expected {expected_type}, got {actual_type}"
+                    ));
+                }
                 first_id = Some(connections[0]["id"].as_str().unwrap().to_owned());
             }
         }
@@ -1912,10 +1946,19 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
                 snapshot["connections"][0]["metadata"]["sourceIP"], "127.0.0.1",
                 "{name}"
             );
+            let actual_type = snapshot["connections"][0]["metadata"]["type"]
+                .as_str()
+                .unwrap();
+            if actual_type != expected_type {
+                wrong_types.push(format!(
+                    "{name} udp: expected {expected_type}, got {actual_type}"
+                ));
+            }
         }
         client.signal(libc::SIGTERM);
         server.signal(libc::SIGTERM);
         assert!(client.exit().await.success());
         assert!(server.exit().await.success());
     }
+    assert!(wrong_types.is_empty(), "{}", wrong_types.join("\n"));
 }

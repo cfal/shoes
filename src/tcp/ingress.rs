@@ -135,6 +135,7 @@ impl PreparedTcp {
             info.source = self.source;
             info.sniff_host = hostname.clone();
         }
+        info.inbound_type = selector.inbound_type();
         info.notes = self.notes;
         let (wire_destination, target) = match self.target {
             IngressTarget::LocalDns {

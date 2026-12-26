@@ -42,6 +42,7 @@ pub struct FlowContext {
 
 #[derive(Debug, Default)]
 pub struct FlowInfo {
+    pub inbound_type: Option<&'static str>,
     pub source: Option<std::net::SocketAddr>,
     pub original: Option<NetLocation>,
     pub restored_host: Option<String>,
@@ -160,7 +161,7 @@ impl FlowContext {
                     .source
                     .map(|addr| addr.port().to_string())
                     .unwrap_or_default(),
-                protocol: self.protocol.clone(),
+                protocol: info.inbound_type.unwrap_or(self.protocol.as_str()).into(),
                 destination_ip: target
                     .resolved_addr()
                     .map(|addr| addr.ip().to_string())
@@ -448,6 +449,31 @@ mod tests {
                 metadata["sniffProtocol"],
                 protocol.map_or("", |p| p.as_str())
             );
+        }
+    }
+
+    #[test]
+    fn accepted_protocol_overrides_the_shared_rule_context_type() {
+        let context = FlowContext {
+            registry: Arc::new(FlowRegistry::default()),
+            generation: 1,
+            inbound: "shared".into(),
+            scope: "root".into(),
+            protocol: "TLS".into(),
+        };
+        for (inbound_type, expected) in [(None, "TLS"), (Some("NaiveProxy"), "NaiveProxy")] {
+            let guard = context.register(
+                "tcp",
+                &NetLocation::from_str("192.0.2.1:443", None).unwrap().into(),
+                Vec::new(),
+                "match all",
+                FlowInfo {
+                    inbound_type,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(guard.entry.metadata.protocol, expected);
+            assert_eq!(guard.entry.rule_payload, "shared (root): match all");
         }
     }
 

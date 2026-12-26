@@ -130,6 +130,10 @@ fn create_handler(
     bind_ip: Option<IpAddr>,
     scope: &mut ServiceScope<'_>,
 ) -> std::io::Result<Box<dyn TcpServerHandler>> {
+    let client_proxy_selector = &Arc::new(
+        client_proxy_selector
+            .with_inbound_type(crate::control::rules::inbound_type(&server_proxy_config)),
+    );
     Ok(match server_proxy_config {
         ResolvedServerProxyConfig::SudokuMask(config) => {
             let prepared = config.prepare()?;
@@ -552,6 +556,9 @@ fn create_tls_server_target(
 
     let effective_selector =
         create_override_selector(override_rules, client_proxy_selector, resolver)?;
+    let effective_selector = Arc::new(
+        effective_selector.with_inbound_type(crate::control::rules::inbound_type(&protocol)),
+    );
 
     let inner_protocol = create_inner_protocol(
         protocol,
@@ -659,6 +666,9 @@ fn create_reality_server_target(
 
     let effective_selector =
         create_override_selector(override_rules, client_proxy_selector, resolver)?;
+    let effective_selector = Arc::new(
+        effective_selector.with_inbound_type(crate::control::rules::inbound_type(&protocol)),
+    );
 
     let inner_protocol = create_inner_protocol(
         protocol,
