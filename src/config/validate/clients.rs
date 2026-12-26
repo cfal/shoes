@@ -60,7 +60,7 @@ pub(in crate::config) fn resolve_client_config(
     crate::sudoku_mask::validate_client(&client_config.protocol, &client_config.transport)?;
     client_config.validate_quic_key_exchange(true)?;
     crate::quic_client::validate(&client_config, true)?;
-    if let ClientProxyConfig::Masque(config) = &client_config.protocol {
+    if let ClientProxyConfig::Masque(config) = &mut client_config.protocol {
         use crate::config::composition::invalid;
         if !cfg!(unix) {
             return Err(invalid("MASQUE requires Unix"));
@@ -163,6 +163,7 @@ pub(in crate::config) fn resolve_client_config(
                 )));
             }
         }
+        embed_pem_from_map(&mut config.peer_public_key, named_pems);
         #[cfg(unix)]
         crate::masque::validate_keys(&config.private_key, &config.peer_public_key)?;
     }

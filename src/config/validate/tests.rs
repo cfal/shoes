@@ -2800,3 +2800,60 @@ fn invalid_reality_key_fails_during_client_compilation() {
             .to_string()
     );
 }
+
+#[test]
+fn masque_credentials_are_redacted() {
+    use crate::config::MasqueClientConfig;
+    use serde_json::json;
+    let mut input = json!({"private_key":"secret-value","peer_public_key":"peer"});
+    let parsed: MasqueClientConfig = serde_json::from_value(input.clone()).unwrap();
+    let debug = format!("{parsed:?}");
+    assert!(debug.contains("<redacted>"));
+    assert!(!debug.contains("secret-value"));
+    input["private_key"] = json!(937192);
+    let error = serde_json::from_value::<MasqueClientConfig>(input)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("expected a credential string"));
+    assert!(!error.contains("937192"));
+}
+
+#[cfg(unix)]
+mod masque {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn client(network: &str) -> Value {
+        use aws_lc_rs::{
+            encoding::{AsDer, EcPrivateKeyRfc5915Der},
+            signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair},
+        };
+        let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+        let der: EcPrivateKeyRfc5915Der<'_> = pair.private_key().as_der().unwrap();
+        json!({"address":"192.0.2.1:443","protocol":{
+            "type":"masque","network":network,"addresses":["10.0.0.1"],
+            "private_key":base64::engine::general_purpose::STANDARD.encode(der.as_ref()),
+            "peer_public_key":rcgen::KeyPair::generate().unwrap().public_key_pem()
+        }})
+    }
+
+    #[test]
+    fn named_peer_key_is_embedded_before_validation() {
+        let mut input = client("h3");
+        let peer = input["protocol"]["peer_public_key"].take();
+        input["protocol"]["peer_public_key"] = json!("trusted-peer");
+        let pem = serde_json::from_value(json!({"pem":"trusted-peer","data":peer})).unwrap();
+        let groups = collect_groups(vec![Config::NamedPem(pem)], None).unwrap();
+        let resolved = compiler::compile_client(
+            serde_json::from_value(input).unwrap(),
+            &groups.client_groups,
+            &groups.named_pems,
+            groups.global_limits,
+        )
+        .unwrap();
+        let ResolvedClientProxyConfig::Masque(config) = resolved.protocol else {
+            panic!()
+        };
+        assert_eq!(config.peer_public_key, peer.as_str().unwrap());
+    }
+}

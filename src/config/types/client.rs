@@ -52,6 +52,7 @@ pub struct MasqueClientConfig<C = super::ClientChain> {
     pub handshake_timeout_secs: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")]
     pub private_key: String,
     pub peer_public_key: String,
     #[serde(
@@ -80,6 +81,15 @@ pub struct MasqueClientConfig<C = super::ClientChain> {
     pub cwnd: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_client_chain: Option<C>,
+}
+
+impl<C> std::fmt::Debug for MasqueClientConfig<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasqueClientConfig")
+            .field("network", &self.network)
+            .field("private_key", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 fn masque_handshake_timeout() -> u32 {
