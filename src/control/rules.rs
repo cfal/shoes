@@ -403,7 +403,7 @@ mod tests {
         assert!(Arc::ptr_eq(&context.registry, &registry));
         assert_eq!(context.generation, 7);
         assert_eq!(context.inbound, "masked");
-        assert_eq!(context.scope, "root/sudoku_mask/tls/default");
+        assert_eq!(context.scope.as_ref(), "root/sudoku_mask/tls/default");
         assert_eq!(context.protocol, "Socks5");
     }
 

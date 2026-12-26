@@ -252,6 +252,74 @@ async fn check_flow(stream: &mut TcpStream, marker: u8) {
     assert_eq!(bytes, [marker, b'i', b'n', b'g']);
 }
 
+type TargetStream = hyper_tungstenite::WebSocketStream<TcpStream>;
+
+async fn target_send(stream: &mut TargetStream, bytes: &[u8]) {
+    stream
+        .send(hyper_tungstenite::tungstenite::Message::Binary(
+            Bytes::copy_from_slice(bytes),
+        ))
+        .await
+        .unwrap();
+}
+
+async fn target_read(stream: &mut TargetStream) -> Bytes {
+    loop {
+        let message = timeout(HANG_LIMIT, stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match message {
+            hyper_tungstenite::tungstenite::Message::Binary(bytes) => return bytes,
+            hyper_tungstenite::tungstenite::Message::Ping(bytes) => {
+                stream
+                    .send(hyper_tungstenite::tungstenite::Message::Pong(bytes))
+                    .await
+                    .unwrap();
+            }
+            hyper_tungstenite::tungstenite::Message::Pong(_) => {}
+            message => panic!("unexpected WebSocket message: {message:?}"),
+        }
+    }
+}
+
+async fn target_flow(entry: SocketAddr, path: &str, marker: u8) -> TargetStream {
+    let mut stream = TcpStream::connect(entry).await.unwrap();
+    stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.unwrap());
+    }
+    assert!(
+        head.starts_with(b"HTTP/1.1 101"),
+        "{}",
+        String::from_utf8_lossy(&head)
+    );
+    let mut stream = hyper_tungstenite::WebSocketStream::from_raw_socket(
+        stream,
+        hyper_tungstenite::tungstenite::protocol::Role::Client,
+        None,
+    )
+    .await;
+    target_send(&mut stream, &[5, 1, 0]).await;
+    assert_eq!(target_read(&mut stream).await.as_ref(), &[5, 0]);
+    target_send(&mut stream, &[5, 1, 0, 1, 192, 0, 2, 100, 0, 80]).await;
+    let response = target_read(&mut stream).await;
+    assert_eq!(response.len(), 10);
+    assert_eq!(&response[..4], &[5, 0, 0, 1]);
+    check_target(&mut stream, marker).await;
+    stream
+}
+
+async fn check_target(stream: &mut TargetStream, marker: u8) {
+    target_send(stream, b"ping").await;
+    assert_eq!(
+        target_read(stream).await.as_ref(),
+        &[marker, b'i', b'n', b'g']
+    );
+}
+
 struct Fixture {
     directory: tempfile::TempDir,
     config: Value,
@@ -364,6 +432,92 @@ async fn fixture_reserves_distinct_listener_ports_until_startup() {
         drop(flow(fixture.entry, b'E').await);
         fixture.stop(&mut process).await;
     }
+}
+
+#[tokio::test]
+async fn traffic_totals_cover_inherited_overridden_and_reloaded_targets() {
+    let mut fixture = Fixture::new().await;
+    let listener = fixture
+        .config
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["name"] == "local-socks")
+        .unwrap();
+    let rules = listener["rules"].clone();
+    listener["protocol"] = json!({"type":"websocket", "targets":[
+        {"matching_path":"/inherited", "protocol":{"type":"socks"}},
+        {"matching_path":"/override", "protocol":{"type":"socks"}, "override_rules":rules}
+    ]});
+    let mut process = fixture.start().await;
+    let (status, _, _) = request_io(
+        TcpStream::connect(fixture.api).await.unwrap(),
+        "GET",
+        "/shoes/traffic",
+        Value::Null,
+        &[],
+    )
+    .await;
+    assert_eq!(status, 401);
+    assert_eq!(
+        api(fixture.api, "GET", "/shoes/traffic", Value::Null).await,
+        (
+            200,
+            json!({"uploadTotal":0,"downloadTotal":0,"scopes":[],"other":{"upload":0,"download":0}})
+        )
+    );
+
+    let inherited = target_flow(fixture.entry, "/inherited", b'E').await;
+    let snapshot = api(fixture.api, "GET", "/shoes/traffic", Value::Null)
+        .await
+        .1;
+    assert_eq!(
+        snapshot,
+        json!({"uploadTotal":4,"downloadTotal":4,"scopes":[
+            {"inbound":"local-socks","scope":"root","upload":4,"download":4}
+        ],"other":{"upload":0,"download":0}})
+    );
+    let connections = api(fixture.api, "GET", "/connections", Value::Null).await.1;
+    assert!(connections.get("shoesScopeTotals").is_none());
+    assert!(connections.get("scopes").is_none());
+    assert!(connections.get("other").is_none());
+    drop(inherited);
+
+    let brief = target_flow(fixture.entry, "/inherited", b'E').await;
+    drop(brief);
+    let overridden = target_flow(fixture.entry, "/override", b'E').await;
+    let before_reload = api(fixture.api, "GET", "/shoes/traffic", Value::Null)
+        .await
+        .1;
+    assert_eq!(
+        before_reload,
+        json!({"uploadTotal":12,"downloadTotal":12,"scopes":[
+            {"inbound":"local-socks","scope":"root","upload":8,"download":8},
+            {"inbound":"local-socks","scope":"root/websocket/1","upload":4,"download":4}
+        ],"other":{"upload":0,"download":0}})
+    );
+    let rules = api(fixture.api, "GET", "/rules", Value::Null).await.1;
+    assert!(rules["rules"].as_array().unwrap().iter().any(|rule| {
+        rule["shoes"]["inbound"] == "local-socks" && rule["shoes"]["scope"] == "root/websocket/1"
+    }));
+    drop(overridden);
+
+    fixture.write();
+    process.signal(libc::SIGHUP);
+    process.wait_for("Servers ready").await;
+    let reloaded = target_flow(fixture.entry, "/inherited", b'E').await;
+    let snapshot = api(fixture.api, "GET", "/shoes/traffic", Value::Null)
+        .await
+        .1;
+    assert_eq!(
+        snapshot,
+        json!({"uploadTotal":16,"downloadTotal":16,"scopes":[
+            {"inbound":"local-socks","scope":"root","upload":12,"download":12},
+            {"inbound":"local-socks","scope":"root/websocket/1","upload":4,"download":4}
+        ],"other":{"upload":0,"download":0}})
+    );
+    drop(reloaded);
+    fixture.stop(&mut process).await;
 }
 
 #[tokio::test]
@@ -515,16 +669,20 @@ async fn selectors_change_real_traffic_and_restore_after_restart() {
     // The cancelled flow no longer appears, but its bytes stay with its inbound scope.
     let open = snapshot["connections"].as_array().unwrap();
     assert_eq!(open.len(), 1);
+    let traffic = api(fixture.api, "GET", "/shoes/traffic", Value::Null)
+        .await
+        .1;
     assert_eq!(
-        snapshot["shoesScopeTotals"],
+        traffic["scopes"],
         json!([{
             "inbound": open[0]["metadata"]["inboundName"],
             "scope": "root",
-            "upload": snapshot["uploadTotal"],
-            "download": snapshot["downloadTotal"],
+            "upload": traffic["uploadTotal"],
+            "download": traffic["downloadTotal"],
         }])
     );
-    assert!(snapshot["uploadTotal"].as_u64() > open[0]["upload"].as_u64());
+    assert_eq!(traffic["other"], json!({"upload":0,"download":0}));
+    assert!(traffic["uploadTotal"].as_u64() > open[0]["upload"].as_u64());
     let before_reload = snapshot["connections"]
         .as_array()
         .unwrap()

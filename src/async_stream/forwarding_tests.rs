@@ -136,6 +136,7 @@ impl Recorder {
                 generation: 1,
                 start: String::new(),
                 metadata: FlowMetadata::default(),
+                scope: "".into(),
                 chains: vec![],
                 rule_payload: String::new(),
                 counters: FlowCounters::default(),

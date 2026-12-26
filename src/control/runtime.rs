@@ -459,7 +459,7 @@ mod tests {
                 let context = description.context.as_ref().unwrap();
                 assert_eq!(context.generation, id);
                 assert_eq!(context.inbound, "entry");
-                assert_eq!(context.scope, "root");
+                assert_eq!(context.scope.as_ref(), "root");
                 assert_eq!(context.protocol, "Socks5");
                 assert!(Arc::ptr_eq(&context.registry, &service.runtime.flows));
             } else {

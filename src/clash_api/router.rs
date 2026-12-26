@@ -294,6 +294,9 @@ async fn route(
         (&Method::GET, ["rules"]) => {
             super::json(StatusCode::OK, &json!({"rules":generation.rules}))
         }
+        (&Method::GET, ["shoes", "traffic"]) => {
+            super::json(StatusCode::OK, &state.runtime.flows.traffic_snapshot())
+        }
         (&Method::GET, ["providers", "proxies" | "rules"]) => {
             super::json(StatusCode::OK, &json!({"providers":{}}))
         }

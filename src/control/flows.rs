@@ -10,8 +10,8 @@ use tokio_util::sync::CancellationToken;
 use super::connection_notes::{ConnectionNotes, MAX_FLOWS, Note};
 use crate::address::{NetLocation, ResolvedLocation};
 
-/// Inbound scopes whose closed-flow totals are retained, shared across reloads.
-pub const MAX_SCOPE_TOTALS: usize = 16_384;
+/// Closed-flow scopes retained across reloads before excess traffic is folded into `other`.
+const MAX_SCOPE_TOTALS: usize = 16_384;
 
 #[derive(Debug, Default)]
 pub struct FlowCounters {
@@ -39,7 +39,7 @@ pub struct FlowContext {
     pub registry: Arc<FlowRegistry>,
     pub generation: u64,
     pub inbound: String,
-    pub scope: String,
+    pub scope: Arc<str>,
     pub protocol: String,
 }
 
@@ -83,7 +83,7 @@ pub struct FlowEntry {
     pub generation: u64,
     pub start: String,
     pub metadata: FlowMetadata,
-    pub scope: String,
+    pub scope: Arc<str>,
     pub chains: Vec<String>,
     pub rule_payload: String,
     pub counters: FlowCounters,
@@ -108,6 +108,12 @@ pub struct ConnectionSnapshot {
     pub notes: Option<Vec<Note>>,
 }
 
+#[derive(Debug, Default, Serialize, PartialEq, Eq)]
+pub struct TrafficTotals {
+    pub upload: u64,
+    pub download: u64,
+}
+
 /// Cumulative payload bytes of the open and closed flows of one inbound scope.
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct ScopeTotals {
@@ -115,6 +121,15 @@ pub struct ScopeTotals {
     pub scope: String,
     pub upload: u64,
     pub download: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficSnapshot {
+    pub upload_total: u64,
+    pub download_total: u64,
+    pub scopes: Vec<ScopeTotals>,
+    pub other: TrafficTotals,
 }
 
 #[derive(Serialize)]
@@ -126,7 +141,6 @@ pub struct ConnectionsSnapshot {
     pub download_total: u64,
     pub memory: u64,
     pub connections: Vec<ConnectionSnapshot>,
-    pub shoes_scope_totals: Vec<ScopeTotals>,
 }
 
 #[derive(Debug, Default)]
@@ -136,29 +150,31 @@ struct RegistryState {
     closed_upload: u64,
     closed_download: u64,
     // Inbound, then scope: a close looks its scope up without allocating.
-    closed_scopes: BTreeMap<String, BTreeMap<String, (u64, u64)>>,
+    closed_scopes: BTreeMap<String, BTreeMap<Arc<str>, (u64, u64)>>,
     closed_scope_count: usize,
 }
 
 impl RegistryState {
-    fn close_scope(&mut self, inbound: &str, scope: &str, upload: u64, download: u64) {
+    fn close_scope(&mut self, inbound: &str, scope: &Arc<str>, upload: u64, download: u64) {
+        if (upload, download) == (0, 0) {
+            return;
+        }
         if let Some(totals) = self
             .closed_scopes
             .get_mut(inbound)
-            .and_then(|scopes| scopes.get_mut(scope))
+            .and_then(|scopes| scopes.get_mut(scope.as_ref()))
         {
             totals.0 += upload;
             totals.1 += download;
             return;
         }
-        // Idle flows need no entry, and a full table keeps only the process totals.
-        if (upload, download) == (0, 0) || self.closed_scope_count == MAX_SCOPE_TOTALS {
+        if self.closed_scope_count == MAX_SCOPE_TOTALS {
             return;
         }
         self.closed_scopes
             .entry(inbound.into())
             .or_default()
-            .insert(scope.into(), (upload, download));
+            .insert(scope.clone(), (upload, download));
         self.closed_scope_count += 1;
     }
 }
@@ -287,7 +303,7 @@ impl FlowRegistry {
     }
 
     pub fn snapshot(&self, memory: u64) -> ConnectionsSnapshot {
-        let (sequence, entries, mut upload_total, mut download_total, mut scopes) = {
+        let (sequence, entries, mut upload_total, mut download_total) = {
             let mut state = self.state.lock();
             state.snapshot_sequence += 1;
             (
@@ -302,27 +318,8 @@ impl FlowRegistry {
                     .collect::<Vec<_>>(),
                 state.closed_upload,
                 state.closed_download,
-                state
-                    .closed_scopes
-                    .iter()
-                    .flat_map(|(inbound, scopes)| {
-                        scopes
-                            .iter()
-                            .map(move |(scope, totals)| ((inbound.clone(), scope.clone()), *totals))
-                    })
-                    .collect::<BTreeMap<_, _>>(),
             )
         };
-        // Open flows read from the same sample as the totals, so the scopes sum to them.
-        for (entry, upload, download) in &entries {
-            if (*upload, *download) != (0, 0) {
-                let totals = scopes
-                    .entry((entry.metadata.inbound_name.clone(), entry.scope.clone()))
-                    .or_default();
-                totals.0 += upload;
-                totals.1 += download;
-            }
-        }
         let connections = entries
             .into_iter()
             .map(|(entry, upload, download)| {
@@ -349,15 +346,67 @@ impl FlowRegistry {
             download_total,
             memory,
             connections,
-            shoes_scope_totals: scopes
-                .into_iter()
-                .map(|((inbound, scope), (upload, download))| ScopeTotals {
+        }
+    }
+
+    pub fn traffic_snapshot(&self) -> TrafficSnapshot {
+        let (entries, mut upload_total, mut download_total, closed_scopes) = {
+            let state = self.state.lock();
+            (
+                state
+                    .entries
+                    .values()
+                    .map(|entry| {
+                        let (upload, download) = entry.counters.totals();
+                        (entry.clone(), upload, download)
+                    })
+                    .collect::<Vec<_>>(),
+                state.closed_upload,
+                state.closed_download,
+                state.closed_scopes.clone(),
+            )
+        };
+        let mut scopes = closed_scopes
+            .into_iter()
+            .flat_map(|(inbound, scopes)| {
+                scopes
+                    .into_iter()
+                    .map(move |(scope, totals)| ((inbound.clone(), scope), totals))
+            })
+            .collect::<BTreeMap<_, _>>();
+        for (entry, upload, download) in entries {
+            upload_total += upload;
+            download_total += download;
+            if (upload, download) != (0, 0) {
+                let totals = scopes
+                    .entry((entry.metadata.inbound_name.clone(), entry.scope.clone()))
+                    .or_default();
+                totals.0 += upload;
+                totals.1 += download;
+            }
+        }
+        let mut listed = TrafficTotals::default();
+        let scopes = scopes
+            .into_iter()
+            .map(|((inbound, scope), (upload, download))| {
+                listed.upload += upload;
+                listed.download += download;
+                ScopeTotals {
                     inbound,
-                    scope,
+                    scope: scope.to_string(),
                     upload,
                     download,
-                })
-                .collect(),
+                }
+            })
+            .collect();
+        TrafficSnapshot {
+            upload_total,
+            download_total,
+            scopes,
+            other: TrafficTotals {
+                upload: upload_total.saturating_sub(listed.upload),
+                download: download_total.saturating_sub(listed.download),
+            },
         }
     }
 }
@@ -620,17 +669,31 @@ mod tests {
 
     fn scope_totals(registry: &FlowRegistry) -> Vec<(String, String, u64, u64)> {
         registry
-            .snapshot(0)
-            .shoes_scope_totals
+            .traffic_snapshot()
+            .scopes
             .into_iter()
             .map(|totals| (totals.inbound, totals.scope, totals.upload, totals.download))
             .collect()
     }
 
+    fn assert_traffic_sums(snapshot: &TrafficSnapshot) {
+        let (upload, download) = snapshot.scopes.iter().fold(
+            (snapshot.other.upload, snapshot.other.download),
+            |sum, totals| (sum.0 + totals.upload, sum.1 + totals.download),
+        );
+        assert_eq!(
+            (upload, download),
+            (snapshot.upload_total, snapshot.download_total)
+        );
+    }
+
     #[test]
-    fn scope_totals_keep_closed_flows_across_generations_and_sum_to_process_totals() {
+    fn traffic_totals_include_unseen_closed_flows_and_continue_across_generations() {
         let registry = Arc::new(FlowRegistry::default());
-        assert!(scope_totals(&registry).is_empty());
+        let empty = registry.traffic_snapshot();
+        assert!(empty.scopes.is_empty());
+        assert_eq!(empty.other, TrafficTotals::default());
+        assert_traffic_sums(&empty);
 
         let first = scoped(&registry, 1, "shared", "root/websocket/0");
         first.entry.counters.upload(3);
@@ -667,20 +730,11 @@ mod tests {
         ];
         assert_eq!(scope_totals(&registry), expected);
 
-        let snapshot = registry.snapshot(0);
-        let (upload, download) = snapshot
-            .shoes_scope_totals
-            .iter()
-            .fold((0, 0), |sum, totals| {
-                (sum.0 + totals.upload, sum.1 + totals.download)
-            });
-        assert_eq!(
-            (upload, download),
-            (snapshot.upload_total, snapshot.download_total)
-        );
+        let snapshot = registry.traffic_snapshot();
+        assert_traffic_sums(&snapshot);
         let json = serde_json::to_value(snapshot).unwrap();
         assert_eq!(
-            json["shoesScopeTotals"][1],
+            json["scopes"][1],
             serde_json::json!({
                 "inbound": "shared",
                 "scope": "root/websocket/0",
@@ -688,18 +742,21 @@ mod tests {
                 "download": 5,
             })
         );
+        assert_eq!(json["other"], serde_json::json!({"upload":0,"download":0}));
     }
 
     #[test]
-    fn scope_totals_are_bounded_without_losing_process_totals() {
+    fn traffic_totals_fold_scopes_beyond_the_limit_into_other() {
         let registry = Arc::new(FlowRegistry::default());
         for index in 0..MAX_SCOPE_TOTALS + 2 {
             let guard = scoped(&registry, 1, &format!("inbound-{index:05}"), "root");
             guard.entry.counters.upload(1);
         }
-        let snapshot = registry.snapshot(0);
-        assert_eq!(snapshot.shoes_scope_totals.len(), MAX_SCOPE_TOTALS);
+        let snapshot = registry.traffic_snapshot();
+        assert_eq!(snapshot.scopes.len(), MAX_SCOPE_TOTALS);
         assert_eq!(snapshot.upload_total, MAX_SCOPE_TOTALS as u64 + 2);
+        assert_eq!(snapshot.other.upload, 2);
+        assert_traffic_sums(&snapshot);
 
         // A retained scope keeps counting, and an open flow of an unretained scope is
         // reported while it lasts.
@@ -708,13 +765,28 @@ mod tests {
         drop(retained);
         let unretained = scoped(&registry, 1, "late", "root");
         unretained.entry.counters.download(9);
-        let totals = scope_totals(&registry);
-        assert_eq!(totals.len(), MAX_SCOPE_TOTALS + 1);
-        assert_eq!(totals[0], ("inbound-00000".into(), "root".into(), 5, 0));
-        assert!(totals.contains(&("late".into(), "root".into(), 0, 9)));
+        let snapshot = registry.traffic_snapshot();
+        assert_eq!(snapshot.scopes.len(), MAX_SCOPE_TOTALS + 1);
+        assert_eq!(
+            (
+                snapshot.scopes[0].inbound.as_str(),
+                snapshot.scopes[0].scope.as_str(),
+                snapshot.scopes[0].upload
+            ),
+            ("inbound-00000", "root", 5)
+        );
+        assert!(snapshot.scopes.iter().any(|totals| {
+            totals.inbound == "late" && totals.scope == "root" && totals.download == 9
+        }));
+        assert_eq!(snapshot.other.upload, 2);
+        assert_eq!(snapshot.other.download, 0);
+        assert_traffic_sums(&snapshot);
         drop(unretained);
-        let snapshot = registry.snapshot(0);
-        assert_eq!(snapshot.shoes_scope_totals.len(), MAX_SCOPE_TOTALS);
+        let snapshot = registry.traffic_snapshot();
+        assert_eq!(snapshot.scopes.len(), MAX_SCOPE_TOTALS);
         assert_eq!(snapshot.download_total, 9);
+        assert_eq!(snapshot.other.upload, 2);
+        assert_eq!(snapshot.other.download, 9);
+        assert_traffic_sums(&snapshot);
     }
 }
