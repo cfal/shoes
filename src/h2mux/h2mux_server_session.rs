@@ -652,7 +652,7 @@ mod tests {
             );
             let mut client = client.unwrap();
             let mut server = server.unwrap();
-            let mut stream = client.open_udp(&target, false).await.unwrap();
+            let mut stream = client.open_stream(&target, false).unwrap();
             stream.write_all(&[0, 1, 42]).await.unwrap();
             stream.flush().await.unwrap();
             let inbound = server.accept().await.unwrap();

@@ -20,7 +20,7 @@ use crate::http2::stream::credit;
 use super::h2mux_client_pool::Lease;
 use super::h2mux_client_session::H2MuxClientSession;
 use super::h2mux_protocol::{
-    MAX_ERROR_RESPONSE_LEN, STATUS_ERROR, STATUS_SUCCESS, StreamRequest, decode_error_length,
+    MAX_ERROR_RESPONSE_LEN, STATUS_ERROR, STATUS_SUCCESS, decode_error_length,
 };
 
 /// Client stream that wraps h2 streams with sing-mux protocol handling.
@@ -58,18 +58,12 @@ impl H2MuxClientStream {
     pub fn new(
         send: h2::SendStream<Bytes>,
         response_future: ResponseFuture,
+        request_bytes: Bytes,
         destination: NetLocation,
         is_tcp: bool,
         session: H2MuxClientSession,
-    ) -> io::Result<Self> {
-        let request = if is_tcp {
-            StreamRequest::tcp(destination.clone())
-        } else {
-            StreamRequest::udp(destination.clone(), false)
-        };
-        let request_bytes = Bytes::from(request.encode()?);
-
-        Ok(Self {
+    ) -> Self {
+        Self {
             send,
             recv: None,
             recv_pending: Some(response_future),
@@ -81,7 +75,7 @@ impl H2MuxClientStream {
             response_read: false,
             session,
             _lease: None,
-        })
+        }
     }
 
     pub(super) fn with_lease(mut self, lease: Lease) -> Self {
@@ -494,7 +488,7 @@ mod tests {
             .await
             .unwrap();
         let dest = NetLocation::from_str("example.com:443", None).unwrap();
-        let mut stream = session.open_stream(&dest, true).await.unwrap();
+        let mut stream = session.open_stream(&dest, true).unwrap();
         let (client, peer) = tokio::io::duplex(65536);
         let (client, driver) = h2::client::Builder::new()
             .initial_window_size(window)
@@ -619,7 +613,10 @@ mod tests {
 #[cfg(test)]
 mod write_tests {
     use super::*;
-    use crate::h2mux::{H2MuxOptions, h2mux_protocol::SessionRequest};
+    use crate::h2mux::{
+        H2MuxOptions,
+        h2mux_protocol::{SessionRequest, StreamRequest},
+    };
     use crate::http2::transport::tests::Fault;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
@@ -673,7 +670,7 @@ mod write_tests {
             let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
                 .await
                 .unwrap();
-            let mut stream = session.open_stream(&dest, tcp).await.unwrap();
+            let mut stream = session.open_stream(&dest, tcp).unwrap();
             let (mut recv, mut ping) = rx.await.unwrap();
             ping.ping(h2::Ping::opaque()).await.unwrap();
             if !tcp {
@@ -917,7 +914,7 @@ mod write_tests {
             .await
             .unwrap();
         let dest = NetLocation::from_str("example.com:443", None).unwrap();
-        let stream = session.open_stream(&dest, true).await.unwrap();
+        let stream = session.open_stream(&dest, true).unwrap();
         let (response, recv, mut ping) = rx.await.unwrap();
         ping.ping(h2::Ping::opaque()).await.unwrap();
         (stream, response, recv, grant, fault)

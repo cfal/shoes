@@ -1,35 +1,22 @@
 use super::*;
-use crate::address::{NetLocation, ResolvedLocation};
-use crate::async_stream::{AsyncFlushMessage, AsyncReadMessage, AsyncWriteMessage};
+use crate::address::{Address, NetLocation, ResolvedLocation};
+use crate::async_stream::AsyncStream;
 use crate::h2mux::H2MuxOptions;
 use crate::h2mux::h2mux_client_handler::H2MuxClientHandler;
 use crate::h2mux::h2mux_protocol::{SessionRequest, StreamRequest};
 use crate::h2mux::h2mux_server_stream::H2MuxServerStream;
 use crate::h2mux::h2mux_stream::H2MuxStream;
 use crate::port_forward_handler::PortForwardClientHandler;
+use crate::stream_contract::{flush, receive, send};
 use crate::tcp::carrier_dialer::RouteKey;
-use crate::tcp::tcp_handler::TcpClientHandler;
-use std::pin::Pin;
+use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
 const HANG_GUARD: Duration = Duration::from_secs(60);
-
-#[derive(Debug)]
-struct Route(RouteKey);
-
-#[async_trait::async_trait]
-impl CarrierDialer for Route {
-    fn route_key(&self) -> &RouteKey {
-        &self.0
-    }
-    async fn open_stream(&self) -> io::Result<Box<dyn AsyncStream>> {
-        unreachable!("the transport future dials")
-    }
-}
 
 /// Dials echoing H2MUX servers and counts the connections.
 #[derive(Clone)]
@@ -63,7 +50,7 @@ impl Server {
     fn transport(&self, route: usize) -> ClientTransport<'static> {
         let server = self.clone();
         ClientTransport {
-            route: Arc::new(Route(RouteKey(vec![route]))),
+            route: crate::http_handler::h2_tests::transport(route, None).route,
             open: Box::pin(async move {
                 server.dials.fetch_add(1, Ordering::SeqCst);
                 server.gate.acquire().await.unwrap().forget();
@@ -386,14 +373,7 @@ async fn a_request_that_was_not_sent_moves_to_a_new_connection() {
     timeout(HANG_GUARD, async {
         let server = Server::new();
         let client = client(ONE_CONNECTION);
-        let Checkout::Dial(_lease, dialed, _open) =
-            client.pool.checkout(server.transport(1).into())
-        else {
-            panic!("an empty pool must dial")
-        };
-        let mut waiter = Box::pin(open(&client, server.transport(1)));
-        assert!(futures::poll!(&mut waiter).is_pending());
-
+        let (lease, _transport) = client.pool.checkout(server.transport(1).into());
         let (stream, peer) = tokio::io::duplex(65536);
         let session = H2MuxClientSession::new(stream, &H2MuxOptions::default())
             .await
@@ -402,9 +382,84 @@ async fn a_request_that_was_not_sent_moves_to_a_new_connection() {
         while session.is_ready() {
             tokio::task::yield_now().await;
         }
-        publish(dialed, Ok(session)).unwrap();
+        let (release_tx, release_rx) = oneshot::channel();
+        let dialing = client.pool.session(&lease, async {
+            release_rx.await.unwrap();
+            Ok(session)
+        });
+        tokio::pin!(dialing);
+        assert!(futures::poll!(&mut dialing).is_pending());
+        let mut waiter = Box::pin(open(&client, server.transport(1)));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        release_tx.send(()).unwrap();
+        dialing.await.unwrap();
         echo(&mut waiter.await.unwrap()).await;
         assert_eq!(server.dials(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn warm_reuse_does_not_build_a_deferred_transport() {
+    timeout(HANG_GUARD, async {
+        let server = Server::new();
+        let client = client(ONE_CONNECTION);
+        echo(&mut open(&client, server.transport(1)).await.unwrap()).await;
+        let builds = AtomicUsize::new(0);
+        let matches = |key: &[usize]| key == [1];
+        let build = || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            server.transport(1)
+        };
+        let mut stream = client
+            .connect_client_tcp(
+                TcpTransport::Deferred {
+                    matches: &matches,
+                    build: &build,
+                },
+                target(),
+            )
+            .await
+            .unwrap()
+            .client_stream;
+        assert_eq!(builds.load(Ordering::SeqCst), 0);
+        assert_eq!(server.dials(), 1);
+        echo(&mut stream).await;
+        assert_eq!(builds.load(Ordering::SeqCst), 0);
+        assert_eq!(server.dials(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_invalid_target_returns_without_sending_connect() {
+    timeout(HANG_GUARD, async {
+        let (stream, mut peer) = tokio::io::duplex(65536);
+        let (check_tx, check_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            SessionRequest::decode(&mut peer).await.unwrap();
+            let mut connection = h2::server::handshake(peer).await.unwrap();
+            check_rx.await.unwrap();
+            let mut ping = connection.ping_pong().unwrap();
+            tokio::select! {
+                biased;
+                _ = connection.accept() => panic!("invalid target sent a CONNECT"),
+                result = ping.ping(h2::Ping::opaque()) => result.unwrap(),
+            }
+        });
+        let mut session = H2MuxClientSession::new(stream, &H2MuxOptions::default())
+            .await
+            .unwrap();
+        let target = NetLocation::new(Address::Hostname("a".repeat(256)), 443);
+        let error = match session.open_stream(&target, true) {
+            Err(error) => error,
+            Ok(_) => panic!("invalid target opened a stream"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        check_tx.send(()).unwrap();
+        server.await.unwrap();
     })
     .await
     .unwrap();
@@ -445,18 +500,9 @@ async fn udp_and_tcp_streams_share_connections() {
         assert_eq!(streams(&client), [2]);
         echo(&mut tcp).await;
 
-        std::future::poll_fn(|cx| Pin::new(&mut udp).poll_write_message(cx, b"packet"))
-            .await
-            .unwrap();
-        std::future::poll_fn(|cx| Pin::new(&mut udp).poll_flush_message(cx))
-            .await
-            .unwrap();
-        let mut reply = [0; 64];
-        let mut reply = tokio::io::ReadBuf::new(&mut reply);
-        std::future::poll_fn(|cx| Pin::new(&mut udp).poll_read_message(cx, &mut reply))
-            .await
-            .unwrap();
-        assert_eq!(reply.filled(), b"packet");
+        send(&mut udp, b"packet").await.unwrap();
+        flush(&mut udp).await.unwrap();
+        assert_eq!(receive(&mut udp).await.unwrap(), b"packet");
         drop((udp, tcp));
         assert_eq!(streams(&client), [0]);
         assert_eq!(server.dials(), 1);

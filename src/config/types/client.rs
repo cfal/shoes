@@ -27,7 +27,7 @@ pub struct H2MuxConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_streams: Option<u32>,
 
-    /// Maximum number of streams per connection before opening another one (0 = unlimited).
+    /// Maximum number of streams per connection before opening another one (0 = unset).
     /// Replaces the two limits above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_streams: Option<u32>,
@@ -46,7 +46,7 @@ impl H2MuxConfig {
     }
 
     /// Validates the connection limits and applies their defaults.
-    pub fn reuse_limits(&self) -> std::io::Result<ReuseLimits> {
+    pub(crate) fn reuse_limits(&self) -> std::io::Result<ReuseLimits> {
         let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
         match (self.max_connections, self.min_streams, self.max_streams) {
             (Some(0), _, _) => Err(invalid("h2mux max_connections must be at least 1")),

@@ -21,7 +21,7 @@ use crate::tcp::tcp_handler::{
     ClientTransport, TcpClientHandler, TcpClientSetupResult, TcpTransport,
 };
 
-use super::h2mux_client_pool::{Checkout, DIAL_TIMEOUT, SessionPool, publish};
+use super::h2mux_client_pool::SessionPool;
 use super::h2mux_client_session::H2MuxClientSession;
 use super::h2mux_client_stream::H2MuxClientStream;
 use super::{H2MuxOptions, MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, ReuseLimits};
@@ -77,32 +77,21 @@ impl H2MuxClientHandler {
         is_tcp: bool,
     ) -> io::Result<H2MuxClientStream> {
         loop {
-            match self.pool.checkout(transport) {
-                Checkout::Reuse(lease, unused) => {
-                    transport = unused;
-                    let Some(mut session) = lease.session().await? else {
-                        continue;
-                    };
-                    match session.open_stream(target, is_tcp).await {
-                        // The connection ended before it took the request, so another one can.
-                        Err(_) if !session.is_ready() => {}
-                        result => return result.map(|stream| stream.with_lease(lease)),
-                    }
+            let (lease, checkout) = self.pool.checkout(transport);
+            let mut unused = Some(checkout);
+            let mut session = self
+                .pool
+                .session(&lease, async {
+                    let ClientTransport { open, .. } = unused.take().unwrap().build();
+                    self.create_session(open.await?).await
+                })
+                .await?;
+            match session.open_stream(target, is_tcp) {
+                // A request that did not dial was not sent if its reused session already ended.
+                Err(_) if unused.is_some() && !session.is_ready() => {
+                    transport = unused.take().unwrap();
                 }
-                Checkout::Dial(lease, dialed, open) => {
-                    let connect = async { self.create_session(open.await?).await };
-                    let session = tokio::time::timeout(DIAL_TIMEOUT, connect)
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "H2MUX connection setup timed out",
-                            ))
-                        });
-                    let mut session = publish(dialed, session)?;
-                    let stream = session.open_stream(target, is_tcp).await?;
-                    return Ok(stream.with_lease(lease));
-                }
+                result => return result.map(|stream| stream.with_lease(lease)),
             }
         }
     }
@@ -144,10 +133,10 @@ impl TcpClientHandler for H2MuxClientHandler {
     ) -> io::Result<TcpClientSetupResult> {
         let mut session = self.create_session(client_stream).await?;
         let location = remote_location.into_location();
-        let stream = session.open_tcp(&location).await?;
+        let stream = session.open_stream(&location, true)?;
 
         Ok(TcpClientSetupResult {
-            client_stream: stream,
+            client_stream: Box::new(stream),
             early_data: None,
         })
     }
@@ -163,9 +152,9 @@ impl TcpClientHandler for H2MuxClientHandler {
     ) -> io::Result<Box<dyn AsyncMessageStream>> {
         let mut session = self.create_session(client_stream).await?;
         let location = target.into_location();
-        let stream = session.open_udp(&location, false).await?;
+        let stream = session.open_stream(&location, false)?;
 
-        Ok(Box::new(H2MuxUdpMessageStream::new(stream)))
+        Ok(Box::new(H2MuxUdpMessageStream::new(Box::new(stream))))
     }
 }
 

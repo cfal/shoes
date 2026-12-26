@@ -3,19 +3,18 @@
 //! Selects connections like sing-mux's client, except that requests wait for a dial without
 //! holding the pool lock.
 
+use std::future::Future;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use std::{fmt, io};
 
-use futures::future::BoxFuture;
 use parking_lot::Mutex;
-use tokio::sync::watch;
+use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
-use crate::async_stream::AsyncStream;
 use crate::http2::transport::TransportErrors;
 use crate::tcp::carrier_dialer::CarrierDialer;
-use crate::tcp::tcp_handler::{ClientTransport, TcpTransport};
+use crate::tcp::tcp_handler::TcpTransport;
 
 use super::ReuseLimits;
 use super::h2mux_client_session::{H2MuxClientSession, INITIAL_MAX_STREAMS};
@@ -25,10 +24,7 @@ use super::h2mux_client_session::{H2MuxClientSession, INITIAL_MAX_STREAMS};
 const IDLE_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Bounds how long a stalled dial can hold the requests that wait for it.
-pub(super) const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// `None` while dialing. A cancelled dial drops the sender without storing a result.
-type Dialed = Option<Result<H2MuxClientSession, TransportErrors>>;
+const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct Usage {
     streams: usize,
@@ -36,7 +32,8 @@ struct Usage {
 }
 
 struct Slot {
-    dialed: watch::Receiver<Dialed>,
+    /// Empty while dialing. If that request is cancelled, a waiting one dials instead.
+    session: OnceCell<Result<H2MuxClientSession, TransportErrors>>,
     usage: Mutex<Usage>,
     // Retains connector identities so that the pointer-based route key cannot be recycled.
     route: Arc<dyn CarrierDialer>,
@@ -45,12 +42,10 @@ struct Slot {
 impl Slot {
     /// Returns how many streams the connection can carry, or `None` if it takes no new ones.
     fn capacity(&self) -> Option<usize> {
-        // Read before the result, which is always stored before the sender is dropped.
-        let dialing = self.dialed.has_changed().is_ok();
-        match &*self.dialed.borrow() {
+        match self.session.get() {
+            None => Some(INITIAL_MAX_STREAMS),
             Some(Ok(session)) if session.is_ready() => Some(session.max_streams()),
-            None if dialing => Some(INITIAL_MAX_STREAMS),
-            _ => None,
+            Some(_) => None,
         }
     }
 
@@ -73,17 +68,6 @@ impl Lease {
         slot.usage.lock().streams += 1;
         Self(slot)
     }
-
-    /// Waits for the dial. Returns `None` if the request that was dialing has been cancelled.
-    pub(super) async fn session(&self) -> io::Result<Option<H2MuxClientSession>> {
-        let mut dialed = self.0.dialed.clone();
-        let result = dialed.wait_for(Option::is_some).await;
-        result
-            .ok()
-            .and_then(|result| result.clone())
-            .transpose()
-            .map_err(|error| error.terminal_error())
-    }
 }
 
 impl Drop for Lease {
@@ -92,30 +76,6 @@ impl Drop for Lease {
         usage.streams -= 1;
         usage.idle_since = Instant::now();
     }
-}
-
-pub(super) enum Checkout<'a> {
-    /// Returns the unused transport, in case the connection ends before it takes the stream.
-    Reuse(Lease, TcpTransport<'a>),
-    Dial(
-        Lease,
-        watch::Sender<Dialed>,
-        BoxFuture<'a, io::Result<Box<dyn AsyncStream>>>,
-    ),
-}
-
-/// Hands the result of a dial to the requests that wait for it, then returns it.
-pub(super) fn publish(
-    dialed: watch::Sender<Dialed>,
-    result: io::Result<H2MuxClientSession>,
-) -> io::Result<H2MuxClientSession> {
-    let result = result.map_err(|error| {
-        let shared = TransportErrors::default();
-        shared.fail(error);
-        shared
-    });
-    dialed.send_replace(Some(result.clone()));
-    result.map_err(|error| error.terminal_error())
 }
 
 pub(super) struct SessionPool {
@@ -141,52 +101,91 @@ impl SessionPool {
 
     /// Picks a connection of the transport's route or reserves a new one, which then counts
     /// towards the limits while it is being dialed.
-    pub(super) fn checkout<'a>(&self, transport: TcpTransport<'a>) -> Checkout<'a> {
+    pub(super) fn checkout<'a>(&self, transport: TcpTransport<'a>) -> (Lease, TcpTransport<'a>) {
         let mut slots = self.slots.lock();
         let now = Instant::now();
-        slots.retain(|slot| slot.capacity().is_some() && slot.idle_deadline() > now);
-        let same_route = slots
-            .iter()
-            .filter(|slot| transport.matches(&slot.route.route_key().0));
-        if let Some(slot) = self.select(same_route) {
-            return Checkout::Reuse(Lease::new(slot.clone()), transport);
+        let mut connections = 0;
+        let mut least_loaded: Option<(usize, Arc<Slot>)> = None;
+        slots.retain(|slot| {
+            let Some(capacity) = slot.capacity() else {
+                return false;
+            };
+            let usage = slot.usage.lock();
+            if usage.streams == 0 && usage.idle_since + IDLE_TIMEOUT <= now {
+                return false;
+            }
+            if transport.matches(&slot.route.route_key().0) {
+                connections += 1;
+                if usage.streams < capacity
+                    && least_loaded
+                        .as_ref()
+                        .is_none_or(|(least, _)| usage.streams < *least)
+                {
+                    least_loaded = Some((usage.streams, slot.clone()));
+                }
+            }
+            true
+        });
+        if let Some((streams, slot)) = least_loaded {
+            let reuse = match self.limits {
+                _ if streams == 0 => true,
+                ReuseLimits::Connections { max, min_streams } => {
+                    connections >= max || streams < min_streams
+                }
+                ReuseLimits::Streams { max } => streams < max,
+            };
+            if reuse {
+                return (Lease::new(slot), transport);
+            }
         }
-        let ClientTransport { route, open } = transport.build();
-        let (sender, dialed) = watch::channel(None);
+
+        let transport = transport.build();
         let slot = Arc::new(Slot {
-            dialed,
+            session: OnceCell::new(),
             usage: Mutex::new(Usage {
                 streams: 0,
                 idle_since: now,
             }),
-            route,
+            route: transport.route.clone(),
         });
         slots.push(slot.clone());
-        crate::network_tasks::spawn(expire(Arc::downgrade(&self.slots), Arc::downgrade(&slot)));
-        Checkout::Dial(Lease::new(slot), sender, open)
+        (Lease::new(slot), transport.into())
     }
 
-    fn select<'s>(&self, slots: impl Iterator<Item = &'s Arc<Slot>>) -> Option<&'s Arc<Slot>> {
-        let mut connections = 0;
-        let mut least_loaded: Option<(usize, &Arc<Slot>)> = None;
-        for slot in slots {
-            connections += 1;
-            let streams = slot.usage.lock().streams;
-            if slot.capacity().is_some_and(|capacity| streams < capacity)
-                && least_loaded.is_none_or(|(least, _)| streams < least)
-            {
-                least_loaded = Some((streams, slot));
-            }
-        }
-        let (streams, slot) = least_loaded?;
-        let reuse = match self.limits {
-            _ if streams == 0 => true,
-            ReuseLimits::Connections { max, min_streams } => {
-                connections >= max || streams < min_streams
-            }
-            ReuseLimits::Streams { max } => streams < max,
-        };
-        reuse.then_some(slot)
+    /// Returns the leased connection and dials it unless another request already does.
+    pub(super) async fn session(
+        &self,
+        lease: &Lease,
+        dial: impl Future<Output = io::Result<H2MuxClientSession>> + Send,
+    ) -> io::Result<H2MuxClientSession> {
+        lease
+            .0
+            .session
+            .get_or_init(|| async move {
+                let result = tokio::time::timeout(DIAL_TIMEOUT, dial)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "H2MUX connection setup timed out",
+                        ))
+                    })
+                    .map_err(|error| {
+                        let shared = TransportErrors::default();
+                        shared.fail(error);
+                        shared
+                    });
+                if result.is_ok() {
+                    crate::network_tasks::spawn(expire(
+                        Arc::downgrade(&self.slots),
+                        Arc::downgrade(&lease.0),
+                    ));
+                }
+                result
+            })
+            .await
+            .clone()
+            .map_err(|error| error.terminal_error())
     }
 }
 
@@ -200,9 +199,12 @@ async fn expire(slots: Weak<Mutex<Vec<Arc<Slot>>>>, slot: Weak<Slot>) {
         };
         // New streams take this lock as well, so none can start on an expired connection.
         let mut slots = slots.lock();
+        let Some(index) = slots.iter().position(|other| Arc::ptr_eq(other, &slot)) else {
+            return;
+        };
         deadline = slot.idle_deadline();
-        if deadline <= Instant::now() {
-            slots.retain(|other| !Arc::ptr_eq(other, &slot));
+        if slot.capacity().is_none() || deadline <= Instant::now() {
+            slots.remove(index);
             return;
         }
     }
