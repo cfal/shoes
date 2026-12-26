@@ -205,16 +205,20 @@ impl Connector {
         .await
     }
 
+    async fn tcp_carrier(&self) -> io::Result<Option<Box<dyn AsyncStream>>> {
+        let Some(chain) = &self.carrier else {
+            return Ok(None);
+        };
+        let target = self.endpoint.clone().into();
+        Ok(Some(
+            chain.connect_tcp(target, &self.outer).await?.into_stream(),
+        ))
+    }
+
     async fn open(&self, endpoint: SocketAddr) -> io::Result<stack::Stack> {
         let c = &self.config;
         if c.network == crate::config::MasqueNetwork::H2 {
-            let socket = if let Some(chain) = &self.carrier {
-                let target = self.endpoint.clone().into();
-                let result = chain.connect_tcp(target, &self.outer).await?;
-                Some(result.into_stream())
-            } else {
-                None
-            };
+            let socket = self.tcp_carrier().await?;
             let (tunnel, addresses) =
                 http2::connect(endpoint, c, self.bind_interface.clone(), socket).await?;
             return stack::start_with_limits(

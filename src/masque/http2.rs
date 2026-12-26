@@ -12,12 +12,12 @@ use crate::{
     masque::MasqueClientConfig,
 };
 
-pub(super) async fn connect(
+pub(super) async fn dial_tls(
     endpoint: SocketAddr,
     config: &MasqueClientConfig,
     bind_interface: Option<String>,
     carrier: Option<Box<dyn crate::async_stream::AsyncStream>>,
-) -> io::Result<(Tunnel, Vec<std::net::IpAddr>)> {
+) -> io::Result<CryptoTlsStream<Box<dyn crate::async_stream::AsyncStream>>> {
     let tls = transport::tls_config(config, "h2")?;
     let name = config
         .sni()
@@ -46,7 +46,16 @@ pub(super) async fn connect(
     if tls.alpn_protocol() != Some(b"h2") {
         return Err(io::Error::other("MASQUE peer did not negotiate h2"));
     }
+    Ok(tls)
+}
 
+pub(super) async fn connect(
+    endpoint: SocketAddr,
+    config: &MasqueClientConfig,
+    bind_interface: Option<String>,
+    carrier: Option<Box<dyn crate::async_stream::AsyncStream>>,
+) -> io::Result<(Tunnel, Vec<std::net::IpAddr>)> {
+    let tls = dial_tls(endpoint, config, bind_interface, carrier).await?;
     let (mut client, mut connection) = crate::http2::client_builder()
         .enable_push(false)
         .initial_window_size(crate::http2::STREAM_WINDOW)
