@@ -3,10 +3,10 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, pem::PemObject};
-use shoes_test_support::port_helper::PortHelper;
 use shoes_test_support::socks5::Socks5UdpAssociation;
 use shoes_test_support::test_fixture::ProcessGuard;
 use shoes_test_support::test_servers::start_tcp_stream_echo_server;
+use shoes_test_support::{HANG_LIMIT, port_helper::PortHelper};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
@@ -45,7 +45,7 @@ fn start_process_with_limits(
 }
 
 async fn round_trip(stream: &mut TcpStream, message: &[u8]) -> io::Result<()> {
-    timeout(Duration::from_secs(2), async {
+    timeout(HANG_LIMIT, async {
         stream.write_all(message).await?;
         let mut reply = vec![0; message.len()];
         stream.read_exact(&mut reply).await?;
@@ -97,7 +97,7 @@ async fn yaml_connection_limit_rejects_new_work_without_closing_existing_work() 
     let (_process, _config, _) = start_process_with_limits(&config, false, "max_connections: 2")?;
     ports.wait_for_all_ports().await?;
     // The readiness probe must relinquish its reservation before both real connections open.
-    let mut connections = timeout(Duration::from_secs(3), async {
+    let mut connections = timeout(HANG_LIMIT, async {
         loop {
             let mut streams = Vec::new();
             for _ in 0..2 {
@@ -117,13 +117,13 @@ async fn yaml_connection_limit_rejects_new_work_without_closing_existing_work() 
     .await??;
     let mut rejected = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
     let mut byte = [0];
-    let result = timeout(Duration::from_secs(2), rejected.read(&mut byte)).await?;
+    let result = timeout(HANG_LIMIT, rejected.read(&mut byte)).await?;
     assert!(matches!(result, Ok(0) | Err(_)));
     for stream in &mut connections {
         round_trip(stream, b"still active").await?;
     }
     drop(connections.pop().unwrap());
-    let mut replacement = timeout(Duration::from_secs(3), async {
+    let mut replacement = timeout(HANG_LIMIT, async {
         loop {
             if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", proxy_port)).await
                 && round_trip(&mut stream, b"replacement admitted")
@@ -138,7 +138,7 @@ async fn yaml_connection_limit_rejects_new_work_without_closing_existing_work() 
     .await?;
     round_trip(&mut connections[0], b"survivor still active").await?;
     round_trip(&mut replacement, b"replacement still active").await?;
-    let result = timeout(Duration::from_secs(2), async {
+    let result = timeout(HANG_LIMIT, async {
         let mut rejected = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
         rejected.read(&mut byte).await
     })
@@ -173,7 +173,7 @@ async fn tcp_reload_drains_existing_connections_within_grace() -> io::Result<()>
     )?;
     round_trip(&mut existing, b"during reload").await?;
     // Allow the five-second debounce before identifying the new generation by its listener.
-    let mut replacement = timeout(Duration::from_secs(10), async {
+    let mut replacement = timeout(HANG_LIMIT, async {
         loop {
             if let Ok(stream) = TcpStream::connect(("127.0.0.1", replacement_port)).await {
                 break stream;
@@ -244,12 +244,12 @@ async fn hysteria2_control_streams_survive_small_application_caps()
         let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
         endpoint.set_default_client_config(client_config.clone());
         let connection = timeout(
-            Duration::from_secs(5),
+            HANG_LIMIT,
             endpoint.connect(([127, 0, 0, 1], quic_port).into(), "test.local")?,
         )
         .await??;
         let (mut driver, mut requests) = timeout(
-            Duration::from_secs(5),
+            HANG_LIMIT,
             h3::client::new(h3_quinn::Connection::new(connection)),
         )
         .await??;
@@ -258,7 +258,7 @@ async fn hysteria2_control_streams_survive_small_application_caps()
             .uri("https://hysteria/auth")
             .header("Hysteria-Auth", "test-password")
             .body(())?;
-        let response = timeout(Duration::from_secs(5), async {
+        let response = timeout(HANG_LIMIT, async {
             tokio::select! {
                 result = async {
                     let mut stream = requests.send_request(request).await?;
@@ -327,7 +327,7 @@ async fn quic_reload_disconnects_old_connections_and_allows_reconnect()
         let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
         endpoint.set_default_client_config(config.clone());
         let connection = timeout(
-            Duration::from_secs(3),
+            HANG_LIMIT,
             endpoint
                 .connect(([127, 0, 0, 1], quic_port).into(), "test.local")
                 .unwrap(),
@@ -343,14 +343,14 @@ async fn quic_reload_disconnects_old_connections_and_allows_reconnect()
         let (mut send, mut recv) = connection.open_bi().await?;
         send.write_all(b"before").await?;
         let mut reply = [0; 6];
-        timeout(Duration::from_secs(2), recv.read_exact(&mut reply)).await??;
+        timeout(HANG_LIMIT, recv.read_exact(&mut reply)).await??;
         assert_eq!(&reply, b"before");
         old.push((endpoint, connection, send, recv));
     }
     file.write_all(b"\n# trigger QUIC reload\n")?;
     file.flush()?;
     for (_, connection, _, _) in &old {
-        let closed = timeout(Duration::from_secs(6), connection.closed()).await?;
+        let closed = timeout(HANG_LIMIT, connection.closed()).await?;
         assert!(matches!(
             closed,
             quinn::ConnectionError::ApplicationClosed(_)
@@ -363,7 +363,7 @@ async fn quic_reload_disconnects_old_connections_and_allows_reconnect()
         let (mut send, mut recv) = connection.open_bi().await?;
         send.write_all(b"after").await?;
         let mut reply = [0; 5];
-        timeout(Duration::from_secs(2), recv.read_exact(&mut reply)).await??;
+        timeout(HANG_LIMIT, recv.read_exact(&mut reply)).await??;
         assert_eq!(&reply, b"after");
         connection.close(0u32.into(), b"done");
     }
@@ -402,12 +402,12 @@ async fn quiet_udp_association_churn_releases_descriptors_and_bounds_rss() -> io
         }
         io::Result::Ok(())
     };
-    timeout(Duration::from_secs(10), churn(64)).await??;
+    timeout(HANG_LIMIT, churn(64)).await??;
     sleep(Duration::from_millis(100)).await;
     let baseline = process_usage(pid)?;
     for _ in 0..2 {
-        timeout(Duration::from_secs(20), churn(512)).await??;
-        timeout(Duration::from_secs(3), async {
+        timeout(HANG_LIMIT, churn(512)).await??;
+        timeout(HANG_LIMIT, async {
             while process_usage(pid)?.0 > baseline.0 + 2 {
                 sleep(Duration::from_millis(20)).await;
             }

@@ -402,6 +402,82 @@ pub fn process_fingerprints(client_fingerprints: &[String]) -> std::io::Result<B
     Ok(result)
 }
 
+#[derive(Debug)]
+pub struct ClientFingerprintVerifier {
+    supported_algs: rustls::crypto::WebPkiSupportedAlgorithms,
+    webpki_verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+    client_fingerprints: BTreeSet<Vec<u8>>,
+}
+
+impl rustls::server::danger::ClientCertVerifier for ClientFingerprintVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        // Avoids leaking trusted CA names to unauthenticated clients.
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        if let Some(ref webpki_verifier) = self.webpki_verifier {
+            let result = webpki_verifier.verify_client_cert(end_entity, intermediates, now);
+            if result.is_ok() {
+                return Ok(rustls::server::danger::ClientCertVerified::assertion());
+            }
+        }
+
+        let fingerprint =
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, end_entity.as_ref());
+        let fingerprint_bytes = fingerprint.as_ref();
+
+        if self.client_fingerprints.contains(fingerprint_bytes) {
+            Ok(rustls::server::danger::ClientCertVerified::assertion())
+        } else {
+            let hex_fingerprint = fingerprint_bytes
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<String>>()
+                .join(":");
+
+            Err(rustls::Error::General(format!(
+                "unknown client fingerprint: {hex_fingerprint}"
+            )))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported_algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported_algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.supported_algs.supported_schemes()
+    }
+}
+
 #[cfg(test)]
 mod material_tests {
     use super::*;
@@ -861,81 +937,5 @@ mod material_tests {
             .is_err()
         );
         assert!(process_fingerprints(&["\u{e9}ab".into()]).is_err());
-    }
-}
-
-#[derive(Debug)]
-pub struct ClientFingerprintVerifier {
-    supported_algs: rustls::crypto::WebPkiSupportedAlgorithms,
-    webpki_verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
-    client_fingerprints: BTreeSet<Vec<u8>>,
-}
-
-impl rustls::server::danger::ClientCertVerifier for ClientFingerprintVerifier {
-    fn offer_client_auth(&self) -> bool {
-        true
-    }
-
-    fn client_auth_mandatory(&self) -> bool {
-        true
-    }
-
-    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
-        // Avoids leaking trusted CA names to unauthenticated clients.
-        &[]
-    }
-
-    fn verify_client_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
-        if let Some(ref webpki_verifier) = self.webpki_verifier {
-            let result = webpki_verifier.verify_client_cert(end_entity, intermediates, now);
-            if result.is_ok() {
-                return Ok(rustls::server::danger::ClientCertVerified::assertion());
-            }
-        }
-
-        let fingerprint =
-            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, end_entity.as_ref());
-        let fingerprint_bytes = fingerprint.as_ref();
-
-        if self.client_fingerprints.contains(fingerprint_bytes) {
-            Ok(rustls::server::danger::ClientCertVerified::assertion())
-        } else {
-            let hex_fingerprint = fingerprint_bytes
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<Vec<String>>()
-                .join(":");
-
-            Err(rustls::Error::General(format!(
-                "unknown client fingerprint: {hex_fingerprint}"
-            )))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.supported_algs.supported_schemes()
     }
 }

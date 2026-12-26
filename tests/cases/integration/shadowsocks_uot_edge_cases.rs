@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use shoes_test_support as common;
+use shoes_test_support::HANG_LIMIT;
 use tempfile::NamedTempFile;
 use tokio::time::sleep;
 
@@ -20,7 +21,6 @@ use common::test_fixture::{start_shoes_server, start_singbox_server};
 use common::test_servers::{TestServer, start_udp_echo_server, start_udp_echo_server_with_suffix};
 
 const TEST_PASSWORD: &str = "test-shadowsocks-uot-edge-case-password";
-const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -41,11 +41,11 @@ impl UotFixture {
 
     async fn send_to(&self, destination: SocketAddr, payload: &[u8]) -> io::Result<Vec<u8>> {
         with_deadline(
-            IO_TIMEOUT,
+            HANG_LIMIT,
             self.association.send_to_with_timeout(
                 SocksDestination::Ip(destination),
                 payload,
-                IO_TIMEOUT,
+                HANG_LIMIT,
             ),
         )
         .await
@@ -120,7 +120,7 @@ async fn start_uot_fixture(
     let (singbox, singbox_config) = start_singbox_server(&singbox_config)?;
     ports.wait_for_all_ports().await?;
     let association = with_deadline(
-        IO_TIMEOUT,
+        HANG_LIMIT,
         Socks5UdpAssociation::connect(&singbox_ip, singbox_port),
     )
     .await?;

@@ -17,7 +17,7 @@ protocol:
   udp_enabled: true            # Default: true (enables XUDP)
 ```
 
-**Note:** VMess AEAD mode is always enabled. The legacy `force_aead` field is deprecated and non-AEAD mode is no longer supported.
+**Note:** VMess AEAD mode is always enabled.
 
 Replay protection uses a process-wide cache of at most 65,536 Auth-IDs, shared across credentials, listeners, and reloads. Entries remain protected through their timestamp's 120-second validity window; future-dated IDs can occupy a slot for about four minutes. A full cache rejects new authentication rather than evicting live entries. Heavy traffic from one credential can therefore exhaust capacity for other VMess users in the same process. A backward system-clock step also pauses authentication until the clock catches up.
 
@@ -30,10 +30,7 @@ protocol:
   cipher: string
   user_id: string
   h2mux:                         # Optional multiplexing; see H2MUX
-    max_connections: 4
-    min_streams: 4
-    max_streams: 0
     padding: false
 ```
 
-**Note:** VMess AEAD mode is always enabled. The legacy `aead` field is deprecated.
+**Note:** VMess AEAD mode is always enabled.

@@ -5,8 +5,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, ReadBuf};
 
-/// TLS record header size (ContentType + ProtocolVersion + Length)
-const TLS_RECORD_HEADER_SIZE: usize = 5;
+use crate::tls::wire::TLS_HEADER_LEN;
 
 /// Maximum TLS ciphertext payload size per RFC specifications
 ///
@@ -22,11 +21,10 @@ const TLS_RECORD_HEADER_SIZE: usize = 5;
 ///   Ciphertext limit = 16,384 + 2,048 = 18,432 bytes
 ///
 /// We use the TLS 1.2 limit for maximum compatibility with both protocol versions.
-/// See /shoes/VISION_TLS_RECORD_SIZE.md for detailed analysis and RFC references.
 const MAX_TLS_CIPHERTEXT_LEN: usize = 16384 + 2048; // 18,432 bytes (TLS 1.2 limit)
 
 /// Maximum TLS record size (ciphertext + header)
-pub const TLS_MAX_RECORD_SIZE: usize = MAX_TLS_CIPHERTEXT_LEN + TLS_RECORD_HEADER_SIZE;
+pub const TLS_MAX_RECORD_SIZE: usize = MAX_TLS_CIPHERTEXT_LEN + TLS_HEADER_LEN;
 
 /// TLS protocol versions we expect (0x0303 = TLS 1.2 for compatibility)
 const TLS_PROTOCOL_VERSION_MAJOR: u8 = 0x03;
@@ -95,7 +93,7 @@ impl TlsDeframer {
             match self.state {
                 DeframerState::ReadingHeader => {
                     // Need at least 5 bytes for header
-                    if self.buffer.len() < TLS_RECORD_HEADER_SIZE {
+                    if self.buffer.len() < TLS_HEADER_LEN {
                         return Ok(None);
                     }
 
@@ -148,7 +146,7 @@ impl TlsDeframer {
                 }
 
                 DeframerState::ReadingPayload { payload_len } => {
-                    let total_len = TLS_RECORD_HEADER_SIZE + payload_len;
+                    let total_len = TLS_HEADER_LEN + payload_len;
 
                     // Check if we have the complete record
                     if self.buffer.len() < total_len {
@@ -186,10 +184,8 @@ impl TlsDeframer {
             } else {
                 // Finish seeded input at a record boundary before returning to backend reads.
                 let record_len = match self.state {
-                    DeframerState::ReadingHeader => TLS_RECORD_HEADER_SIZE,
-                    DeframerState::ReadingPayload { payload_len } => {
-                        TLS_RECORD_HEADER_SIZE + payload_len
-                    }
+                    DeframerState::ReadingHeader => TLS_HEADER_LEN,
+                    DeframerState::ReadingPayload { payload_len } => TLS_HEADER_LEN + payload_len,
                 };
                 scratch.len().min(record_len - self.buffer.len())
             };

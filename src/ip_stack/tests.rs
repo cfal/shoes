@@ -1,5 +1,6 @@
 use super::{driver::PacketStack, udp::UdpConnection};
 use crate::{async_stream::*, config::tun::TunResourceLimits};
+use shoes_test_support::HANG_LIMIT;
 use std::{
     io,
     net::{IpAddr, SocketAddr},
@@ -72,7 +73,7 @@ async fn read_udp(stream: &mut UdpConnection) -> io::Result<Vec<u8>> {
 
 #[tokio::test]
 async fn tcp_half_close_preserves_reply_and_large_transfer() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut client = stack(false, "10.77.0.2");
         let mut server = stack(true, "10.77.0.1");
         let mut tasks = bridge(&mut client, &mut server);
@@ -103,7 +104,7 @@ async fn tcp_half_close_preserves_reply_and_large_transfer() {
 #[tokio::test]
 async fn udp_empty_datagrams_boundaries_mtu_and_shutdown() {
     for (local, remote) in [("10.77.0.2", "10.77.0.1"), ("fd77::2", "fd77::1")] {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let mut client = stack(false, local);
             let mut server = stack(false, remote);
             let _bridge = bridge(&mut client, &mut server);
@@ -174,7 +175,7 @@ async fn canceled_connects_release_admission_and_stopped_handles_fail() {
     while client.output.as_mut().unwrap().try_recv().is_some() {}
     let _bridge = bridge(&mut client, &mut server);
     let stream = tokio::time::timeout(
-        Duration::from_secs(2),
+        HANG_LIMIT,
         client.handle.connect("10.77.0.1:80".parse().unwrap()),
     )
     .await
@@ -213,7 +214,7 @@ fn shutdown_during_wake_acknowledgment_never_parks_the_worker() {
         }
         sent.send(()).unwrap();
     });
-    received.recv_timeout(Duration::from_secs(5)).unwrap();
+    received.recv_timeout(HANG_LIMIT).unwrap();
 }
 
 fn queue_udp_reply(stack: &PacketStack, remote: SocketAddr, local: SocketAddr, data: &[u8]) {
@@ -225,7 +226,7 @@ fn queue_udp_reply(stack: &PacketStack, remote: SocketAddr, local: SocketAddr, d
 async fn udp_receive_bursts_are_bounded_ordered_and_isolated() {
     use std::sync::atomic::Ordering;
 
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let stack = stack(false, "10.77.0.2");
         let remote = "10.77.0.1:53".parse().unwrap();
         let mut stream = stack.handle.open_udp(remote).await.unwrap();
@@ -271,7 +272,7 @@ async fn udp_receive_budget_is_shared_and_recovers_on_read_and_close() {
     const PAYLOAD: usize = 1300;
     const REMAINING: usize = BUDGET - BURST * PAYLOAD;
 
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let stack = stack(false, "10.77.0.2");
         let remote = "10.77.0.1:53".parse().unwrap();
         let mut first = stack.handle.open_udp(remote).await.unwrap();
@@ -345,7 +346,7 @@ fn udp_send_queue_backpressures_after_eight_and_close_releases_budget() {
 
 #[tokio::test]
 async fn udp_admission_and_remote_tuple_isolation() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let mut stack = stack(false, "10.77.0.2");
         let remote: SocketAddr = "10.77.0.1:53".parse().unwrap();
         let mut streams = Vec::new();
@@ -393,7 +394,7 @@ async fn udp_admission_and_remote_tuple_isolation() {
 
 #[tokio::test]
 async fn udp_drop_releases_each_admission_limit_without_retrying() {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for (sessions, destinations) in [(Some(1), None), (None, Some(1)), (Some(1), Some(1))] {
             let stack = PacketStack::new(
                 vec!["10.77.0.2".parse().unwrap()],

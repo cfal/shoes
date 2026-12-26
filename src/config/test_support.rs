@@ -43,7 +43,7 @@ impl Inline for ResolvedClientConfig {
                 .map(ResolvedClientChain::inline),
             _ => None,
         };
-        super::lower::client(source, carrier)
+        super::lower::client(source, carrier, None).unwrap()
     }
 }
 
@@ -193,22 +193,21 @@ impl Inline for ResolvedServerProxyConfig {
                 password,
                 udp_enabled,
             } => Self::Snell {
-                cipher,
+                cipher: Compiled::new(cipher.clone(), cipher.parse().unwrap()),
                 password,
                 udp_enabled,
             },
             ServerProxyConfig::Vless {
                 user_id,
                 decryption,
-                _invalid_encryption,
+                _invalid_encryption: _,
                 vision,
                 encryption_limits,
                 udp_enabled,
                 fallback,
             } => Self::Vless {
-                user_id,
+                user_id: Compiled::uuid(user_id).unwrap(),
                 decryption,
-                _invalid_encryption,
                 vision,
                 encryption_limits,
                 udp_enabled,
@@ -226,8 +225,8 @@ impl Inline for ResolvedServerProxyConfig {
                 user_id,
                 udp_enabled,
             } => Self::Vmess {
-                cipher,
-                user_id,
+                cipher: cipher.try_into().unwrap(),
+                user_id: Compiled::uuid(user_id).unwrap(),
                 udp_enabled,
             },
             ServerProxyConfig::Anytls {
@@ -254,7 +253,7 @@ impl Inline for ResolvedServerProxyConfig {
                 password,
                 zero_rtt_handshake,
             } => Self::TuicV5 {
-                uuid,
+                uuid: Compiled::uuid(uuid).unwrap(),
                 password,
                 zero_rtt_handshake,
             },
@@ -395,9 +394,16 @@ impl Inline for ResolvedRealityServerConfig {
     type Source = super::RealityServerConfig;
     fn inline(source: Self::Source) -> Self {
         Self {
-            mldsa65_seed: source.mldsa65_seed,
-            private_key: source.private_key,
-            short_ids: source.short_ids,
+            mldsa65_seed: source.mldsa65_seed.map(|s| {
+                Compiled::new(s.clone(), crate::reality::mldsa65_signing_key(&s).unwrap())
+            }),
+            private_key: Compiled::new(
+                source.private_key.clone(),
+                crate::reality::decode_private_key(&source.private_key).unwrap(),
+            ),
+            short_ids: one(source.short_ids, |s| {
+                Compiled::new(s.clone(), crate::reality::decode_short_id(&s).unwrap())
+            }),
             dest: source.dest,
             max_time_diff: source.max_time_diff,
             min_client_version: source.min_client_version,
@@ -414,7 +420,7 @@ impl Inline for ResolvedRealityServerConfig {
 impl Inline for ResolvedXhttpClientConfig {
     type Source = super::xhttp::XhttpClientConfig;
     fn inline(source: Self::Source) -> Self {
-        super::lower::xhttp_client(source, ResolvedClientProxyConfig::inline)
+        super::lower::xhttp_client(source, |p| Ok(ResolvedClientProxyConfig::inline(p))).unwrap()
     }
 }
 

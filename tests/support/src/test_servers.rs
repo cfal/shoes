@@ -796,6 +796,7 @@ pub use super::certs::generate_test_cert_files as generate_test_cert;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HANG_LIMIT;
     use std::time::Duration;
     use tokio::time::sleep;
 
@@ -900,7 +901,7 @@ mod tests {
         let mut client = tokio::net::TcpStream::from_std(client)?;
         let mut response = Vec::new();
         tokio::time::timeout(
-            Duration::from_secs(2),
+            HANG_LIMIT,
             tokio::io::AsyncReadExt::read_to_end(&mut client, &mut response),
         )
         .await??;
@@ -919,7 +920,7 @@ mod tests {
 
         drop(server);
 
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while tokio::net::TcpStream::connect(&addr).await.is_ok() {
                 sleep(Duration::from_millis(10)).await;
             }
@@ -932,7 +933,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_tls_template_closes_pending_handshake()
     -> Result<(), Box<dyn std::error::Error>> {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let server = start_reality_tls_template().await?;
             let address = ("127.0.0.1", server.local_addr().port());
             let mut stream = tokio::net::TcpStream::connect(address).await?;
@@ -977,11 +978,11 @@ mod tests {
         client.send_to(b"hello", addr).await?;
         let mut response = [0; 32];
         let (length, _) =
-            tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut response)).await??;
+            tokio::time::timeout(HANG_LIMIT, client.recv_from(&mut response)).await??;
         assert_eq!(&response[..length], b"hello [ECHO]");
 
         drop(server);
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             loop {
                 if UdpSocket::bind(addr).await.is_ok() {
                     break;
@@ -1003,7 +1004,7 @@ mod tests {
 
         let mut response = [0; 32];
         let (length, peer) =
-            tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut response)).await??;
+            tokio::time::timeout(HANG_LIMIT, client.recv_from(&mut response)).await??;
         assert_eq!(peer, response_address);
         assert_eq!(&response[..length], b"request response");
         Ok(())

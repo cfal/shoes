@@ -1,5 +1,6 @@
 //! VLESS integration tests using sing-box as a peer.
 use shoes_test_support as common;
+use shoes_test_support::HANG_LIMIT;
 
 // Import shared test infrastructure
 use common::test_fixture::{ProxyTestFixture, TEST_UUID, start_shoes_server, start_singbox_server};
@@ -31,7 +32,7 @@ async fn fixed_target_udp_preserves_empty_reply_and_keeps_connection_open()
     );
     let (_process, _config) = start_shoes_server(&config)?;
     ports.wait_for_all_ports().await?;
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         let stream = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
         let mut client = VlessUdpClient::connect(
             stream,
@@ -824,7 +825,7 @@ async fn test_shoes_vless_tls_vision_proxy_chain_to_https() -> Result<(), Box<dy
     .await?;
 
     // shoes config with TWO VLESS servers:
-    // 1. Vision VLESS server (intermediate proxy) - this has a client_proxy to #2
+    // 1. Vision VLESS server (intermediate proxy) - this has a client_chain to #2
     // 2. Non-Vision VLESS server (routes to local HTTPS)
     let shoes_config = format!(
         r#"
@@ -834,7 +835,7 @@ async fn test_shoes_vless_tls_vision_proxy_chain_to_https() -> Result<(), Box<dy
     type: vless
     user_id: "{}"
 
-# Vision VLESS server (intermediate proxy) with client_proxy to non-Vision VLESS
+# Vision VLESS server (intermediate proxy) with client_chain to non-Vision VLESS
 - address: "{}:{}"
   protocol:
     type: tls
@@ -850,7 +851,7 @@ async fn test_shoes_vless_tls_vision_proxy_chain_to_https() -> Result<(), Box<dy
   rules:
     - mask: 0.0.0.0/0
       action: allow
-      client_proxies:
+      client_chain:
         - address: "{}:{}"
           protocol:
             type: vless

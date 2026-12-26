@@ -16,11 +16,13 @@ categories = ["command-line-utilities", "network-programming"]
 
 [workspace]
 members = ["tests/support"]
+exclude = ["tests/embedding", "fuzz"]
 resolver = "3"
 
 [patch.crates-io]
 # REALITY patches on stable rustls: reality/0.23.49-b2228364e2f5. Pins the patched commit, not the branch.
 rustls = { git = "https://github.com/cfal/rustls", rev = "6703a28b844bfe36708a2f65f92f58856d2ddea7" }
+# VLESS Encryption derives keys from arbitrary-byte contexts; upstream derive_key only accepts UTF-8.
 blake3 = { git = "https://github.com/cfal/BLAKE3", rev = "965662a46e25fbc2adaffe9891989c08e3d4930d" }
 # Preserves empty DATA probes and stream-scoped HEADERS limits for Shoes and Hickory.
 h3 = { git = "https://github.com/cfal/h3", rev = "0499e8647bf4d95d2658370feadeeea900638502" }
@@ -49,6 +51,7 @@ path = "src/main.rs"
 [features]
 default = []
 ffi = []  # Enable FFI module for non-Android builds
+fuzzing = []  # Expose parser checks to the targets in fuzz/
 integration-tests = []
 optional-peer-tests = ["integration-tests"]
 external-network-tests = ["integration-tests"]
@@ -123,69 +126,66 @@ required-features = ["stress-tests"]
 [dependencies]
 aho-corasick = "1"
 anyhow = "1"
-async-trait = "*"
-aws-lc-rs = { version = "*", default-features = false }
-base64 = "*"
+async-trait = "0.1"
+aws-lc-rs = { version = "1", default-features = false }
+base64 = "0.23"
 blake2 = "0.11"
-blake3 = "*"
-bytes = "*"
-chrono = "*"
-dashmap = "*"
-digest = "*"
-etherparse = "*"
-futures = "*"
+blake3 = "1"
+bytes = "1"
+chrono = "0.4"
+dashmap = "6"
+digest = "0.11"
+futures = "0.3"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 ruzstd = "0.9.1"
 prost = "0.14.4"
 yaml-rust2 = { version = "0.13", default-features = false }
-h2 = "*"
-h3 = { version = "*", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
-h3-quinn = "*"
-hickory-resolver = { version = "*", default-features = false, features = ["tokio", "tls-aws-lc-rs", "https-aws-lc-rs", "h3-aws-lc-rs"] }
-http = "*"
+h2 = "0.4"
+h3 = { version = "0.0.9", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
+h3-quinn = "0.0.12"
+hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "tls-aws-lc-rs", "https-aws-lc-rs", "h3-aws-lc-rs"] }
+http = "1"
 httpdate = "1"
-http-body-util = "*"
-httparse = "*"
-hyper = { version = "*", features = ["client", "server", "http1", "http2"] }
-hyper-util = { version = "*", features = ["tokio", "server"] }
+http-body-util = "0.1"
+httparse = "1"
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server"] }
 hyper-tungstenite = "0.30.0"
 memory-stats = "1.2.0"
-indexmap = "*"
+indexmap = "2"
 instant-acme = { version = "=0.8.6", default-features = false, features = ["aws-lc-rs", "rcgen", "time", "x509-parser"] }
 ipnetwork = { version = "0.21", features = ["serde"] }
-libc = "*"
-log = { version = "*", features = ["std", "release_max_level_info"] }
-lru = "*"
-md-5 = "*"
-memchr = "*"
-mime_guess = "*"
+libc = "0.2"
+log = { version = "0.4", features = ["std", "release_max_level_info"] }
+lru = "0.19"
+md-5 = "0.11"
+memchr = "2"
+mime_guess = "2"
 # AWS-LC encapsulates, so key validation needs no cached ML-KEM matrix.
 ml-kem = { version = "0.3.8", default-features = false, features = ["zeroize"] }
 # Version 9 needs a macOS watch-set handoff that does not exhaust FSEvents roots.
 notify = "8"
 # 0.13's futex_time64 probe triggers SIGSYS on 32-bit Android API 26-29.
 parking_lot = "0.12.5"
-percent-encoding = "*"
-quinn = { version = "*", default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs"] }
+percent-encoding = "2"
+quinn = { version = "0.11", default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs"] }
 quinn-proto = { version = "0.11", default-features = false }
 rand = "0.10"
-rand_core = "0.10"
-rcgen = { version = "*", default-features = false, features = ["aws_lc_rs", "pem"] }
-rust-argon2 = "*"
-rustc-hash = "*"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rust-argon2 = "3"
+rustc-hash = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "perf"] }
 rustls = "=0.23.49"
-serde = { version = "*", features = ["derive", "std"] }
-serde_json = { version = "*", features = ["preserve_order"] }
-serde_yaml = "*"
-shake = "*"
-smoltcp = { version = "*", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-icmp", "auto-icmp-echo-reply", "socket-udp", "socket-tcp", "socket-tcp-cubic", "phy-tuntap_interface", "assembler-max-segment-count-32", "segmentation-offload"] }
-socket2 = { version = "*", features = ["all"] }
+serde = { version = "1", features = ["derive", "std"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+shake = "0.1"
+socket2 = { version = "0.6", features = ["all"] }
 sntpc = { version = "=0.11.0", default-features = false }
-subtle = "*"
+subtle = "2"
 tendns = { version = "0.2", default-features = false }
-tokio = { version = "*", features = [
+tokio = { version = "1", features = [
     "fs",
     "io-util",
     "macros",
@@ -196,24 +196,27 @@ tokio = { version = "*", features = [
     "sync",
     "time",
 ] }
-tokio-util = { version = "*", features = ["time", "io", "rt"] }
+tokio-util = { version = "0.7", features = ["time", "io", "rt"] }
+# No code here uses tracing; the feature caps tracing events from dependencies at info in release builds.
 tracing = { version = "0.1", default-features = false, features = ["release_max_level_info"] }
-tun = { version = "*", features = ["async"] }
-url = "*"
+url = "2"
 uuid = "1"
-webpki-roots = { version = "*" }
-x509-parser = { version = "*", default-features = false, features = ["verify-aws"] }
-zeroize = "*"
+webpki-roots = { version = "1" }
+x509-parser = { version = "0.18", default-features = false, features = ["verify-aws"] }
+zeroize = "1"
 
 [dev-dependencies]
-tokio = { version = "*", features = ["test-util"] }
-rcgen = { version = "*", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
+tokio = { version = "1", features = ["test-util"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 shoes-test-support = { path = "tests/support" }
-tempfile = "*"
-tokio-rustls = "*"
+tempfile = "3"
+tokio-rustls = "0.26"
 
 [target.'cfg(unix)'.dependencies]
-gotatun = { version = "*", default-features = false, features = ["device", "aws-lc-rs"] }
+etherparse = "0.21"
+smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-icmp", "auto-icmp-echo-reply", "socket-udp", "socket-tcp", "socket-tcp-cubic", "phy-tuntap_interface", "assembler-max-segment-count-32", "segmentation-offload"] }
+tun = { version = "0.8", features = ["async"] }
+gotatun = { version = "0.10", default-features = false, features = ["device", "aws-lc-rs"] }
 
 [target.'cfg(not(target_has_atomic = "64"))'.dependencies]
 portable-atomic = { version = "1", features = ["fallback"] }
@@ -225,16 +228,15 @@ rtnetlink = "0.24"
 nftables = "0.6.3"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-hickory-resolver = { version = "*", default-features = false, features = ["system-config"] }
+hickory-resolver = { version = "0.26", default-features = false, features = ["system-config"] }
 
-# jemalloc for better memory performance (not supported on Windows MSVC, iOS, or Android)
-[target.'cfg(not(any(target_env = "msvc", target_os = "ios", target_os = "android")))'.dependencies]
-tikv-jemallocator = "*"
+# jemalloc for better memory performance (not supported on Windows, iOS, or Android)
+[target.'cfg(not(any(windows, target_os = "ios", target_os = "android")))'.dependencies]
+tikv-jemallocator = "0.8"
 
 [target.'cfg(target_os = "android")'.dependencies]
-android_logger = "*"
 jni = "0.22"
-ndk-sys = "*"
+ndk-sys = "0.6"
 
 [profile.release]
 opt-level = 3

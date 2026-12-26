@@ -143,14 +143,7 @@ impl AsyncShutdownMessage for UdpDnsStream {
     }
 }
 
-impl AsyncPing for UdpDnsStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for UdpDnsStream {}
 
 impl AsyncMessageStream for UdpDnsStream {}
 
@@ -221,13 +214,46 @@ impl AsyncWrite for TcpDnsStream {
     }
 }
 
-impl AsyncPing for TcpDnsStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for TcpDnsStream {}
 
 impl AsyncStream for TcpDnsStream {}
+
+#[cfg(test)]
+crate::stream_contract::contract!(
+    stream_contract,
+    crate::stream_contract::bounded(async {
+        use crate::stream_contract as suite;
+        let context = Arc::new(DnsContext::real(Arc::new(crate::resolver::NativeResolver)));
+        suite::dns(
+            TcpDnsStream::new(context.clone()),
+            UdpDnsStream::new(context),
+        )
+        .await
+    })
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_invalid_tcp_frames() {
+        let context = Arc::new(DnsContext::real(Arc::new(
+            crate::resolver::NativeResolver::new(),
+        )));
+        for (frame, kind) in [
+            (&[0, 0][..], io::ErrorKind::InvalidData),
+            (&[0, 1, 0], io::ErrorKind::InvalidData),
+            (&[0, 2, 0], io::ErrorKind::UnexpectedEof),
+            (&[0], io::ErrorKind::UnexpectedEof),
+        ] {
+            let (mut client, mut peer) = tokio::io::duplex(64);
+            client.write_all(frame).await.unwrap();
+            client.shutdown().await.unwrap();
+            let error = serve_tcp(&mut peer, context.clone()).await.unwrap_err();
+            assert_eq!(error.kind(), kind, "{frame:?}");
+            drop(peer);
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        }
+    }
+}

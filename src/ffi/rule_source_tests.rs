@@ -1,22 +1,21 @@
 use super::start_from_config;
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 use std::{io, os::fd::AsRawFd, os::unix::net::UnixDatagram, time::Duration};
 use tokio::{net::UdpSocket, sync::oneshot, time::timeout};
 
 #[tokio::test]
 async fn managed_cache_directory_without_remote_sources_is_rejected_by_ffi() {
-    for name in ["global_settings", "global_limits"] {
-        let config = json!([
-            {name: {"rule_cache_dir": "/unavailable/cache"}},
-            {"pem": "missing", "path": "/unavailable/key.pem"}
-        ]);
-        let (_shutdown, rx) = oneshot::channel();
-        let error = start_from_config(&config.to_string(), rx)
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
-        assert!(error.to_string().contains("remote rule refresh"), "{error}");
-    }
+    let config = json!([
+        {"global_settings": {"rule_cache_dir": "/unavailable/cache"}},
+        {"pem": "missing", "path": "/unavailable/key.pem"}
+    ]);
+    let (_shutdown, rx) = oneshot::channel();
+    let error = start_from_config(&config.to_string(), rx)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+    assert!(error.to_string().contains("remote rule refresh"), "{error}");
 }
 
 #[tokio::test]
@@ -153,7 +152,7 @@ fn ffi_sources_route_tun_packets_and_preserve_the_borrowed_fd() {
     .unwrap();
     runtime.block_on(async {
         for named in [false, true] {
-            timeout(Duration::from_secs(10), route_source(&path, named))
+            timeout(HANG_LIMIT, route_source(&path, named))
                 .await
                 .expect("FFI source routing stalled");
         }

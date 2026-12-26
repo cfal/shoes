@@ -45,11 +45,13 @@ protocol:
   resolve_hostname: false      # Resolve destinations locally before CONNECT
 ```
 
-Both versions establish TCP CONNECT tunnels. When the H2 proxy is the first and
-only hop, eligible routes reuse a connection for multiple concurrent tunnels.
-Chained H2 hops use the carrier established through the selected prefix rather
-than sharing tunnels across routes. H1 retains its existing one-tunnel-per-connection behavior.
-There is no automatic version fallback or replay after a failed CONNECT.
+Both versions establish TCP CONNECT tunnels. H1 opens one connection per tunnel.
+H2 can share a connection across concurrent tunnels when the proxy is the only
+hop, the chain includes XHTTP, NaiveProxy or AnyTLS, or its first hop is
+Hysteria2 or TUIC. Other ordinary multihop chains open a fresh connection for each tunnel. Reuse also works through
+ShadowTLS and WebSocket. Each H2 proxy caches up to 16 sessions, one per
+selected route. A submitted CONNECT is never replayed, and there is no automatic
+version fallback.
 
 For H2 over TLS, set `http_version: h2` here and `alpn_protocols: [h2]` on
 the enclosing TLS client. The handshake must negotiate `h2`. Omitted or explicit

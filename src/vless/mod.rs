@@ -17,6 +17,8 @@ mod vision_unpad;
 mod vless_message_stream;
 mod vless_response_stream;
 mod vless_util;
+#[cfg(test)]
+mod wire_vectors;
 
 // Re-export VlessMessageStream for use by other protocols (e.g., Shadowsocks UoT V2)
 pub use vless_message_stream::VlessMessageStream;

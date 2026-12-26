@@ -9,7 +9,7 @@ async fn reload(peer: &Peer, config: &Value) {
         unsafe { libc::kill(peer.process.id() as i32, libc::SIGHUP) },
         0
     );
-    timeout(LIMIT, async {
+    timeout(HANG_LIMIT, async {
         while peer.logs().matches("Servers ready").count() == ready {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -19,7 +19,7 @@ async fn reload(peer: &Peer, config: &Value) {
 }
 
 async fn roundtrip(stream: &mut TcpStream, payload: &[u8]) {
-    timeout(LIMIT, async {
+    timeout(HANG_LIMIT, async {
         stream.write_all(payload).await.unwrap();
         let mut reply = vec![0; payload.len()];
         stream.read_exact(&mut reply).await.unwrap();

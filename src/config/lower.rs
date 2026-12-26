@@ -1,4 +1,5 @@
-//! Structural lowering after source settings validation.
+//! Validates each client layer before lowering its children.
+use std::{collections::HashMap, io};
 
 use super::resolved::*;
 use super::{ClientConfig, ClientProxyConfig};
@@ -6,24 +7,37 @@ use super::{ClientConfig, ClientProxyConfig};
 pub(super) fn client(
     source: ClientConfig,
     carrier: Option<ResolvedClientChain>,
-) -> ResolvedClientConfig {
-    ResolvedClientConfig {
+    pems: Option<&HashMap<String, String>>,
+) -> io::Result<ResolvedClientConfig> {
+    let protocol = client_protocol(
+        source.protocol,
+        carrier,
+        pems,
+        source.address.address().hostname(),
+    )?;
+    Ok(ResolvedClientConfig {
         name: source.name,
         control: source.control,
         bind_interface: source.bind_interface,
         address: source.address,
-        protocol: client_protocol(source.protocol, carrier),
+        protocol,
         transport: source.transport,
         tcp_settings: source.tcp_settings,
         quic_settings: source.quic_settings,
-    }
+    })
 }
 
-fn client_protocol(
-    source: ClientProxyConfig,
+pub(super) fn client_protocol(
+    mut source: ClientProxyConfig,
     carrier: Option<ResolvedClientChain>,
-) -> ResolvedClientProxyConfig {
-    match source {
+    pems: Option<&HashMap<String, String>>,
+    default_sni: Option<&str>,
+) -> io::Result<ResolvedClientProxyConfig> {
+    if let Some(pems) = pems {
+        super::validate::validate_client_layer(&mut source, pems, default_sni)?;
+    }
+    let inner = |protocol| client_protocol(protocol, None, pems, None);
+    Ok(match source {
         ClientProxyConfig::SudokuMask(config) => {
             ResolvedClientProxyConfig::SudokuMask(crate::sudoku_mask::SudokuMaskConfig {
                 password: config.password,
@@ -32,12 +46,12 @@ fn client_protocol(
                 custom_tables: config.custom_tables,
                 padding_min: config.padding_min,
                 padding_max: config.padding_max,
-                protocol: Box::new(client_protocol(*config.protocol, None)),
+                protocol: Box::new(client_protocol(*config.protocol, None, pems, default_sni)?),
             })
         }
-        ClientProxyConfig::Direct => ResolvedClientProxyConfig::Direct,
+        ClientProxyConfig::Direct {} => ResolvedClientProxyConfig::Direct,
         ClientProxyConfig::Hysteria2(config) => ResolvedClientProxyConfig::Hysteria2(config),
-        ClientProxyConfig::Tuic(config) => ResolvedClientProxyConfig::Tuic(config),
+        ClientProxyConfig::Tuic(config) => ResolvedClientProxyConfig::Tuic(config.resolve()?),
         ClientProxyConfig::Wireguard(config) => {
             ResolvedClientProxyConfig::Wireguard(Box::new(ResolvedWireguardClientConfig {
                 settings: super::types::wireguard::WireguardClientRecord {
@@ -51,6 +65,7 @@ fn client_protocol(
                     resource_limits: config.resource_limits,
                     peer_client_chain: carrier,
                 },
+                #[cfg(unix)]
                 endpoint_id: String::new(),
                 connector: None,
             }))
@@ -86,18 +101,38 @@ fn client_protocol(
         ClientProxyConfig::Vless {
             user_id,
             encryption,
-            _invalid_decryption,
+            _invalid_decryption: _,
             vision,
             udp_enabled,
             h2mux,
-        } => ResolvedClientProxyConfig::Vless {
-            user_id,
-            encryption,
-            _invalid_decryption,
-            vision,
-            udp_enabled,
-            h2mux,
-        },
+        } => {
+            let user_id = Compiled::uuid(user_id)?;
+            if pems.is_some() {
+                if encryption.is_disabled() {
+                    if vision {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "VLESS-level vision: true requires native encryption; for legacy Vision move vision: true to TLS/REALITY (older versions ignored it on VLESS)",
+                        ));
+                    }
+                } else {
+                    if vision && h2mux.is_some() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Native VLESS Vision does not support H2MUX",
+                        ));
+                    }
+                    crate::vless::encryption::ClientEncryption::new(encryption.as_str())?;
+                }
+            }
+            ResolvedClientProxyConfig::Vless {
+                user_id,
+                encryption,
+                vision,
+                udp_enabled,
+                h2mux,
+            }
+        }
         ClientProxyConfig::Trojan {
             password,
             shadowsocks,
@@ -115,15 +150,41 @@ fn client_protocol(
             cipher_suites,
             vision,
             protocol,
-        } => ResolvedClientProxyConfig::Reality {
-            mldsa65_verify,
-            public_key,
-            short_id,
-            sni_hostname,
-            cipher_suites,
-            vision,
-            protocol: Box::new(client_protocol(*protocol, None)),
-        },
+        } => {
+            let decoded =
+                crate::reality::decode_public_key(&public_key).map_err(io::Error::other)?;
+            let mldsa65_verify = mldsa65_verify
+                .map(|text| {
+                    crate::reality::decode_mldsa65_verify(&text).map(|key| Compiled::new(text, key))
+                })
+                .transpose()?;
+            if pems.is_some() {
+                let sni = sni_hostname.as_deref().or(default_sni).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "REALITY client requires sni_hostname",
+                    )
+                })?;
+                crate::reality::parse_server_name(sni)?;
+
+                if short_id == super::types::DEFAULT_REALITY_SHORT_ID {
+                    log::warn!(
+                        "Reality client using default short_id (all zeros). \
+                     For better security in production, configure an explicit short_id that matches your server."
+                    );
+                }
+            }
+            let id = super::validate::validate_reality_client_short_id(&short_id)?;
+            ResolvedClientProxyConfig::Reality {
+                mldsa65_verify,
+                public_key: Compiled::new(public_key, decoded),
+                short_id: Compiled::new(short_id, id),
+                sni_hostname,
+                cipher_suites,
+                vision,
+                protocol: Box::new(inner(*protocol)?),
+            }
+        }
         ClientProxyConfig::ShadowTls {
             password,
             sni_hostname,
@@ -131,7 +192,7 @@ fn client_protocol(
         } => ResolvedClientProxyConfig::ShadowTls {
             password,
             sni_hostname,
-            protocol: Box::new(client_protocol(*protocol, None)),
+            protocol: Box::new(inner(*protocol)?),
         },
         ClientProxyConfig::Tls(config) => ResolvedClientProxyConfig::Tls(ResolvedTlsClientConfig {
             key_exchange_groups: config.key_exchange_groups,
@@ -143,7 +204,7 @@ fn client_protocol(
             key: config.key,
             cert: config.cert,
             vision: config.vision,
-            protocol: Box::new(client_protocol(*config.protocol, None)),
+            protocol: Box::new(inner(*config.protocol)?),
         }),
         ClientProxyConfig::Vmess {
             cipher,
@@ -151,8 +212,8 @@ fn client_protocol(
             udp_enabled,
             h2mux,
         } => ResolvedClientProxyConfig::Vmess {
-            cipher,
-            user_id,
+            user_id: Compiled::uuid(user_id)?,
+            cipher: cipher.try_into()?,
             udp_enabled,
             h2mux,
         },
@@ -163,15 +224,13 @@ fn client_protocol(
                 max_early_data: config.max_early_data,
                 early_data_header_name: config.early_data_header_name,
                 ping_type: config.ping_type,
-                protocol: Box::new(client_protocol(*config.protocol, None)),
+                protocol: Box::new(inner(*config.protocol)?),
             })
         }
         ClientProxyConfig::Xhttp(config) => {
-            ResolvedClientProxyConfig::Xhttp(Box::new(xhttp_client(*config, |protocol| {
-                client_protocol(protocol, None)
-            })))
+            ResolvedClientProxyConfig::Xhttp(Box::new(xhttp_client(*config, inner)?))
         }
-        ClientProxyConfig::PortForward => ResolvedClientProxyConfig::PortForward,
+        ClientProxyConfig::PortForward {} => ResolvedClientProxyConfig::PortForward,
         ClientProxyConfig::Anytls {
             password,
             udp_enabled,
@@ -198,14 +257,14 @@ fn client_protocol(
             password,
             padding,
         },
-    }
+    })
 }
 
 pub(super) fn xhttp_client(
     config: super::xhttp::XhttpClientConfig,
-    resolve: impl FnOnce(ClientProxyConfig) -> ResolvedClientProxyConfig,
-) -> ResolvedXhttpClientConfig {
-    ResolvedXhttpClientConfig {
+    resolve: impl FnOnce(ClientProxyConfig) -> io::Result<ResolvedClientProxyConfig>,
+) -> io::Result<ResolvedXhttpClientConfig> {
+    Ok(ResolvedXhttpClientConfig {
         path: config.path,
         host: config.host,
         mode: config.mode,
@@ -234,6 +293,6 @@ pub(super) fn xhttp_client(
         headers: config.headers,
         limits: config.limits,
         pool: config.pool,
-        protocol: Box::new(resolve(*config.protocol)),
-    }
+        protocol: Box::new(resolve(*config.protocol)?),
+    })
 }

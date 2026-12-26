@@ -1,9 +1,11 @@
 use super::*;
+use crate::uot::{UOT_V1_MAGIC_ADDRESS, UOT_V2_MAGIC_ADDRESS};
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::time::{Duration, timeout};
 
 async fn read_frame(stream: &mut tokio::io::DuplexStream) -> Frame {
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         let mut header = [0; FRAME_HEADER_SIZE];
         stream.read_exact(&mut header).await.unwrap();
         let length = u16::from_be_bytes([header[5], header[6]]) as usize;
@@ -20,7 +22,7 @@ async fn read_frame(stream: &mut tokio::io::DuplexStream) -> Frame {
 }
 
 #[tokio::test]
-async fn padding_segments_preserve_empty_mixed_and_payload_only_writes() {
+async fn server_flushes_each_frame_without_applying_client_padding() {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
@@ -52,7 +54,7 @@ async fn padding_segments_preserve_empty_mixed_and_payload_only_writes() {
         }
     }
 
-    timeout(Duration::from_secs(5), async {
+    timeout(HANG_LIMIT, async {
         for case in crate::anytls::anytls_padding::padding_write_cases() {
             let sizes = case.sizes;
             let payload_len = case.payload.len();
@@ -62,10 +64,10 @@ async fn padding_segments_preserve_empty_mixed_and_payload_only_writes() {
             let session = AnyTlsSession::new_server_test(transport, padding);
             let events = Arc::new(SyncMutex::new(Vec::new()));
             *session.writer.lock().await = Box::new(RecordingWriter(events.clone()));
-            let mut expected_events: Vec<_> =
-                case.writes.into_iter().map(WriteEvent::Data).collect();
-            expected_events.push(WriteEvent::Flush);
-            session.write_with_padding(case.payload, 1).await.unwrap();
+            let frame = Frame::data(1, case.payload.freeze());
+            let expected_events =
+                vec![WriteEvent::Data(frame.encode().to_vec()), WriteEvent::Flush];
+            session.write_frame(&frame).await.unwrap();
             assert_eq!(
                 *events.lock(),
                 expected_events,
@@ -80,7 +82,7 @@ async fn padding_segments_preserve_empty_mixed_and_payload_only_writes() {
 #[tokio::test]
 async fn fake_dns_udp_modes() {
     use crate::routing::ingress::tests::{PacketMode, UdpCase, UdpFixture};
-    timeout(Duration::from_secs(10), async {
+    timeout(HANG_LIMIT, async {
         for fixed in [false, true] {
             for case in UdpCase::ALL {
                 let mut tasks = tokio::task::JoinSet::new();
@@ -183,7 +185,7 @@ async fn fake_dns_udp_modes() {
 #[tokio::test]
 async fn fake_dns_adapter_contract() {
     use crate::tcp::ingress::tests::FakeTcpCase;
-    timeout(Duration::from_secs(10), async {
+    timeout(HANG_LIMIT, async {
         for version in [1, 2] {
             for case in [
                 FakeTcpCase::Dns,
@@ -269,7 +271,7 @@ async fn fake_dns_adapter_contract() {
 #[tokio::test]
 async fn unknown_fake_destinations_send_error_synack_then_fin() {
     for udp in [false, true] {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
             let context = Arc::new(
                 crate::dns::DnsContext::new(Default::default(), resolver.clone()).unwrap(),
@@ -354,7 +356,7 @@ async fn unknown_fake_destinations_send_error_synack_then_fin() {
 async fn sniff_failures_send_one_synack_then_fin() {
     for sniff in [false, true] {
         for blocked in [false, true] {
-            timeout(Duration::from_secs(5), async {
+            timeout(HANG_LIMIT, async {
                 let (server, mut peer) = duplex(8192);
                 let session = AnyTlsSession::new_server_with_initial_data(
                     server,
@@ -419,6 +421,41 @@ async fn sniff_failures_send_one_synack_then_fin() {
             .unwrap();
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_resolver_denial_is_not_a_policy_block() {
+    use crate::routing::ingress::tests::{DeniedResolver, ip_rule_selector};
+    let (transport, mut peer) = duplex(8192);
+    let session = AnyTlsSession::new_server_with_initial_data(
+        transport,
+        PaddingFactory::default_factory(),
+        Arc::new(DeniedResolver),
+        ip_rule_selector(),
+        true,
+        "test".into(),
+        None,
+    );
+    session.peer_version.store(2, Ordering::Relaxed);
+    let (_sender, receiver) = mpsc::channel(1);
+    let stream = AnyTlsStream::new(
+        1,
+        receiver,
+        session.outgoing_tx.clone(),
+        session.is_closed.clone(),
+    );
+    let target = NetLocation::from_str("target.test:443", None).unwrap();
+    let error = session
+        .handle_uot_v2_connect(stream, target)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    let status = read_frame(&mut peer).await;
+    assert_eq!(status.cmd, Command::SynAck);
+    assert_eq!(
+        status.data.as_ref(),
+        format!("UDP connect failed: {error}").as_bytes()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -589,7 +626,7 @@ async fn udp_optimistic_failures_wait_for_fin_or_close_the_session() {
 #[tokio::test]
 async fn sniff_v2_synack_precedes_payload_and_preserves_early_data() {
     for version in [1, 2] {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             let mut tasks = tokio::task::JoinSet::new();
             let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
             let (selector, resolver) =
@@ -808,7 +845,7 @@ async fn cancelled_flows_release_reads_and_egress_before_bounded_fin() {
                     Vec::new(),
                 )
             } else {
-                crate::tcp::chain_builder::try_build_client_proxy_chain(
+                crate::tcp_factory::chain_builder::try_build_client_proxy_chain(
                     crate::option_util::OneOrSome::One(crate::config::ResolvedClientHop::Single(
                         crate::config::test_support::client(client),
                     )),
@@ -1040,7 +1077,7 @@ async fn cancelling_run_closes_and_releases_child_tasks() {
     peer.write_all(&Frame::control(Command::Syn, 1).encode())
         .await
         .unwrap();
-    timeout(Duration::from_secs(1), async {
+    timeout(HANG_LIMIT, async {
         while session.stream_tasks.lock().is_empty() {
             tokio::task::yield_now().await;
         }
@@ -1070,7 +1107,7 @@ async fn test_session_creation() {
     let session = AnyTlsSession::new_server_test(client, padding);
 
     assert!(!session.is_closed());
-    assert!(!session.is_client);
+    assert!(!session.received_client_settings.load(Ordering::Relaxed));
 }
 
 #[tokio::test]
@@ -1276,7 +1313,7 @@ async fn test_session_rejects_syn_without_settings() {
     assert_eq!(frame.cmd, Command::Alert);
     assert_eq!(frame.stream_id, 0);
     assert_eq!(frame.data.as_ref(), b"client did not send its settings");
-    let error = timeout(Duration::from_secs(5), run_task)
+    let error = timeout(HANG_LIMIT, run_task)
         .await
         .unwrap()
         .unwrap()
@@ -1324,7 +1361,7 @@ async fn test_heartbeat_response() {
     assert!(response.data.is_empty());
 
     session.close().await;
-    timeout(Duration::from_secs(5), run_task)
+    timeout(HANG_LIMIT, run_task)
         .await
         .unwrap()
         .unwrap()
@@ -1561,7 +1598,7 @@ async fn test_session_update_padding_scheme() {
     assert_eq!(read_frame(&mut server).await.cmd, Command::ServerSettings);
 
     session.close().await;
-    timeout(Duration::from_secs(5), run_task)
+    timeout(HANG_LIMIT, run_task)
         .await
         .unwrap()
         .unwrap()

@@ -22,7 +22,9 @@ pub(super) fn reject_server_encryption<'de, D: serde::Deserializer<'de>>(
 /// Exportable configuration credential, never included in diagnostic output.
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(transparent)]
-pub struct VlessEncryptionSetting(String);
+pub struct VlessEncryptionSetting(
+    #[serde(deserialize_with = "crate::option_util::deserialize_credential")] String,
+);
 
 impl VlessEncryptionSetting {
     pub fn is_disabled(&self) -> bool {
@@ -83,6 +85,12 @@ impl VlessEncryptionLimits {
             ));
         }
         Ok(())
+    }
+}
+
+impl PartialEq for VlessEncryptionSetting {
+    fn eq(&self, other: &Self) -> bool {
+        (self.is_disabled() && other.is_disabled()) || self.as_str() == other.as_str()
     }
 }
 

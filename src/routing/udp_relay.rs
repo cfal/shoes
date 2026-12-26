@@ -167,14 +167,7 @@ impl AsyncShutdownMessage for ChannelStream {
         Poll::Ready(Ok(()))
     }
 }
-impl AsyncPing for ChannelStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-    fn poll_write_ping(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for ChannelStream {}
 impl AsyncTargetedMessageStream for ChannelStream {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         self.peer
@@ -185,6 +178,7 @@ impl AsyncTargetedMessageStream for ChannelStream {
 mod tests {
     use super::*;
     use crate::client_proxy_selector::{ConnectAction, ConnectRule};
+    use shoes_test_support::HANG_LIMIT;
     use std::future::Future;
     use std::net::SocketAddr;
 
@@ -208,7 +202,7 @@ mod tests {
             vec![crate::address::NetLocationMask::from("0.0.0.0/0").unwrap()],
             ConnectAction::new_allow(
                 None,
-                crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone()),
             ),
         )]));
         let relay = network
@@ -302,7 +296,7 @@ mod tests {
             vec![crate::address::NetLocationMask::from("0.0.0.0/0").unwrap()],
             ConnectAction::new_allow(
                 Some(target),
-                crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone()),
             ),
         )]));
         let relay = UdpRelay::new(selector, resolver, None).unwrap();
@@ -312,20 +306,16 @@ mod tests {
                 .send_to(Bytes::from_static(payload), original.clone())
                 .unwrap();
             let mut buf = [0; 64];
-            let (n, peer) = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                socket.recv_from(&mut buf),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let (n, peer) = tokio::time::timeout(HANG_LIMIT, socket.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(&buf[..n], payload);
             socket.send_to(payload, peer).await.unwrap();
-            let (reply, source) =
-                tokio::time::timeout(std::time::Duration::from_secs(1), relay.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let (reply, source) = tokio::time::timeout(HANG_LIMIT, relay.recv())
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(reply, payload);
             assert_eq!(source, original);
         }
@@ -346,7 +336,7 @@ mod tests {
                 vec![crate::address::NetLocationMask::from(mask).unwrap()],
                 ConnectAction::new_allow(
                     Some(target.clone()),
-                    crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+                    crate::tcp_factory::chain_builder::build_direct_chain_group(resolver.clone()),
                 ),
             )]));
             let relay = UdpRelay::new(selector, resolver.clone(), None).unwrap();
@@ -356,7 +346,7 @@ mod tests {
                     NetLocation::from_str("unknown.invalid:53", None).unwrap(),
                 )
                 .unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 let mut buf = [0; 64];
                 let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
                 assert_eq!(&buf[..n], b"query");

@@ -60,7 +60,7 @@ pub fn new_hostname_udp_socket_with_buffers(
     let is_ipv6 = socket.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
     bind_udp_interface(&socket, is_ipv6, bind_interface.as_deref())?;
     #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
-    crate::tun::protect_socket(socket.as_raw_fd())?;
+    crate::socket_protector::protect_socket(socket.as_raw_fd())?;
     into_tokio_udp_socket(socket)
 }
 
@@ -157,7 +157,7 @@ pub fn new_outbound_socket2_udp_socket_with_buffers(
     let socket =
         new_socket2_udp_socket_with_buffers(is_ipv6, bind_interface, bind_address, false, buffers)?;
     #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
-    crate::tun::protect_socket(socket.as_raw_fd())?;
+    crate::socket_protector::protect_socket(socket.as_raw_fd())?;
     Ok(socket)
 }
 
@@ -299,7 +299,7 @@ pub fn new_tcp_socket(
         bind_interface.as_deref(),
     )?;
     #[cfg(any(target_os = "android", target_os = "ios", all(unix, feature = "ffi")))]
-    crate::tun::protect_socket(tcp_socket.as_raw_fd())?;
+    crate::socket_protector::protect_socket(tcp_socket.as_raw_fd())?;
 
     if let Some(_b) = bind_interface {
         #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
@@ -358,6 +358,12 @@ pub fn new_tcp_listener(
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     crate::socket_policy::apply(socket2::SockRef::from(&socket), bind_interface.as_deref())?;
 
+    // Windows accepts only IPv6 on `[::]` unless told otherwise; other platforms accept both.
+    #[cfg(windows)]
+    if bind_address.is_ipv6() {
+        socket.set_only_v6(false)?;
+    }
+
     socket.set_nonblocking(true)?;
     #[cfg(not(windows))]
     socket.set_reuse_address(true)?;
@@ -366,16 +372,12 @@ pub fn new_tcp_listener(
         #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
         socket.bind_device(Some(interface.as_bytes()))?;
 
-        #[cfg(target_os = "macos")]
-        bind_macos_interface(
-            socket2::SockRef::from(&socket),
-            interface,
-            bind_address.is_ipv6(),
-        )?;
-
         // This should be handled during config validation.
-        #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux", target_os = "macos")))]
-        panic!("Could not bind to device, unsupported platform.")
+        #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
+        {
+            let _ = interface;
+            panic!("Could not bind to device, unsupported platform.")
+        }
     }
 
     socket.bind(&SockAddr::from(bind_address))?;
@@ -418,6 +420,7 @@ pub(crate) fn assert_udp_buffers_match_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[test]
     fn udp_buffer_requests_match_os_supported_sizes() {
@@ -546,7 +549,7 @@ mod tests {
             ("127.0.0.1:0", format!("127.0.0.1:{port}")),
             ("[::1]:0", format!("[::1]:{port}")),
         ] {
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 let peer = match tokio::net::UdpSocket::bind(bind).await {
                     Ok(peer) => peer,
                     Err(error) if bind == "[::1]:0" && ipv6_unavailable(&error) => return,

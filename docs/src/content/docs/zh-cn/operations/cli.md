@@ -13,6 +13,7 @@ OPTIONS:
   --no-reload          Disable automatic reloads on file changes
   -V                   Print the short version
   --version            Print version, target, and compiler
+  -h, --help           Print this usage and exit
 
 COMMANDS:
   check <config.yaml>                            Alias for --dry-run
@@ -26,7 +27,7 @@ COMMANDS:
   generate-tendns-txt [options]                  Generate an encrypted tendns TXT value
 ```
 
-`generate-vless-encryption` 接受重复的 `--auth x25519|mlkem768`、`--mode native|xorpub|random`、`--rtt 0rtt|1rtt` 和 `--lifetime 600s|N-Ms|0s`。请参阅[VLESS 加密](/zh-cn/protocols/vless-encryption/)。即使使用 `--no-reload`，SIGHUP 也会重新加载配置； SIGINT/SIGTERM 停止监听器，无需等待 TCP 重新加载耗尽。
+`generate-vless-encryption` 接受重复的 `--auth x25519|mlkem768`、`--mode native|xorpub|random`、`--rtt 0rtt|1rtt` 和 `--lifetime 600s|N-Ms|0s`。请参阅[VLESS 加密](/zh-cn/protocols/vless-encryption/)。在 Unix 上，即使使用 `--no-reload`，SIGHUP 也会重新加载配置；SIGINT/SIGTERM 停止监听器，无需等待 TCP 重新加载耗尽。在 Windows 上，Ctrl-C 停止监听器，只有文件更改会重新加载配置。
 
 `check` 和 `--dry-run` 退出，状态 0 表示配置有效，状态 1 表示错误。它们不打开监听器、创建文件观察器或执行 DNS 引导程序网络。成功检查后，仍然可能出现运行时故障，例如不可用的绑定地址。
 
@@ -48,6 +49,7 @@ compiler: rustc 1.99.1 (58cf8f9c3 2026-10-13)
 运行时 libc 的具体版本。编译器字段显示实际使用的编译器，而不是最低支持的 Rust 版本。
 构建元数据的输入方式见[安装](/zh-cn/start/installation/)。
 
+<a id="tendns-txt-generation"></a>
 ### Tendns TXT 生成
 
 [Tendns](https://github.com/cfal/tendns) 是一个 Rust 库和 DNS 转发器，可通过普通 DNS TXT 记录发布加密的 A、AAAA 和 CNAME 条目。支持 tendns 的解析器使用共享的发现密钥解密这些记录，并解析发布的名称。
@@ -79,7 +81,9 @@ unset TENDNS_KEY
 
 该值代表完整的发布内容，而不是对现有内容的增量更新。更新时应替换或删除旧的 `td1.` 值；
 仅在旧值旁添加新值会使两者同时生效。即使同一域名下存在另一个有效值，无效或过期的值
-仍会导致查询失败。生成发布内容不会启用 Shoes 的 tendns 解析；目前尚未提供运行时启用功能。
+仍会导致查询失败。仅生成值不会在 Shoes 中启用解析。在 `global_settings.tendns` 中设置相同的域和密钥即可解析已发布的名称。
+
+参见[私有名称（tendns）](/zh-cn/dns/tendns/)。
 
 ### 配置诊断
 

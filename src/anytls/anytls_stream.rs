@@ -570,16 +570,7 @@ impl Drop for AnyTlsStream {
     }
 }
 
-impl AsyncPing for AnyTlsStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        // AnyTLS doesn't have a ping mechanism at the stream level
-        Poll::Ready(Ok(false))
-    }
-}
+impl AsyncPing for AnyTlsStream {}
 
 impl AsyncStream for AnyTlsStream {
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
@@ -816,3 +807,6 @@ mod tests {
         assert!(result.is_err());
     }
 }
+
+#[cfg(test)]
+include!("anytls_stream_contract.rs");

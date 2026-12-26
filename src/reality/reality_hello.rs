@@ -1,13 +1,10 @@
 use std::io;
 
 use crate::buf_reader::BufReader;
+use crate::tls::wire::{RETRY_REQUEST_RANDOM_BYTES, TLS_HEADER_LEN};
 
 const MLKEM_PUBLIC_LEN: usize = 1184;
 pub(super) const MLKEM_CIPHERTEXT_LEN: usize = 1088;
-const HELLO_RETRY_RANDOM: [u8; 32] = [
-    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
-    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
-];
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -72,7 +69,7 @@ fn key_share_extension(record: &[u8], client: bool) -> io::Result<&[u8]> {
         return Err(invalid("Invalid TLS hello length or version"));
     }
     let random = hello.read_slice(32)?;
-    if !client && random == HELLO_RETRY_RANDOM {
+    if !client && random == RETRY_REQUEST_RANDOM_BYTES {
         return Err(invalid("REALITY does not synthesize HelloRetryRequest"));
     }
     let session_len = hello.read_u8()? as usize;
@@ -182,7 +179,6 @@ pub fn validate_server_key_share(record: &[u8]) -> io::Result<()> {
 /// - Protocol Version: 2 bytes
 /// - ClientRandom: 32 bytes (starts at offset 11)
 pub fn extract_client_random(client_hello: &[u8]) -> io::Result<[u8; 32]> {
-    const TLS_HEADER_LEN: usize = 5;
     const HANDSHAKE_HEADER_LEN: usize = 4; // type(1) + length(3)
     const PROTOCOL_VERSION_LEN: usize = 2;
     const RANDOM_OFFSET: usize = TLS_HEADER_LEN + HANDSHAKE_HEADER_LEN + PROTOCOL_VERSION_LEN;
@@ -201,7 +197,6 @@ pub fn extract_client_random(client_hello: &[u8]) -> io::Result<[u8; 32]> {
 /// SessionId comes after ClientRandom and has a 1-byte length prefix.
 /// Returns a slice pointing into the original buffer.
 pub fn extract_session_id_slice(client_hello: &[u8]) -> io::Result<&[u8]> {
-    const TLS_HEADER_LEN: usize = 5;
     const HANDSHAKE_HEADER_LEN: usize = 4;
     const PROTOCOL_VERSION_LEN: usize = 2;
     const RANDOM_LEN: usize = 32;
@@ -328,7 +323,7 @@ mod tests {
         record.push(0);
         assert!(extract_client_key_shares(&record).is_err());
         let hello = construct_server_hello(
-            &HELLO_RETRY_RANDOM,
+            &RETRY_REQUEST_RANDOM_BYTES,
             &[0; 32],
             0x1301,
             RealityGroup::X25519,

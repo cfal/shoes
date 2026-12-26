@@ -92,7 +92,7 @@ fn create_test_server_config_shadowsocks() -> ServerConfig {
         bind_location: BindLocation::Path(PathBuf::from("/tmp/ss.sock")),
         protocol: ServerProxyConfig::Shadowsocks {
             config: ShadowsocksConfig::Legacy {
-                cipher: "aes-256-gcm".try_into().unwrap(),
+                cipher: "aes-256-gcm".parse().unwrap(),
                 password: "secret123".to_string(),
             },
             udp_enabled: true,
@@ -152,7 +152,7 @@ fn create_test_server_config_trojan() -> ServerConfig {
         protocol: ServerProxyConfig::Trojan {
             password: "trojan_password".to_string(),
             shadowsocks: Some(ShadowsocksConfig::Legacy {
-                cipher: "chacha20-poly1305".try_into().unwrap(),
+                cipher: "chacha20-poly1305".parse().unwrap(),
                 password: "ss_password".to_string(),
             }),
         },
@@ -670,12 +670,6 @@ protocol:
     );
 }
 
-// Note: This test was for reject unknown fields in Shadowsocks config.
-// After adding udp_enabled with #[serde(flatten)] for ShadowsocksConfig,
-// serde can no longer enforce deny_unknown_fields due to a serde limitation.
-// See: https://github.com/serde-rs/serde/issues/1547
-//
-// The test is kept here but modified to verify that the known fields work correctly.
 #[test]
 fn test_shadowsocks_with_udp_enabled() {
     let yaml = r#"
@@ -852,7 +846,7 @@ misspelled: true
 
 #[test]
 fn test_shadowtls_remote_handshake_defaults_to_direct() {
-    // When no client_chain or client_proxies is specified, should default to direct
+    // When no client_chain is specified, should default to direct
     let yaml = r#"
 address: "example.com:443"
 "#;
@@ -887,41 +881,24 @@ client_chain:
 }
 
 #[test]
-fn test_shadowtls_remote_handshake_with_deprecated_client_proxies() {
-    // Should still work with deprecated client_proxies field
-    let yaml = r#"
-address: "example.com:443"
-client_proxies:
-  - address: "proxy.example.com:1080"
-    protocol:
-      type: socks
-"#;
-    let result: Result<ShadowTlsRemoteHandshake, _> = serde_yaml::from_str(yaml);
-    assert!(result.is_ok(), "Should parse: {:?}", result.err());
-    let handshake = result.unwrap();
-    assert_eq!(handshake.client_chain.len(), 1);
+fn test_shadowtls_remote_handshake_with_alternatives() {
+    let handshake: ShadowTlsRemoteHandshake =
+        serde_yaml::from_str("address: 'example.com:443'\nclient_chain: [{pool: [a, b]}]").unwrap();
+    let OneOrSome::One(ClientChainHop::Pool(pool)) = handshake.client_chain else {
+        panic!()
+    };
+    assert_eq!(pool.len(), 2);
 }
 
 #[test]
-fn test_shadowtls_remote_handshake_rejects_both_client_proxies_and_chain() {
-    let yaml = r#"
-address: "example.com:443"
-client_proxies:
-  - address: "proxy1.example.com:1080"
-    protocol:
-      type: socks
-client_chain:
-  - address: "proxy2.example.com:1080"
-    protocol:
-      type: socks
-"#;
-    let result: Result<ShadowTlsRemoteHandshake, _> = serde_yaml::from_str(yaml);
-    assert!(result.is_err());
-    let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("cannot specify both"),
-        "Error should mention cannot specify both: {err}"
-    );
+fn shadowtls_remote_handshake_rejects_removed_proxy_fields() {
+    for (key, value) in [("client_proxy", "direct"), ("client_proxies", "[direct]")] {
+        let yaml = format!("address: 'example.com:443'\n{key}: {value}");
+        serde_yaml::from_str::<ShadowTlsRemoteHandshake>(&yaml.replace(key, "client_chain"))
+            .unwrap();
+        let error = serde_yaml::from_str::<ShadowTlsRemoteHandshake>(&yaml).unwrap_err();
+        assert!(error.to_string().contains(key), "{error}");
+    }
 }
 
 #[test]

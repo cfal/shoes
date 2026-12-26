@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use std::sync::atomic::AtomicUsize;
 
 type PacketMutation = fn(&mut Vec<u8>);
@@ -220,7 +221,15 @@ async fn malformed_responses_never_produce_offsets() {
     let cases: &[(PacketMutation, sntpc::Error)] = &[
         (|p| p.truncate(47), IncorrectPayload),
         (|p| p.resize(49, 0), IncorrectPayload),
-        (|p| p.resize(2048, 0), IncorrectPayload),
+        // Windows reports a datagram larger than the buffer as a receive error.
+        (
+            |p| p.resize(2048, 0),
+            if cfg!(windows) {
+                Network
+            } else {
+                IncorrectPayload
+            },
+        ),
         (|p| p[24] ^= 1, IncorrectOriginTimestamp),
         (|p| p[0] = 0x23, IncorrectMode),
         (|p| p[0] = 4, IncorrectResponseVersion),
@@ -472,7 +481,7 @@ async fn worker_refreshes_on_retained_deadline_and_stops_on_drop() {
             .as_secs();
         crate::clock::unix_seconds().unwrap().abs_diff(raw - 600) <= 2
     };
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while !has_negative_offset() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -487,7 +496,7 @@ async fn worker_refreshes_on_retained_deadline_and_stops_on_drop() {
         prepared.state.schedule.lock().next = due;
         let mut running = same.start(Arc::from([])).await;
         let expected_requests = index + 3;
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while server.requests() < expected_requests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -531,7 +540,7 @@ async fn worker_refreshes_on_retained_deadline_and_stops_on_drop() {
     let mut guarded = same
         .start(vec!["127.0.0.0/8".parse().unwrap()].into())
         .await;
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while prepared.state.schedule.lock().next == Some(forced) {
             tokio::task::yield_now().await;
         }
@@ -592,7 +601,7 @@ async fn clock_steps_reject_samples_but_cannot_mask_correlated_refusals() {
     ] {
         let error = finish_exchange(Ok(600_000_000), invalid, start, end, elapsed).unwrap_err();
         assert!(error.to_string().contains(message), "{error}");
-        let response = tokio::time::timeout(Duration::from_secs(1), exchange(server.address))
+        let response = tokio::time::timeout(HANG_LIMIT, exchange(server.address))
             .await
             .unwrap();
         let Err(QueryError::Protocol(refusal)) = response else {
@@ -877,7 +886,7 @@ async fn ntp_non_refusal_codes_retain_samples_and_retry_after_reload() {
         let same = Prepared::new(Some(server.config()), Some(&prepared));
         let mut replacement = same.start(Arc::from([])).await;
         drop(running);
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while crate::clock::now().unwrap() < SystemTime::now() + Duration::from_secs(1199) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -913,7 +922,7 @@ async fn kiss_of_death_with_zero_timestamps_stops_polling_across_reload() {
         let mut replacement = same.start(Arc::from([])).await;
         drop(running);
         let worker = replacement.task.as_ref().unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while !worker.is_finished() {
                 tokio::task::yield_now().await;
             }

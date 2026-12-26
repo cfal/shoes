@@ -6,12 +6,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::shadow_tls_hmac::ShadowTlsHmac;
 use crate::async_stream::{AsyncPing, AsyncStream};
+use crate::tls::wire::{
+    CONTENT_TYPE_ALERT, CONTENT_TYPE_APPLICATION_DATA, TLS_FRAME_MAX_LEN, TLS_HEADER_LEN,
+};
 use crate::util::allocate_vec;
 
-// see comment in shadow_tls_server_handler.rs
-// TODO: remove duplicated consts
-const TLS_HEADER_LEN: usize = 5;
-const TLS_FRAME_MAX_LEN: usize = TLS_HEADER_LEN + 65535;
 const MAX_SKIPPED_RECORDS_PER_POLL: usize = 64;
 
 // the max size allowed for a payload ie. `buf` in poll_write.
@@ -19,9 +18,6 @@ const MAX_SKIPPED_RECORDS_PER_POLL: usize = 64;
 const MAX_WRITE_PAYLOAD_LEN: usize = 16380;
 // 2^14 + 5 (header) = 16385
 const WRITE_BUF_LEN: usize = 16389;
-
-const CONTENT_TYPE_ALERT: u8 = 0x15;
-const CONTENT_TYPE_APPLICATION_DATA: u8 = 0x17;
 
 pub struct ShadowTlsStream {
     stream: Box<dyn AsyncStream>,
@@ -406,6 +402,7 @@ impl AsyncStream for ShadowTlsStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
@@ -416,6 +413,19 @@ mod tests {
         hmac.update(label);
         hmac
     }
+
+    crate::stream_contract::contract!(
+        stream_contract,
+        crate::stream_contract::byte_cases(
+            |a, b| {
+                let make = |s, read, write| {
+                    ShadowTlsStream::new(Box::new(s), &[], hmac(read), hmac(write), None).unwrap()
+                };
+                (make(a, b"S", b"C"), make(b, b"C", b"S"))
+            },
+            crate::stream_contract::Close::Deferred
+        )
+    );
 
     fn client_stream(io: DuplexStream) -> ShadowTlsStream {
         ShadowTlsStream::new(Box::new(io), &[], hmac(b"S"), hmac(b"C"), None).unwrap()
@@ -529,7 +539,7 @@ mod tests {
 
     #[tokio::test]
     async fn buffered_payload_is_drained_before_alert_or_eof() {
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             for alert in [false, true] {
                 for preread in [false, true] {
                     let (mut io, peer) = tokio::io::duplex(1024);
@@ -576,7 +586,7 @@ mod tests {
         client.write_all(b"hello").await.unwrap();
 
         let mut received = [0; 5];
-        tokio::time::timeout(Duration::from_secs(1), server.read_exact(&mut received))
+        tokio::time::timeout(HANG_LIMIT, server.read_exact(&mut received))
             .await
             .expect("frame was not sent")
             .unwrap();
@@ -595,7 +605,7 @@ mod tests {
         });
 
         let mut received = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), server.read_to_end(&mut received))
+        tokio::time::timeout(HANG_LIMIT, server.read_to_end(&mut received))
             .await
             .expect("transfer stalled")
             .unwrap();

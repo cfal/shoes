@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::atomic::AtomicU64;
-use crate::tcp::socket_connector_impl::{TcpAttemptEvent, connect_tcp_candidates_observed};
+use crate::tcp_factory::socket_connector_impl::{TcpAttemptEvent, connect_tcp_candidates_observed};
 
 #[derive(Default)]
 pub(super) struct TcpOutcomes {

@@ -2,33 +2,21 @@ use std::io::Cursor;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
-use async_trait::async_trait;
 use rand::Rng;
 use tokio::io::AsyncWriteExt;
 
-use crate::address::ResolvedLocation;
-use crate::async_stream::AsyncMessageStream;
 use crate::async_stream::AsyncStream;
 use crate::buf_reader::BufReader;
 use crate::rustls_connection_util::feed_rustls_client_connection;
 use crate::shadow_tls::shadow_tls_hmac::ShadowTlsHmac;
 use crate::shadow_tls::shadow_tls_stream::ShadowTlsStream;
 use crate::stream_reader::StreamReader;
-use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupResult};
+use crate::tcp::tcp_handler::{Layered, TcpClientHandler};
+use crate::tls::wire::{
+    CONTENT_TYPE_ALERT, CONTENT_TYPE_APPLICATION_DATA, CONTENT_TYPE_HANDSHAKE,
+    HANDSHAKE_TYPE_CLIENT_HELLO, TLS_FRAME_MAX_LEN, TLS_HEADER_LEN, parse_validated_server_hello,
+};
 use crate::util::{allocate_vec, write_all};
-
-use super::shadow_tls_server_handler::parse_validated_server_hello;
-
-// Constants from shadow_tls_server_handler
-// TODO: deduplicate consts
-const TLS_HEADER_LEN: usize = 5;
-const TLS_FRAME_MAX_LEN: usize = TLS_HEADER_LEN + 65535;
-const CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
-const CONTENT_TYPE_APPLICATION_DATA: u8 = 0x17;
-const CONTENT_TYPE_ALERT: u8 = 0x15;
-
-// Handshake message types
-const HANDSHAKE_TYPE_CLIENT_HELLO: u8 = 0x01;
 
 #[derive(Debug)]
 pub struct ShadowTlsClientHandler {
@@ -57,11 +45,17 @@ impl ShadowTlsClientHandler {
             handler,
         }
     }
+}
 
-    async fn setup_client_stream_common(
+impl Layered for ShadowTlsClientHandler {
+    fn inner(&self) -> &dyn TcpClientHandler {
+        self.handler.as_ref()
+    }
+
+    async fn wrap_stream(
         &self,
         mut client_stream: Box<dyn AsyncStream>,
-    ) -> std::io::Result<ShadowTlsStream> {
+    ) -> std::io::Result<Box<dyn AsyncStream>> {
         let mut client_conn =
             rustls::ClientConnection::new(self.client_config.clone(), self.server_name.clone())
                 .map_err(|e| {
@@ -189,66 +183,7 @@ impl ShadowTlsClientHandler {
             shadow_tls_stream.feed_initial_read_data(unparsed_handshake_data)?;
         }
 
-        Ok(shadow_tls_stream)
-    }
-}
-
-#[async_trait]
-impl TcpClientHandler for ShadowTlsClientHandler {
-    fn has_session_pool(&self) -> bool {
-        self.handler.has_session_pool()
-    }
-
-    async fn connect_client_tcp(
-        &self,
-        transport: ClientTransport<'_>,
-        target: ResolvedLocation,
-    ) -> std::io::Result<TcpClientSetupResult> {
-        let transport = transport.wrap(|stream| self.setup_client_stream_common(stream));
-        self.handler.connect_client_tcp(transport, target).await
-    }
-
-    async fn connect_client_udp(
-        &self,
-        transport: ClientTransport<'_>,
-        target: ResolvedLocation,
-    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        let transport = transport.wrap(|stream| self.setup_client_stream_common(stream));
-        self.handler.connect_client_udp(transport, target).await
-    }
-
-    async fn prepare_target(
-        &self,
-        target: ResolvedLocation,
-        resolver: &std::sync::Arc<dyn crate::resolver::Resolver>,
-    ) -> std::io::Result<ResolvedLocation> {
-        self.handler.prepare_target(target, resolver).await
-    }
-
-    async fn setup_client_tcp_stream(
-        &self,
-        client_stream: Box<dyn AsyncStream>,
-        remote_location: ResolvedLocation,
-    ) -> std::io::Result<TcpClientSetupResult> {
-        let shadow_tls_stream = self.setup_client_stream_common(client_stream).await?;
-        self.handler
-            .setup_client_tcp_stream(Box::new(shadow_tls_stream), remote_location)
-            .await
-    }
-
-    fn supports_udp_over_tcp(&self) -> bool {
-        self.handler.supports_udp_over_tcp()
-    }
-
-    async fn setup_client_udp_bidirectional(
-        &self,
-        client_stream: Box<dyn AsyncStream>,
-        target: ResolvedLocation,
-    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        let shadow_tls_stream = self.setup_client_stream_common(client_stream).await?;
-        self.handler
-            .setup_client_udp_bidirectional(Box::new(shadow_tls_stream), target)
-            .await
+        Ok(Box::new(shadow_tls_stream))
     }
 }
 

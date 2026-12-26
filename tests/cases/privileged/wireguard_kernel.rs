@@ -5,6 +5,7 @@
 use crate::wireguard_support as config;
 use serde_json::{Value, json};
 use shoes_test_support::{
+    HANG_LIMIT,
     port_helper::PortHelper,
     socks5::Socks5UdpAssociation,
     test_fixture::start_shoes_server,
@@ -278,7 +279,7 @@ impl KernelPeer {
     }
 
     async fn wait_for_handshake(&self) -> io::Result<()> {
-        timeout(Duration::from_secs(10), async {
+        timeout(HANG_LIMIT, async {
             let mut tick = tokio::time::interval(Duration::from_millis(25));
             loop {
                 tick.tick().await;
@@ -331,7 +332,7 @@ async fn run_cases(shoes_server: bool, detour: bool) -> io::Result<()> {
                         "kernel WireGuard: shoes_server={shoes_server} detour={detour} mtu={mtu} psk={psk} chain={chain} ipv6={ipv6}"
                     );
                     timeout(
-                        Duration::from_secs(20),
+                        HANG_LIMIT,
                         run_case(shoes_server, mtu, psk, chain, ipv6, detour),
                     )
                     .await??;
@@ -519,7 +520,7 @@ async fn run_case(
             assert_eq!(socket.send_to(&payload, udp_target).await?, payload.len());
             let mut response = vec![0; payload_len + 1];
             let (received_len, source) =
-                timeout(Duration::from_secs(5), socket.recv_from(&mut response)).await??;
+                timeout(HANG_LIMIT, socket.recv_from(&mut response)).await??;
             assert_eq!(source, udp_target);
             assert_eq!(&response[..received_len], payload);
         }
@@ -541,7 +542,7 @@ fn kernel_reset_half_open_does_not_capture_the_next_connection() -> io::Result<(
     isolated_test(
         "wireguard_kernel::kernel_reset_half_open_does_not_capture_the_next_connection",
         async {
-            timeout(Duration::from_secs(15), async {
+            timeout(HANG_LIMIT, async {
                 let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
                 let port = reservation.local_addr()?.port();
                 let kernel = KernelPeer::start(true, 1408, true, port)?;
@@ -691,7 +692,7 @@ async fn run_recovery_case() -> io::Result<()> {
     let _outer = start_shoes_server(&outer_config)?;
     let before = kernel.counters()?;
     // TCP retransmission and a fresh outer association recover the existing inner flow.
-    timeout(Duration::from_secs(20), bulk_echo(stream)).await??;
+    timeout(HANG_LIMIT, bulk_echo(stream)).await??;
     kernel.assert_transfer(before, TCP_BYTES)?;
     assert_eq!(
         udp.send_to(udp_target, b"after recovery").await?,
@@ -851,7 +852,7 @@ async fn run_multi_peer_case() -> io::Result<()> {
         let echo = EchoTargets::new(ipv6).await?;
         let first_target = if ipv6 { "fd88::1" } else { "10.88.0.1" }.parse().unwrap();
         let second_target = if ipv6 { "fd88::2" } else { "10.88.0.2" }.parse().unwrap();
-        timeout(Duration::from_secs(20), async {
+        timeout(HANG_LIMIT, async {
             tokio::try_join!(
                 inbound_exchange(&first, first_target, &echo, 42),
                 inbound_exchange(&second, second_target, &echo, 44),
@@ -881,14 +882,13 @@ async fn run_multi_peer_case() -> io::Result<()> {
         let source = if ipv6 { "[fd77::2]:0" } else { "10.77.0.2:0" };
         let allowed = UdpSocket::bind(source).await?;
         allowed.send_to(b"allowed source", target).await?;
-        let (len, _) =
-            timeout(Duration::from_secs(5), protected.recv_from(&mut response)).await??;
+        let (len, _) = timeout(HANG_LIMIT, protected.recv_from(&mut response)).await??;
         assert_eq!(&response[..len], b"allowed source");
     }
     run("ip", &["link", "set", "wg1", "down"])?;
     let echo = EchoTargets::new(false).await?;
     timeout(
-        Duration::from_secs(20),
+        HANG_LIMIT,
         inbound_exchange(&first, "10.88.0.1".parse().unwrap(), &echo, 45),
     )
     .await??;

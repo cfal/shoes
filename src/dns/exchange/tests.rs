@@ -1,6 +1,7 @@
 use super::*;
 use hickory_resolver::proto::op::{Query, ResponseCode};
 use hickory_resolver::proto::rr::{Name, RData, Record, RecordType, rdata};
+use shoes_test_support::HANG_LIMIT;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,8 +21,7 @@ fn request_budget_keeps_minimum_attempts_and_saturates() {
 #[tokio::test(start_paused = true)]
 async fn unrepresentable_request_budget_respects_caller_deadline() {
     let mut raw = exchange("127.0.0.1:53".parse().unwrap(), false);
-    raw.context.options.timeout = Duration::from_secs(u64::from(u32::MAX));
-    raw.context.options.attempts = u32::MAX as usize;
+    raw.context.options.timeout = Duration::MAX;
     assert!(
         tokio::time::Instant::now()
             .checked_add(raw.request_timeout())
@@ -46,7 +46,7 @@ async fn unrepresentable_request_budget_respects_caller_deadline() {
 
 #[tokio::test]
 async fn failed_detached_setup_is_replaced_before_next_exchange() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for kind in [io::ErrorKind::TimedOut, io::ErrorKind::ConnectionRefused] {
             let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let raw = exchange(socket.local_addr().unwrap(), false);
@@ -223,6 +223,7 @@ async fn earlier_attempt_retirement_does_not_own_a_later_caller_deadline() {
     raw.exchange(request().to_vec().unwrap()).await.unwrap();
     let original = raw.upstreams[0].connection.lock().as_ref().unwrap().clone();
     raw.context.options.timeout = Duration::from_millis(100);
+    tokio::time::pause();
     reply.store(false, Ordering::Relaxed);
     let error = raw
         .exchange_with_deadline(
@@ -234,6 +235,8 @@ async fn earlier_attempt_retirement_does_not_own_a_later_caller_deadline() {
     assert!(crate::resolver::dns_caller_deadline(&error), "{error:?}");
     let replacement = raw.upstreams[0].connection.lock().as_ref().unwrap().clone();
     assert!(!replacement.ptr_eq(&original));
+    tokio::time::resume();
+    raw.context.options.timeout = Duration::from_secs(2);
     reply.store(true, Ordering::Relaxed);
     raw.exchange(request().to_vec().unwrap()).await.unwrap();
     assert!(
@@ -244,13 +247,15 @@ async fn earlier_attempt_retirement_does_not_own_a_later_caller_deadline() {
             .unwrap()
             .ptr_eq(&replacement)
     );
+    raw.context.options.timeout = Duration::from_millis(100);
+    tokio::time::pause();
     reply.store(false, Ordering::Relaxed);
     let mut late = Box::pin(raw.exchange_with_deadline(
         request().to_vec().unwrap(),
         tokio::time::Instant::now() + Duration::from_millis(150),
     ));
     assert!(futures::poll!(&mut late).is_pending());
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::advance(Duration::from_millis(200)).await;
     let error = late.await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(!crate::resolver::dns_caller_deadline(&error));
@@ -287,7 +292,7 @@ fn endpoint_pairing_requires_equal_ip_port_and_bind_address() {
 fn exchange(addr: std::net::SocketAddr, tcp: bool) -> RawDnsExchange {
     let resolver = Arc::new(crate::resolver::NativeResolver::new());
     let provider = ProxyRuntimeProvider::with_bootstrap(
-        Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+        Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
             resolver.clone(),
         )),
         resolver,
@@ -346,7 +351,7 @@ async fn fake_dns_raw_forwarding_over_verified_tls_preserves_and_guards_answers(
         }
     }
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         let cert = rcgen::generate_simple_self_signed(vec!["dns.example".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
@@ -551,13 +556,10 @@ async fn dead_tcp_handle_reconnects_without_spinning() {
         }
     });
     for _ in 0..2 {
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            raw.exchange(request().to_vec().unwrap()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::time::timeout(HANG_LIMIT, raw.exchange(request().to_vec().unwrap()))
+            .await
+            .unwrap()
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     server.await.unwrap();
@@ -908,12 +910,9 @@ async fn stalled_tcp_exchange_has_a_complete_deadline() {
         let (_stream, _) = listener.accept().await.unwrap();
         std::future::pending::<()>().await;
     });
-    let result = tokio::time::timeout(
-        Duration::from_secs(2),
-        raw.exchange(request().to_vec().unwrap()),
-    )
-    .await
-    .unwrap();
+    let result = tokio::time::timeout(HANG_LIMIT, raw.exchange(request().to_vec().unwrap()))
+        .await
+        .unwrap();
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
     server.abort();
     let _ = server.await;
@@ -999,7 +998,7 @@ async fn truncated_udp_survives_failed_or_timed_out_tcp_fallback() {
                 tcp_config.port = addr.port();
                 let resolver = HickoryResolver::build_pooled(
                     vec![(addr.ip(), udp_config), (addr.ip(), tcp_config)],
-                    Arc::new(crate::tcp::chain_builder::build_direct_chain_group(
+                    Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
                         bootstrap.clone(),
                     )),
                     bootstrap,

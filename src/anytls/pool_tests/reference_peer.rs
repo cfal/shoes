@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use tokio::io::AsyncBufReadExt;
 use tokio::net::UdpSocket;
 
@@ -14,7 +15,7 @@ async fn reference_peer_tcp_uot_and_concurrent_session_reuse() {
     let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
     let mut port = String::new();
     assert_ne!(
-        tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut port))
+        tokio::time::timeout(HANG_LIMIT, stdout.read_line(&mut port))
             .await
             .expect("reference peer did not announce its port")
             .unwrap(),
@@ -26,7 +27,7 @@ async fn reference_peer_tcp_uot_and_concurrent_session_reuse() {
         key: RouteKey(vec![1]),
     });
     let handler = handler(PoolOptions::default());
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for _ in 0..16 {
             let mut stream = connect(&handler, &dialer).await;
             stream.write_all(b"reference tcp").await.unwrap();

@@ -73,6 +73,13 @@ under overload.
 `max_udp_queued_bytes` limits queued upload payloads, not all UDP memory;
 `tcp_buffer_size` does not change UDP queue capacity.
 
+TUN and WireGuard share fixed, nonconfigurable UDP setup limits of 129 concurrent
+dials per socket and 258 across the process, with one dial and its first packet
+exempt per socket when the process limit is full. Set `max_udp_sessions` to
+bound the number of sockets eligible for this exception. During setup, additional
+packets are capped at 256 packets or 8 MiB per socket and 512 packets or 16 MiB
+across the process, whichever limit is reached first.
+
 `segmentation_offload` controls TCPv4 transmit offload on a created Linux
 device. Omission tries it automatically and falls back to ordinary packets if
 initialization fails; `false` disables it and `true` requires it at startup.

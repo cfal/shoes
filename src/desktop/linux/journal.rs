@@ -1,3 +1,4 @@
+use crate::private_file as private;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -37,7 +38,7 @@ pub(super) struct Journal {
 }
 
 fn private(metadata: &std::fs::Metadata) -> io::Result<()> {
-    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+    if private::check_access(metadata, Some(private::effective_uid()), 0o077).is_err() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "managed TUN state must be private and owned by the effective user",
@@ -65,12 +66,10 @@ impl Journal {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&root)?;
         private(&directory.metadata()?)?;
-        let lock = OpenOptions::new()
+        let lock = private::options(false)
             .read(true)
             .write(true)
             .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(root.join(format!("netns-{namespace}.lock")))?;
         let metadata = lock.metadata()?;
         private(&metadata)?;
@@ -91,11 +90,7 @@ impl Journal {
     }
 
     pub(super) fn load(&self) -> io::Result<Option<Record>> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&self.path)
-        {
+        let file = match private::options(false).read(true).open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
@@ -119,12 +114,10 @@ impl Journal {
 
     pub(super) fn save(&self, record: &Record) -> io::Result<()> {
         let path = self.path.with_extension("pending");
-        let mut file = OpenOptions::new()
+        let mut file = private::options(false)
             .write(true)
             .create(true)
             .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&path)?;
         private(&file.metadata()?)?;
         serde_json::to_writer(&mut file, record).map_err(io::Error::other)?;

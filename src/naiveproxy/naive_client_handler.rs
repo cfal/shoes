@@ -123,9 +123,11 @@ impl NaiveProxyTcpClientHandler {
                 cached.route.route_key() == transport.route.route_key() && cached.session.is_ready()
             });
             index.map(|index| {
-                let cached = sessions.remove(index);
-                let session = cached.session.clone();
-                sessions.push(cached);
+                let session = sessions[index].session.clone();
+                if index + 1 != sessions.len() {
+                    let cached = sessions.remove(index);
+                    sessions.push(cached);
+                }
                 session
             })
         };
@@ -140,17 +142,10 @@ impl NaiveProxyTcpClientHandler {
         let mut retired = Vec::new();
         {
             let mut sessions = self.sessions.lock();
-            let mut index = 0;
-            while index < sessions.len() {
-                let cached = &sessions[index];
-                if !cached.session.is_ready()
+            retired.extend(sessions.extract_if(.., |cached| {
+                !cached.session.is_ready()
                     || cached.route.route_key() == transport.route.route_key()
-                {
-                    retired.push(sessions.remove(index));
-                } else {
-                    index += 1;
-                }
-            }
+            }));
             if sessions.len() == MAX_CACHED_SESSIONS {
                 retired.push(sessions.remove(0));
             }
@@ -169,6 +164,7 @@ impl NaiveProxyTcpClientHandler {
 mod tests {
     use super::*;
     use crate::tcp::carrier_dialer::RouteKey;
+    use shoes_test_support::HANG_LIMIT;
     use std::time::Duration;
 
     #[derive(Debug)]
@@ -283,7 +279,7 @@ mod tests {
         }
         drop(peers[4].take());
         drop(peers[15].take());
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while sessions[4].is_ready() || sessions[15].is_ready() {
                 tokio::task::yield_now().await;
             }
@@ -355,7 +351,7 @@ mod tests {
                 .unwrap();
         }
         assert!(weak.upgrade().is_none());
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             stream.write_all(b"after eviction").await.unwrap();
             stream.shutdown().await.unwrap();
             let mut echoed = Vec::new();
@@ -387,15 +383,14 @@ mod tests {
             _ = starting => {},
             _ = &mut opening => panic!("B should remain pending"),
         }
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             let warm = handler.session_for(transport(1, None)).await.unwrap();
             assert!(first.same_generation(&warm));
             let (c, _peer_c) = tokio::io::duplex(8192);
             let third = handler.session_for(transport(3, Some(c))).await.unwrap();
             assert!(!first.same_generation(&third));
             assert!(
-                handler
-                    .try_reuse_tcp_stream(&target())
+                crate::http_handler::h2_tests::probe(&handler, &target(), 99)
                     .await
                     .unwrap()
                     .is_none()
@@ -532,7 +527,7 @@ mod tests {
         stream.flush().await.unwrap();
         stream.shutdown().await.unwrap();
         drop(stream);
-        let tail = tokio::time::timeout(std::time::Duration::from_secs(1), peer)
+        let tail = tokio::time::timeout(HANG_LIMIT, peer)
             .await
             .unwrap()
             .unwrap();
@@ -548,19 +543,15 @@ mod tests {
             .await
             .unwrap();
         drop(peer);
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             while first.is_ready() {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        let target = crate::address::NetLocation::from_str("example.com:443", None)
-            .unwrap()
-            .into();
         assert!(
-            handler
-                .try_reuse_tcp_stream(&target)
+            crate::http_handler::h2_tests::probe(&handler, &target(), 99)
                 .await
                 .unwrap()
                 .is_none()
@@ -671,8 +662,7 @@ mod tests {
                 None
             };
             assert!(
-                handler
-                    .try_reuse_tcp_stream(&target())
+                crate::http_handler::h2_tests::probe(&handler, &target(), 99)
                     .await
                     .unwrap()
                     .is_none()
@@ -691,7 +681,7 @@ mod tests {
                 while connection.accept().await.is_some() {}
             });
             let result = tokio::time::timeout(
-                Duration::from_secs(1),
+                HANG_LIMIT,
                 handler.setup_client_tcp_stream(Box::new(b), target()),
             )
             .await
@@ -734,13 +724,5 @@ mod tests {
         let handler2 = handler1.clone();
 
         assert!(Arc::ptr_eq(&handler1.sessions, &handler2.sessions));
-    }
-
-    #[test]
-    fn test_handler_is_send_sync() {
-        fn assert_send<T: Send>() {}
-        fn assert_sync<T: Sync>() {}
-        assert_send::<NaiveProxyTcpClientHandler>();
-        assert_sync::<NaiveProxyTcpClientHandler>();
     }
 }

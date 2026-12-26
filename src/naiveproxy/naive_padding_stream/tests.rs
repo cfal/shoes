@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 use std::collections::VecDeque;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -187,7 +188,7 @@ async fn cancelled_write_does_not_consume_replacement_after_flush() {
         assert!(futures::poll!(std::pin::pin!(stream.flush())).is_pending());
 
         let mut wire = Vec::new();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_LIMIT, async {
             tokio::try_join!(
                 async {
                     stream.flush().await?;
@@ -225,16 +226,9 @@ async fn batched_flushes_do_not_duplicate_pending_naive_frames() {
         PaddingDirection::Server,
         PaddingType::Variant1,
     );
-    crate::copy_bidirectional::copy_bidirectional_with_sizes(
-        &mut source,
-        &mut writer,
-        false,
-        false,
-        512,
-        512,
-    )
-    .await
-    .unwrap();
+    crate::copy_bidirectional::copy_buffered(&mut source, &mut writer, 512)
+        .await
+        .unwrap();
     let mut reader = NaivePaddingStream::new(
         MockStream::from_data(writer.inner.written),
         PaddingDirection::Client,

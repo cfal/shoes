@@ -45,4 +45,12 @@ after expiry; established flows retain their pinned destination. This setting
 controls native hostname lookup caching, not every DNS-related cache. Hickory
 caches and Fake-IP mappings/TTLs are unchanged.
 
+With `global_settings.tendns`, private names and `hex_zones` are answered by
+tendns instead of OS/NSS A/AAAA lookups. The native result cache above does not
+store them, so neither `native_cache_secs` nor the implicit 60-second window
+applies to private answers. Tendns caches publications for at most 60 seconds and
+never past expiry. Ordinary names keep the behavior above.
+
+See [private names (tendns)](/dns/tendns/).
+
 See [the DNS tuning example](/examples/dns_tuning/).

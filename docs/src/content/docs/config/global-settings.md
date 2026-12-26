@@ -24,11 +24,6 @@ Its path is relative to the declaring configuration file. See
 [remote rule sources](/routing/remote-sources/) for ownership, permissions,
 bootstrap, and restart requirements.
 
-`global_limits` remains a compatibility alias, but logs a warning and will be
-deprecated. Rename it to `global_settings`. Both names count toward the same
-single-entry limit, even for empty entries. Serialization always uses
-`global_settings`.
-
 ## Default DNS
 
 `default_dns` accepts the same object as a listener's `dns`: a `servers` group
@@ -56,6 +51,14 @@ all inheriting inbounds share one mapping pool and state file, owned by
 Independent DNS bootstrap, NTP, rule downloads, ACME, WireGuard peer preparation,
 and controller probes do not inherit this setting. See
 [DNS configuration](/dns/configuration/) for upstream options and bootstrap requirements.
+
+## Private Names
+
+`global_settings.tendns` sets `discovery` domain/key pairs and `hex_zones` for
+private names. It sits beside `default_dns` and applies to every resolver, even
+on listeners with explicit `dns`. Omit it or set `null` to turn it off.
+
+See [private names (tendns)](/dns/tendns/) and [tendns.yaml](/examples/tendns/).
 
 ## NTP
 

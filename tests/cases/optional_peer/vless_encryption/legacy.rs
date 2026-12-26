@@ -1,4 +1,5 @@
 use super::*;
+use shoes_test_support::HANG_LIMIT;
 
 pub(super) fn wrap_singbox(
     mut config: Value,
@@ -34,7 +35,7 @@ fn enable_legacy_vision(config: &mut Value, server: bool, transport: Transport) 
     let target = if !server {
         outer
     } else if matches!(transport, Transport::Tls) {
-        &mut outer["default_target"]
+        &mut outer["default_tls_target"]
     } else {
         &mut outer["reality_targets"]["localhost"]
     };
@@ -201,7 +202,7 @@ async fn decision_case(
     }
     let server = start(server_kind, server_port, server_settings).await;
     let client = start(client_kind, client_port, client_settings).await;
-    timeout(Duration::from_secs(20), async {
+    timeout(HANG_LIMIT, async {
         let socket = socks_connect(client_port, target).await?;
         if let Some(connector) = connector {
             let mut tls = checked_transfer(
@@ -323,7 +324,7 @@ async fn exchange_legacy(
     if shoes_server {
         match transport {
             Transport::Tls => {
-                server_config[0]["protocol"]["default_target"]["vision"] = json!(true)
+                server_config[0]["protocol"]["default_tls_target"]["vision"] = json!(true)
             }
             Transport::Reality => {
                 server_config[0]["protocol"]["reality_targets"]["localhost"]["vision"] = json!(true)

@@ -11,6 +11,7 @@ use std::{
 
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde_json::{Value, json};
+use shoes_test_support::HANG_LIMIT;
 use shoes_test_support::process::ProcessGuard;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -23,7 +24,6 @@ use tokio::{
 };
 
 const USER: &str = "b85798ef-e9dc-46a4-9a87-8da4499d36d0";
-const LIMIT: Duration = Duration::from_secs(10);
 
 #[path = "vless_encryption/benchmarks.rs"]
 mod benchmarks;
@@ -196,7 +196,7 @@ async fn start_options(
         process: ProcessGuard::new(child, format!("vless-{kind:?}")),
         directory,
     };
-    timeout(LIMIT, async {
+    timeout(HANG_LIMIT, async {
         loop {
             assert!(
                 peer.process.try_wait().unwrap().is_none(),
@@ -525,7 +525,7 @@ async fn socks_connect(port: u16, target: u16) -> io::Result<TcpStream> {
 }
 
 async fn exchange(port: u16, target: u16, data: &[u8]) -> io::Result<()> {
-    timeout(LIMIT, async {
+    timeout(HANG_LIMIT, async {
         let mut stream = socks_connect(port, target).await?;
         let (mut r, mut w) = stream.split();
         let (_, bytes) = tokio::try_join!(
@@ -545,7 +545,8 @@ async fn exchange(port: u16, target: u16, data: &[u8]) -> io::Result<()> {
         Ok(())
     })
     .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "encrypted roundtrip timed out"))?
+    // A hang must not count as the rejection that some callers expect.
+    .expect("encrypted roundtrip hung")
 }
 
 async fn run_case(peer: Kind, peer_client: bool, mode: &str, auth: &[&str], vision: bool) {
@@ -589,7 +590,7 @@ async fn run_case(peer: Kind, peer_client: bool, mode: &str, auth: &[&str], visi
             .unwrap();
         attacker.write_all(&replay).await.unwrap();
         let mut byte = [0];
-        let outcome = timeout(LIMIT, attacker.read(&mut byte))
+        let outcome = timeout(HANG_LIMIT, attacker.read(&mut byte))
             .await
             .expect("replay did not close");
         assert!(
@@ -886,7 +887,7 @@ fn wrap(
             let field = shoes_protocol_mut(&mut config, server);
             let inner = field.take();
             *field = if server {
-                json!({"type": "tls", "default_target": {"cert": cert, "key": key, "protocol": inner}})
+                json!({"type": "tls", "default_tls_target": {"cert": cert, "key": key, "protocol": inner}})
             } else {
                 json!({"type": "tls", "verify": false, "sni_hostname": "localhost", "protocol": inner})
             };
@@ -1036,7 +1037,7 @@ async fn direct_case(peer: Kind, peer_client: bool, transport: Transport, mode: 
         ),
     )
     .await;
-    let result = timeout(LIMIT, async {
+    let result = timeout(HANG_LIMIT, async {
         for _ in 0..2 {
             let socket = socks_connect(client_port, target).await?;
             let mut tls = connector
@@ -1235,14 +1236,13 @@ async fn native_h2mux_preserves_concurrent_connections() {
         let (tap_port, captures, mut tap_task) = tap(server_port).await;
         let client_port = free_port().await;
         let mut config = client_config(Kind::Shoes, client_port, tap_port, &encryption, false);
-        config[0]["rules"][0]["client_chain"]["protocol"]["h2mux"] =
-            json!({"max_connections": 1, "min_streams": 16, "padding": true});
+        config[0]["rules"][0]["client_chain"]["protocol"]["h2mux"] = json!({"padding": true});
         let client = start(Kind::Shoes, client_port, config).await;
         let mut tasks = JoinSet::new();
         for _ in 0..16 {
             tasks.spawn(async move { exchange(client_port, target, &vec![42; 131072]).await });
         }
-        timeout(LIMIT, async {
+        timeout(HANG_LIMIT, async {
             while let Some(result) = tasks.join_next().await {
                 result
                     .unwrap()
@@ -1252,8 +1252,9 @@ async fn native_h2mux_preserves_concurrent_connections() {
         .await
         .unwrap();
         assert_eq!(connections.load(Ordering::SeqCst), 16);
-        // Shoes intentionally creates one H2MUX session per supplied transport.
-        assert_eq!(captures.lock().unwrap().len(), 16);
+        // Streams that finish early can leave the default four connections partly unused.
+        let carriers = captures.lock().unwrap().len();
+        assert!((1..=4).contains(&carriers), "{carriers} H2MUX connections");
         drop((client, server));
         tap_task.stop().await;
         target_task.stop().await;

@@ -80,6 +80,7 @@ pub type ResolvedXhttpServerConfig = xhttp::XhttpServerRecord<ResolvedServerProx
 pub struct ResolvedWireguardClientConfig {
     #[serde(flatten)]
     pub(crate) settings: wireguard::WireguardClientRecord<ResolvedClientChain>,
+    #[cfg(unix)]
     #[serde(skip)]
     pub(crate) endpoint_id: String,
     #[serde(skip)]
@@ -109,8 +110,78 @@ pub type ResolvedTlsServerConfig =
     server::TlsServerRecord<ResolvedServerProxyConfig, ResolvedRuleConfig>;
 pub type ResolvedWebsocketServerConfig =
     server::WebsocketServerRecord<ResolvedServerProxyConfig, ResolvedRuleConfig>;
-pub type ResolvedRealityServerConfig =
-    server::RealityServerRecord<ResolvedServerProxyConfig, ResolvedRuleConfig, ResolvedClientHop>;
+// Keeps the original spelling for exports while runtime consumers use the parsed value.
+#[derive(Clone, Serialize)]
+#[serde(transparent)]
+pub struct Compiled<T> {
+    spelling: String,
+    #[serde(skip)]
+    pub(crate) value: T,
+}
+
+impl<T> Compiled<T> {
+    pub(crate) fn new(spelling: String, value: T) -> Self {
+        Self { spelling, value }
+    }
+}
+
+impl<T> std::fmt::Debug for Compiled<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl<T: PartialEq> PartialEq for Compiled<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+}
+
+impl Compiled<[u8; 16]> {
+    pub(crate) fn uuid(text: String) -> std::io::Result<Self> {
+        let bytes = crate::uuid_util::parse_uuid(&text)?
+            .try_into()
+            .map_err(|_| std::io::Error::other("invalid UUID length"))?;
+        Ok(Self::new(text, bytes))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(transparent)]
+pub struct VmessCipher(pub(crate) Compiled<crate::vmess::DataCipher>);
+
+impl TryFrom<String> for VmessCipher {
+    type Error = std::io::Error;
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let value = text.parse::<crate::vmess::DataCipher>()?;
+        Ok(Self(Compiled::new(text, value)))
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub struct ResolvedRealityServerConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mldsa65_seed: Option<Compiled<std::sync::Arc<aws_lc_rs::signature::PqdsaKeyPair>>>,
+    pub private_key: Compiled<[u8; 32]>,
+    pub short_ids: OneOrSome<Compiled<[u8; 8]>>,
+    pub dest: crate::address::NetLocation,
+    pub max_time_diff: Option<u64>,
+    pub min_client_version: Option<[u8; 3]>,
+    pub max_client_version: Option<[u8; 3]>,
+    pub cipher_suites: crate::option_util::NoneOrSome<crate::reality::CipherSuite>,
+    pub vision: bool,
+    pub protocol: ResolvedServerProxyConfig,
+    pub dest_client_chain: crate::option_util::NoneOrSome<ResolvedClientHop>,
+    pub override_rules: crate::option_util::NoneOrSome<ResolvedRuleConfig>,
+}
+impl std::fmt::Debug for ResolvedRealityServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedRealityServerConfig")
+            .field("dest", &self.dest)
+            .field("vision", &self.vision)
+            .finish_non_exhaustive()
+    }
+}
 pub type ResolvedShadowTlsServerConfig = server::ShadowTlsServerRecord<
     ResolvedServerProxyConfig,
     ResolvedRuleConfig,
@@ -145,14 +216,14 @@ pub struct ChainPlan<C> {
     pub(crate) hops: OneOrSome<HopPlan<C>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum HopPlan<C> {
     Single(C),
     Choice(Box<ChoicePlan<C>>),
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ChoicePlan<C> {
     pub(crate) name: String,
     pub(crate) group_type: GroupType,
@@ -205,5 +276,38 @@ impl ResolvedDnsConfig {
     }
 }
 
+impl<C: PartialEq> PartialEq for ChainPlan<C> {
+    fn eq(&self, other: &Self) -> bool {
+        self.hops.as_slice() == other.hops.as_slice()
+    }
+}
+// Device IDs and prepared connectors belong to one running generation.
+impl PartialEq for ResolvedWireguardClientConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.settings == other.settings
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod typed_tests {
+    use super::*;
+
+    #[test]
+    fn compiled_uuid_keeps_export_spelling_and_redacts_debug() {
+        let spelling = "550E8400E29B41D4A716446655440000";
+        let id = Compiled::uuid(spelling.to_owned()).unwrap();
+        assert_eq!(
+            id.value,
+            *uuid::Uuid::parse_str(spelling).unwrap().as_bytes()
+        );
+        assert_eq!(serde_json::to_value(&id).unwrap(), spelling);
+        assert_eq!(format!("{id:#?}"), "<redacted>");
+        assert_eq!(
+            Compiled::uuid("bad".into()).unwrap_err().to_string(),
+            "Invalid uuid: bad"
+        );
+    }
+}

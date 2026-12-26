@@ -14,7 +14,7 @@
 ///
 use shoes_test_support as common;
 
-use common::test_fixture::{start_shoes_server, start_singbox_server};
+use common::test_fixture::{generate_reality_keypair, start_shoes_server, start_singbox_server};
 use common::test_servers::{
     TestServer, start_reality_tls_template, start_udp_echo_server,
     start_udp_echo_server_with_suffix,
@@ -954,38 +954,26 @@ async fn test_vless_non_vision_mux() -> Result<(), Box<dyn std::error::Error>> {
 // These tests verify that XUDP (UDP-over-TCP multiplexing) works correctly
 // with REALITY transport, which is a common production configuration.
 
-/// Generate REALITY x25519 keypair for testing
-fn generate_reality_keypair() -> (String, String) {
-    use aws_lc_rs::{
-        agreement,
-        rand::{SecureRandom, SystemRandom},
-    };
-    use base64::engine::{Engine as _, general_purpose::URL_SAFE_NO_PAD};
+type RealityResult = Result<(), Box<dyn std::error::Error>>;
 
-    let rng = SystemRandom::new();
-
-    // Generate raw private key bytes
-    let mut private_bytes = [0u8; 32];
-    rng.fill(&mut private_bytes)
-        .expect("Failed to generate random bytes");
-
-    // Create private key from bytes
-    let private_key = agreement::PrivateKey::from_private_key(&agreement::X25519, &private_bytes)
-        .expect("Failed to create private key");
-    let public_key_bytes = private_key
-        .compute_public_key()
-        .expect("Failed to compute public key");
-
-    let private_key_b64 = URL_SAFE_NO_PAD.encode(private_bytes);
-    let public_key_b64 = URL_SAFE_NO_PAD.encode(public_key_bytes.as_ref());
-
-    (private_key_b64, public_key_b64)
+#[derive(Clone)]
+struct RealityEndpoint {
+    inbound: String,
+    echo_ip: String,
+    echo_port: u16,
 }
 
-/// Test REALITY + Vision + XUDP basic UDP echo
-/// Chain: manual VLESS UDP -> sing-box VLESS inbound -> shoes REALITY+Vision+XUDP server -> UDP echo
-#[tokio::test]
-async fn test_reality_vision_xudp_udp_echo() -> Result<(), Box<dyn std::error::Error>> {
+impl RealityEndpoint {
+    async fn connect(&self) -> std::io::Result<VlessUdpClient<TcpStream>> {
+        let stream = TcpStream::connect(&self.inbound).await?;
+        connect_vless_udp(stream, &self.echo_ip, self.echo_port).await
+    }
+}
+
+async fn run_reality_xudp(
+    suffix: &[u8],
+    run: impl AsyncFnOnce(RealityEndpoint) -> RealityResult,
+) -> RealityResult {
     let (_decoy, reality_destination) = start_reality_decoy().await?;
     let mut port_helper = common::port_helper::PortHelper::new();
     let (shoes_reality_ip, shoes_reality_port) = port_helper.get_listener_port();
@@ -997,7 +985,8 @@ async fn test_reality_vision_xudp_udp_echo() -> Result<(), Box<dyn std::error::E
         shoes_reality_port, singbox_vless_port, udp_echo_port
     );
 
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
+    let _echo_server =
+        start_udp_echo_server_with_suffix(&udp_echo_ip, udp_echo_port, suffix).await?;
 
     // Generate REALITY keypair
     let (private_key, public_key) = generate_reality_keypair();
@@ -1038,7 +1027,7 @@ async fn test_reality_vision_xudp_udp_echo() -> Result<(), Box<dyn std::error::E
     let singbox_config = format!(
         r#"{{
   "log": {{
-    "level": "debug"
+    "level": "info"
   }},
   "inbounds": [
     {{
@@ -1101,750 +1090,194 @@ async fn test_reality_vision_xudp_udp_echo() -> Result<(), Box<dyn std::error::E
     // Wait for servers to be ready
     port_helper.wait_for_all_ports().await?;
 
-    // Connect and send UDP via VLESS
-    eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
-    let stream = TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
-    let mut client = connect_vless_udp(stream, &udp_echo_ip, udp_echo_port).await?;
-
-    // Send UDP packet
-    let test_message = b"Hello, REALITY XUDP!";
-    eprintln!(
-        "[TEST] Sending UDP packet: {:?}",
-        std::str::from_utf8(test_message)
-    );
-    client.send_packet(test_message).await?;
-
-    // Read response
-    eprintln!("[TEST] Waiting for UDP echo response...");
-    let payload = client.recv_packet(Duration::from_secs(10)).await?;
-    assert_eq!(payload, [test_message.as_slice(), b" [ECHO]"].concat());
-    Ok(())
+    run(RealityEndpoint {
+        inbound: format!("{singbox_vless_ip}:{singbox_vless_port}"),
+        echo_ip: udp_echo_ip,
+        echo_port: udp_echo_port,
+    })
+    .await
 }
 
 /// Test REALITY + Vision + XUDP with multiple sequential packets
 #[tokio::test]
-async fn test_reality_vision_xudp_multiple_packets() -> Result<(), Box<dyn std::error::Error>> {
-    let (_decoy, reality_destination) = start_reality_decoy().await?;
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_reality_ip, shoes_reality_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
+async fn test_reality_vision_xudp_multiple_packets() -> RealityResult {
+    run_reality_xudp(b" [ECHO]", async |endpoint| {
+        eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
+        let mut client = endpoint.connect().await?;
 
-    eprintln!(
-        "[TEST] Using ports: shoes REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
-        shoes_reality_port, singbox_vless_port, udp_echo_port
-    );
+        // Send 10 sequential packets
+        for i in 1..=10 {
+            let test_message = format!("REALITY Packet {}", i);
+            eprintln!("[TEST] Sending packet {}: {:?}", i, test_message);
+            client.send_packet(test_message.as_bytes()).await?;
+            let payload = client
+                .recv_packet(Duration::from_secs(5))
+                .await
+                .map_err(|e| format!("Failed to read packet {}: {}", i, e))?;
+            assert_eq!(payload, [test_message.as_bytes(), b" [ECHO]"].concat());
 
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
+            sleep(Duration::from_millis(100)).await;
+        }
 
-    let (private_key, public_key) = generate_reality_keypair();
-    let short_id = "0123456789abcdef";
-    let server_name = "test.local";
-
-    let shoes_config = format!(
-        r#"
-- address: "{}:{}"
-  dns:
-    servers: system
-  protocol:
-    type: tls
-    reality_targets:
-      "{}":
-        private_key: "{}"
-        short_ids:
-          - "{}"
-        dest: "{}"
-        max_time_diff: 60000
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
-        shoes_reality_ip,
-        shoes_reality_port,
-        server_name,
-        private_key,
-        short_id,
-        reality_destination,
-        TEST_UUID
-    );
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "info"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "{}",
-        "utls": {{
-          "enabled": true,
-          "fingerprint": "chrome"
-        }},
-        "reality": {{
-          "enabled": true,
-          "public_key": "{}",
-          "short_id": "{}"
-        }}
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        shoes_reality_ip,
-        shoes_reality_port,
-        TEST_UUID,
-        server_name,
-        public_key,
-        short_id
-    );
-
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    port_helper.wait_for_all_ports().await?;
-
-    eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
-    let stream = TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
-    let mut client = connect_vless_udp(stream, &udp_echo_ip, udp_echo_port).await?;
-
-    // Send 10 sequential packets
-    for i in 1..=10 {
-        let test_message = format!("REALITY Packet {}", i);
-        eprintln!("[TEST] Sending packet {}: {:?}", i, test_message);
-        client.send_packet(test_message.as_bytes()).await?;
-        let payload = client
-            .recv_packet(Duration::from_secs(5))
-            .await
-            .map_err(|e| format!("Failed to read packet {}: {}", i, e))?;
-        assert_eq!(payload, [test_message.as_bytes(), b" [ECHO]"].concat());
-
-        sleep(Duration::from_millis(100)).await;
-    }
-
-    eprintln!("[TEST] ✓ REALITY + Vision + XUDP multiple packets test passed!");
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// Test REALITY + Vision + XUDP with large UDP payloads (1KB, 3KB, 6KB)
 #[tokio::test]
-async fn test_reality_vision_xudp_large_payloads() -> Result<(), Box<dyn std::error::Error>> {
-    let (_decoy, reality_destination) = start_reality_decoy().await?;
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_reality_ip, shoes_reality_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
+async fn test_reality_vision_xudp_large_payloads() -> RealityResult {
+    run_reality_xudp(b"", async |endpoint| {
+        eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
+        let mut client = endpoint.connect().await?;
 
-    eprintln!(
-        "[TEST] Using ports: shoes REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
-        shoes_reality_port, singbox_vless_port, udp_echo_port
-    );
+        // Test with different payload sizes
+        for size in [1024, 3 * 1024, 6 * 1024] {
+            let mut test_message = Vec::with_capacity(size);
+            for i in 0..size {
+                test_message.push((i % 256) as u8);
+            }
 
-    let _echo_server = start_udp_echo_server_with_suffix(&udp_echo_ip, udp_echo_port, b"").await?;
+            eprintln!("[TEST] Sending {} byte payload over REALITY", size);
+            client.send_packet(&test_message).await?;
+            let response = client.recv_packet(Duration::from_secs(10)).await?;
+            assert_eq!(response, test_message);
 
-    let (private_key, public_key) = generate_reality_keypair();
-    let short_id = "0123456789abcdef";
-    let server_name = "test.local";
-
-    let shoes_config = format!(
-        r#"
-- address: "{}:{}"
-  dns:
-    servers: system
-  protocol:
-    type: tls
-    reality_targets:
-      "{}":
-        private_key: "{}"
-        short_ids:
-          - "{}"
-        dest: "{}"
-        max_time_diff: 60000
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
-        shoes_reality_ip,
-        shoes_reality_port,
-        server_name,
-        private_key,
-        short_id,
-        reality_destination,
-        TEST_UUID
-    );
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "info"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "{}",
-        "utls": {{
-          "enabled": true,
-          "fingerprint": "chrome"
-        }},
-        "reality": {{
-          "enabled": true,
-          "public_key": "{}",
-          "short_id": "{}"
-        }}
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        shoes_reality_ip,
-        shoes_reality_port,
-        TEST_UUID,
-        server_name,
-        public_key,
-        short_id
-    );
-
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    port_helper.wait_for_all_ports().await?;
-
-    eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
-    let stream = TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
-    let mut client = connect_vless_udp(stream, &udp_echo_ip, udp_echo_port).await?;
-
-    // Test with different payload sizes
-    for size in [1024, 3 * 1024, 6 * 1024] {
-        let mut test_message = Vec::with_capacity(size);
-        for i in 0..size {
-            test_message.push((i % 256) as u8);
+            sleep(Duration::from_millis(200)).await;
         }
 
-        eprintln!("[TEST] Sending {} byte payload over REALITY", size);
-        client.send_packet(&test_message).await?;
-        let response = client.recv_packet(Duration::from_secs(10)).await?;
-        assert_eq!(response, test_message);
-
-        sleep(Duration::from_millis(200)).await;
-    }
-
-    eprintln!("[TEST] ✓ REALITY + Vision + XUDP large payloads test passed!");
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// Test REALITY + Vision + XUDP rapid burst
 #[tokio::test]
-async fn test_reality_vision_xudp_rapid_burst() -> Result<(), Box<dyn std::error::Error>> {
-    let (_decoy, reality_destination) = start_reality_decoy().await?;
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_reality_ip, shoes_reality_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
+async fn test_reality_vision_xudp_rapid_burst() -> RealityResult {
+    run_reality_xudp(b" [ECHO]", async |endpoint| {
+        eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
+        let mut client = endpoint.connect().await?;
 
-    eprintln!(
-        "[TEST] Using ports: shoes REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
-        shoes_reality_port, singbox_vless_port, udp_echo_port
-    );
-
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let (private_key, public_key) = generate_reality_keypair();
-    let short_id = "0123456789abcdef";
-    let server_name = "test.local";
-
-    let shoes_config = format!(
-        r#"
-- address: "{}:{}"
-  dns:
-    servers: system
-  protocol:
-    type: tls
-    reality_targets:
-      "{}":
-        private_key: "{}"
-        short_ids:
-          - "{}"
-        dest: "{}"
-        max_time_diff: 60000
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
-        shoes_reality_ip,
-        shoes_reality_port,
-        server_name,
-        private_key,
-        short_id,
-        reality_destination,
-        TEST_UUID
-    );
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "info"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "{}",
-        "utls": {{
-          "enabled": true,
-          "fingerprint": "chrome"
-        }},
-        "reality": {{
-          "enabled": true,
-          "public_key": "{}",
-          "short_id": "{}"
-        }}
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        shoes_reality_ip,
-        shoes_reality_port,
-        TEST_UUID,
-        server_name,
-        public_key,
-        short_id
-    );
-
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    port_helper.wait_for_all_ports().await?;
-
-    eprintln!("[TEST] Connecting to sing-box VLESS inbound...");
-    let stream = TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
-    let mut client = connect_vless_udp(stream, &udp_echo_ip, udp_echo_port).await?;
-
-    // Send 20 packets rapidly
-    eprintln!("[TEST] Sending burst of 20 packets over REALITY...");
-    for i in 1..=20 {
-        let test_message = format!("REALITY-Burst-{}", i);
-        client.send_packet(test_message.as_bytes()).await?;
-        if i % 5 == 0 {
-            sleep(Duration::from_millis(10)).await;
+        // Send 20 packets rapidly
+        eprintln!("[TEST] Sending burst of 20 packets over REALITY...");
+        for i in 1..=20 {
+            let test_message = format!("REALITY-Burst-{}", i);
+            client.send_packet(test_message.as_bytes()).await?;
+            if i % 5 == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
         }
-    }
-    eprintln!("[TEST] All packets sent, waiting for responses...");
+        eprintln!("[TEST] All packets sent, waiting for responses...");
 
-    let mut responses = std::collections::HashSet::new();
+        let mut responses = std::collections::HashSet::new();
 
-    // Read all 20 responses
-    for i in 1..=20 {
-        let payload = client.recv_packet(Duration::from_secs(10)).await?;
-        if !responses.insert(payload.clone()) {
-            return Err(format!("Duplicate response: {:?}", payload).into());
+        // Read all 20 responses
+        for i in 1..=20 {
+            let payload = client.recv_packet(Duration::from_secs(10)).await?;
+            if !responses.insert(payload.clone()) {
+                return Err(format!("Duplicate response: {:?}", payload).into());
+            }
+
+            if i % 5 == 0 {
+                eprintln!("[TEST] Received {} responses...", i);
+            }
         }
+        let expected = (1..=20)
+            .map(|i| format!("REALITY-Burst-{i} [ECHO]").into_bytes())
+            .collect();
+        assert_eq!(responses, expected);
 
-        if i % 5 == 0 {
-            eprintln!("[TEST] Received {} responses...", i);
-        }
-    }
-    let expected = (1..=20)
-        .map(|i| format!("REALITY-Burst-{i} [ECHO]").into_bytes())
-        .collect();
-    assert_eq!(responses, expected);
-
-    eprintln!("[TEST] ✓ REALITY + Vision + XUDP rapid burst test passed!");
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// Test REALITY + Vision + XUDP with multiple sequential connections
 /// Each connection establishes a new REALITY handshake, verifying the server
 /// can handle multiple connections correctly.
 #[tokio::test]
-async fn test_reality_vision_xudp_multi_connection() -> Result<(), Box<dyn std::error::Error>> {
-    let (_decoy, reality_destination) = start_reality_decoy().await?;
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_reality_ip, shoes_reality_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
+async fn test_reality_vision_xudp_multi_connection() -> RealityResult {
+    run_reality_xudp(b" [ECHO]", async |endpoint| {
+        // Test 3 sequential connections - each establishes a separate REALITY handshake
+        for conn_id in 0..3 {
+            eprintln!("[TEST-{}] Starting REALITY connection", conn_id);
 
-    eprintln!(
-        "[TEST] Using ports: shoes REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
-        shoes_reality_port, singbox_vless_port, udp_echo_port
-    );
+            let mut client = endpoint.connect().await?;
 
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
+            // Each connection sends 3 packets
+            for i in 1..=3 {
+                let test_message = format!("REALITY-Conn-{}-Packet-{}", conn_id, i);
+                client.send_packet(test_message.as_bytes()).await?;
+                let payload = client.recv_packet(Duration::from_secs(10)).await?;
+                assert_eq!(payload, [test_message.as_bytes(), b" [ECHO]"].concat());
+            }
 
-    let (private_key, public_key) = generate_reality_keypair();
-    let short_id = "0123456789abcdef";
-    let server_name = "test.local";
-
-    let shoes_config = format!(
-        r#"
-- address: "{}:{}"
-  dns:
-    servers: system
-  protocol:
-    type: tls
-    reality_targets:
-      "{}":
-        private_key: "{}"
-        short_ids:
-          - "{}"
-        dest: "{}"
-        max_time_diff: 60000
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
-        shoes_reality_ip,
-        shoes_reality_port,
-        server_name,
-        private_key,
-        short_id,
-        reality_destination,
-        TEST_UUID
-    );
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "info"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "{}",
-        "utls": {{
-          "enabled": true,
-          "fingerprint": "chrome"
-        }},
-        "reality": {{
-          "enabled": true,
-          "public_key": "{}",
-          "short_id": "{}"
-        }}
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        shoes_reality_ip,
-        shoes_reality_port,
-        TEST_UUID,
-        server_name,
-        public_key,
-        short_id
-    );
-
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    port_helper.wait_for_all_ports().await?;
-
-    // Test 3 sequential connections - each establishes a separate REALITY handshake
-    for conn_id in 0..3 {
-        eprintln!("[TEST-{}] Starting REALITY connection", conn_id);
-
-        let stream =
-            TcpStream::connect(format!("{}:{}", singbox_vless_ip, singbox_vless_port)).await?;
-        let mut client = connect_vless_udp(stream, &udp_echo_ip, udp_echo_port).await?;
-
-        // Each connection sends 3 packets
-        for i in 1..=3 {
-            let test_message = format!("REALITY-Conn-{}-Packet-{}", conn_id, i);
-            client.send_packet(test_message.as_bytes()).await?;
-            let payload = client.recv_packet(Duration::from_secs(10)).await?;
-            assert_eq!(payload, [test_message.as_bytes(), b" [ECHO]"].concat());
+            // Small delay between connections
+            sleep(Duration::from_millis(100)).await;
         }
 
-        eprintln!("[TEST-{}] ✓ Completed successfully", conn_id);
-
-        // Small delay between connections
-        sleep(Duration::from_millis(100)).await;
-    }
-
-    eprintln!("[TEST] ✓ REALITY + Vision + XUDP multi-connection test passed!");
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// Test REALITY + Vision + XUDP with concurrent connections
 /// This test verifies the shoes server can handle concurrent REALITY connections correctly.
 #[tokio::test]
-async fn test_reality_vision_xudp_concurrent_connections() -> Result<(), Box<dyn std::error::Error>>
-{
-    let (_decoy, reality_destination) = start_reality_decoy().await?;
-    let mut port_helper = common::port_helper::PortHelper::new();
-    let (shoes_reality_ip, shoes_reality_port) = port_helper.get_listener_port();
-    let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
-    let (udp_echo_ip, udp_echo_port) = port_helper.get_port();
+async fn test_reality_vision_xudp_concurrent_connections() -> RealityResult {
+    run_reality_xudp(b" [ECHO]", async |endpoint| {
+        // Spawn 3 concurrent connections with slight stagger to avoid handshake overlap
+        let mut handles = Vec::new();
+        for conn_id in 0..3 {
+            let endpoint = endpoint.clone();
 
-    eprintln!(
-        "[TEST] Using ports: shoes REALITY={}, sing-box VLESS inbound={}, UDP Echo={}",
-        shoes_reality_port, singbox_vless_port, udp_echo_port
-    );
+            let handle = tokio::spawn(async move {
+                // Stagger connections to let REALITY handshakes complete without overlap
+                // REALITY handshakes can be slow due to the TLS1.3 handshake complexity
+                sleep(Duration::from_millis(conn_id as u64 * 500)).await;
+                eprintln!("[TEST-{}] Starting REALITY connection", conn_id);
 
-    let _echo_server = start_udp_echo_server(&udp_echo_ip, udp_echo_port).await?;
-
-    let (private_key, public_key) = generate_reality_keypair();
-    let short_id = "0123456789abcdef";
-    let server_name = "test.local";
-
-    let shoes_config = format!(
-        r#"
-- address: "{}:{}"
-  dns:
-    servers: system
-  protocol:
-    type: tls
-    reality_targets:
-      "{}":
-        private_key: "{}"
-        short_ids:
-          - "{}"
-        dest: "{}"
-        max_time_diff: 60000
-        vision: true
-        protocol:
-          type: vless
-          user_id: "{}"
-          udp_enabled: true
-"#,
-        shoes_reality_ip,
-        shoes_reality_port,
-        server_name,
-        private_key,
-        short_id,
-        reality_destination,
-        TEST_UUID
-    );
-
-    let singbox_config = format!(
-        r#"{{
-  "log": {{
-    "level": "info"
-  }},
-  "inbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "{}",
-      "listen_port": {},
-      "users": [
-        {{
-          "uuid": "{}"
-        }}
-      ]
-    }}
-  ],
-  "outbounds": [
-    {{
-      "type": "vless",
-      "tag": "vless-out",
-      "server": "{}",
-      "server_port": {},
-      "uuid": "{}",
-      "flow": "xtls-rprx-vision",
-      "tls": {{
-        "enabled": true,
-        "server_name": "{}",
-        "utls": {{
-          "enabled": true,
-          "fingerprint": "chrome"
-        }},
-        "reality": {{
-          "enabled": true,
-          "public_key": "{}",
-          "short_id": "{}"
-        }}
-      }},
-      "packet_encoding": "xudp"
-    }}
-  ],
-  "route": {{
-    "final": "vless-out"
-  }}
-}}"#,
-        singbox_vless_ip,
-        singbox_vless_port,
-        TEST_UUID,
-        shoes_reality_ip,
-        shoes_reality_port,
-        TEST_UUID,
-        server_name,
-        public_key,
-        short_id
-    );
-
-    let (_shoes_guard, _shoes_config_file) = start_shoes_server(&shoes_config)?;
-    let (_singbox_guard, _singbox_config_file) = start_singbox_server(&singbox_config)?;
-
-    port_helper.wait_for_all_ports().await?;
-
-    // Spawn 3 concurrent connections with slight stagger to avoid handshake overlap
-    let mut handles = Vec::new();
-    for conn_id in 0..3 {
-        let singbox_ip = singbox_vless_ip.clone();
-        let singbox_port = singbox_vless_port;
-        let udp_ip = udp_echo_ip.clone();
-        let echo_port = udp_echo_port;
-
-        let handle = tokio::spawn(async move {
-            // Stagger connections to let REALITY handshakes complete without overlap
-            // REALITY handshakes can be slow due to the TLS1.3 handshake complexity
-            sleep(Duration::from_millis(conn_id as u64 * 500)).await;
-            eprintln!("[TEST-{}] Starting REALITY connection", conn_id);
-
-            let stream = TcpStream::connect(format!("{}:{}", singbox_ip, singbox_port))
-                .await
-                .map_err(|e| format!("Connect failed: {}", e))?;
-            let mut client = connect_vless_udp(stream, &udp_ip, echo_port)
-                .await
-                .map_err(|e| format!("VLESS handshake failed: {}", e))?;
-
-            // Each connection sends 3 packets
-            for i in 1..=3 {
-                let test_message = format!("REALITY-Conn-{}-Packet-{}", conn_id, i);
-                client
-                    .send_packet(test_message.as_bytes())
+                let mut client = endpoint
+                    .connect()
                     .await
-                    .map_err(|e| format!("Write failed: {}", e))?;
-                let payload = client
-                    .recv_packet(Duration::from_secs(15))
-                    .await
-                    .map_err(|e| format!("Read failed: {}", e))?;
-                let expected = [test_message.as_bytes(), b" [ECHO]"].concat();
-                if payload != expected {
-                    return Err(format!(
-                        "Wrong response for conn {} packet {}: {:?}",
-                        conn_id, i, payload
-                    ));
+                    .map_err(|e| format!("VLESS connection failed: {e}"))?;
+
+                // Each connection sends 3 packets
+                for i in 1..=3 {
+                    let test_message = format!("REALITY-Conn-{}-Packet-{}", conn_id, i);
+                    client
+                        .send_packet(test_message.as_bytes())
+                        .await
+                        .map_err(|e| format!("Write failed: {}", e))?;
+                    let payload = client
+                        .recv_packet(Duration::from_secs(15))
+                        .await
+                        .map_err(|e| format!("Read failed: {}", e))?;
+                    let expected = [test_message.as_bytes(), b" [ECHO]"].concat();
+                    if payload != expected {
+                        return Err(format!(
+                            "Wrong response for conn {} packet {}: {:?}",
+                            conn_id, i, payload
+                        ));
+                    }
                 }
-            }
 
-            eprintln!("[TEST-{}] ✓ Completed successfully", conn_id);
-            Ok::<(), String>(())
-        });
+                Ok::<(), String>(())
+            });
 
-        handles.push(handle);
-    }
-
-    // Wait for all connections
-    for (i, handle) in handles.into_iter().enumerate() {
-        match handle.await {
-            Ok(Ok(())) => eprintln!("[TEST] Connection {} succeeded", i),
-            Ok(Err(e)) => return Err(format!("Connection {} failed: {}", i, e).into()),
-            Err(e) => return Err(format!("Connection {} panicked: {:?}", i, e).into()),
+            handles.push(handle);
         }
-    }
 
-    eprintln!("[TEST] ✓ REALITY + Vision + XUDP concurrent connections test passed!");
-    Ok(())
+        // Wait for all connections
+        for (i, handle) in handles.into_iter().enumerate() {
+            match handle.await {
+                Ok(Ok(())) => eprintln!("[TEST] Connection {} succeeded", i),
+                Ok(Err(e)) => return Err(format!("Connection {} failed: {}", i, e).into()),
+                Err(e) => return Err(format!("Connection {} panicked: {:?}", i, e).into()),
+            }
+        }
+
+        Ok(())
+    })
+    .await
 }

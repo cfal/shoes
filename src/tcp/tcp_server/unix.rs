@@ -701,6 +701,7 @@ mod tests {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+    use shoes_test_support::HANG_LIMIT;
 
     #[tokio::test]
     async fn unix_listener_retirement_rolls_back_with_queued_client() -> io::Result<()> {
@@ -718,7 +719,7 @@ mod recovery_tests {
         assert!(!removed.try_exists()?);
         next.rollback()?;
         original.require_match(&removed)?;
-        tokio::time::timeout(std::time::Duration::from_secs(1), bound.listener.accept()).await??;
+        tokio::time::timeout(HANG_LIMIT, bound.listener.accept()).await??;
         assert_eq!(fs::read_dir(directory.path())?.count(), 1);
         Ok(())
     }

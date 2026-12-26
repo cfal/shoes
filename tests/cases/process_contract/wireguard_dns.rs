@@ -5,6 +5,7 @@ use hickory_resolver::proto::{
 };
 use serde_json::json;
 use shoes_test_support::{
+    HANG_LIMIT,
     port_helper::PortHelper,
     socks5::{Socks5UdpAssociation, SocksDestination},
     wireguard::EchoTargets,
@@ -89,7 +90,7 @@ impl DnsPeer {
     }
 
     async fn wait_closed(&mut self, query: &str) -> io::Result<()> {
-        timeout(Duration::from_secs(5), async {
+        timeout(HANG_LIMIT, async {
             loop {
                 let names = self.closed.recv().await.expect("DNS responder stopped");
                 if names.iter().any(|name| name == query) {

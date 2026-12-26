@@ -10,6 +10,7 @@ use tokio::net::{TcpStream, UdpSocket};
 const SOCKS_VERSION: u8 = 5;
 const AUTH_NONE: u8 = 0;
 const AUTH_PASSWORD: u8 = 2;
+const COMMAND_CONNECT: u8 = 1;
 const COMMAND_UDP_ASSOCIATE: u8 = 3;
 const ATYP_IPV4: u8 = 1;
 const ATYP_DOMAIN: u8 = 3;
@@ -46,6 +47,39 @@ impl SocksDestination {
         }
         Ok(())
     }
+}
+
+/// Opens a TCP connection through a local SOCKS5 listener without authentication.
+pub async fn connect(entry: u16, target: SocksDestination) -> io::Result<TcpStream> {
+    let mut stream = TcpStream::connect(("127.0.0.1", entry)).await?;
+    stream.write_all(&[SOCKS_VERSION, 1, AUTH_NONE]).await?;
+    let mut response = [0; 2];
+    stream.read_exact(&mut response).await?;
+    if response != [SOCKS_VERSION, AUTH_NONE] {
+        return Err(io::Error::other("SOCKS authentication rejected"));
+    }
+    let mut request = vec![SOCKS_VERSION, COMMAND_CONNECT, 0];
+    target.encode(&mut request)?;
+    stream.write_all(&request).await?;
+    let mut header = [0; 4];
+    stream.read_exact(&mut header).await?;
+    if header[0] != SOCKS_VERSION || header[2] != 0 {
+        return Err(io::Error::other(format!("invalid SOCKS reply: {header:?}")));
+    }
+    let length = match header[3] {
+        ATYP_IPV4 => 4,
+        ATYP_IPV6 => 16,
+        ATYP_DOMAIN => stream.read_u8().await? as usize,
+        _ => return Err(io::Error::other("invalid SOCKS address")),
+    };
+    stream.read_exact(&mut vec![0; length + 2]).await?;
+    // Only a complete reply counts as a refusal.
+    if header[1] != 0 {
+        return Err(io::Error::other(format!(
+            "SOCKS CONNECT failed: {header:?}"
+        )));
+    }
+    Ok(stream)
 }
 
 #[must_use = "dropping the association closes its TCP control connection"]

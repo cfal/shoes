@@ -6,13 +6,15 @@ use crate::{
     resolver::{NativeResolver, Resolver},
     tcp::{
         proxy_connector::ProxyConnector,
-        proxy_connector_impl::ProxyConnectorImpl,
-        socket_connector_impl::SocketConnectorImpl,
         tcp_handler::{TcpServerHandler, TcpServerSetupResult},
+    },
+    tcp_factory::{
+        proxy_connector_impl::ProxyConnectorImpl, socket_connector_impl::SocketConnectorImpl,
         tcp_server_handler_factory::create_tcp_server_handler,
     },
 };
 use serde_json::json;
+use shoes_test_support::HANG_LIMIT;
 use tokio::{
     net::{TcpListener, UdpSocket},
     task::JoinSet,
@@ -20,7 +22,7 @@ use tokio::{
 
 #[tokio::test]
 async fn h1_stream_one_reuses_a_live_carrier_for_tcp_and_uot() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         for disable_reuse in [false, true] {
             check_reuse(disable_reuse).await;
         }

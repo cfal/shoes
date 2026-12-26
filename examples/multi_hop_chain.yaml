@@ -143,9 +143,7 @@
         - exit-proxy
 
 #
-# Example 6: Simple single-hop (backwards compatible)
-# Just reference a group directly - equivalent to old client_proxy syntax.
-# Round-robins between us1 and us2.
+# A single reference to us-proxies rotates between us1 and us2.
 #
 - address: "127.0.0.1:1085"
   protocol:
