@@ -17,6 +17,69 @@ use super::selection::ConfigSelection;
 use super::shadowsocks::ShadowsocksConfig;
 use super::transport::{BindLocation, ServerQuicConfig, TcpConfig, Transport};
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MasqueUserConfig {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub username: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub password: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub bearer_token: Option<String>,
+}
+
+impl std::fmt::Debug for MasqueUserConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasqueUserConfig")
+            .field("name", &self.name)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("bearer_token", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MasqueServerConfig {
+    #[serde(default, skip_serializing_if = "NoneOrSome::is_unspecified")]
+    pub users: NoneOrSome<MasqueUserConfig>,
+    #[serde(default = "default_true")]
+    pub connect_udp: bool,
+    #[serde(default = "default_true")]
+    pub connect_tcp: bool,
+    #[serde(default)]
+    pub connect_ip: bool,
+    #[serde(default, skip_serializing_if = "NoneOrSome::is_unspecified")]
+    pub ip_pool: NoneOrSome<String>,
+    #[serde(default, skip_serializing_if = "NoneOrSome::is_unspecified")]
+    pub routes: NoneOrSome<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_limits: Option<crate::config::tun::TunResourceLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_path_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_path_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_path_prefix: Option<String>,
+}
+
 /// AnyTLS user configuration
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -772,6 +835,7 @@ impl WebsocketPingType {
 pub enum ServerProxyConfig {
     #[serde(rename = "sudoku_mask")]
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ServerProxyConfig>),
+    Masque(Box<MasqueServerConfig>),
     Wireguard(Box<super::wireguard::WireguardServerConfig>),
     #[serde(alias = "splithttp")]
     Xhttp(super::xhttp::XhttpServerConfig),
@@ -988,6 +1052,7 @@ impl std::fmt::Display for ServerProxyConfig {
             }
             Self::Vmess { .. } => write!(f, "Vmess"),
             Self::Websocket { .. } => write!(f, "Websocket"),
+            Self::Masque(..) => write!(f, "MASQUE"),
             Self::Xhttp(..) => write!(f, "XHTTP"),
             Self::PortForward { .. } => write!(f, "Portforward"),
             Self::Hysteria2 { .. } => write!(f, "Hysteria2"),
@@ -1004,6 +1069,7 @@ impl std::fmt::Display for ServerProxyConfig {
 pub enum ResolvedServerProxyConfig {
     #[serde(rename = "sudoku_mask")]
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ResolvedServerProxyConfig>),
+    Masque(Box<MasqueServerConfig>),
     Wireguard(Box<crate::config::resolved::ResolvedWireguardServerConfig>),
     Xhttp(crate::config::resolved::ResolvedXhttpServerConfig),
     Http {
@@ -1146,6 +1212,7 @@ impl std::fmt::Display for ResolvedServerProxyConfig {
             }
             Self::Vmess { .. } => write!(f, "Vmess"),
             Self::Websocket { .. } => write!(f, "Websocket"),
+            Self::Masque(..) => write!(f, "MASQUE"),
             Self::Xhttp(..) => write!(f, "XHTTP"),
             Self::PortForward { .. } => write!(f, "Portforward"),
             Self::Hysteria2 { .. } => write!(f, "Hysteria2"),

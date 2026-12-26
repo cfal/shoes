@@ -270,8 +270,10 @@ pub async fn start_quic_servers(
         processed_ca_certs.push(cert.as_bytes().to_vec());
     }
 
-    let alpn_protocols = if matches!(protocol, ResolvedServerProxyConfig::Xhttp(_))
-        && alpn_protocols.is_unspecified()
+    let alpn_protocols = if matches!(
+        protocol,
+        ResolvedServerProxyConfig::Xhttp(_) | ResolvedServerProxyConfig::Masque(_)
+    ) && alpn_protocols.is_unspecified()
     {
         vec!["h3".to_owned()]
     } else {
@@ -299,6 +301,27 @@ pub async fn start_quic_servers(
     );
 
     match protocol {
+        ResolvedServerProxyConfig::Masque(config) => {
+            if alpn_protocols != ["h3"] {
+                return Err(std::io::Error::other("QUIC MASQUE ALPN must be h3"));
+            }
+            let service = Arc::new(crate::masque_server::MasqueH3Server::new(
+                *config,
+                Arc::new(client_proxy_selector.with_inbound_type("MASQUE")),
+                resolver,
+            )?);
+            let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
+            // configure_quic accounts for and enables both datagram buffers.
+            let memory_bytes = crate::resources::configure_quic(&mut server_config, 100, 16);
+            configure_datagram_transport(Arc::get_mut(&mut server_config.transport).unwrap());
+            serve_quic_listeners(
+                &bind_addresses,
+                server_config,
+                num_endpoints,
+                memory_bytes,
+                service,
+            )
+        }
         ResolvedServerProxyConfig::Xhttp(config) => {
             if !matches!(
                 config.http_version,
