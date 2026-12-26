@@ -663,7 +663,7 @@ async fn wireguard_client_interface_binding_is_applied_to_outer_socket() {
         let result = prepared.start(&mut DnsRegistry::new(), &mut running).await;
         running.stop().await;
         let error = result.err().unwrap();
-        assert_eq!(error.kind(), stdio::ErrorKind::NotFound, "{error}");
+        assert_eq!(error.kind(), stdio::ErrorKind::InvalidInput, "{error}");
         assert!(error.to_string().contains("zz0"), "{error}");
 
         configs.wireguard_endpoints[CLIENT].bind_interface = None;

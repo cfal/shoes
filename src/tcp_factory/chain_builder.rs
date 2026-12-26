@@ -221,7 +221,7 @@ mod tests {
             )
         };
         let error = build(Some("zz0")).err().unwrap();
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
         assert!(error.to_string().contains("zz0"), "{error}");
         build(None).unwrap();
     }
