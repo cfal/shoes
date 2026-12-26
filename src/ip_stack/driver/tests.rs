@@ -319,8 +319,7 @@ async fn inbound_rejects_mapped_ipv4_packet_addresses() {
         let mut inbound_udp = stack.udp.take().unwrap();
         let source: SocketAddr = "[fd77::2]:40000".parse().unwrap();
         let target: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
-        let barrier =
-            crate::tun::udp_handler::build_udp_packet(b"barrier", source, target).unwrap();
+        let barrier = crate::ip_stack::udp::build_udp_packet(b"barrier", source, target).unwrap();
 
         for mapped in ["::ffff:0.0.0.0", "::ffff:224.0.0.251", "::ffff:127.0.0.1"] {
             let mapped = mapped.parse().unwrap();
@@ -336,7 +335,7 @@ async fn inbound_rejects_mapped_ipv4_packet_addresses() {
                 stack
                     .input
                     .send(
-                        crate::tun::udp_handler::build_udp_packet(b"rejected", source, target)
+                        crate::ip_stack::udp::build_udp_packet(b"rejected", source, target)
                             .unwrap(),
                     )
                     .await
@@ -405,7 +404,7 @@ async fn full_accept_queue_drops_syn_before_sending_synack() {
         // The UDP sentinel is delivered only after the preceding SYN has been processed.
         stack
             .input
-            .send(crate::tun::udp_handler::build_udp_packet(b"barrier", overflow, target).unwrap())
+            .send(crate::ip_stack::udp::build_udp_packet(b"barrier", overflow, target).unwrap())
             .await
             .unwrap();
         stack.handle.wake.notify();
@@ -1173,7 +1172,7 @@ fn classification_tracks_transport_offset_and_length() {
     ] {
         let source = source.parse().unwrap();
         let target = target.parse().unwrap();
-        let packet = crate::tun::udp_handler::build_udp_packet(b"data", source, target).unwrap();
+        let packet = crate::ip_stack::udp::build_udp_packet(b"data", source, target).unwrap();
         let info = packet_info(&packet).unwrap();
         assert_eq!(info.protocol, IpProtocol::Udp);
         assert_eq!(info.source, source);
@@ -1203,7 +1202,7 @@ fn classification_tracks_transport_offset_and_length() {
 #[test]
 fn classification_rejects_fragments_extensions_and_bad_checksums() {
     let packet = || {
-        crate::tun::udp_handler::build_udp_packet(
+        crate::ip_stack::udp::build_udp_packet(
             b"data",
             "10.0.0.1:1".parse().unwrap(),
             "10.0.0.2:2".parse().unwrap(),
@@ -1225,7 +1224,7 @@ fn classification_rejects_fragments_extensions_and_bad_checksums() {
     let mut bytes = packet();
     bytes[10] ^= 1;
     assert!(packet_info(&bytes).is_none());
-    let mut bytes = crate::tun::udp_handler::build_udp_packet(
+    let mut bytes = crate::ip_stack::udp::build_udp_packet(
         b"data",
         "[fd77::1]:1".parse().unwrap(),
         "[fd77::2]:2".parse().unwrap(),
@@ -1567,18 +1566,18 @@ async fn drop_counters_distinguish_mtu_invalid_and_udp_drops() {
         let local = connection.control.lock().local;
 
         let mut corrupted =
-            crate::tun::udp_handler::build_udp_packet(b"bad", remote, local).unwrap();
+            crate::ip_stack::udp::build_udp_packet(b"bad", remote, local).unwrap();
         let last = corrupted.len() - 1;
         corrupted[last] ^= 1;
         stack.input.send(corrupted).await.unwrap();
         let oversized =
-            crate::tun::udp_handler::build_udp_packet(&[0; 1400], remote, local).unwrap();
+            crate::ip_stack::udp::build_udp_packet(&[0; 1400], remote, local).unwrap();
         assert!(oversized.len() > 1408);
         stack.input.send(oversized).await.unwrap();
         for _ in 0..=crate::ip_stack::udp::RX_QUEUE_CAPACITY {
             stack
                 .input
-                .send(crate::tun::udp_handler::build_udp_packet(b"queued", remote, local).unwrap())
+                .send(crate::ip_stack::udp::build_udp_packet(b"queued", remote, local).unwrap())
                 .await
                 .unwrap();
         }
@@ -1616,7 +1615,7 @@ async fn udp_inbound_channel_drops_distinguish_full_and_closed() {
         let source = "10.77.0.2:1000".parse().unwrap();
         let target = "10.77.0.1:53".parse().unwrap();
         let inject = || async {
-            let packet = crate::tun::udp_handler::build_udp_packet(b"in", source, target).unwrap();
+            let packet = crate::ip_stack::udp::build_udp_packet(b"in", source, target).unwrap();
             stack.input.send(packet).await.unwrap();
             stack.handle.wake.notify();
         };
@@ -1764,7 +1763,7 @@ fn expired_orphan_at_output_capacity_emits_rst_and_reclaims() {
     let _fin = packets.try_recv().unwrap();
 
     // Fills the output queue to capacity with another flow before the orphan expires.
-    let bulk_packet = crate::tun::udp_handler::build_udp_packet(
+    let bulk_packet = crate::ip_stack::udp::build_udp_packet(
         &[0xaa; 1200],
         "10.77.0.1:53".parse().unwrap(),
         "10.77.0.2:5353".parse().unwrap(),
@@ -2246,7 +2245,7 @@ async fn oversized_datagrams_report_mtu_and_quote_invoking_packet() {
                     .unwrap();
             let mut output = stack.output.take().unwrap();
             let mut packet =
-                crate::tun::udp_handler::build_udp_packet(&[42; 1450], remote, local).unwrap();
+                crate::ip_stack::udp::build_udp_packet(&[42; 1450], remote, local).unwrap();
             if local.is_ipv4() {
                 let mut ip = Ipv4Packet::new_unchecked(&mut *packet);
                 ip.set_dont_frag(false);
@@ -2339,7 +2338,7 @@ async fn only_valid_local_path_errors_reduce_tcp_mss() {
                     .unwrap();
             let mut output = stack.output.take().unwrap();
             let mut packet =
-                crate::tun::udp_handler::build_udp_packet(&[1; 1340], local, remote).unwrap();
+                crate::ip_stack::udp::build_udp_packet(&[1; 1340], local, remote).unwrap();
             if local.is_ipv4() {
                 let mut ip = Ipv4Packet::new_unchecked(&mut *packet);
                 ip.set_dont_frag(true);

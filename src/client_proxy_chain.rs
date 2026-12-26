@@ -215,7 +215,6 @@ impl ClientProxyChain {
         }
     }
 
-    #[cfg(any(unix, test))]
     pub(crate) fn record_carrier_demand(&self) {
         if crate::control::url_test::is_background() {
             return;

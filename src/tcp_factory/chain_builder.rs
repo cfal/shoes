@@ -93,24 +93,13 @@ pub(crate) fn build_client_proxy_chain_with_limits(
         })?;
         InitialHopEntry::Wireguard(connector)
     } else if let crate::config::ResolvedClientProxyConfig::Masque(settings) = &config.protocol {
-        #[cfg(unix)]
-        {
-            InitialHopEntry::Masque(crate::masque::connector(
-                config.address.clone(),
-                config.bind_interface.clone().into_option(),
-                limits,
-                resolver.clone(),
-                (**settings).clone(),
-            )?)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = settings;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "MASQUE requires Unix",
-            ));
-        }
+        InitialHopEntry::Masque(crate::masque::connector(
+            config.address.clone(),
+            config.bind_interface.clone().into_option(),
+            limits,
+            resolver.clone(),
+            (**settings).clone(),
+        )?)
     } else {
         let socket = SocketConnectorImpl::from_config_with_limits(
             config,
