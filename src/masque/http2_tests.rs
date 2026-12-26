@@ -213,7 +213,13 @@ async fn full_size_capsule() {
                 }
             },
             peer.serve(200, async |mut stream| {
-                let packet = super::http2::receive(&mut stream, 1500).await.unwrap();
+                let super::capsules::Capsule::Datagram(packet) =
+                    super::capsules::Capsule::read(&mut stream, false)
+                        .await
+                        .unwrap()
+                else {
+                    panic!()
+                };
                 assert_eq!(&packet[28..], &[42; 1472]);
             })
         );
@@ -375,4 +381,116 @@ async fn both_transports_require_protection() {
         assert_eq!(rx.try_recv().unwrap(), kind);
         assert!(rx.try_recv().is_err());
     }
+}
+
+#[tokio::test]
+async fn extended_connect_assigns_an_address_and_echoes_capsules() {
+    use super::capsules::{self, Address, Capsule};
+    use tokio::io::AsyncWriteExt;
+
+    for context in [true, false] {
+        timeout(Duration::from_secs(6), async {
+            let (mut client, peer) = setup(true).await;
+            client.config.private_key = None;
+            client.config.addresses = None;
+            client.config.uri = Some("https://proxy.test:8443/ip/{target}/{ipproto}/?id=2".into());
+            client.config.disable_capsule_context_id = (!context).then_some(true);
+            client.config.username = Some("user".into());
+            client.config.password = Some("pass".into());
+            client.config.headers = Some([("x-test".into(), "value".into())].into());
+            client.config.keepalive_secs = Some(0);
+            client.config.idle_timeout_secs = Some(1);
+            let server = async {
+                let mut conn = crate::http2::server_builder().enable_connect_protocol().handshake(peer.accept().await.unwrap()).await.unwrap();
+                let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+                assert_eq!(req.method(),"CONNECT");
+                assert_eq!(req.uri(),"https://proxy.test:8443/ip/*/*/?id=2");
+                assert_eq!(req.extensions().get::<h2::ext::Protocol>().unwrap().as_str(),"connect-ip");
+                assert_eq!(req.headers()["proxy-authorization"],"Basic dXNlcjpwYXNz");
+                assert_eq!(req.headers()["capsule-protocol"],"?1");
+                assert_eq!(req.headers()["x-test"],"value");
+                assert!(!req.headers().contains_key("cf-connect-proto"));
+                let send = respond.send_response(http::Response::new(()), false).unwrap();
+                let mut stream = H2MultiStream::new(send, req.into_body());
+                tokio::select! {
+                    _ = conn.accept() => (),
+                    _ = async {
+                        let assign = Capsule::AddressAssign(vec![Address { request_id:0, ip:"192.0.2.1".parse().unwrap(), prefix_len:32 }]);
+                        stream.write_all(&assign.encode(context).unwrap()).await.unwrap();
+                        let (kind, data) = capsules::read_frame(&mut stream).await.unwrap();
+                        assert_eq!(kind,0);
+                        assert_eq!(data[0], if context {0} else {0x45});
+                        let mut packet = data[usize::from(context)..].to_vec();
+                        assert_eq!(&packet[12..16], &[192,0,2,1]);
+                        assert_eq!(&packet[28..],b"ping");
+                        packet[12..20].rotate_left(4);
+                        packet[20..24].rotate_left(2);
+                        stream.write_all(&capsules::datagram(&packet,context).unwrap()).await.unwrap();
+                        std::future::pending::<()>().await;
+                    } => (),
+                }
+            };
+            tokio::join!(server, async {
+                use crate::tcp::socket_connector::SocketConnector;
+                let target = crate::address::NetLocation::from_str("192.0.2.2:53", None).unwrap();
+                let mut udp = client.connect_udp_bidirectional(&client.outer, target.into()).await.unwrap();
+                let stack = client.stack().await.unwrap();
+                poll_fn(|cx| Pin::new(&mut udp).poll_write_message(cx,b"ping")).await.unwrap();
+                let mut bytes = [0;32];
+                let mut buf = ReadBuf::new(&mut bytes);
+                poll_fn(|cx| Pin::new(&mut udp).poll_read_message(cx,&mut buf)).await.unwrap();
+                assert_eq!(buf.filled(),b"ping");
+                while !stack.is_closed() { tokio::time::sleep(Duration::from_millis(10)).await; }
+            });
+        }).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn extended_connect_requires_the_peer_setting() {
+    timeout(Duration::from_secs(5), async {
+        let (mut client, peer) = setup(true).await;
+        client.config.private_key = None;
+        let (result, _) = tokio::join!(client.stack(), async {
+            let mut conn = crate::http2::server_builder()
+                .handshake::<_, bytes::Bytes>(peer.accept().await.unwrap())
+                .await
+                .unwrap();
+            assert!(!matches!(conn.accept().await, Some(Ok(_))));
+        });
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("extended CONNECT")
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn address_assignment_is_bounded_by_setup_timeout() {
+    timeout(Duration::from_secs(5), async {
+        let (mut client, peer) = setup(true).await;
+        client.config.private_key = None;
+        client.config.addresses = None;
+        client.config.handshake_timeout_secs = 1;
+        let (result, _) = tokio::join!(client.stack(), async {
+            let mut conn = crate::http2::server_builder()
+                .enable_connect_protocol()
+                .handshake::<_, bytes::Bytes>(peer.accept().await.unwrap())
+                .await
+                .unwrap();
+            let (_req, mut respond) = conn.accept().await.unwrap().unwrap();
+            let _send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            assert!(!matches!(conn.accept().await, Some(Ok(_))));
+        });
+        assert_eq!(result.err().unwrap().kind(), std::io::ErrorKind::TimedOut);
+    })
+    .await
+    .unwrap();
 }
