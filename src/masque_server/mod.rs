@@ -84,6 +84,17 @@ enum Target {
 
 trait Response {
     type Stream: AsyncRead + AsyncWrite + Send + Unpin;
+
+    // H3 watches STOP_SENDING for the whole request. H2 changes reset handles
+    // when the response is sent, and must keep watching even after upload EOF.
+    async fn reset_before_response(&mut self) {
+        std::future::pending().await
+    }
+
+    fn stream_reset(_stream: &Self::Stream) -> impl Future + use<Self> {
+        std::future::pending::<()>()
+    }
+
     async fn respond(self, status: StatusCode, extended: bool) -> io::Result<Option<Self::Stream>>;
 }
 
@@ -196,10 +207,10 @@ impl Service {
         }
     }
 
-    async fn serve(
+    async fn serve<R: Response>(
         &self,
         request: Request<'_>,
-        response: impl Response,
+        mut response: R,
         datagrams: impl Datagrams,
     ) -> io::Result<()> {
         let extended = request.protocol.is_some();
@@ -221,25 +232,29 @@ impl Service {
                 // Sniffing needs the first tunneled bytes. Otherwise dial before returning 200.
                 let (mut stream, routed) = if prepared.needs_sniff_read() {
                     let mut stream = response.respond(StatusCode::OK, extended).await?.unwrap();
-                    let route = timeout_stream_setup(prepared.route(
-                        &mut stream,
-                        &self.selector,
-                        &self.resolver,
-                    ))
-                    .await?;
-                    (
-                        stream,
-                        timeout_stream_setup(route.connect(&self.resolver)).await?,
-                    )
+                    let routed = tokio::select! {
+                        biased;
+                        _ = R::stream_reset(&stream) => return Ok(()),
+                        result = async {
+                            let route = timeout_stream_setup(prepared.route(
+                                &mut stream, &self.selector, &self.resolver,
+                            )).await?;
+                            timeout_stream_setup(route.connect(&self.resolver)).await
+                        } => result?,
+                    };
+                    (stream, routed)
                 } else {
-                    let routed = timeout_stream_setup(async {
-                        prepared
-                            .route(&mut tokio::io::empty(), &self.selector, &self.resolver)
-                            .await?
-                            .connect(&self.resolver)
-                            .await
-                    })
-                    .await;
+                    let routed = tokio::select! {
+                        biased;
+                        _ = response.reset_before_response() => return Ok(()),
+                        result = timeout_stream_setup(async {
+                            prepared
+                                .route(&mut tokio::io::empty(), &self.selector, &self.resolver)
+                                .await?
+                                .connect(&self.resolver)
+                                .await
+                        }) => result,
+                    };
                     let routed = match routed {
                         Ok(r) if r.setup.is_some() => r,
                         Ok(_) => {
@@ -263,15 +278,20 @@ impl Service {
                 let Some(mut upstream) = routed.setup else {
                     return Ok(());
                 };
-                crate::tcp::relay::exchange_separately(
-                    &mut stream,
-                    &mut upstream.client_stream,
-                    upstream.early_data.take(),
-                    &routed.prefix,
-                )
-                .await?;
-                tokio::io::copy_bidirectional(&mut stream, &mut upstream.client_stream).await?;
-                Ok(())
+                tokio::select! {
+                    biased;
+                    _ = R::stream_reset(&stream) => Ok(()),
+                    result = async {
+                        crate::tcp::relay::exchange_separately(
+                            &mut stream,
+                            &mut upstream.client_stream,
+                            upstream.early_data.take(),
+                            &routed.prefix,
+                        ).await?;
+                        tokio::io::copy_bidirectional(&mut stream, &mut upstream.client_stream).await?;
+                        Ok(())
+                    } => result,
+                }
             }
             Target::Udp(target) => {
                 let prepared = match self.selector.prepare(target.into()) {

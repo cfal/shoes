@@ -480,10 +480,14 @@ impl Drop for Clear {
     }
 }
 
+pub(crate) fn install_stream_budget(budget: Arc<Budget>) -> impl Drop {
+    LOCAL.set(Some(budget));
+    Clear
+}
+
 async fn check(c: Contract, case: Case, sniff: bool) {
     let budget = Arc::new(Budget::new(None));
-    let _clear = Clear;
-    LOCAL.set(Some(budget.clone()));
+    let _clear = install_stream_budget(budget.clone());
     timeout(Duration::from_secs(100), exercise(c, case, sniff))
         .await
         .unwrap();

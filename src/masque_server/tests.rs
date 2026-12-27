@@ -281,6 +281,43 @@ async fn h2_challenges_advertise_each_configured_scheme_once() {
 }
 
 #[tokio::test]
+async fn h2_reset_releases_half_closed_tcp_relay_on_live_session() {
+    timeout(HANG_LIMIT, async {
+        let budget = Arc::new(crate::resources::Budget::new(Some(1)));
+        let _clear = crate::relay_contract::install_stream_budget(budget.clone());
+        let mut client = h2_client(json!({})).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let request = http::Request::builder()
+            .method("CONNECT")
+            .version(http::Version::HTTP_2)
+            .uri(listener.local_addr().unwrap().to_string())
+            .body(())
+            .unwrap();
+        let (response, mut send) = client.send_request(request, false).unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        send.send_data(Bytes::from_static(b"tail"), true).unwrap();
+
+        // Leave the upstream write half open and silent after the relay forwards FIN.
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        let mut upload = Vec::new();
+        upstream.read_to_end(&mut upload).await.unwrap();
+        assert_eq!(upload, b"tail");
+        assert_eq!(budget.available_permits(), 0);
+        let released = budget.released();
+        send.send_reset(::h2::Reason::CANCEL);
+        released.await;
+        assert_eq!(budget.available_permits(), 1);
+
+        let target = tcp_echo("127.0.0.1:0").await;
+        let stream = h2_request(&mut client, None, &target.to_string(), None, 200).await;
+        tcp_roundtrip(stream).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn h2_tls_auth_and_tcp() {
     timeout(HANG_LIMIT,async {
         let target = tcp_echo("127.0.0.1:0").await;

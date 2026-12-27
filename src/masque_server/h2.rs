@@ -124,6 +124,14 @@ struct H2Response(SendResponse<Bytes>, RecvStream, &'static [&'static str]);
 impl Response for H2Response {
     type Stream = H2MultiStream;
 
+    async fn reset_before_response(&mut self) {
+        let _ = std::future::poll_fn(|cx| self.0.poll_reset(cx)).await;
+    }
+
+    fn stream_reset(stream: &Self::Stream) -> impl Future + use<> {
+        stream.reset()
+    }
+
     async fn respond(
         mut self,
         status: StatusCode,
