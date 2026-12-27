@@ -127,6 +127,14 @@ pub(crate) fn marker_carrier(
     marker: u8,
     goaway: bool,
 ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+    marker_carrier_inner(limit, marker, goaway)
+}
+
+fn marker_carrier_inner(
+    limit: u32,
+    marker: u8,
+    goaway: bool,
+) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
     let (client, peer) = tokio::io::duplex(8192);
     let server = tokio::spawn(async move {
         let mut connection = h2::server::Builder::new()
@@ -163,6 +171,59 @@ pub(crate) fn marker_carrier(
         }
     });
     (client, server)
+}
+
+#[tokio::test]
+async fn cold_opens_always_use_the_supplied_route() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        let handler = HttpTcpClientHandler::new(None, None, HttpVersion::H2);
+        let target: ResolvedLocation = NetLocation::from_str("example.com:443", None)
+            .unwrap()
+            .into();
+        let mut streams = Vec::new();
+        let mut servers = Vec::new();
+        for marker in b"ABAB" {
+            let (client, server) = marker_carrier(10, *marker, false);
+            let mut stream = handler
+                .setup_client_tcp_stream(Box::new(client), target.clone())
+                .await
+                .unwrap()
+                .client_stream;
+            assert_eq!(stream.read_u8().await.unwrap(), *marker);
+            streams.push(stream);
+            servers.push(server);
+        }
+        for server in servers {
+            server.abort();
+            let _ = server.await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cold_only_handler_releases_the_carrier_after_its_tunnel() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        let handler = HttpTcpClientHandler::new(None, None, HttpVersion::H2);
+        let target = NetLocation::from_str("example.com:443", None)
+            .unwrap()
+            .into();
+        let (client, server) = marker_carrier(10, b'A', false);
+        let mut stream = handler
+            .setup_client_tcp_stream(Box::new(client), target)
+            .await
+            .unwrap()
+            .client_stream;
+        assert_eq!(stream.read_u8().await.unwrap(), b'A');
+        stream.shutdown().await.unwrap();
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        drop(stream);
+        server.await.unwrap();
+        drop(handler);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

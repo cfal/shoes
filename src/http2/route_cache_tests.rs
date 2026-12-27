@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 use super::*;
@@ -59,6 +59,15 @@ fn cached(cache: &RouteCache, key: &[usize]) -> H2ClientSession {
         .find(|slot| slot.route.route_key().0 == key)
         .map(|slot| slot.session.get().unwrap().as_ref().unwrap().clone())
         .unwrap()
+}
+
+async fn initialized(cache: &RouteCache, index: usize) -> H2ClientSession {
+    loop {
+        if cache.slots.lock()[index].session.get().is_some() {
+            return cache.get(index);
+        }
+        tokio::task::yield_now().await;
+    }
 }
 
 fn abort_all(servers: Vec<JoinHandle<()>>) {
@@ -258,6 +267,94 @@ async fn full_session_opens_a_replacement_without_closing_the_old_one() {
 }
 
 #[tokio::test]
+async fn failed_full_replacement_preserves_the_working_session() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        let cache = cache();
+        let (stream, server) = marker_carrier(1, b'A', false);
+        let mut first = open(&cache, transport(1, Some(stream))).await.unwrap();
+        assert_eq!(first.read_u8().await.unwrap(), b'A');
+        let failed = ClientTransport {
+            route: transport(1, None).route,
+            open: Box::pin(async { Err(io::Error::other("replacement dial failed")) }),
+        };
+        assert!(open(&cache, failed).await.is_err());
+        drop(first);
+
+        let mut third = open(&cache, transport(1, None)).await.unwrap();
+        assert_eq!(third.read_u8().await.unwrap(), b'A');
+        server.abort();
+        let _ = server.await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn replacement_inherits_the_announced_stream_limit() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        let cache = cache();
+        let (stream, server) = marker_carrier(1, b'A', false);
+        let mut first = open(&cache, transport(1, Some(stream))).await.unwrap();
+        assert_eq!(first.read_u8().await.unwrap(), b'A');
+        let (stream, _peer) = tokio::io::duplex(8192);
+        {
+            let opening = open(&cache, transport(1, Some(stream)));
+            tokio::pin!(opening);
+            assert!(futures::poll!(&mut opening).is_pending());
+        }
+        assert_eq!(initialized(&cache, 0).await.max_streams(), 1);
+        drop(first);
+        server.abort();
+        let _ = server.await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unsent_request_moves_after_a_joined_connection_died() {
+    for wait_for_stream in [false, true] {
+        tokio::time::timeout(HANG_LIMIT, async {
+            let cache = RouteCache::new(None, wait_for_stream);
+            let gate = Arc::new(Semaphore::new(0));
+            let (first, first_server) = marker_carrier(10, b'A', false);
+            let mut first_transport = transport(1, Some(first));
+            let gate_open = gate.clone();
+            let ClientTransport { route, open: dial } = first_transport;
+            first_transport = ClientTransport {
+                route,
+                open: Box::pin(async move {
+                    let stream = dial.await?;
+                    gate_open.acquire().await.unwrap().forget();
+                    Ok(stream)
+                }),
+            };
+            let first_open = open(&cache, first_transport);
+            tokio::pin!(first_open);
+            assert!(futures::poll!(&mut first_open).is_pending());
+            let second_dials = Arc::new(AtomicUsize::new(0));
+            let (second, second_server) = marker_carrier(10, b'B', false);
+            let second_open = open(&cache, counted(transport(1, Some(second)), &second_dials));
+            tokio::pin!(second_open);
+            assert!(futures::poll!(&mut second_open).is_pending());
+            gate.add_permits(1);
+            let _first = first_open.await.unwrap();
+            first_server.abort();
+            while cache.get(0).is_ready() {
+                tokio::task::yield_now().await;
+            }
+            let mut second = second_open.await.unwrap();
+            assert_eq!(second.read_u8().await.unwrap(), b'B');
+            assert_eq!(second_dials.load(Ordering::SeqCst), 1);
+            second_server.abort();
+            let _ = second_server.await;
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn cache_retains_sixteen_routes_and_evicts_the_least_recently_used() {
     tokio::time::timeout(HANG_LIMIT, async {
         let cache = cache();
@@ -429,25 +526,89 @@ async fn stalled_route_does_not_block_other_routes_or_the_cache_lock() {
 }
 
 #[tokio::test]
-async fn stale_failure_preserves_the_replacement_generation() {
+async fn dialing_request_keeps_its_reserved_place() {
     tokio::time::timeout(HANG_LIMIT, async {
         let cache = cache();
-        let (stream, first_server) = marker_carrier(10, b'A', false);
-        open(&cache, transport(1, Some(stream))).await.unwrap();
-        let old = cache.get(0);
-        first_server.abort();
-        while old.is_ready() {
+        let dials = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Semaphore::new(0));
+        let (first, first_server) = marker_carrier(1, b'A', false);
+        let mut first_transport = counted(transport(1, Some(first)), &dials);
+        let gate_open = gate.clone();
+        let ClientTransport { route, open: dial } = first_transport;
+        first_transport = ClientTransport {
+            route,
+            open: Box::pin(async move {
+                let stream = dial.await?;
+                gate_open.acquire().await.unwrap().forget();
+                Ok(stream)
+            }),
+        };
+        let dialing = cache.session(first_transport, None);
+        tokio::pin!(dialing);
+        assert!(futures::poll!(&mut dialing).is_pending());
+        let (second, second_server) = marker_carrier(1, b'B', false);
+        let waiter_one = open(&cache, counted(transport(1, Some(second)), &dials));
+        tokio::pin!(waiter_one);
+        assert!(futures::poll!(&mut waiter_one).is_pending());
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        gate.add_permits(1);
+        let acquisition = dialing.await.unwrap();
+        while initialized(&cache, 0).await.max_streams() != 1 {
             tokio::task::yield_now().await;
         }
-        let (stream, second_server) = marker_carrier(10, b'B', false);
-        let mut replacement = open(&cache, transport(1, Some(stream))).await.unwrap();
-        assert_eq!(replacement.read_u8().await.unwrap(), b'B');
-        let replacement_session = cache.get(0);
-        cache.retire(&old);
-        assert!(cache.get(0).same_generation(&replacement_session));
-        assert!(cache.get(0).is_ready());
-        second_server.abort();
-        let _ = second_server.await;
+
+        let mut waiters = Vec::new();
+        for waiter in [waiter_one] {
+            waiters.push(waiter.await.unwrap());
+        }
+        let (_, mut stream) = match acquisition {
+            Acquisition::Dialed(reservation) => reservation.open(request()).await.unwrap(),
+            Acquisition::Joined(session, _) => session.reserve().open(request()).await.unwrap(),
+        };
+        assert_eq!(stream.read_u8().await.unwrap(), b'A');
+        assert_eq!(dials.load(Ordering::SeqCst), 2);
+        drop(waiters);
+        abort_all(vec![first_server, second_server]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_empty_slot_does_not_evict_a_live_route() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        let cache = cache();
+        let mut servers = Vec::new();
+        let mut open_streams = Vec::new();
+        for id in 0..15 {
+            let (stream, server) = marker_carrier(10, b'A', false);
+            servers.push(server);
+            open_streams.push(open(&cache, transport(id, Some(stream))).await.unwrap());
+        }
+        let mut stalled = transport(15, None);
+        stalled.open = Box::pin(std::future::pending());
+        {
+            let opening = open(&cache, stalled);
+            tokio::pin!(opening);
+            assert!(futures::poll!(&mut opening).is_pending());
+        }
+        while Arc::strong_count(&cache.slots.lock()[15]) > 1 {
+            tokio::task::yield_now().await;
+        }
+        assert!(cached(&cache, &[0]).is_ready());
+
+        let (stream, server) = marker_carrier(10, b'A', false);
+        servers.push(server);
+        open(&cache, transport(16, Some(stream))).await.unwrap();
+        assert_eq!(cache.len(), 16);
+        let keys: Vec<_> = cache
+            .slots
+            .lock()
+            .iter()
+            .map(|slot| slot.route.route_key().0.clone())
+            .collect();
+        assert!(keys.contains(&vec![0]), "{keys:?}");
+        abort_all(servers);
     })
     .await
     .unwrap();

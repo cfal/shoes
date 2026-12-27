@@ -31,7 +31,7 @@ async fn fake_dns_adapter_contract() {
                 selector,
                 resolver,
             )));
-            let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024))
+            let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
                 .await
                 .unwrap();
             let (response, mut stream) = session.open(connect(&target.to_string())).await.unwrap();
@@ -71,7 +71,7 @@ async fn reply_gated_sniff_routes_and_replays_after_early_data() {
             crate::tcp::ingress::tests::socks_target(hello.clone(), &mut tasks).await;
         let (client, transport) = tokio::io::duplex(8192);
         let server = tokio::spawn(serve(Box::new(transport), None, selector, resolver));
-        let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024))
+        let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
             .await
             .unwrap();
         let (response, mut stream) = session
@@ -112,7 +112,7 @@ async fn sniff_failures_reset_after_success_without_a_second_response() {
                     crate::tcp::ingress::tests::failure_selector(sniff, blocked),
                     Arc::new(NativeResolver::new()),
                 ));
-                let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024))
+                let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
                     .await
                     .unwrap();
                 let (response, mut stream) = session
@@ -191,7 +191,7 @@ async fn peer(auth: bool, mixed: bool, resolver: Arc<dyn Resolver>, blocked: boo
         session.await;
     });
     Peer {
-        session: H2ClientSession::new(Box::new(client), Some(16 * 1024))
+        session: H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
             .await
             .unwrap(),
         server,
@@ -513,7 +513,7 @@ async fn reset_cancels_a_relay_blocked_on_upstream() {
             .unwrap();
         while connection.accept().await.is_some() {}
     });
-    let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024))
+    let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
         .await
         .unwrap();
     let (_, mut client) = session.open(connect("example.com:443")).await.unwrap();
@@ -966,7 +966,7 @@ async fn reset_cancels_both_sniff_probe_and_post_sniff_dial() {
                 });
                 while connection.accept().await.is_some() {}
             });
-            let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024))
+            let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
                 .await
                 .unwrap();
             let (response, mut stream) = session
@@ -1044,7 +1044,7 @@ async fn concurrent_streams_keep_independent_http_host_routes() {
             selector,
             resolver,
         )));
-        let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024))
+        let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
             .await
             .unwrap();
         let mut second_session = session.clone();

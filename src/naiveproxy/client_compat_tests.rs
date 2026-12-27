@@ -8,6 +8,8 @@ use super::naive_client_session::{request, wrap_stream};
 use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::http2::client::H2ClientSession;
+use crate::naiveproxy::NaiveProxyTcpClientHandler;
+use crate::tcp::tcp_handler::TcpClientHandler;
 
 async fn open(
     session: &H2ClientSession,
@@ -23,7 +25,16 @@ async fn open(
 #[tokio::test(start_paused = true)]
 async fn naive_settings_include_large_windows_without_a_header_limit() {
     let (client, mut peer) = tokio::io::duplex(8192);
-    let session = H2ClientSession::new(Box::new(client), None).await.unwrap();
+    let handler = NaiveProxyTcpClientHandler::new("user", "pass", false);
+    let target = NetLocation::from_str("example.com:443", None).unwrap();
+    let opening = tokio::spawn(async move {
+        handler
+            .connect_client_tcp(
+                crate::http_handler::h2_tests::transport(1, Some(client)),
+                target.into(),
+            )
+            .await
+    });
     let mut settings = BTreeMap::new();
     let mut connection_window = 65_535;
     let mut acknowledged = false;
@@ -52,6 +63,7 @@ async fn naive_settings_include_large_windows_without_a_header_limit() {
                     assert_eq!(&header[5..], &[0; 4]);
                     connection_window += u32::from_be_bytes(payload.try_into().unwrap());
                 }
+                1 => {}
                 frame_type => panic!("unexpected frame type {frame_type}"),
             }
         }
@@ -64,13 +76,16 @@ async fn naive_settings_include_large_windows_without_a_header_limit() {
     assert_eq!(settings.get(&3), Some(&1024));
     assert_eq!(settings.get(&2), Some(&0));
     assert!(!settings.contains_key(&6), "header limit changed");
-    assert!(session.is_ready());
+    opening.abort();
+    let _ = opening.await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn unresponsive_idle_peer_retires_naive_session() {
     let (client, peer) = tokio::io::duplex(8192);
-    let session = H2ClientSession::new(Box::new(client), None).await.unwrap();
+    let session = H2ClientSession::new(Box::new(client), None, 100)
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_secs(46)).await;
     assert!(!session.is_ready());
     drop(peer);
@@ -82,7 +97,10 @@ async fn response_headers_larger_than_16_kib_remain_accepted() {
     let server = tokio::spawn(async move {
         let mut connection = h2::server::handshake(peer).await.unwrap();
         let (request, mut respond) = connection.accept().await.unwrap().unwrap();
-        assert_eq!(request.headers()["proxy-authorization"], "Basic dTpw");
+        assert_eq!(
+            request.headers()["proxy-authorization"],
+            "Basic dXNlcjpwYXNz"
+        );
         let response = http::Response::builder()
             .header("x-front-end-metadata", "x".repeat(32 * 1024))
             .body(())
@@ -91,10 +109,13 @@ async fn response_headers_larger_than_16_kib_remain_accepted() {
         send.send_data(Bytes::from_static(b"ok"), true).unwrap();
         while connection.accept().await.is_some() {}
     });
-    let session = H2ClientSession::new(Box::new(client), None).await.unwrap();
+    let handler = NaiveProxyTcpClientHandler::new("user", "pass", false);
     let target = NetLocation::from_str("example.com:443", None).unwrap();
     let result = tokio::time::timeout(HANG_LIMIT, async {
-        let mut stream = open(&session, &target).await?;
+        let mut stream = handler
+            .setup_client_tcp_stream(Box::new(client), target.into())
+            .await?
+            .client_stream;
         let mut data = Vec::new();
         stream.read_to_end(&mut data).await?;
         assert_eq!(data, b"ok");
@@ -140,7 +161,9 @@ async fn peer_stream_limit_queues_without_dropping_existing_tunnel() {
             });
         }
     });
-    let session = H2ClientSession::new(Box::new(client), None).await.unwrap();
+    let session = H2ClientSession::new(Box::new(client), None, 100)
+        .await
+        .unwrap();
     let target = NetLocation::from_str("example.com:443", None).unwrap();
     let mut first = tokio::time::timeout(HANG_LIMIT, open(&session, &target))
         .await

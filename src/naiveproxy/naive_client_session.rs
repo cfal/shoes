@@ -93,7 +93,9 @@ mod transport_tests {
         tokio::time::timeout(HANG_LIMIT, async {
             for (make_error, local) in cases() {
                 let (client, fault, mut sends, driver) = peer(make_error);
-                let session = H2ClientSession::new(Box::new(client), None).await.unwrap();
+                let session = H2ClientSession::new(Box::new(client), None, 100)
+                    .await
+                    .unwrap();
                 let target = NetLocation::from_str("example.com:80", None).unwrap();
                 let (response, stream) = session
                     .reserve()

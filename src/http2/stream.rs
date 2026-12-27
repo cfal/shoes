@@ -141,7 +141,7 @@ mod tests {
             while connection.accept().await.is_some() {}
         });
         let mut session =
-            super::super::client::H2ClientSession::new(Box::new(client), Some(16 * 1024))
+            super::super::client::H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
                 .await
                 .unwrap();
         let (_, client) = session

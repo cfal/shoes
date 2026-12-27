@@ -117,7 +117,7 @@ impl Peer {
                         .await;
                 });
                 let mut session =
-                    crate::http2::client::H2ClientSession::new(peer.io, Some(16 * 1024))
+                    crate::http2::client::H2ClientSession::new(peer.io, Some(16 * 1024), 100)
                         .await
                         .unwrap();
                 let request = http::Request::builder()

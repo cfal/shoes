@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use shoes_test_support::HANG_LIMIT;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
@@ -152,6 +152,175 @@ async fn joined_dial_preserves_each_clients_stream_limit_policy() {
             }
             abort_all(vec![first_server, second_server]);
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn naive_waiter_recovers_from_goaway_and_closed_connection() {
+    for closed in [false, true] {
+        tokio::time::timeout(HANG_LIMIT, async {
+            let handler = NaiveProxyTcpClientHandler::new("user", "pass", false);
+            let (first, first_server) = marker_carrier(1, b'A', !closed);
+            let mut first = handler
+                .connect_client_tcp(transport(1, Some(first)), target())
+                .await
+                .unwrap()
+                .client_stream;
+            assert_eq!(first.read_u8().await.unwrap(), b'A');
+            let (second, second_server) = marker_carrier(1, b'B', false);
+            let waiting = handler.connect_client_tcp(transport(1, Some(second)), target());
+            tokio::pin!(waiting);
+            assert!(futures::poll!(&mut waiting).is_pending());
+            if closed {
+                first_server.abort();
+            }
+            let mut second = waiting.await.unwrap().client_stream;
+            assert_eq!(second.read_u8().await.unwrap(), b'B');
+            if !closed {
+                first.shutdown().await.unwrap();
+                assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+            }
+            first_server.abort();
+            let _ = first_server.await;
+            second_server.abort();
+            let _ = second_server.await;
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn naive_waiter_recovers_from_keepalive_retirement() {
+    let handler = NaiveProxyTcpClientHandler::new("user", "pass", false);
+    let (client, peer) = tokio::io::duplex(8192);
+    let (pause_tx, pause_rx) = tokio::sync::oneshot::channel();
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let first_server = tokio::spawn(async move {
+        let mut connection = h2::server::handshake(peer).await.unwrap();
+        let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+        let send = respond
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let mut stream = crate::http2::stream::H2MultiStream::new(send, request.into_body());
+            let mut data = Vec::new();
+            stream.read_to_end(&mut data).await.unwrap();
+            stream.write_all(&data).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        tokio::select! {
+            _ = connection.accept() => panic!("unexpected request"),
+            _ = pause_rx => {},
+        }
+        paused_tx.send(()).unwrap();
+        resume_rx.await.unwrap();
+        while connection.accept().await.is_some() {}
+    });
+    let mut first = handler
+        .connect_client_tcp(transport(1, Some(client)), target())
+        .await
+        .unwrap()
+        .client_stream;
+    pause_tx.send(()).unwrap();
+    paused_rx.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(46)).await;
+    let (replacement, second_server) = marker_carrier(1, b'B', false);
+    let mut second = tokio::time::timeout(
+        HANG_LIMIT,
+        handler.connect_client_tcp(transport(1, Some(replacement)), target()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .client_stream;
+    assert_eq!(second.read_u8().await.unwrap(), b'B');
+    resume_tx.send(()).unwrap();
+    first.write_all(b"tail").await.unwrap();
+    first.shutdown().await.unwrap();
+    let mut data = Vec::new();
+    first.read_to_end(&mut data).await.unwrap();
+    assert_eq!(data, b"tail");
+    abort_all(vec![first_server, second_server]);
+}
+
+#[tokio::test]
+async fn cancelled_naive_waiter_sends_no_connect() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        let handler = NaiveProxyTcpClientHandler::new("user", "pass", false);
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let (stream, peer) = tokio::io::duplex(8192);
+        let (fence_tx, fence_rx) = tokio::sync::oneshot::channel();
+        let count = accepted.clone();
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::Builder::new()
+                .max_concurrent_streams(1)
+                .handshake(peer)
+                .await
+                .unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            count.fetch_add(1, Ordering::SeqCst);
+            let send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            let mut stream = crate::http2::stream::H2MultiStream::new(send, request.into_body());
+            stream.write_all(b"A").await.unwrap();
+            let read = async {
+                let _ = stream.read_to_end(&mut Vec::new()).await;
+                let _ = stream.shutdown().await;
+            };
+            tokio::pin!(read);
+            tokio::select! {
+                _ = &mut read => {}
+                incoming = connection.accept() => {
+                    if incoming.is_some() {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return;
+                }
+            }
+            let mut ping = connection.ping_pong().unwrap();
+            tokio::select! {
+                biased;
+                incoming = connection.accept() => {
+                    if incoming.is_some() {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return;
+                }
+                _ = fence_rx => {}
+            }
+            tokio::select! {
+                biased;
+                incoming = connection.accept() => {
+                    if incoming.is_some() {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                result = ping.ping(h2::Ping::opaque()) => {
+                    result.unwrap();
+                }
+            }
+        });
+        let mut first = handler
+            .connect_client_tcp(transport(1, Some(stream)), target())
+            .await
+            .unwrap()
+            .client_stream;
+        assert_eq!(first.read_u8().await.unwrap(), b'A');
+        {
+            let waiting = handler.connect_client_tcp(transport(1, None), target());
+            tokio::pin!(waiting);
+            assert!(futures::poll!(&mut waiting).is_pending());
+        }
+        drop(first);
+        fence_tx.send(()).unwrap();
+        server.await.unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
     })
     .await
     .unwrap();

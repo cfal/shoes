@@ -504,7 +504,7 @@ impl TcpClientHandler for HttpTcpClientHandler {
     ) -> std::io::Result<TcpClientSetupResult> {
         if self.version == HttpVersion::H2 {
             // The supplied carrier already embodies the selected route and wrappers.
-            let session = H2ClientSession::new(client_stream, Some(16 * 1024)).await?;
+            let session = H2ClientSession::new(client_stream, Some(16 * 1024), 100).await?;
             let (response, stream) = session
                 .reserve()
                 .open(self.request(&remote_location).await?)

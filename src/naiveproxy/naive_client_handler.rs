@@ -18,7 +18,6 @@ use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler, TcpClientSetupR
 ///
 /// Establishes HTTP/2 CONNECT tunnels with padding support, reusing H2 sessions
 /// across multiple connections for efficient multiplexing.
-#[derive(Clone)]
 pub struct NaiveProxyTcpClientHandler {
     /// Base64-encoded credentials for Basic Auth
     auth_header: String,
@@ -84,7 +83,7 @@ impl TcpClientHandler for NaiveProxyTcpClientHandler {
         remote_location: ResolvedLocation,
     ) -> io::Result<TcpClientSetupResult> {
         // A supplied stream has no route identity and must never enter the cache.
-        let session = H2ClientSession::new(client_stream, None).await?;
+        let session = H2ClientSession::new(client_stream, None, 100).await?;
         let request = super::naive_client_session::request(
             remote_location.location(),
             &self.auth_header,
