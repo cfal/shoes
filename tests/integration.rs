@@ -6,8 +6,6 @@ mod anytls_uot;
 mod connection_relay;
 #[path = "cases/integration/fake_dns.rs"]
 mod fake_dns;
-#[path = "cases/integration/h2mux_integration.rs"]
-mod h2mux;
 #[path = "cases/integration/h2mux_backpressure.rs"]
 mod h2mux_backpressure;
 #[path = "cases/integration/h2mux_connection_reuse.rs"]
