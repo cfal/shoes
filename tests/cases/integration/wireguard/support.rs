@@ -31,8 +31,7 @@ impl Pair {
         detour: bool,
         configure: impl FnOnce(&mut Value, &mut Value),
     ) -> io::Result<Self> {
-        let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
-        let port = reservation.local_addr()?.port();
+        let port = shoes_test_support::free_port();
         let mut ports = PortHelper::new();
         let (_, entry) = ports.get_localhost_listener_port();
         let mut server = config::server(port);
@@ -52,7 +51,6 @@ impl Pair {
         }
         configure(&mut server, &mut client);
         servers.push(server);
-        drop(reservation);
         let server = start(&json!(servers))?;
         let client = start(&json!([client, config::socks(entry)]))?;
         ports.wait_for_all_ports().await?;

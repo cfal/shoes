@@ -130,13 +130,13 @@ async fn endpoint_cancellation_wakes_retained_handles_before_releasing_memory() 
         return;
     }
     let (client_config, server_config) = configs();
+    let address = shoes_test_support::free_address();
     let (server, mut released) = QuicEndpoint::listen(
         server_config,
-        std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+        std::net::UdpSocket::bind(address).unwrap(),
         1,
     )
     .unwrap();
-    let address = server.local_addr().unwrap();
     let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     client.set_default_client_config(client_config);
     let budget = Arc::new(Budget::new(Some(1)));
@@ -184,8 +184,8 @@ async fn socket_release_waits_for_delegated_poller() {
     if !runs_without_forks("socket_release_waits_for_delegated_poller") {
         return;
     }
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap();
+    let address = shoes_test_support::free_address();
+    let socket = std::net::UdpSocket::bind(address).unwrap();
     let (release, mut released) = oneshot::channel();
     let socket = Arc::new(MemorySocket {
         inner: quinn::TokioRuntime.wrap_udp_socket(socket).unwrap(),

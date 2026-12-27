@@ -35,7 +35,7 @@ async fn wire_ingress_sniffs_http(protocol: &str) -> io::Result<()> {
         let (_, server_port) = if protocol == "naiveproxy" {
             ports.get_localhost_listener_port()
         } else {
-            ports.get_quic_listener_port()
+            ports.get_port()
         };
         let (_, client_port) = ports.get_localhost_listener_port();
         let (cert, key) = generate_test_cert_files()?;

@@ -18,15 +18,6 @@ use crate::{
 
 const UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
 
-async fn port() -> u16 {
-    TcpListener::bind("0.0.0.0:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 async fn listen(config: serde_json::Value) -> Tasks {
     let config = compiled_server(config);
     Tasks(
@@ -57,7 +48,7 @@ async fn simultaneous_resumed_replays_across_bind_addresses_reach_destination_on
     timeout(HANG_LIMIT, async {
         let (encryption, decryption) = fixture_settings("random", true, &[32]);
         let client = ClientEncryption::new(&encryption).unwrap();
-        let port = port().await;
+        let port = shoes_test_support::free_port();
         let mut listeners = listen(json!({
             "addresses":[format!("127.0.0.1:{port}"),format!("127.0.0.2:{port}")],
             "protocol":{"type":"vless","user_id":UUID,"decryption":decryption}
@@ -183,7 +174,7 @@ async fn native_tickets_are_shared_across_bind_ips_but_isolated_by_sni_and_webso
                     {"matching_path":"/b","protocol":protocol}
                 ]})
             };
-            let port = port().await;
+            let port = shoes_test_support::free_port();
             let mut listeners = listen(json!({
                 "addresses":[format!("127.0.0.1:{port}"),format!("127.0.0.2:{port}")],"protocol":outer
             }))

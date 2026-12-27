@@ -1,5 +1,6 @@
-use crate::{Process, available_address, roundtrip};
+use crate::{Process, roundtrip};
 use shoes_test_support::HANG_LIMIT;
+use shoes_test_support::free_address;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -137,7 +138,7 @@ async fn memory_sources_bootstrap_once_reuse_on_reload_and_require_network_after
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
-    let address = available_address();
+    let address = free_address();
     let mut value = write_memory_config(
         &path,
         address,
@@ -195,7 +196,7 @@ async fn memory_refresh_replaces_rules_and_retains_them_on_unchanged_or_invalid_
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
-    let address = available_address();
+    let address = free_address();
     write_memory_config(
         &path,
         address,
@@ -232,7 +233,7 @@ async fn memory_refresh_survives_activation_failure_and_recovers_without_downloa
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
-    let address = available_address();
+    let address = free_address();
     let mut value = write_memory_config(
         &path,
         address,
@@ -274,7 +275,7 @@ async fn generated_cache_paths_allow_restart_during_an_origin_outage() {
     let dir = directory();
     let path = dir.path().join("config.yaml");
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = available_address();
+    let address = free_address();
     let mut value = write_memory_config(
         &path,
         address,
@@ -327,7 +328,7 @@ async fn cache_save_failures_do_not_block_startup_refresh_or_reload() {
         let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
             .await
             .unwrap();
-        let address = available_address();
+        let address = free_address();
         write_config(
             &path,
             address,
@@ -388,7 +389,7 @@ async fn lost_cache_lease_does_not_block_memory_updates_or_touch_replacement_fil
         let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
             .await
             .unwrap();
-        let address = available_address();
+        let address = free_address();
         write_config(
             &path,
             address,
@@ -429,7 +430,7 @@ async fn offline_checks_never_download_and_runtime_refetches_invalid_caches() {
     let cache = root.join("rules.json");
     std::fs::remove_dir(&root).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = available_address();
+    let address = free_address();
     write_config(
         &path,
         address,
@@ -497,7 +498,7 @@ async fn config_edits_during_bootstrap_survive_watch_rebuilds() {
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
-    let address = available_address();
+    let address = free_address();
     let mut value = write_config(
         &path,
         address,
@@ -525,7 +526,7 @@ async fn startup_creates_nested_caches_before_listeners_and_holds_the_lease() {
     let path = dir.path().join("config.yaml");
     let root = dir.path().join("missing/nested/cache");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = available_address();
+    let address = free_address();
     let mut value = write_config(
         &path,
         address,
@@ -576,7 +577,7 @@ async fn restrictive_umasks_require_explicit_cache_directory_setup() {
         std::fs::remove_dir(&root).unwrap();
         let path = dir.path().join("config.yaml");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = available_address();
+        let address = free_address();
         write_config(
             &path,
             address,
@@ -632,7 +633,7 @@ async fn bootstrap_keeps_completed_files_without_activating_a_failed_candidate()
         let dir = directory();
         let path = dir.path().join("config.yaml");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = available_address();
+        let address = free_address();
         let mut value = write_config(
             &path,
             address,
@@ -673,7 +674,7 @@ async fn bootstrap_uses_inline_proxy_and_never_falls_back_to_direct() {
     let path = dir.path().join("config.yaml");
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = available_address();
+    let address = free_address();
     let mut value = write_config(
         &path,
         address,
@@ -729,7 +730,7 @@ async fn unsupported_bootstrap_routes_only_fail_when_caches_are_missing() {
         let dir = directory();
         let path = dir.path().join("config.yaml");
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = available_address();
+        let address = free_address();
         let mut value = write_config(
             &path,
             address,
@@ -792,7 +793,7 @@ async fn reload_bootstrap_failure_retains_active_traffic_and_success_activates_o
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
-    let address = available_address();
+    let address = free_address();
     let mut value = write_config(
         &path,
         address,
@@ -858,7 +859,7 @@ async fn refresh_owns_reload_and_retains_noops_failures_and_existing_flows() {
         let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
             .await
             .unwrap();
-        let address = available_address();
+        let address = free_address();
         write_config(
             &path,
             address,
@@ -911,7 +912,7 @@ async fn cache_edits_do_not_replace_retained_rules_but_yaml_remains_watched() {
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
-    let address = available_address();
+    let address = free_address();
     let mut value = write_config(
         &path,
         address,
@@ -942,7 +943,7 @@ async fn config_edits_cancel_inflight_refresh_without_publishing() {
     let cache = dir.path().join("cache/rules.json");
     cached(&cache, MISS);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = available_address();
+    let address = free_address();
     let mut value = write_config(
         &path,
         address,
@@ -980,7 +981,7 @@ async fn cancelled_bootstrap_releases_lease_and_recovers_staging() {
         let dir = directory();
         let path = dir.path().join("config.yaml");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = available_address();
+        let address = free_address();
         write_config(
             &path,
             address,
@@ -1016,8 +1017,8 @@ async fn startup_bind_failure_keeps_installed_cache_for_restart() {
     let path = dir.path().join("config.yaml");
     let cache = dir.path().join("cache/rules.json");
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = occupied.local_addr().unwrap();
+    let address = free_address();
+    let occupied = std::net::TcpListener::bind(address).unwrap();
     write_config(
         &path,
         address,
@@ -1052,7 +1053,7 @@ async fn post_install_activation_failure_restores_traffic_and_retry_uses_cache()
         let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
             .await
             .unwrap();
-        let (reservation, address) = crate::reserve_address();
+        let address = free_address();
         let mut value = write_config(
             &path,
             address,
@@ -1069,7 +1070,6 @@ async fn post_install_activation_failure_restores_traffic_and_retry_uses_cache()
                 .set_modified(std::time::SystemTime::now() - Duration::from_secs(8 * 86400))
                 .unwrap();
         }
-        drop(reservation);
         let mut child = Process::start(&path, &["--no-reload"]);
         child.wait_for("Servers ready").await;
         let mut retained = TcpStream::connect(address).await.unwrap();
@@ -1136,8 +1136,8 @@ async fn public_https_bootstrap_and_refresh_use_verified_tls() {
         let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
             .await
             .unwrap();
-        let (hit_reservation, hit) = crate::reserve_address();
-        let (miss_reservation, miss) = crate::reserve_address();
+        let hit = free_address();
+        let miss = free_address();
         let mut value = vec![serde_json::json!({"global_settings": {"rule_cache_dir": "./cache"}})];
         for (address, target) in [(hit, "192.0.2.1:443"), (miss, "198.51.100.1:443")] {
             value.push(serde_json::json!({
@@ -1159,7 +1159,6 @@ async fn public_https_bootstrap_and_refresh_use_verified_tls() {
                 .set_modified(std::time::SystemTime::now() - Duration::from_secs(8 * 86400))
                 .unwrap();
         }
-        drop((hit_reservation, miss_reservation));
         let mut child = Process::start(&path, &["--no-reload"]);
         if refresh {
             child.wait_for("Servers ready").await;

@@ -27,8 +27,8 @@ async fn hostname_case(flow: &str) -> TestResult {
     let (shoes_ip, shoes_port) = ports.get_listener_port();
     let (singbox_ip, singbox_port) = ports.get_listener_port();
 
-    let ipv6_echo = start_udp_echo_server_with_suffix("::1", 0, b" [ECHO]").await?;
-    let echo_port = ipv6_echo.local_addr().port();
+    let echo_port = shoes_test_support::free_port();
+    let _ipv6_echo = start_udp_echo_server_with_suffix("::1", echo_port, b" [ECHO]").await?;
     let _ipv4_echo = start_udp_echo_server_with_suffix("127.0.0.1", echo_port, b" [ECHO]").await?;
 
     let (cert_path, key_path) = generate_test_cert_files()?;

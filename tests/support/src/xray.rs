@@ -39,41 +39,38 @@ pub fn binary() -> io::Result<PathBuf> {
 }
 
 pub async fn wait_socks(address: SocketAddr) -> io::Result<()> {
-    tokio::time::timeout(HANG_LIMIT, async {
+    let greet = || async {
+        let mut stream = tokio::net::TcpStream::connect(address).await?;
+        stream.write_all(&[5, 1, 0]).await?;
+        let mut response = [0; 2];
+        stream.read_exact(&mut response).await?;
+        Ok::<_, io::Error>(response)
+    };
+    let mut last_error = None;
+    let ready = tokio::time::timeout(HANG_LIMIT, async {
         loop {
-            if let Ok(mut stream) = tokio::net::TcpStream::connect(address).await {
-                stream.write_all(&[5, 1, 0]).await?;
-                let mut response = [0; 2];
-                stream.read_exact(&mut response).await?;
-                if response == [5, 0] {
-                    return Ok(());
-                }
-                return Err(io::Error::other("invalid SOCKS readiness response"));
+            // A starting server can also reset a connection that it already took.
+            match greet().await {
+                Ok([5, 0]) => return Ok(()),
+                Ok(_) => return Err(io::Error::other("invalid SOCKS readiness response")),
+                Err(error) => last_error = Some(error),
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await?
+    .await;
+    ready.unwrap_or_else(|_| {
+        let message = format!("no SOCKS server at {address}: {last_error:?}");
+        Err(io::Error::new(io::ErrorKind::TimedOut, message))
+    })
 }
 
 pub async fn start(mut config: Value) -> io::Result<Peer> {
-    let reservation = loop {
-        let socket = std::net::TcpListener::bind("0.0.0.0:0")?;
-        let port = socket.local_addr()?.port();
-        if !config["inbounds"].as_array().is_some_and(|inbounds| {
-            inbounds
-                .iter()
-                .any(|inbound| inbound["port"].as_u64() == Some(port.into()))
-        }) {
-            break socket;
-        }
-    };
-    let port = reservation.local_addr()?.port();
+    let port = crate::free_port();
     config["inbounds"].as_array_mut().ok_or_else(|| io::Error::other("missing Xray inbounds"))?.push(json!({"listen":"0.0.0.0", "port":port,"protocol":"socks","settings":{"auth":"noauth"},"tag":"readiness"}));
     let files = tempfile::tempdir()?;
     let path = files.path().join("xray.json");
     std::fs::write(&path, serde_json::to_vec(&config)?)?;
-    drop(reservation);
     let child = Command::new(binary()?)
         .args(["run", "-config"])
         .arg(path)

@@ -905,9 +905,10 @@ async fn kernel_capture() -> io::Result<()> {
             "drop",
         ],
     )?;
-    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = tcp.local_addr()?.port();
-    let udp = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let address = shoes_test_support::free_address();
+    let port = address.port();
+    let tcp = tokio::net::TcpListener::bind(address).await?;
+    let udp = tokio::net::UdpSocket::bind(address).await?;
     let tcp_echo = AbortOnDropHandle::new(tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         loop {
@@ -2342,8 +2343,8 @@ async fn process_recovery(port: u16, redirect: bool) -> io::Result<()> {
             "table": tables[0], "ports": ports}),
         )
     }
-    let marker = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let marker_address = marker.local_addr()?;
+    let marker_address = shoes_test_support::free_address();
+    let marker = tokio::net::TcpListener::bind(marker_address).await?;
     let marker_udp = tokio::net::UdpSocket::bind(marker_address).await?;
     let _marker_tcp = AbortOnDropHandle::new(tokio::spawn(async move {
         loop {

@@ -1,6 +1,7 @@
-use crate::{Process, available_address, reserve_address, roundtrip};
+use crate::{Process, roundtrip};
 use serde_json::json;
 use shoes_test_support::HANG_LIMIT;
+use shoes_test_support::free_address;
 use std::{path::Path, process::Command, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -49,7 +50,7 @@ async fn conditions_preserve_routing_order_and_reject_ambiguous_reloads() {
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
         .await
         .unwrap();
-    let (reservation, address) = reserve_address();
+    let address = free_address();
     let conditions = json!({"all": [
         {"masks": ["example.com", "192.0.2.0/24"]},
         {"destination_port": [443]},
@@ -65,7 +66,6 @@ async fn conditions_preserve_routing_order_and_reject_ambiguous_reloads() {
     ]);
     std::fs::write(&config_path, config.to_string()).unwrap();
     check_config(&config_path, None);
-    drop(reservation);
     let mut process = Process::start(&config_path, &[]);
     process.wait_for("Servers ready").await;
     let mut established = TcpStream::connect(address).await.unwrap();
@@ -129,13 +129,7 @@ async fn binary_sources_route_inline_and_named_and_reject_corrupt_reloads() {
             } else {
                 json!({"path": "list.data"})
             };
-            let reservations = [
-                std::net::TcpListener::bind("0.0.0.0:0").unwrap(),
-                std::net::TcpListener::bind("0.0.0.0:0").unwrap(),
-            ];
-            let addresses = reservations.each_ref().map(|listener| {
-                std::net::SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()))
-            });
+            let addresses = [(); 2].map(|_| free_address());
             for (address, target) in addresses.into_iter().zip([hit, miss]) {
                 config.push(json!({
                     "address": address.to_string(),
@@ -149,8 +143,9 @@ async fn binary_sources_route_inline_and_named_and_reject_corrupt_reloads() {
             }
             std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
             // Check modes must validate sources without binding occupied listeners.
+            let occupied = addresses.map(|address| std::net::TcpListener::bind(address).unwrap());
             check_config(&config_path, None);
-            drop(reservations);
+            drop(occupied);
             let mut process = Process::start(&config_path, &[]);
             process.wait_for("Servers ready").await;
             roundtrip(&mut TcpStream::connect(addresses[0]).await.unwrap()).await;
@@ -191,7 +186,7 @@ async fn source_groups_route_socks_udp_names_ips_and_ports_without_dns() {
             .await
             .unwrap();
     let dns = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
-    let address = available_address();
+    let address = free_address();
     let config_path = dir.path().join("config.yaml");
     let config = json!([
         {"rule_source_group": "sources", "rules": ["domains.mrs", {"path": "ips.mrs"}]},
@@ -258,7 +253,7 @@ async fn rule_only_reload_rejects_invalid_sources_and_recovers_missing_candidate
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
         .await
         .unwrap();
-    let address = available_address();
+    let address = free_address();
     let mut config = json!([
         {"global_settings": {"reload_grace_secs": 60}},
         {"rule_source_group": "deny", "rules": ["list.json"]},
@@ -309,7 +304,7 @@ async fn rule_sources_follow_symlink_retargeting_and_atomic_replacement() {
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
         .await
         .unwrap();
-    let address = available_address();
+    let address = free_address();
     let config = json!([
         {"rule_source_group": "deny", "rules": [{"path": "list.json", "format": "singbox_json"}]},
         {"address": address.to_string(), "protocol": {"type": "forward", "target": format!("127.0.0.1:{}", echo.local_addr().port())},
@@ -354,7 +349,7 @@ async fn cyclic_source_recovers(with_remote: bool) {
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
         .await
         .unwrap();
-    let address = available_address();
+    let address = free_address();
     let mut config = json!([
         {"rule_source_group": "deny", "rules": [{"path": list, "format": "singbox_json"}]},
         {"address": address.to_string(), "protocol": {"type": "forward", "target": format!("127.0.0.1:{}", echo.local_addr().port())},
@@ -409,9 +404,9 @@ async fn inline_sources_reload_and_missing_nested_sources_recover() {
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
         .await
         .unwrap();
-    let (listener, address) = reserve_address();
-    let (nested_listener, nested_address) = reserve_address();
-    let (client_listener, client_address) = reserve_address();
+    let address = free_address();
+    let nested_address = free_address();
+    let client_address = free_address();
     let mut config = json!([
         {"address": address.to_string(), "protocol": {"type": "forward", "target": format!("127.0.0.1:{}", echo.local_addr().port())},
          "rules": [{"masks": {"all": [{"path": "list.json"}, {"any_destination": true}]}, "action": "block"},
@@ -428,9 +423,6 @@ async fn inline_sources_reload_and_missing_nested_sources_recover() {
          }}]}
     ]);
     std::fs::write(&config_path, config.to_string()).unwrap();
-    drop(listener);
-    drop(nested_listener);
-    drop(client_listener);
     let mut process = Process::start(&config_path, &[]);
     process.wait_for("Servers ready").await;
     roundtrip(&mut TcpStream::connect(address).await.unwrap()).await;

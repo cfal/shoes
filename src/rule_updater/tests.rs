@@ -1511,9 +1511,10 @@ async fn future_mtime_is_not_freshness_and_offline_fetch_preserves_bytes() {
         .set_modified(SystemTime::now() + Duration::from_secs(86400))
         .unwrap();
     let original = std::fs::metadata(&path).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let offline = format!("http://{}/?QUERY_SECRET", listener.local_addr().unwrap());
-    drop(listener);
+    let offline = format!(
+        "http://{}/?QUERY_SECRET",
+        shoes_test_support::free_address()
+    );
     assert!(
         update(&source(&offline, &path), Limits::default())
             .await
@@ -3004,9 +3005,7 @@ async fn first_download_proxy_retains_bootstrap_address_fallback() {
         let path = dir.path().join("rules.json");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let refused = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let refused_address = refused.local_addr().unwrap();
-        drop(refused);
+        let refused_address = shoes_test_support::free_address();
         let mut dns = DnsRegistry::new();
         dns.register(
             "bootstrap".into(),

@@ -34,8 +34,8 @@ impl Tasks {
 }
 
 pub(super) async fn echo() -> (u16, Tasks) {
-    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let port = shoes_test_support::free_port();
+    let listener = TcpListener::bind(("0.0.0.0", port)).await.unwrap();
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
         loop {
@@ -126,7 +126,7 @@ async fn legacy_and_native_address_forms_and_empty_udp_responses() {
             payload.to_vec()
         }
     };
-    let udp = start_udp_response_server("0.0.0.0", 0, udp_response)
+    let udp = start_udp_response_server("0.0.0.0", shoes_test_support::free_port(), udp_response)
         .await
         .unwrap();
     let (tcp_port, mut target) = echo().await;
@@ -146,12 +146,7 @@ async fn legacy_and_native_address_forms_and_empty_udp_responses() {
     for (native, vision) in [(false, false), (true, false), (true, true)] {
         let (encryption, decryption) = fixture_settings("random", true, &[32]);
         let client = ClientEncryption::new(&encryption).unwrap();
-        let port = TcpListener::bind("0.0.0.0:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = shoes_test_support::free_port();
         let config = compiled_server(json!({
             "address":format!("0.0.0.0:{port}"),
             "protocol":{"type":"vless","user_id":UUID,"udp_enabled":true,
@@ -341,12 +336,7 @@ async fn h2mux_multiplexes_concurrent_streams_over_one_encrypted_connection() {
             false,
         )
         .unwrap();
-        let port = TcpListener::bind("0.0.0.0:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = shoes_test_support::free_port();
         let config = compiled_server(json!({
             "address": format!("0.0.0.0:{port}"),
             "protocol": {"type": "vless", "user_id": UUID, "decryption": decryption},
@@ -418,9 +408,7 @@ async fn raw_quic_bind_addresses_share_tickets_and_capacity() {
     let (encryption, decryption) = fixture_settings("random", true, &[32]);
     let client = ClientEncryption::new(&encryption).unwrap();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    let port = socket.local_addr().unwrap().port();
-    drop(socket);
+    let port = shoes_test_support::free_port();
     let config = compiled_server(json!({
         "addresses": [format!("127.0.0.1:{port}"), format!("127.0.0.2:{port}")],
         "transport": "quic",
@@ -497,12 +485,7 @@ async fn encrypted_xudp_control_empty_and_multiple_sessions_and_udp_flow_rejecti
     };
     let (encryption, decryption) = fixture_settings("random", true, &[64]);
     let client = ClientEncryption::new(&encryption).unwrap();
-    let port = TcpListener::bind("0.0.0.0:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = shoes_test_support::free_port();
     let config = compiled_server(json!({
         "address": format!("0.0.0.0:{port}"),
         "protocol": {"type": "vless", "user_id": UUID, "decryption": decryption, "vision": true},

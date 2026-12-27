@@ -1,13 +1,72 @@
 //! Port allocation and readiness helper for tests
 //!
-//! Provides centralized port allocation with tracking and synchronization.
-//! All tests should use PortHelper instead of directly allocating ports.
+//! Tests that start a server on a port of their own get it from here, instead of binding port 0 and
+//! releasing it: the system can give a released port to somebody else before the server starts.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
+use std::collections::VecDeque;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
+use std::ops::Range;
+use std::sync::{Mutex, PoisonError};
 use tokio::net::TcpStream;
 use tokio::time::{Duration, Instant, sleep, timeout};
 
-/// Helper for allocating random ports and waiting for them to be ready.
+/// Lies below the ports that Linux, macOS and Windows assign themselves, so that neither a bind to
+/// port 0 nor an outgoing connection takes one of these.
+const PORTS: Range<u16> = 10_000..32_768;
+const BLOCK_SIZE: usize = 64;
+
+/// Returns a port for a server that starts later. Nothing uses it yet, neither TCP nor UDP, and it
+/// is never returned again, not even to a test process that runs at the same time.
+pub fn free_port() -> u16 {
+    static CLAIMED: Mutex<(Vec<TcpListener>, VecDeque<u16>)> =
+        Mutex::new((Vec::new(), VecDeque::new()));
+    let mut claimed = CLAIMED.lock().unwrap_or_else(PoisonError::into_inner);
+    let (claims, ports) = &mut *claimed;
+    loop {
+        if let Some(port) = ports.pop_front() {
+            return port;
+        }
+        let (claim, block) = claim_block();
+        claims.push(claim);
+        // A process that another test starts right now inherits the sockets of a check until its
+        // exec. Checking the whole block first gives it time for that, but no guarantee.
+        ports.extend(block.filter(|port| is_free(*port)));
+    }
+}
+
+/// Returns 127.0.0.1 with a port from [`free_port`].
+pub fn free_address() -> SocketAddr {
+    (Ipv4Addr::LOCALHOST, free_port()).into()
+}
+
+/// Claims a block of ports for this process. Listening on the first one keeps other processes away
+/// from the block, and ends with the process.
+fn claim_block() -> (TcpListener, Range<u16>) {
+    let mut starts: Vec<_> = PORTS.step_by(BLOCK_SIZE).collect();
+    // Another process may have just released a block, with connections still closing.
+    let middle = rand::random_range(0..starts.len());
+    starts.rotate_left(middle);
+    starts
+        .into_iter()
+        .find_map(|start| {
+            let claim = TcpListener::bind((Ipv4Addr::LOCALHOST, start)).ok()?;
+            Some((claim, start + 1..(start + BLOCK_SIZE as u16).min(PORTS.end)))
+        })
+        .expect("all test ports are taken")
+}
+
+fn is_free(port: u16) -> bool {
+    // macOS and Windows allow a server on all addresses beside one on a loopback address.
+    let ipv4 = [Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST].map(IpAddr::from);
+    let ipv6 = [Ipv6Addr::UNSPECIFIED, Ipv6Addr::LOCALHOST].map(IpAddr::from);
+    let has_ipv6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_ok();
+    // Windows reserves ports for each protocol and address family, and denies access to them.
+    ipv4.into_iter()
+        .chain(ipv6.into_iter().filter(|_| has_ipv6))
+        .all(|ip| TcpListener::bind((ip, port)).is_ok() && UdpSocket::bind((ip, port)).is_ok())
+}
+
+/// Helper for allocating ports and waiting for them to be ready.
 /// Tracks all listener ports so we can wait for them to be ready before tests run.
 #[derive(Default)]
 pub struct PortHelper {
@@ -20,30 +79,19 @@ impl PortHelper {
         Self::default()
     }
 
-    /// Get a random available address (IP, port) for a listening server.
-    /// Returns (IP as String, port) where IP is in range 127.0.0.1-127.0.0.255.
+    /// Get an available address (IP, port) for a listening server, on a random loopback IP.
     /// This address will be tracked and waited for in wait_for_all_ports().
     pub fn get_listener_port(&mut self) -> (String, u16) {
-        let (ip, port) = get_random_addr();
-        self.listener_addrs
-            .push(format!("{ip}:{port}").parse().unwrap());
-        (ip, port)
+        self.track(random_loopback_ip().into())
     }
 
-    /// Get a random available address for a client/connector.
-    /// This address will NOT be tracked (clients don't listen).
+    /// Get an available address on a random loopback IP that will NOT be tracked, because the
+    /// tracked ones must accept TCP connections. Use this for UDP servers, including QUIC.
     pub fn get_port(&mut self) -> (String, u16) {
-        get_random_addr()
+        (random_loopback_ip().to_string(), free_port())
     }
 
-    /// Get a random available address for a QUIC/UDP listener.
-    /// This address will NOT be tracked for TCP readiness checks since QUIC uses UDP.
-    /// Use this for Hysteria2, TUIC, and other QUIC-based servers.
-    pub fn get_quic_listener_port(&mut self) -> (String, u16) {
-        get_random_udp_addr()
-    }
-
-    /// Get a random available port on 127.0.0.1 for a listening server.
+    /// Get an available port on 127.0.0.1 for a listening server.
     ///
     /// IMPORTANT: This is required for tests using libcronet (sing-box naive outbound).
     /// libcronet rejects connections to non-127.0.0.1 loopback addresses (e.g., 127.x.y.z)
@@ -52,33 +100,17 @@ impl PortHelper {
     ///
     /// Returns ("127.0.0.1", port).
     pub fn get_localhost_listener_port(&mut self) -> (String, u16) {
-        loop {
-            let listener =
-                TcpListener::bind("127.0.0.1:0").expect("failed to allocate a localhost test port");
-            let address = listener
-                .local_addr()
-                .expect("failed to read allocated localhost test port");
-            // Released reservations can be reissued before the fixture starts its listeners.
-            if self
-                .listener_addrs
-                .iter()
-                .any(|pending| pending.port() == address.port())
-            {
-                continue;
-            }
-            self.listener_addrs.push(address);
-            return (address.ip().to_string(), address.port());
-        }
+        self.track(Ipv4Addr::LOCALHOST.into())
     }
 
     pub fn get_ipv6_listener_port(&mut self) -> (String, u16) {
-        let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0))
-            .expect("failed to allocate an IPv6 test port");
-        let address = listener
-            .local_addr()
-            .expect("failed to read the allocated IPv6 test port");
-        self.listener_addrs.push(address);
-        (address.ip().to_string(), address.port())
+        self.track(Ipv6Addr::LOCALHOST.into())
+    }
+
+    fn track(&mut self, ip: IpAddr) -> (String, u16) {
+        let port = free_port();
+        self.listener_addrs.push((ip, port).into());
+        (ip.to_string(), port)
     }
 
     /// Wait for all tracked listener addresses to be ready for connections.
@@ -103,43 +135,10 @@ impl PortHelper {
     }
 }
 
-/// Get a random available address (IP, port) by generating random IP in 127.0.0.1-255 range
-/// and random port. This dramatically reduces collision probability in parallel test execution
-/// by expanding the address space.
-fn get_random_addr() -> (String, u16) {
-    use rand::RngExt;
-    let mut rng = rand::rng();
-
-    for _ in 0..10 {
-        // Generate random IP in 127.0.0.1-255 range
-        let ip_suffix1: u8 = rng.random_range(0..=255);
-        let ip_suffix2: u8 = rng.random_range(0..=255);
-        let ip_suffix3: u8 = rng.random_range(1..=255);
-        let ip = Ipv4Addr::new(127, ip_suffix1, ip_suffix2, ip_suffix3);
-        if ip == Ipv4Addr::LOCALHOST {
-            // don't use localhost since it might be used up
-            continue;
-        }
-
-        if let Ok(listener) = TcpListener::bind((ip, 0)) {
-            let port = listener.local_addr().unwrap().port();
-            if UdpSocket::bind((ip, port)).is_ok() {
-                return (ip.to_string(), port);
-            }
-        }
-    }
-
-    unreachable!();
-}
-
-fn get_random_udp_addr() -> (String, u16) {
-    let (ip, _) = get_random_addr();
-    let socket = UdpSocket::bind(format!("{ip}:0")).expect("failed to allocate a UDP test port");
-    let port = socket
-        .local_addr()
-        .expect("failed to read allocated UDP test port")
-        .port();
-    (ip, port)
+/// Returns an address other than 127.0.0.1, so that tests notice when a server ignores it.
+fn random_loopback_ip() -> Ipv4Addr {
+    let [a, b, c] = rand::random();
+    Ipv4Addr::new(127, a, b, c.clamp(2, 254))
 }
 
 /// Wait for an address (IP, port) to be ready for connections by attempting TCP connections.
@@ -175,13 +174,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pending_localhost_listeners_have_distinct_ports() {
-        let mut helper = PortHelper::new();
-        let ports: std::collections::HashSet<_> = (0..128)
-            .map(|_| helper.get_localhost_listener_port().1)
+    fn ports_are_distinct_and_outside_the_assigned_range() {
+        let mut ports = PortHelper::new();
+        let ports: std::collections::HashSet<_> = (0..4 * BLOCK_SIZE)
+            .map(|_| ports.get_localhost_listener_port().1)
             .collect();
-        assert_eq!(ports.len(), 128);
-        assert_eq!(helper.listener_addrs.len(), 128);
+        assert_eq!(ports.len(), 4 * BLOCK_SIZE);
+        assert!(ports.iter().all(|port| PORTS.contains(port)));
+    }
+
+    #[test]
+    fn processes_never_share_a_block() {
+        // Claims stay with a process, so these stand for as many processes.
+        let claims: Vec<_> = (0..32).map(|_| claim_block()).collect();
+        let starts: std::collections::HashSet<_> =
+            claims.iter().map(|claim| claim.1.start).collect();
+        assert_eq!(starts.len(), claims.len());
+    }
+
+    #[test]
+    fn a_port_in_use_by_any_server_is_not_free() {
+        let port = free_port();
+        assert!(is_free(port));
+        for ip in ["127.0.0.1", "0.0.0.0"] {
+            let tcp = TcpListener::bind((ip, port)).unwrap();
+            assert!(!is_free(port), "TCP on {ip}");
+            drop(tcp);
+            let udp = UdpSocket::bind((ip, port)).unwrap();
+            assert!(!is_free(port), "UDP on {ip}");
+            drop(udp);
+        }
+        if let Ok(tcp) = TcpListener::bind(("::1", port)) {
+            assert!(!is_free(port), "TCP on ::1");
+            drop(tcp);
+            let _udp = UdpSocket::bind(("::1", port)).unwrap();
+            assert!(!is_free(port), "UDP on ::1");
+        }
     }
 
     #[tokio::test]

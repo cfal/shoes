@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use shoes_test_support::{
     HANG_LIMIT,
     curl::{CurlOptions, run_curl},
+    free_port,
     process::ProcessGuard,
     test_servers::start_local_http_server,
 };
@@ -96,15 +97,6 @@ async fn start_peer(xray: bool, port: u16, config: Value) -> Peer {
         )
     });
     peer
-}
-
-async fn free_port() -> u16 {
-    TcpListener::bind("0.0.0.0:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 async fn start_target(hybrid: bool, padded: bool) -> (u16, TaskGuard) {
@@ -438,7 +430,7 @@ async fn run_case(case: Case) {
     let (target_port, _target) = start_target(case.hybrid, case.padded).await;
     let (target_port, target_captured, _target_tap) = start_tap(target_port).await;
     let app = start_local_http_server("0.0.0.0", 0).await.unwrap();
-    let server_port = free_port().await;
+    let server_port = free_port();
     let server_config = case.server_config(
         server_port,
         target_port,
@@ -447,7 +439,7 @@ async fn run_case(case: Case) {
     );
     let _server = start_peer(case.server_xray, server_port, server_config).await;
     let (tap_port, captured, _tap) = start_tap(server_port).await;
-    let client_port = free_port().await;
+    let client_port = free_port();
     let client_config = case.client_config(client_port, tap_port, &public, &verify_key);
     let Case {
         server_xray,

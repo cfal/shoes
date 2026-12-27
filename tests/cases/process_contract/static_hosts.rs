@@ -1,9 +1,10 @@
-use crate::{Process, available_address};
+use crate::Process;
 use hickory_resolver::proto::{
     op::{Message, Query, ResponseCode},
     rr::{Name, RData, RecordType},
 };
 use serde_json::json;
+use shoes_test_support::free_address;
 use shoes_test_support::socks5::Socks5UdpAssociation;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -55,8 +56,8 @@ async fn static_hosts_preserve_proxy_sni_credentials_and_remote_destination_reso
         let trap = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let dns = format!("udp://127.0.0.1:{}", trap.local_addr().unwrap().port());
         let target = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let front = available_address();
-        let proxy = available_address();
+        let front = free_address();
+        let proxy = free_address();
         let config = json!([
             {"address": format!("0.0.0.0:{}", front.port()),
              "protocol": {"type": "forward", "target": format!("destination.invalid:{}", target.local_addr().unwrap().port())},
@@ -101,7 +102,7 @@ async fn static_hosts_drive_ip_routing_without_upstream_queries() {
         let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
             .await.unwrap();
         let trap = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
-        let front = available_address();
+        let front = free_address();
         let mut config = json!([
             {"address": format!("0.0.0.0:{}", front.port()),
              "protocol": {"type": "forward", "target": "destination.invalid:443"},
@@ -158,7 +159,7 @@ async fn static_hosts_dns_reload_replaces_answers_and_rejects_invalid_candidates
     tokio::time::timeout(Duration::from_secs(30), async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
-        let port = available_address().port();
+        let port = shoes_test_support::free_port();
         let trap = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let mut config = json!([
             {"dns_group": "shared", "dns_servers": format!("udp://127.0.0.1:{}", trap.local_addr().unwrap().port()),

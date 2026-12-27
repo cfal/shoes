@@ -442,8 +442,8 @@ mod tests {
     #[tokio::test]
     async fn http_bind_errors_identify_source_and_address_and_preserve_kind() {
         let directory = tempfile::tempdir().unwrap();
-        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = reserved.local_addr().unwrap();
+        let address = shoes_test_support::free_address();
+        let occupied = TcpListener::bind(address).await.unwrap();
         let mut validated = crate::config::create_server_configs(serde_yaml::from_str(&format!(
             "- certificate_source: managed\n  type: acme\n  domains: [proxy.test]\n  directory_url: http://127.0.0.1:9/directory\n  state_dir: '{}'\n  challenge: {{type: http01, listen: ['{address}']}}\n", directory.path().join("state").display()
         )).unwrap()).unwrap();
@@ -469,7 +469,7 @@ mod tests {
                 .to_string()
                 .contains(&format!("managed HTTP-01 bind at {address}"))
         );
-        drop(reserved);
+        drop(occupied);
         registry.bind_pending().await.unwrap();
         registry.shutdown().await;
     }
@@ -509,9 +509,7 @@ mod tests {
 
         tokio::time::timeout(HANG_LIMIT, async {
             let directory = tempfile::tempdir().unwrap();
-            let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = reserved.local_addr().unwrap();
-            drop(reserved);
+            let address = shoes_test_support::free_address();
             let configs = serde_json::json!([{
                 "certificate_source": "managed", "type": "acme", "domains": ["proxy.test"],
                 "directory_url": "http://127.0.0.1:9/directory", "state_dir": directory.path().join("state"),
@@ -666,9 +664,7 @@ mod tests {
         let ca_path = directory.path().join("ca.crt");
         let first = rcgen::generate_simple_self_signed(vec!["ca.test".into()]).unwrap();
         std::fs::write(&ca_path, first.cert.pem()).unwrap();
-        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = reserved.local_addr().unwrap();
-        drop(reserved);
+        let address = shoes_test_support::free_address();
         let make = || {
             crate::config::create_server_configs(serde_yaml::from_value(serde_yaml::to_value(
                 serde_json::json!([{
@@ -707,9 +703,7 @@ mod tests {
     async fn acme_preparation_rollback_and_storage_handoff() {
         tokio::time::timeout(HANG_LIMIT, async {
             let directory = tempfile::tempdir().unwrap();
-            let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = reserved.local_addr().unwrap();
-            drop(reserved);
+            let address = shoes_test_support::free_address();
             let make = |contacts: &str, state: &str| {
                 crate::config::create_server_configs(
                     serde_yaml::from_str(&format!(

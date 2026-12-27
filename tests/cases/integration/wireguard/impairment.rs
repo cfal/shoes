@@ -51,8 +51,7 @@ async fn impair(
 #[tokio::test]
 async fn loss_reordering_and_outer_roaming_preserve_existing_tcp_and_udp_flows() -> io::Result<()> {
     timeout(Duration::from_secs(90), async {
-        let reservation = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let port = reservation.local_addr()?.port();
+        let port = shoes_test_support::free_port();
         let server = SocketAddr::from(([127, 0, 0, 1], port));
         let front = UdpSocket::bind("0.0.0.0:0").await?;
         let relay = front.local_addr()?;
@@ -94,7 +93,6 @@ async fn loss_reordering_and_outer_roaming_preserve_existing_tcp_and_udp_flows()
         let _relay = tokio_util::task::AbortOnDropHandle::new(relay_task);
         let mut ports = PortHelper::new();
         let (_, entry) = ports.get_localhost_listener_port();
-        drop(reservation);
         let _server = start(&json!([config::server(port)]))?;
         let _client = start(&json!([config::client(relay.port()), config::socks(entry)]))?;
         ports.wait_for_all_ports().await?;

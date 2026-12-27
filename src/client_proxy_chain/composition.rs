@@ -1048,10 +1048,10 @@ mod tests {
                     assert!(group.due_members(start).is_some());
                     assert!(group.due_members(due).is_none());
                 }
-                let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-                let target: ResolvedLocation = crate::address::NetLocation::from_ip_addr(
-                    "127.0.0.1".parse().unwrap(), listener.local_addr().unwrap().port(),
-                ).into();
+                let address = shoes_test_support::free_address();
+                let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+                let target: ResolvedLocation =
+                    crate::address::NetLocation::from_ip_addr(address.ip(), address.port()).into();
                 let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
                 if activity == "carrier" {
                     chain.record_carrier_demand();

@@ -11,8 +11,8 @@ use std::{
 
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde_json::{Value, json};
-use shoes_test_support::HANG_LIMIT;
 use shoes_test_support::process::ProcessGuard;
+use shoes_test_support::{HANG_LIMIT, free_port};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{
@@ -132,19 +132,13 @@ async fn start_options(
     binary: PathBuf,
     go_debug: Option<&str>,
 ) -> Peer {
-    let port_reservation = match take_port_reservation(port) {
-        Some(reservation) => reservation,
-        None => reserve_peer_port(port)
-            .await
-            .unwrap_or_else(|error| panic!("reserve peer port {port}: {error}")),
-    };
     // Mihomo opens listeners before its tunnel becomes Running. A separate
     // direct route probes readiness without warming any native ticket cache.
     let mut readiness = if kind == Kind::Mihomo {
         let (target, _, task) = echo().await;
         let socks = match config["socks-port"].as_u64() {
             Some(port) => port as u16,
-            None => free_port().await,
+            None => free_port(),
         };
         config["socks-port"] = json!(socks);
         config["allow-lan"] = json!(true);
@@ -157,9 +151,6 @@ async fn start_options(
     } else {
         None
     };
-    let socks_reservation = readiness
-        .as_ref()
-        .and_then(|(socks, _, _)| take_port_reservation(*socks));
     let directory = tempfile::Builder::new()
         .prefix("vless-peer-")
         .tempdir_in(std::env::var_os("HOME").unwrap())
@@ -189,8 +180,6 @@ async fn start_options(
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
         .stderr(log);
-    // Keep readiness listeners from claiming peer ports before the child starts.
-    drop((port_reservation, socks_reservation));
     let child = command.spawn().unwrap();
     let mut peer = Peer {
         process: ProcessGuard::new(child, format!("vless-{kind:?}")),
@@ -229,92 +218,6 @@ async fn start_options(
         task.stop().await;
     }
     peer
-}
-
-type PortReservation = (std::net::TcpListener, std::net::UdpSocket);
-
-struct PeerPort {
-    port: u16,
-    reservation: Option<PortReservation>,
-}
-
-static PEER_PORTS: Mutex<Vec<PeerPort>> = Mutex::new(Vec::new());
-
-async fn reserve_peer_port(port: u16) -> io::Result<PortReservation> {
-    let tcp = TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).await?;
-    let port = tcp.local_addr()?.port();
-    // SOCKS and QUIC peers also bind UDP on this port.
-    let udp = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).await?;
-    Ok((tcp.into_std()?, udp.into_std()?))
-}
-
-fn take_port_reservation(port: u16) -> Option<PortReservation> {
-    PEER_PORTS
-        .lock()
-        .unwrap()
-        .iter_mut()
-        .find(|allocated| allocated.port == port)
-        .and_then(|allocated| allocated.reservation.take())
-}
-
-async fn free_port() -> u16 {
-    for _ in 0..100 {
-        match reserve_peer_port(0).await {
-            Ok(reservation) => {
-                let port = reservation.0.local_addr().unwrap().port();
-                let mut allocated = PEER_PORTS.lock().unwrap();
-                if allocated.iter().any(|allocated| allocated.port == port) {
-                    continue;
-                }
-                allocated.push(PeerPort {
-                    port,
-                    reservation: Some(reservation),
-                });
-                return port;
-            }
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
-            Err(error) => panic!("reserve peer port: {error}"),
-        }
-    }
-    panic!("could not find a free TCP/UDP port");
-}
-
-#[tokio::test]
-async fn allocated_peer_ports_are_not_reused_after_reservations_are_released() {
-    let mut ports = std::collections::HashSet::new();
-    for _ in 0..512 {
-        let port = free_port().await;
-        assert!(ports.insert(port));
-        drop(take_port_reservation(port).unwrap());
-    }
-}
-
-#[tokio::test]
-async fn allocated_peer_ports_stay_reserved_during_readiness_setup() {
-    let port = free_port().await;
-    let other_port = free_port().await;
-    let (target, _, mut task) = echo().await;
-    assert_ne!(port, target);
-    assert_ne!(other_port, target);
-    let address = (std::net::Ipv4Addr::UNSPECIFIED, port);
-    assert_eq!(
-        std::net::TcpListener::bind(address).unwrap_err().kind(),
-        io::ErrorKind::AddrInUse
-    );
-    assert_eq!(
-        std::net::UdpSocket::bind(address).unwrap_err().kind(),
-        io::ErrorKind::AddrInUse
-    );
-    drop(take_port_reservation(port).unwrap());
-    let _peer = reserve_peer_port(port).await.unwrap();
-    assert_eq!(
-        std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, other_port))
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::AddrInUse
-    );
-    drop(take_port_reservation(other_port).unwrap());
-    task.stop().await;
 }
 
 fn credentials(mode: &str, auth: &[&str]) -> (String, String, usize) {
@@ -556,7 +459,7 @@ async fn run_case(peer: Kind, peer_client: bool, mode: &str, auth: &[&str], visi
     let (encryption, decryption, fresh_min) = credentials(mode, auth);
     let (server_kind, client_kind) = peer_roles(peer, peer_client);
     let (target, connections, mut target_task) = echo().await;
-    let server_port = free_port().await;
+    let server_port = free_port();
     let server = start(
         server_kind,
         server_port,
@@ -564,7 +467,7 @@ async fn run_case(peer: Kind, peer_client: bool, mode: &str, auth: &[&str], visi
     )
     .await;
     let (tap_port, captures, mut tap_task) = tap(server_port).await;
-    let client_port = free_port().await;
+    let client_port = free_port();
     let client = start(
         client_kind,
         client_port,
@@ -630,14 +533,14 @@ async fn default_and_gapped_padding_preserve_payloads() {
                 );
                 let (server_kind, client_kind) = peer_roles(peer, peer_client);
                 let (target, connections, mut target_task) = echo().await;
-                let server_port = free_port().await;
+                let server_port = free_port();
                 let server = start(
                     server_kind,
                     server_port,
                     server_config(server_kind, server_port, &decryption, true),
                 )
                 .await;
-                let client_port = free_port().await;
+                let client_port = free_port();
                 let client = start(
                     client_kind,
                     client_port,
@@ -1006,7 +909,7 @@ async fn direct_case(peer: Kind, peer_client: bool, transport: Transport, mode: 
     let (target, connector, mut target_task) = tls_echo(tls12, transport).await;
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
-    let server_port = free_port().await;
+    let server_port = free_port();
     let server = start(
         server_kind,
         server_port,
@@ -1022,7 +925,7 @@ async fn direct_case(peer: Kind, peer_client: bool, transport: Transport, mode: 
     )
     .await;
     let (tap_port, captures, mut tap_task) = tap(server_port).await;
-    let client_port = free_port().await;
+    let client_port = free_port();
     let client = start(
         client_kind,
         client_port,
@@ -1122,13 +1025,13 @@ async fn peer_clients_recover_after_ticket_capacity_and_server_restart() {
         for mode in ["native", "random"] {
             let (encryption, decryption, fresh_min) = credentials(mode, &["x25519"]);
             let (target, connections, mut target_task) = echo().await;
-            let server_port = free_port().await;
+            let server_port = free_port();
             let mut config = server_config(Kind::Shoes, server_port, &decryption, false);
             config[0]["protocol"]["encryption_limits"] =
                 json!({"max_sessions": 100, "max_replays": 100, "max_replays_per_session": 1});
             let mut server = start(Kind::Shoes, server_port, config.clone()).await;
             let (tap_port, captures, mut tap_task) = tap(server_port).await;
-            let client_port = free_port().await;
+            let client_port = free_port();
             let client = start(
                 peer,
                 client_port,
@@ -1188,7 +1091,7 @@ async fn fresh_only_and_zero_lifetime_never_resume() {
                 }
                 let (server_kind, client_kind) = peer_roles(peer, peer_client);
                 let (target, _, mut target_task) = echo().await;
-                let server_port = free_port().await;
+                let server_port = free_port();
                 let server = start(
                     server_kind,
                     server_port,
@@ -1196,7 +1099,7 @@ async fn fresh_only_and_zero_lifetime_never_resume() {
                 )
                 .await;
                 let (tap_port, captures, mut tap_task) = tap(server_port).await;
-                let client_port = free_port().await;
+                let client_port = free_port();
                 let client = start(
                     client_kind,
                     client_port,
@@ -1226,7 +1129,7 @@ async fn native_h2mux_preserves_concurrent_connections() {
     for mode in ["native", "xorpub", "random"] {
         let (encryption, decryption, _) = credentials(mode, &["mlkem768"]);
         let (target, connections, mut target_task) = echo().await;
-        let server_port = free_port().await;
+        let server_port = free_port();
         let server = start(
             Kind::Shoes,
             server_port,
@@ -1234,7 +1137,7 @@ async fn native_h2mux_preserves_concurrent_connections() {
         )
         .await;
         let (tap_port, captures, mut tap_task) = tap(server_port).await;
-        let client_port = free_port().await;
+        let client_port = free_port();
         let mut config = client_config(Kind::Shoes, client_port, tap_port, &encryption, false);
         config[0]["rules"][0]["client_chain"]["protocol"]["h2mux"] = json!({"padding": true});
         let client = start(Kind::Shoes, client_port, config).await;
@@ -1269,14 +1172,14 @@ async fn wrong_uuid_and_key_order_have_no_destination_side_effects() {
                 let (encryption, decryption, _) = credentials("native", &["x25519", "x25519"]);
                 let (server_kind, client_kind) = peer_roles(peer, peer_client);
                 let (target, connections, mut target_task) = echo().await;
-                let server_port = free_port().await;
+                let server_port = free_port();
                 let server = start(
                     server_kind,
                     server_port,
                     server_config(server_kind, server_port, &decryption, false),
                 )
                 .await;
-                let client_port = free_port().await;
+                let client_port = free_port();
                 let mut config =
                     client_config(client_kind, client_port, server_port, &encryption, false);
                 if wrong_uuid {
@@ -1333,14 +1236,14 @@ async fn encrypted_command_two_and_xudp_roundtrip_multiple_destinations() {
                 let b = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"")
                     .await
                     .unwrap();
-                let server_port = free_port().await;
+                let server_port = free_port();
                 let server = start(
                     server_kind,
                     server_port,
                     server_config(server_kind, server_port, &decryption, vision),
                 )
                 .await;
-                let client_port = free_port().await;
+                let client_port = free_port();
                 let mut config =
                     client_config(client_kind, client_port, server_port, &encryption, vision);
                 if client_kind == Kind::Mihomo {

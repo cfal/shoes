@@ -292,9 +292,7 @@ async fn idle_routes_are_evicted_and_failed_dials_do_not_fill_the_pool() {
             opens: AtomicUsize::new(0),
         })
     };
-    let unavailable = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let bad_address = ([127, 0, 0, 1], unavailable.local_addr().unwrap().port()).into();
-    drop(unavailable);
+    let bad_address = shoes_test_support::free_address();
     assert!(client.open(dial(99, bad_address)).await.is_err());
     tokio::time::timeout(HANG_LIMIT, async {
         for key in 0..6 {

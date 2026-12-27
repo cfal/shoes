@@ -22,12 +22,8 @@ fn managed_sources_release_listeners_and_storage_on_stop_and_rollback() {
         tokio::time::timeout(HANG_LIMIT, async {
             let directory = tempfile::tempdir().unwrap();
             let (_wire, tun) = UnixDatagram::pair().unwrap();
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let proxy = listener.local_addr().unwrap();
-            let challenge = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap();
+            let [proxy, challenge] = [(); 2].map(|_| shoes_test_support::free_address());
+            let listener = std::net::TcpListener::bind(proxy).unwrap();
             let config = serde_json::to_string(&serde_json::json!([
                 {"certificate_source":"managed", "type":"acme", "domains":["proxy.test"],
                     "directory_url":"http://127.0.0.1:9/directory", "state_dir":directory.path().join("state"),
@@ -95,9 +91,7 @@ fn file_watches_rotate_embedded_tls_without_restarting_the_instance() {
             std::fs::write(&cert_path, first.cert.pem()).unwrap();
             std::fs::write(&key_path, first.signing_key.serialize_pem()).unwrap();
             let (_wire, tun) = UnixDatagram::pair().unwrap();
-            let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = reserved.local_addr().unwrap();
-            drop(reserved);
+            let address = shoes_test_support::free_address();
             let config = serde_json::to_string(&serde_json::json!([
                 {"certificate_source":"shared", "type":"files", "cert":cert_path, "key":key_path},
                 {"device_fd":tun.as_raw_fd(), "packet_information":false, "rules":["block-all"]},

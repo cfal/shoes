@@ -1,5 +1,6 @@
 use super::*;
 use shoes_test_support::HANG_LIMIT;
+use shoes_test_support::free_address;
 
 #[test]
 fn file_logging_check_drains_without_enabling_stderr_or_leaking_credentials() {
@@ -32,7 +33,7 @@ async fn file_logging_flushes_both_sinks_on_sigterm() {
     let config = directory.path().join("config.yaml");
     let first = directory.path().join("first.log");
     let second = directory.path().join("second.log");
-    let address = available_address();
+    let address = free_address();
     std::fs::write(
         &config,
         format!("- address: {address}\n  protocol:\n    type: socks\n"),

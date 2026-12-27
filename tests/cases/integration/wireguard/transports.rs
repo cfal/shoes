@@ -10,8 +10,7 @@ async fn named_outer_chains_carry_wireguard_over_each_supported_stream_protocol(
     tokio::time::timeout(Duration::from_secs(90), async {
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         for mode in ["tls-vless", "vmess", "shadowsocks", "tls-anytls"] {
-            let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
-            let port = reservation.local_addr()?.port();
+            let port = shoes_test_support::free_port();
             let mut ports = PortHelper::new();
             let (_, entry) = ports.get_localhost_listener_port();
             let (_, outer) = ports.get_localhost_listener_port();
@@ -38,7 +37,6 @@ async fn named_outer_chains_carry_wireguard_over_each_supported_stream_protocol(
                 {"address": format!("0.0.0.0:{outer}"), "protocol": server_protocol,
                  "rules": [{"masks": "192.0.2.200/32", "action": "allow", "override_address": "127.0.0.1:0"}]},
             ]);
-            drop(reservation);
             let _server = start(&server)?;
             let _client = start(&json!([
                 {"client_group": "outer", "client_chains": [{"address": format!("127.0.0.1:{outer}"), "protocol": client_protocol}]},
@@ -56,10 +54,7 @@ async fn named_outer_chains_carry_wireguard_over_each_supported_stream_protocol(
 #[tokio::test]
 async fn nested_endpoints_start_in_dependency_order_in_a_real_process() -> io::Result<()> {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let carrier_socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
-        let inner_socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
-        let carrier_port = carrier_socket.local_addr()?.port();
-        let inner_port = inner_socket.local_addr()?.port();
+        let [carrier_port, inner_port] = [(); 2].map(|_| shoes_test_support::free_port());
         let mut ports = PortHelper::new();
         let (_, entry) = ports.get_localhost_listener_port();
         let mut carrier = config::client(carrier_port);
@@ -68,7 +63,6 @@ async fn nested_endpoints_start_in_dependency_order_in_a_real_process() -> io::R
         inner["client_chains"][0]["protocol"]["mtu"] = json!(1280);
         inner["client_chains"][0]["address"] = json!(format!("198.18.0.1:{inner_port}"));
         inner["client_chains"][0]["protocol"]["peer_client_chain"] = json!("carrier");
-        drop((carrier_socket, inner_socket));
         let _carrier = start(&json!([config::server(carrier_port)]))?;
         let _inner = start(&json!([config::server(inner_port)]))?;
         let _client = start(&json!([inner, config::socks(entry), carrier]))?;
@@ -90,14 +84,11 @@ async fn outer_pool_reconnects_through_an_alternate_member_without_restarting_fl
     use super::support::{exchange, udp_echo};
     use shoes_test_support::{socks5::Socks5UdpAssociation, wireguard::connect};
     tokio::time::timeout(Duration::from_secs(90), async {
-        let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
-        let port = reservation.local_addr()?.port();
+        let port = shoes_test_support::free_port();
         let mut ports = PortHelper::new();
         let (_, entry) = ports.get_localhost_listener_port();
         let (_, primary) = ports.get_localhost_listener_port();
-        let backup_socket = tokio::net::TcpSocket::new_v4()?;
-        backup_socket.bind("127.0.0.1:0".parse().unwrap())?;
-        let backup = backup_socket.local_addr()?.port();
+        let backup = shoes_test_support::free_port();
         let proxy = |port| json!([{
             "address": format!("0.0.0.0:{port}"), "protocol": config::vless_protocol(),
             "rules": [{"masks": "192.0.2.200/32", "action": "allow", "override_address": "127.0.0.1:0"}],
@@ -108,7 +99,6 @@ async fn outer_pool_reconnects_through_an_alternate_member_without_restarting_fl
         let group = |name, port| json!({"client_group": name, "client_chains": [{
             "address": format!("127.0.0.1:{port}"), "protocol": config::vless_protocol(),
         }]});
-        drop(reservation);
         let _server = start(&json!([config::server(port)]))?;
         let primary_process = start(&proxy(primary))?;
         let _client = start(&json!([
@@ -121,7 +111,6 @@ async fn outer_pool_reconnects_through_an_alternate_member_without_restarting_fl
         let udp = Socks5UdpAssociation::connect("127.0.0.1", entry).await?;
         udp_echo(&udp, target(false, echo.udp().port()), b"pool").await?;
         drop(primary_process);
-        drop(backup_socket);
         let _backup = start(&proxy(backup))?;
         // An encrypted association is rebuilt, not the inner TCP/UDP connections.
         tokio::time::timeout(Duration::from_secs(45), async {

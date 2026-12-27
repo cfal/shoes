@@ -2581,9 +2581,7 @@ async fn cached_http2_reuse_checks_each_requests_resolver() {
 async fn guarded_direct_resolution_keeps_fallback_candidates() {
     let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     let live = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
-    let closed = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-    let refused = SocketAddr::from(([127, 0, 0, 1], closed.local_addr().unwrap().port()));
-    drop(closed);
+    let refused = shoes_test_support::free_address();
     let target = NetLocation::from_str("probe.invalid:80", None).unwrap();
     let base: Arc<dyn Resolver> = Arc::new(Answers(vec![refused, live]));
     let resolver: Arc<dyn Resolver> = Arc::new(ProbeResolver {

@@ -29,8 +29,8 @@ async fn test_xudp_with_localhost_hostname() -> Result<(), Box<dyn std::error::E
     let (shoes_vless_ip, shoes_vless_port) = port_helper.get_listener_port();
     let (singbox_vless_ip, singbox_vless_port) = port_helper.get_listener_port();
 
-    let echo_v6 = start_udp_echo_server_with_suffix("::1", 0, b" [ECHOED]").await?;
-    let udp_echo_port = echo_v6.local_addr().port();
+    let udp_echo_port = shoes_test_support::free_port();
+    let _echo_v6 = start_udp_echo_server_with_suffix("::1", udp_echo_port, b" [ECHOED]").await?;
     let _echo_v4 =
         start_udp_echo_server_with_suffix("127.0.0.1", udp_echo_port, b" [ECHOED]").await?;
 

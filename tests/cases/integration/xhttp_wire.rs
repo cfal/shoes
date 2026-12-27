@@ -7,7 +7,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use serde_json::json;
 use shoes_test_support::{
-    HANG_LIMIT,
+    HANG_LIMIT, free_port,
     process::ProcessGuard,
     test_fixture::start_shoes_server,
     test_servers::{TestServer, start_tcp_stream_echo_server},
@@ -18,7 +18,7 @@ use tokio::{
     task::JoinSet,
 };
 
-use super::fixture::{POST_BYTES, Result, port};
+use super::fixture::{POST_BYTES, Result};
 
 struct WireServer {
     address: SocketAddr,
@@ -29,8 +29,8 @@ struct WireServer {
 impl WireServer {
     async fn start() -> Result<Self> {
         let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
-        let remote = port();
-        let ready = port();
+        let remote = free_port();
+        let ready = free_port();
         let process = start_shoes_server(&serde_yaml::to_string(&json!([
             {"address":format!("0.0.0.0:{remote}"),"protocol":{"type":"xhttp",
                 "path":"/wire","host":"front.test","mode":"packet-up",

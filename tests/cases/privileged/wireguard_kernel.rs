@@ -355,8 +355,7 @@ async fn run_case(
     let mut ports = PortHelper::new();
     let (_, socks_port) = ports.get_localhost_listener_port();
     let (_, vless_port) = ports.get_localhost_listener_port();
-    let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
-    let shoes_port = reservation.local_addr()?.port();
+    let shoes_port = shoes_test_support::free_port();
     let kernel = KernelPeer::start(shoes_server, mtu, psk, shoes_port)?;
     let mut endpoint = if shoes_server {
         config::server(shoes_port)
@@ -458,7 +457,6 @@ async fn run_case(
     }
     let mut shoes_config = vec![endpoint, socks, vless_server];
     shoes_config.extend(outer_servers);
-    drop(reservation);
     let _shoes = start_shoes_server(&serde_yaml::to_string(&shoes_config).unwrap())?;
     ports.wait_for_all_ports().await?;
     if detour {
@@ -543,8 +541,7 @@ fn kernel_reset_half_open_does_not_capture_the_next_connection() -> io::Result<(
         "wireguard_kernel::kernel_reset_half_open_does_not_capture_the_next_connection",
         async {
             timeout(HANG_LIMIT, async {
-                let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
-                let port = reservation.local_addr()?.port();
+                let port = shoes_test_support::free_port();
                 let kernel = KernelPeer::start(true, 1408, true, port)?;
                 let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
                 let target =
@@ -555,7 +552,6 @@ fn kernel_reset_half_open_does_not_capture_the_next_connection() -> io::Result<(
                 endpoint["protocol"]["resource_limits"] = json!({"max_tcp_connections": 1});
                 let mut socks = config::socks(entry);
                 socks["rules"] = json!("allow-all-direct");
-                drop(reservation);
                 let _shoes =
                     start_shoes_server(&serde_yaml::to_string(&json!([endpoint, socks])).unwrap())?;
                 ports.wait_for_all_ports().await?;

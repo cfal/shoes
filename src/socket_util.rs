@@ -478,10 +478,7 @@ pub(crate) mod tests {
     pub(crate) async fn send_to_closed_port(socket: &tokio::net::UdpSocket) {
         #[cfg(windows)]
         let control = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let closed = std::net::UdpSocket::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let closed = shoes_test_support::free_address();
         socket.send_to(b"probe", closed).await.unwrap();
         #[cfg(windows)]
         wait_for_port_unreachable(control, closed).await;

@@ -31,15 +31,17 @@ async fn ephemeral_tcp_activation_does_not_cache_automatic_ports() {
 
 #[tokio::test]
 async fn tcp_preparation_prebinds_ipv6_loopback_beside_retiring_ipv4_wildcard() {
-    let Ok(reservation) = std::net::TcpListener::bind("[::1]:0") else {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
         return;
-    };
-    let address = reservation.local_addr().unwrap();
+    }
+    let address = SocketAddr::new(
+        std::net::Ipv6Addr::LOCALHOST.into(),
+        shoes_test_support::free_port(),
+    );
     let retiring = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), address.port());
     let config = format!("- address: '{address}'\n  protocol: {{type: http}}\n");
     let configs =
         crate::config::create_server_configs(serde_yaml::from_str(&config).unwrap()).unwrap();
-    drop(reservation);
     let next =
         TcpListeners::prepare(&configs.configs, &TcpListeners::default(), &[retiring]).unwrap();
     assert!(next.sockets.contains_key(&address));
@@ -47,12 +49,10 @@ async fn tcp_preparation_prebinds_ipv6_loopback_beside_retiring_ipv4_wildcard() 
 
 #[tokio::test]
 async fn tcp_preparation_defers_reported_http_overlap_before_binding() {
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reservation.local_addr().unwrap();
+    let address = shoes_test_support::free_address();
     let config = format!("- address: '{address}'\n  protocol: {{type: http}}\n");
     let configs =
         crate::config::create_server_configs(serde_yaml::from_str(&config).unwrap()).unwrap();
-    drop(reservation);
     for retiring in [
         address,
         SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), address.port()),
@@ -94,9 +94,7 @@ async fn tcp_preparation_defers_ipv4_mapped_listener_transitions() {
             ("127.0.0.1", "::ffff:127.0.0.1"),
             ("::ffff:127.0.0.1", "127.0.0.1"),
         ] {
-            let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = reservation.local_addr().unwrap().port();
-            drop(reservation);
+            let port = shoes_test_support::free_port();
             let mut previous = TcpListeners::default();
             let live = previous
                 .bind(SocketAddr::new(old_ip.parse().unwrap(), port))
@@ -1132,9 +1130,7 @@ async fn failure_reply_errors_preserve_cleanup_order() {
 
 #[tokio::test]
 async fn direct_tcp_startup_rejects_duplicate_fixed_but_allows_automatic_ports() {
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
+    let address = shoes_test_support::free_address();
     for port in [address.port(), 0] {
         let address = SocketAddr::new(address.ip(), port);
         let config = format!("- address: ['{address}', '{address}']\n  protocol: {{type: http}}\n");
@@ -1163,8 +1159,7 @@ async fn direct_tcp_startup_rejects_duplicate_fixed_but_allows_automatic_ports()
 
 #[tokio::test]
 async fn tcp_bind_failure_releases_all_prepared_listeners() {
-    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let first_addr = first.local_addr().unwrap();
+    let first_addr = shoes_test_support::free_address();
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let config = format!(
         "- address: ['{first_addr}', '{}']\n  protocol:\n    type: http\n",
@@ -1172,7 +1167,6 @@ async fn tcp_bind_failure_releases_all_prepared_listeners() {
     );
     let configs =
         crate::config::create_server_configs(serde_yaml::from_str(&config).unwrap()).unwrap();
-    drop(first);
     let error = start_servers(
         configs.configs.into_iter().next().unwrap(),
         Arc::new(crate::resolver::NativeResolver::new()),

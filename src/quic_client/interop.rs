@@ -60,11 +60,7 @@ async fn peer_with_options(mut protocol: serde_json::Value, options: PeerOptions
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let listen = if options.ipv6 { "::" } else { "0.0.0.0" };
     let host = if options.ipv6 { "[::1]" } else { "127.0.0.1" };
-    let socket = UdpSocket::bind((listen, 0)).await.unwrap();
-    let port = socket.local_addr().unwrap().port();
-    let ready = TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let ready_port = ready.local_addr().unwrap().port();
-    drop((socket, ready));
+    let [port, ready_port] = [(); 2].map(|_| shoes_test_support::free_port());
     let mut config = json!({
         "log": {"level": "warn"},
         "inbounds": [

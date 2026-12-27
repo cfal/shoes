@@ -12,7 +12,6 @@ use tokio::time::timeout;
 
 pub(super) const CHILD: &str = "SHOES_QUIC_ACCEPT_LOOP_CHILD";
 const LOCALHOST: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-const START_ATTEMPTS: usize = 16;
 
 /// One logged record with the module that emitted it.
 type Record = (String, log::Level, String);
@@ -184,54 +183,39 @@ async fn start(user: User) -> Server {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let mut attempt = 0;
-    let (listeners, lifetime, port) = loop {
-        assert!(
-            attempt < START_ATTEMPTS,
-            "{user:?}: no UDP port stayed free"
-        );
-        attempt += 1;
-        // Another process can take the released port before the listener binds it.
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = socket.local_addr().unwrap().port();
-        drop(socket);
-        let mut rule = ResolvedRuleConfig::default();
-        rule.compile(&mut crate::rules::Compiler::default())
-            .unwrap();
-        let config = ResolvedServerConfig {
-            name: None,
-            sniff: false,
-            path_permissions: None,
-            bind_location: BindLocation::Address(OneOrSome::Some(vec![
-                NetLocation::from_ip_addr(LOCALHOST, port).into(),
-            ])),
-            protocol: user.protocol(),
-            transport: Transport::Quic,
-            tcp_settings: None,
-            quic_settings: Some(ServerQuicConfig {
-                certificate_source: None,
-                certificate_binding: None,
-                key_exchange_groups: Default::default(),
-                cert: cert.cert.pem(),
-                key: cert.signing_key.serialize_pem(),
-                alpn_protocols: NoneOrSome::One("h3".into()),
-                client_ca_certs: NoneOrSome::None,
-                client_fingerprints: NoneOrSome::None,
-                num_endpoints: 1,
-            }),
-            rules: NoneOrSome::One(rule),
-            dns: None,
-        };
-        let lifetime = NetworkLifetime::default();
-        match lifetime
-            .scope(start_quic_servers(config, Arc::new(NativeResolver::new())))
-            .await
-        {
-            Ok(listeners) => break (listeners, lifetime, port),
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
-            Err(error) => panic!("{user:?}: {error}"),
-        }
+    let port = shoes_test_support::free_port();
+    let mut rule = ResolvedRuleConfig::default();
+    rule.compile(&mut crate::rules::Compiler::default())
+        .unwrap();
+    let config = ResolvedServerConfig {
+        name: None,
+        sniff: false,
+        path_permissions: None,
+        bind_location: BindLocation::Address(OneOrSome::Some(vec![
+            NetLocation::from_ip_addr(LOCALHOST, port).into(),
+        ])),
+        protocol: user.protocol(),
+        transport: Transport::Quic,
+        tcp_settings: None,
+        quic_settings: Some(ServerQuicConfig {
+            certificate_source: None,
+            certificate_binding: None,
+            key_exchange_groups: Default::default(),
+            cert: cert.cert.pem(),
+            key: cert.signing_key.serialize_pem(),
+            alpn_protocols: NoneOrSome::One("h3".into()),
+            client_ca_certs: NoneOrSome::None,
+            client_fingerprints: NoneOrSome::None,
+            num_endpoints: 1,
+        }),
+        rules: NoneOrSome::One(rule),
+        dns: None,
     };
+    let lifetime = NetworkLifetime::default();
+    let listeners = lifetime
+        .scope(start_quic_servers(config, Arc::new(NativeResolver::new())))
+        .await
+        .unwrap_or_else(|error| panic!("{user:?}: {error}"));
     Server {
         address: SocketAddr::from(([127, 0, 0, 1], port)),
         trusted: client_config(roots),

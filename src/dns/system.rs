@@ -457,8 +457,7 @@ mod tests {
 
         // Windows retries a refused loopback connection for about two seconds.
         let timeout = Duration::from_secs(10);
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
+        let address = shoes_test_support::free_address();
         let lookup: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
         let provider = ProxyRuntimeProvider::with_bootstrap(
             Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
@@ -483,7 +482,6 @@ mod tests {
             Name::from_ascii("refused.test.").unwrap(),
             RecordType::A,
         ));
-        drop(listener);
         let error = system
             .exchange_with_deadline(
                 query.to_vec().unwrap(),

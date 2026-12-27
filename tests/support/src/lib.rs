@@ -14,6 +14,8 @@ pub mod vless;
 pub mod wireguard;
 pub mod xray;
 
+pub use port_helper::{free_address, free_port};
+
 /// Time limit for waits that only need to be stopped when a test hangs.
 ///
 /// Slow CI runners need far longer than a developer machine, so the limit is generous. It stays

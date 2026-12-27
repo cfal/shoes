@@ -76,8 +76,7 @@ struct Proxy {
 
 impl Proxy {
     async fn start(xhttp: bool) -> Self {
-        let reservation = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-        let address = SocketAddr::from(([127, 0, 0, 1], reservation.local_addr().unwrap().port()));
+        let address = shoes_test_support::free_address();
         let protocol = json!({"type":"vless", "user_id":"550e8400-e29b-41d4-a716-446655440000"});
         let (server, client) = if xhttp {
             let server =
@@ -110,7 +109,6 @@ impl Proxy {
         .configs
         .remove(0);
         let network = crate::network_tasks::NetworkLifetime::default();
-        drop(reservation);
         let handles = network
             .scope(crate::tcp::tcp_server::start_servers(
                 config,

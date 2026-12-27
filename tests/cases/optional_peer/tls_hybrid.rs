@@ -132,7 +132,7 @@ async fn singbox_hybrid_quic_tuic_and_hysteria2() -> Result<(), Box<dyn std::err
         let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
         for protocol in ["tuic", "hysteria2"] {
             let mut ports = PortHelper::new();
-            let (_, server_port) = ports.get_quic_listener_port();
+            let (_, server_port) = ports.get_port();
             let (_, client_port) = ports.get_localhost_listener_port();
             let uuid = "550e8400-e29b-41d4-a716-446655440000";
             let mut inner = json!({"type": protocol, "password": "hybrid-test"});

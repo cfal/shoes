@@ -781,9 +781,7 @@ async fn admission_permits_are_released_on_reset_and_owner_drop() {
 
 #[tokio::test]
 async fn non_connect_and_failed_dial_do_not_receive_success() {
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let target = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
-    drop(listener);
+    let target = shoes_test_support::free_address().to_string();
     let mut peer = peer(false, true, Arc::new(NativeResolver::new()), false).await;
     let request = Request::builder()
         .uri("https://example.com/")

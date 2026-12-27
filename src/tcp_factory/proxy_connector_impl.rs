@@ -500,25 +500,16 @@ mod tests {
                 ),
             };
             let resolver = mock_resolver();
-            let mut retries = 3;
-            let (address, handles) = loop {
-                let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                let address = reservation.local_addr().unwrap().to_string();
-                let config = crate::config::create_server_configs(
-                    serde_json::from_value(json!([{"address":address,"protocol":server}])).unwrap(),
-                )
-                .unwrap()
-                .configs
-                .remove(0);
-                drop(reservation);
-                match crate::tcp::tcp_server::start_servers(config, resolver.clone()).await {
-                    Ok(handles) => break (address, handles),
-                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && retries > 0 => {
-                        retries -= 1;
-                    }
-                    Err(error) => panic!("{layer} listener failed: {error}"),
-                }
-            };
+            let address = shoes_test_support::free_address().to_string();
+            let config = crate::config::create_server_configs(
+                serde_json::from_value(json!([{"address":address,"protocol":server}])).unwrap(),
+            )
+            .unwrap()
+            .configs
+            .remove(0);
+            let handles = crate::tcp::tcp_server::start_servers(config, resolver.clone())
+                .await
+                .unwrap_or_else(|error| panic!("{layer} listener failed: {error}"));
             let config: crate::config::ResolvedClientConfig =
                 crate::config::test_support::from_json(
                     json!({"address":address,"protocol":client}),

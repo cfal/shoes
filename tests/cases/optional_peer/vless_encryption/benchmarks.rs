@@ -67,7 +67,7 @@ async fn sustained_downloads() {
                 (encryption, decryption)
             };
             let vision = https && mode != "none";
-            let server_port = free_port().await;
+            let server_port = free_port();
             let server = start(
                 Kind::Xray,
                 server_port,
@@ -75,7 +75,7 @@ async fn sustained_downloads() {
             )
             .await;
             for kind in [Kind::Shoes, Kind::Xray] {
-                let client_port = free_port().await;
+                let client_port = free_port();
                 let client = start(
                     kind,
                     client_port,
@@ -154,7 +154,7 @@ async fn samples() {
                 if !resume {
                     encryption = encryption.replace("0rtt", "1rtt");
                 }
-                let server_port = free_port().await;
+                let server_port = free_port();
                 let server = start(
                     Kind::Xray,
                     server_port,
@@ -162,7 +162,7 @@ async fn samples() {
                 )
                 .await;
                 for kind in [Kind::Shoes, Kind::Xray] {
-                    let client_port = free_port().await;
+                    let client_port = free_port();
                     let client = start(
                         kind,
                         client_port,
@@ -205,7 +205,7 @@ async fn samples() {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert_pem = cert.cert.pem();
     let key_pem = cert.signing_key.serialize_pem();
-    let server_port = free_port().await;
+    let server_port = free_port();
     let server = start(
         Kind::Xray,
         server_port,
@@ -227,7 +227,7 @@ async fn samples() {
         ("current", Kind::Shoes.binary()),
         ("baseline", baseline),
     ] {
-        let client_port = free_port().await;
+        let client_port = free_port();
         let mut config = wrap(
             Kind::Shoes,
             client_config(Kind::Shoes, client_port, server_port, "none", false),

@@ -727,7 +727,7 @@ impl ProxyTestFixture {
             &proxy_type,
             ProxyType::ShoesHysteria2Server { .. } | ProxyType::ShoesTuicServer { .. }
         ) {
-            self.ports.get_quic_listener_port()
+            self.ports.get_port()
         } else {
             self.ports.get_listener_port()
         };
