@@ -421,8 +421,9 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(10)).await;
             peer.write_all(WINDOW_UPDATE).await.unwrap();
         }
+        tokio::time::sleep(Duration::from_secs(44)).await;
         assert!(session.is_ready());
-        tokio::time::sleep(Duration::from_secs(46)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(!session.is_ready());
     }
 

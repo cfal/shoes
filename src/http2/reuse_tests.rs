@@ -100,6 +100,10 @@ async fn rejected_requests_leave_the_connection_and_its_tunnels_alone() {
 async fn supplied_streams_are_never_shared() {
     tokio::time::timeout(HANG_LIMIT, async {
         for (client, _) in clients() {
+            let (stream, _cached) = marker_carrier(10, b'C');
+            let _tunnel = open(&*client, transport(1, Some(stream)), "example.com")
+                .await
+                .unwrap();
             for marker in *b"AB" {
                 let (stream, server) = marker_carrier(10, marker);
                 let mut stream = client
@@ -114,16 +118,21 @@ async fn supplied_streams_are_never_shared() {
                 // The connection ends with its tunnel.
                 assert_eq!(server.await.unwrap(), 1);
             }
+            let mut cached = open(&*client, transport(1, None), "example.com")
+                .await
+                .unwrap();
+            assert_eq!(cached.read_u8().await.unwrap(), b'C');
         }
     })
     .await
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cold_burst_above_the_initial_limit_follows_client_policy() {
     tokio::time::timeout(HANG_LIMIT, async {
         for (client, waits) in clients() {
+            let started = tokio::time::Instant::now();
             let dials = Arc::new(AtomicUsize::new(0));
             let mut tasks = tokio::task::JoinSet::new();
             for _ in 0..101 {
@@ -143,6 +152,8 @@ async fn cold_burst_above_the_initial_limit_follows_client_policy() {
             for _ in 0..if waits { 100 } else { 101 } {
                 streams.push(tasks.join_next().await.unwrap().unwrap().unwrap());
             }
+            // HTTP opens its second connection at once.
+            assert!(started.elapsed().as_secs() < 1, "{client:?}");
             assert!(tasks.try_join_next().is_none());
             // Frees a place for the last request, if it waits.
             streams.pop();

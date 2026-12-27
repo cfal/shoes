@@ -207,18 +207,23 @@ async fn sent_request_is_not_repeated_when_its_connection_dies() {
         for wait_for_stream in [false, true] {
             let cache = RouteCache::new(None, wait_for_stream);
             let (client, peer) = tokio::io::duplex(8192);
-            tokio::spawn(async move {
+            let server = tokio::spawn(async move {
                 let mut connection = h2::server::handshake(peer).await.unwrap();
                 let (_request, mut respond) = connection.accept().await.unwrap().unwrap();
                 let _tunnel = respond
                     .send_response(http::Response::new(()), false)
                     .unwrap();
                 // Takes the second request and closes the connection without an answer.
-                let _unanswered = connection.accept().await.unwrap().unwrap();
+                let (request, _unanswered) = connection.accept().await.unwrap().unwrap();
+                request.uri().to_string()
             });
             let _first = open(&cache, transport(1, Some(client))).await.unwrap();
-            let error = open(&cache, transport(1, None)).await.err().unwrap();
-            assert_ne!(error.to_string(), "cold dial");
+            let unused = ClientTransport {
+                route: transport(1, None).route,
+                open: Box::pin(async { panic!("the request was repeated") }),
+            };
+            assert!(open(&cache, unused).await.is_err());
+            assert_eq!(server.await.unwrap(), "example.com:443");
         }
     })
     .await
@@ -416,8 +421,9 @@ async fn waiting_requests_get_places_in_order() {
 #[tokio::test(start_paused = true)]
 async fn waiting_request_opens_another_connection_when_no_place_becomes_free() {
     let cache = RouteCache::new(None, true);
-    let (stream, _server) = marker_carrier(1, b'A');
+    let (stream, _server) = marker_carrier(3, b'A');
     let (mut first, _) = open_marked(&cache, transport(1, Some(stream))).await;
+    let _others = [(); 2].map(|_| session(&cache, 0).reserve());
     let gate = Notify::new();
     let (stream, _server) = marker_carrier(3, b'B');
     let replacement = transport(1, Some(stream)).wrap(|stream| async {
@@ -426,6 +432,10 @@ async fn waiting_request_opens_another_connection_when_no_place_becomes_free() {
     });
     let started = tokio::time::Instant::now();
     let mut waiting = Box::pin(open_marked(&cache, replacement));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    // The limit includes the time until it is a request's turn.
+    let mut queued = Box::pin(open_marked(&cache, transport(1, None)));
+    assert!(futures::poll!(&mut queued).is_pending());
     for (seconds, dials) in [(4, false), (5, true)] {
         tokio::select! {
             _ = &mut waiting => panic!("opened without a place"),
@@ -438,8 +448,8 @@ async fn waiting_request_opens_another_connection_when_no_place_becomes_free() {
     let mut joining = Box::pin(open_marked(&cache, transport(1, None)));
     assert!(futures::poll!(&mut joining).is_pending());
     gate.notify_one();
-    let (waiting, joining) = tokio::join!(waiting, joining);
-    assert_eq!((waiting.1, joining.1), (b'B', b'B'));
+    let (waiting, queued, joining) = tokio::join!(waiting, queued, joining);
+    assert_eq!([waiting.1, queued.1, joining.1], [b'B'; 3]);
     assert_eq!(started.elapsed().as_secs(), 5);
     // The old tunnel still works.
     first.write_all(b"echo").await.unwrap();
