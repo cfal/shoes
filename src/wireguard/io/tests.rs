@@ -423,6 +423,7 @@ async fn warp_reserved_bytes_on_single_and_batched_datagrams() {
                 Factory::new(Some("127.0.0.1:0".parse().unwrap()), None, 1 << 20).unwrap();
             let (_, sender, mut receiver) = direct(factory.with_reserved(reserved));
             let mut pool = PacketBufPool::new(16);
+            let junk = [4, 1, 2, 3, 4];
             // Initiation, response, cookie, transport data and empty keepalive.
             for (kind, len) in [(1, 148), (2, 92), (3, 64), (4, 80), (4, 32)] {
                 let mut plain = vec![0x5a; len];
@@ -430,28 +431,77 @@ async fn warp_reserved_bytes_on_single_and_batched_datagrams() {
                 let mut wire = plain.clone();
                 wire[1..4].copy_from_slice(&reserved.unwrap_or_default());
                 sender.send_to(packet(&plain), target).await.unwrap();
+                let mut batch = vec![(packet(&junk), target), (packet(&plain), target)];
                 sender
-                    .send_many_to(&mut Default::default(), &mut vec![(packet(&plain), target)])
+                    .send_many_to(&mut Default::default(), &mut batch)
                     .await
                     .unwrap();
-                for _ in 0..2 {
+                for expected in [&wire[..], &junk, &wire] {
                     let mut buf = [0; 256];
                     let (n, from) = peer.recv_from(&mut buf).await.unwrap();
                     assert_eq!(from, local);
-                    assert_eq!(&buf[..n], wire);
+                    assert_eq!(&buf[..n], expected);
                 }
                 wire[1..4].copy_from_slice(&[7, 8, 9]);
                 let expected = if reserved.is_some() { &plain } else { &wire };
                 peer.send_to(&wire, local).await.unwrap();
                 let (received, _) = receiver.recv_from(&mut pool).await.unwrap();
                 assert_eq!(&*received, expected);
+                peer.send_to(&junk, local).await.unwrap();
                 peer.send_to(&wire, local).await.unwrap();
                 let received =
-                    receive_at_least(&mut receiver, &mut Default::default(), &mut pool, 1).await;
-                assert_eq!(&received[0].0, expected);
+                    receive_at_least(&mut receiver, &mut Default::default(), &mut pool, 2).await;
+                assert_eq!(received[0].0, junk);
+                assert_eq!(&received[1].0, expected);
             }
         }
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn reserved_leaves_non_wireguard_and_malformed_datagrams_alone() {
+    for (kind, len) in [
+        (0xc1, 1200),
+        (0, 148),
+        (5, 32),
+        (1, 147),
+        (1, 149),
+        (2, 91),
+        (2, 93),
+        (3, 63),
+        (3, 65),
+        (4, 31),
+    ] {
+        for header in [[0; 3], [1, 2, 3]] {
+            let mut original = vec![0x5a; len];
+            original[0] = kind;
+            original[1..4].copy_from_slice(&header);
+            for bytes in [[17, 0, 255], [0; 3]] {
+                let mut datagram = original.clone();
+                set_reserved(&mut datagram, bytes);
+                assert_eq!(datagram, original);
+            }
+        }
+    }
+    for len in 0..=4 {
+        let mut short = vec![1; len];
+        set_reserved(&mut short, [0; 3]);
+        assert_eq!(short, vec![1; len]);
+    }
+}
+
+#[test]
+fn reserved_only_stamps_zero_headers_and_clears_any_inbound_tag() {
+    for (kind, len) in [(1, 148), (2, 92), (3, 64), (4, 32), (4, 33)] {
+        let mut packet = vec![0; len];
+        packet[..4].copy_from_slice(&[kind, 0, 23, 0]);
+        set_reserved(&mut packet, [17, 0, 255]);
+        assert_eq!(&packet[..4], &[kind, 0, 23, 0]);
+        set_reserved(&mut packet, [0; 3]);
+        assert_eq!(&packet[..4], &[kind, 0, 0, 0]);
+        set_reserved(&mut packet, [17, 0, 255]);
+        assert_eq!(&packet[..4], &[kind, 17, 0, 255]);
+    }
 }

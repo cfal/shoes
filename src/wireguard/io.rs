@@ -406,30 +406,46 @@ enum Path<T> {
 }
 
 #[derive(Clone)]
-pub(super) struct Transport<T> {
+pub(super) struct UdpTransport<T> {
     path: Path<T>,
     reserved: Option<[u8; 3]>,
 }
 
-type UdpSender = Transport<super::detour::Sender>;
-type UdpReceiver = Transport<super::detour::Receiver>;
+type UdpSender = UdpTransport<super::detour::Sender>;
+type UdpReceiver = UdpTransport<super::detour::Receiver>;
 
-// WARP changes the header only on the wire. gotatun computes and verifies
-// handshake MACs with the standard zero bytes, including on batched paths.
+// Match gotatun's Packet::try_into_wg without consuming the packet. The same
+// transport can carry unrelated datagrams, including handshake camouflage.
 fn set_reserved(packet: &mut [u8], bytes: [u8; 3]) {
-    if let Some(header) = packet.get_mut(1..4) {
-        header.copy_from_slice(&bytes);
+    use gotatun::packet::{WgCookieReply, WgData, WgHandshakeInit, WgHandshakeResp, WgPacketType};
+
+    let Some(&kind) = packet.first() else {
+        return;
+    };
+    if !matches!(
+        (WgPacketType(kind), packet.len()),
+        (WgPacketType::HandshakeInit, WgHandshakeInit::LEN)
+            | (WgPacketType::HandshakeResp, WgHandshakeResp::LEN)
+            | (WgPacketType::CookieReply, WgCookieReply::LEN)
+            | (WgPacketType::Data, WgData::OVERHEAD..)
+    ) {
+        return;
+    }
+    // Stamp only standard outbound headers. Clear any inbound tag before
+    // gotatun verifies the handshake MAC over the original zero bytes.
+    if bytes == [0; 3] || packet[1..4] == [0; 3] {
+        packet[1..4].copy_from_slice(&bytes);
     }
 }
 
 impl Factory {
     fn pair(send: Path<super::detour::Sender>, recv: Path<super::detour::Receiver>) -> Self {
         Self(Some((
-            Transport {
+            UdpTransport {
                 path: send,
                 reserved: None,
             },
-            Transport {
+            UdpTransport {
                 path: recv,
                 reserved: None,
             },
