@@ -1,5 +1,5 @@
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use http::Request;
@@ -33,7 +33,8 @@ struct Route {
     dialer: Arc<dyn CarrierDialer>,
     /// Stays usable while a replacement is dialed.
     session: Option<H2ClientSession>,
-    dial: Option<Arc<Dial>>,
+    /// Held by the requests that work on it, so it ends when they are all given up.
+    dial: Weak<Dial>,
 }
 
 impl Route {
@@ -41,12 +42,8 @@ impl Route {
         self.session.as_ref().filter(|session| session.is_ready())
     }
 
-    /// Returns the attempt that a request still works on. Only exact under the cache lock, which
-    /// everybody needs to join an attempt.
-    fn live_dial(&self) -> Option<&Arc<Dial>> {
-        self.dial
-            .as_ref()
-            .filter(|dial| Arc::strong_count(dial) > 1)
+    fn is_dialing(&self) -> bool {
+        self.dial.strong_count() != 0
     }
 }
 
@@ -75,34 +72,30 @@ impl RouteCache {
     /// only for a request that waits for a place while no replacement is on its way.
     fn checkout(&self, dialer: &Arc<dyn CarrierDialer>, waits: bool) -> Checkout {
         let mut routes = self.routes.lock();
-        // Dropped after the lock.
-        let mut removed = Vec::new();
         let index = routes
             .iter()
             .position(|route| route.dialer.route_key() == dialer.route_key());
         let mut route = match index {
             Some(index) => routes.remove(index),
             None => {
-                removed.extend(routes.extract_if(.., |route| {
-                    route.usable_session().is_none() && route.live_dial().is_none()
-                }));
+                routes.retain(|route| route.usable_session().is_some() || route.is_dialing());
                 if routes.len() == MAX_ROUTES {
-                    removed.push(routes.remove(0));
+                    routes.remove(0);
                 }
                 Route {
                     dialer: dialer.clone(),
                     session: None,
-                    dial: None,
+                    dial: Weak::new(),
                 }
             }
         };
         let session = route
             .usable_session()
-            .filter(|session| session.has_room() || waits && route.live_dial().is_none());
+            .filter(|session| session.has_room() || waits && !route.is_dialing());
         let checkout = if let Some(session) = session {
             Checkout::Session(session.clone())
-        } else if let Some(dial) = route.live_dial() {
-            Checkout::Dial(dial.clone())
+        } else if let Some(dial) = route.dial.upgrade() {
+            Checkout::Dial(dial)
         } else {
             let dial = Arc::new(Dial {
                 session: OnceCell::new(),
@@ -110,36 +103,25 @@ impl RouteCache {
                     last.max_streams().clamp(1, INITIAL_MAX_STREAMS)
                 }),
             });
-            route.dial = Some(dial.clone());
+            route.dial = Arc::downgrade(&dial);
             Checkout::Dial(dial)
         };
         routes.push(route);
-        drop(routes);
-        drop(removed);
         checkout
     }
 
     /// Ends an attempt. A route that was evicted meanwhile keeps nothing of it.
     fn finish(&self, dial: &Arc<Dial>, session: Option<&H2ClientSession>) {
         let mut routes = self.routes.lock();
-        let Some(index) = routes.iter().position(|route| {
-            route
-                .dial
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, dial))
-        }) else {
-            return;
-        };
-        let route = &mut routes[index];
-        route.dial = None;
-        let replaced = session.and_then(|session| route.session.replace(session.clone()));
-        let removed = route
-            .usable_session()
-            .is_none()
-            .then(|| routes.remove(index));
-        // Dropped after the lock.
-        drop(routes);
-        drop((replaced, removed));
+        let route = routes
+            .iter_mut()
+            .find(|route| route.dial.as_ptr() == Arc::as_ptr(dial));
+        if let Some(route) = route {
+            route.dial = Weak::new();
+            if let Some(session) = session {
+                route.session = Some(session.clone());
+            }
+        }
     }
 
     /// Returns the session of an attempt, which the first request to get here makes with `open`.
@@ -189,11 +171,10 @@ impl RouteCache {
             };
             let reservation = if waits {
                 let place = tokio::time::timeout(STREAM_PATIENCE, session.reserve_when_free());
-                let Ok(reservation) = place.await else {
+                place.await.unwrap_or_else(|_| {
                     waits = false;
-                    continue;
-                };
-                reservation
+                    None
+                })
             } else {
                 session.try_reserve()
             };

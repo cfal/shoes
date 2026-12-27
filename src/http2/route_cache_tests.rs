@@ -75,7 +75,6 @@ async fn stalled_shared_dial_times_out() {
         panic!("the stalled dial outlived its limit")
     };
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert!(cache.routes.lock().is_empty());
 }
 
 #[tokio::test]
@@ -99,7 +98,9 @@ async fn failed_dial_is_shared_and_not_cached() {
         for result in [first, second] {
             assert!(crate::resources::is_exhausted(&result.err().unwrap()));
         }
-        assert!(cache.routes.lock().is_empty());
+        let (stream, _server) = marker_carrier(10, b'A');
+        let next = open_marked(&cache, transport(1, Some(stream))).await;
+        assert_eq!(next.1, b'A');
     })
     .await
     .unwrap();
@@ -123,23 +124,6 @@ async fn working_session_serves_whatever_happens_to_its_replacement() {
             let warm = open_marked(&cache, transport(1, None)).await;
             assert_eq!(warm.1, b'A', "{end}");
         }
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn failed_dial_removes_a_route_whose_session_died() {
-    tokio::time::timeout(HANG_LIMIT, async {
-        let cache = cache();
-        let (stream, server) = marker_carrier(10, b'A');
-        let _first = open(&cache, transport(1, Some(stream))).await.unwrap();
-        server.abort();
-        while session(&cache, 0).is_ready() {
-            tokio::task::yield_now().await;
-        }
-        assert!(open(&cache, transport(1, None)).await.is_err());
-        assert!(cache.routes.lock().is_empty());
     })
     .await
     .unwrap();
@@ -442,7 +426,7 @@ async fn waiting_request_opens_another_connection_when_no_place_becomes_free() {
             _ = tokio::time::sleep_until(started + Duration::from_secs(seconds)) => {}
         }
         assert!(futures::poll!(&mut waiting).is_pending());
-        assert_eq!(cache.routes.lock()[0].live_dial().is_some(), dials);
+        assert_eq!(cache.routes.lock()[0].is_dialing(), dials);
     }
     // Another request joins the dial instead of waiting for the full connection.
     let mut joining = Box::pin(open_marked(&cache, transport(1, None)));
