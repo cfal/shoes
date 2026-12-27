@@ -2,7 +2,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -41,7 +41,7 @@ struct Slot {
     carrier: OnceCell<Arc<Carrier>>,
     requests: Arc<Semaphore>,
     limit: usize,
-    sessions_left: AtomicU64,
+    sessions_left: AtomicU32,
     last_used: parking_lot::Mutex<tokio::time::Instant>,
 }
 
@@ -51,7 +51,7 @@ impl Slot {
     }
 
     fn charge_session(&self) {
-        if self.sessions_left.load(Ordering::Relaxed) != u64::MAX {
+        if self.sessions_left.load(Ordering::Relaxed) != u32::MAX {
             self.sessions_left.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -59,6 +59,13 @@ impl Slot {
     fn rotated(&self) -> bool {
         self.sessions_left.load(Ordering::Relaxed) == 0
             || self.carrier.get().is_some_and(|carrier| carrier.rotated())
+    }
+
+    /// Returns the established connection if it takes another request.
+    fn with_room(&self, limit: usize) -> Option<&Arc<Carrier>> {
+        self.carrier.get().filter(|carrier| {
+            !carrier.closed() && !carrier.rotated() && self.active() < carrier.capacity(limit)
+        })
     }
 
     fn retain(&self, idle: Duration) -> bool {
@@ -109,53 +116,48 @@ impl PacketWindow {
 impl Lease {
     async fn prepare_packet(
         self,
-        client: &Client,
+        client: &Arc<Client>,
         dialer: &Arc<dyn CarrierDialer>,
     ) -> io::Result<Self> {
         let mut lane = self;
-        if client.version == XhttpVersion::H1 && (lane.carrier.closed() || lane.carrier.rotated()) {
-            lane.carrier = client.dial(dialer).await?;
-        }
-        if client.version == XhttpVersion::H1
-            || lane.reservation.is_some() && !lane.carrier.closed()
-        {
+        if client.version == XhttpVersion::H1 {
+            if lane.carrier.closed() {
+                lane.carrier = client.dial(dialer).await?;
+            } else if lane.carrier.rotated()
+                && let Ok(carrier) = client.dial(dialer).await
+            {
+                lane.carrier = carrier;
+            }
             return Ok(lane);
         }
-        loop {
-            if let Ok(Some(reservation)) = lane.carrier.try_reserve() {
-                lane.reservation = Some(reservation);
-                if let Some(slot) = &lane.slot_permit.slot {
-                    *lane.session.lock() = Arc::downgrade(slot);
-                }
-                return Ok(lane);
+        if lane.reservation.is_some() && !lane.carrier.closed() {
+            return Ok(lane);
+        }
+        if lane.carrier.rotated() && !lane.carrier.closed() {
+            if let Some(replacement) = client.established(dialer, false, &lane.session) {
+                return Ok(replacement);
             }
-            {
-                let gate = client.route_gate(dialer.route_key());
-                let _allocation = gate.lock().await;
-                let session = lane.session.clone();
-                if lane.carrier.closed() || lane.carrier.rotated() {
-                    drop(lane);
-                    return client.lease(dialer, false, session).await;
-                }
-                // No request has been sent; another session may own this carrier's credit.
-                if let Ok(replacement) = client.lease(dialer, false, session).await {
-                    return Ok(replacement);
-                }
+            client.replace_soon(dialer.clone());
+            return Ok(lane);
+        }
+        if let Ok(Some(reservation)) = lane.carrier.try_reserve() {
+            lane.reservation = Some(reservation);
+            if let Some(slot) = &lane.slot_permit.slot {
+                *lane.session.lock() = Arc::downgrade(slot);
             }
-            let reservation = tokio::time::timeout(
-                Duration::from_secs(client.config.limits.setup_timeout_secs),
-                lane.carrier.reserve(),
-            )
-            .await?;
-            match reservation {
-                Ok(reservation) => {
-                    lane.reservation = Some(reservation);
-                    return Ok(lane);
-                }
-                // Other sessions sent the last requests that this connection may carry.
-                Err(_) if lane.carrier.rotated() => {}
-                Err(error) => return Err(error),
-            }
+            return Ok(lane);
+        }
+        let gate = client.route_gate(dialer.route_key());
+        let _allocation = gate.lock().await;
+        if lane.carrier.closed() {
+            let session = lane.session.clone();
+            drop(lane);
+            client.lease(dialer, false, session).await
+        } else if let Ok(replacement) = client.lease(dialer, false, lane.session.clone()).await {
+            // No request has been sent; another session may own this carrier's credit.
+            Ok(replacement)
+        } else {
+            Ok(lane)
         }
     }
 
@@ -338,71 +340,94 @@ impl Client {
         Ok(carrier)
     }
 
+    /// Picks an established connection that is not rotated, first the one the session used last.
+    fn established(
+        &self,
+        dialer: &Arc<dyn CarrierDialer>,
+        receive_admission: bool,
+        session: &Session,
+    ) -> Option<Lease> {
+        let mut slots = self.slots.lock();
+        let idle = Duration::from_secs(self.config.pool.idle_timeout_secs);
+        slots.retain(|slot| slot.retain(idle));
+        let hint = session
+            .lock()
+            .upgrade()
+            .filter(|slot| slot.key == *dialer.route_key());
+        let mut candidates = hint.iter().cloned().collect::<Vec<_>>();
+        candidates.extend(
+            slots
+                .iter()
+                .filter(|slot| slot.key == *dialer.route_key())
+                .filter(|slot| !hint.as_ref().is_some_and(|hint| Arc::ptr_eq(hint, *slot)))
+                .cloned(),
+        );
+        for slot in candidates {
+            let hinted = hint.as_ref().is_some_and(|hint| Arc::ptr_eq(hint, &slot));
+            if !hinted && slot.sessions_left.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let Some(carrier) = slot.with_room(self.config.limits.request_limit()) else {
+                continue;
+            };
+            let Ok(Some(reservation)) = carrier.try_reserve() else {
+                continue;
+            };
+            let download_permit = if receive_admission {
+                let Ok(permit) = carrier.admit_download() else {
+                    continue;
+                };
+                permit
+            } else {
+                None
+            };
+            let Ok(request_permit) = slot.requests.clone().try_acquire_owned() else {
+                continue;
+            };
+            if !hinted {
+                slot.charge_session();
+            }
+            *session.lock() = Arc::downgrade(&slot);
+            if slot.sessions_left.load(Ordering::Relaxed) == 0 {
+                slots.retain(|entry| !Arc::ptr_eq(entry, &slot));
+            }
+            return Some(Lease {
+                carrier: carrier.clone(),
+                reservation: Some(reservation),
+                download_permit,
+                slot_permit: Arc::new(SlotPermit {
+                    _permit: request_permit,
+                    slot: Some(slot.clone()),
+                }),
+                session: session.clone(),
+            });
+        }
+        None
+    }
+
     async fn lease(
         &self,
         dialer: &Arc<dyn CarrierDialer>,
         receive_admission: bool,
         session: Session,
     ) -> io::Result<Lease> {
+        if let Some(lane) = self.established(dialer, receive_admission, &session) {
+            return Ok(lane);
+        }
+        self.dial_new(dialer, receive_admission, Some(session))
+            .await
+    }
+
+    async fn dial_new(
+        &self,
+        dialer: &Arc<dyn CarrierDialer>,
+        receive_admission: bool,
+        session: Option<Session>,
+    ) -> io::Result<Lease> {
         let (slot, permit) = {
             let mut slots = self.slots.lock();
             let idle = Duration::from_secs(self.config.pool.idle_timeout_secs);
             slots.retain(|slot| slot.retain(idle));
-            let hint = session
-                .lock()
-                .upgrade()
-                .filter(|slot| slot.key == *dialer.route_key());
-            let mut candidates = hint.iter().cloned().collect::<Vec<_>>();
-            candidates.extend(
-                slots
-                    .iter()
-                    .filter(|slot| slot.key == *dialer.route_key())
-                    .filter(|slot| !hint.as_ref().is_some_and(|hint| Arc::ptr_eq(hint, *slot)))
-                    .cloned(),
-            );
-            for slot in candidates {
-                let hinted = hint.as_ref().is_some_and(|hint| Arc::ptr_eq(hint, &slot));
-                let Some(carrier) = slot.carrier.get() else {
-                    continue;
-                };
-                if carrier.rotated() || !hinted && slot.sessions_left.load(Ordering::Relaxed) == 0 {
-                    continue;
-                }
-                if slot.active() >= carrier.capacity(self.config.limits.request_limit()) {
-                    continue;
-                }
-                let Ok(Some(reservation)) = carrier.try_reserve() else {
-                    continue;
-                };
-                let download_permit = if receive_admission {
-                    let Ok(permit) = carrier.admit_download() else {
-                        continue;
-                    };
-                    permit
-                } else {
-                    None
-                };
-                let Ok(request_permit) = slot.requests.clone().try_acquire_owned() else {
-                    continue;
-                };
-                if !hinted {
-                    slot.charge_session();
-                }
-                *session.lock() = Arc::downgrade(&slot);
-                if slot.sessions_left.load(Ordering::Relaxed) == 0 {
-                    slots.retain(|entry| !Arc::ptr_eq(entry, &slot));
-                }
-                return Ok(Lease {
-                    carrier: carrier.clone(),
-                    reservation: Some(reservation),
-                    download_permit,
-                    slot_permit: Arc::new(SlotPermit {
-                        _permit: request_permit,
-                        slot: Some(slot.clone()),
-                    }),
-                    session,
-                });
-            }
             if slots.len() >= self.config.pool.max_connections
                 && let Some(oldest) = slots
                     .iter()
@@ -418,9 +443,9 @@ impl Client {
             }
             let limit = self.config.limits.max_requests_per_connection;
             let sessions_left = if self.rotation.sessions.0 == 0 {
-                u64::MAX
+                u32::MAX
             } else {
-                wire::sample_exclusive(self.rotation.sessions).into()
+                wire::sample_exclusive(self.rotation.sessions)
             };
             let slot = Arc::new(Slot {
                 key: dialer.route_key().clone(),
@@ -428,7 +453,7 @@ impl Client {
                 carrier: OnceCell::new(),
                 requests: Arc::new(Semaphore::new(limit)),
                 limit,
-                sessions_left: AtomicU64::new(sessions_left),
+                sessions_left: AtomicU32::new(sessions_left),
                 last_used: parking_lot::Mutex::new(tokio::time::Instant::now()),
             });
             let permit = Arc::new(SlotPermit {
@@ -439,8 +464,9 @@ impl Client {
                     .map_err(|_| crate::resources::exhausted())?,
                 slot: Some(slot.clone()),
             });
-            slot.charge_session();
-            *session.lock() = Arc::downgrade(&slot);
+            if session.is_some() {
+                slot.charge_session();
+            }
             if !slot.rotated() {
                 slots.push(slot.clone());
             }
@@ -461,12 +487,15 @@ impl Client {
             };
             // Publish only after the initializer owns its stream credit.
             assert!(slot.carrier.set(carrier.clone()).is_ok());
+            if let Some(session) = &session {
+                *session.lock() = Arc::downgrade(&slot);
+            }
             Ok(Lease {
                 carrier,
                 reservation: Some(reservation),
                 download_permit,
                 slot_permit: permit,
-                session,
+                session: session.unwrap_or_default(),
             })
         }
         .await;
@@ -474,6 +503,31 @@ impl Client {
             self.slots.lock().retain(|entry| !Arc::ptr_eq(entry, &slot));
         }
         initialized
+    }
+
+    /// Dials a replacement for a rotated connection, while its sessions keep using it.
+    fn replace_soon(self: &Arc<Self>, dialer: Arc<dyn CarrierDialer>) {
+        let gate = self.route_gate(dialer.route_key());
+        let Ok(allocation) = gate.try_lock_owned() else {
+            return;
+        };
+        let client = Arc::downgrade(self);
+        self.tasks.spawn(async move {
+            let _allocation = allocation;
+            let Some(client) = client.upgrade() else {
+                return;
+            };
+            // Another dial may have finished before this one got the gate.
+            let limit = client.config.limits.request_limit();
+            let replaced = client
+                .slots
+                .lock()
+                .iter()
+                .any(|slot| slot.key == *dialer.route_key() && slot.with_room(limit).is_some());
+            if !replaced {
+                let _ = client.dial_new(&dialer, false, None).await;
+            }
+        });
     }
 
     fn route_gate(&self, key: &RouteKey) -> Arc<tokio::sync::Mutex<()>> {
@@ -694,7 +748,7 @@ impl Client {
     }
 
     async fn upload(
-        &self,
+        self: &Arc<Self>,
         lane: Lease,
         dialer: Arc<dyn CarrierDialer>,
         reader: Reader,
@@ -756,7 +810,7 @@ impl Client {
     }
 
     async fn packets(
-        &self,
+        self: &Arc<Self>,
         lane: Lease,
         dialer: Arc<dyn CarrierDialer>,
         reader: Reader,
@@ -801,10 +855,22 @@ impl Client {
     }
 
     async fn packet_lane(
-        &self,
+        self: &Arc<Self>,
         dialer: &Arc<dyn CarrierDialer>,
         session: Session,
     ) -> io::Result<Lease> {
+        if let Some(lane) = self.established(dialer, false, &session) {
+            return Ok(lane);
+        }
+        let rotated = session.lock().upgrade().is_some_and(|slot| {
+            slot.carrier
+                .get()
+                .is_some_and(|carrier| carrier.rotated() && !carrier.closed())
+        });
+        if rotated {
+            self.replace_soon(dialer.clone());
+            return Err(crate::resources::exhausted());
+        }
         let gate = self.route_gate(dialer.route_key());
         let _allocation = gate.lock().await;
         self.lease(dialer, false, session).await
@@ -1019,7 +1085,7 @@ impl<L, F: Future<Output = Completion<L>>> Uploader<L, F> {
 impl<F: Future<Output = Completion<Lease>>> Uploader<Lease, F> {
     async fn lane(
         &mut self,
-        client: &Client,
+        client: &Arc<Client>,
         dialer: &Arc<dyn CarrierDialer>,
     ) -> io::Result<Lease> {
         if let Some(lane) = self.idle_lane.take() {
@@ -1037,7 +1103,7 @@ impl<F: Future<Output = Completion<Lease>>> Uploader<Lease, F> {
 
     async fn prepare_post(
         &mut self,
-        client: &Client,
+        client: &Arc<Client>,
         dialer: &Arc<dyn CarrierDialer>,
         session: &str,
         packet: &mut Packet,
@@ -1095,7 +1161,7 @@ struct Post {
 impl Post {
     async fn send(
         self,
-        client: &Client,
+        client: &Arc<Client>,
         dialer: &Arc<dyn CarrierDialer>,
         memory: &Memory,
         tasks: &Tasks,
@@ -1315,6 +1381,8 @@ mod tests {
         route: RouteKey,
         opens: AtomicUsize,
         started: tokio::sync::mpsc::UnboundedSender<()>,
+        release: Arc<tokio::sync::Notify>,
+        failures: AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -1326,7 +1394,11 @@ mod tests {
         async fn open_stream(&self) -> io::Result<Box<dyn crate::async_stream::AsyncStream>> {
             if self.opens.fetch_add(1, Ordering::SeqCst) != 0 {
                 let _ = self.started.send(());
-                std::future::pending().await
+                if self.failures.load(Ordering::SeqCst) != 0 {
+                    self.failures.fetch_sub(1, Ordering::SeqCst);
+                    return Err(io::ErrorKind::ConnectionRefused.into());
+                }
+                self.release.notified().await;
             }
             Ok(Box::new(
                 tokio::net::TcpStream::connect(self.address).await?,
@@ -1515,6 +1587,30 @@ mod tests {
         lane
     }
 
+    fn spawn_packets(
+        client: &Arc<Client>,
+        route: Arc<dyn CarrierDialer>,
+        lane: Lease,
+        session: &str,
+    ) -> (
+        tokio::task::JoinHandle<io::Result<()>>,
+        super::super::stream::Writer,
+    ) {
+        let memory = Memory::new(client.memory.clone(), Some(65536));
+        let (writer, reader) = pipe(memory.clone());
+        let tasks = Tasks::new();
+        let client = client.clone();
+        let session = session.to_owned();
+        (
+            tokio::spawn(async move {
+                client
+                    .packets(lane, route, reader, &session, memory, &tasks)
+                    .await
+            }),
+            writer,
+        )
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     struct RecordedRequest {
         connection: usize,
@@ -1593,9 +1689,7 @@ mod tests {
                 ("rotate_after_requests", 2, 3),
                 ("rotate_after_requests", -1, 1),
                 ("rotate_after_secs", 5, 2),
-                ("rotate_after_secs", -1, 1),
                 ("rotate_after_sessions", 2, 3),
-                ("rotate_after_sessions", -1, 1),
             ] {
                 let mut pool = json!({"max_connections":1,"rotate_after_requests":-1,
                     "rotate_after_secs":-1,"rotate_after_sessions":-1});
@@ -1622,24 +1716,6 @@ mod tests {
                     "{setting}={value}"
                 );
             }
-            let client = rotation_client(
-                json!({"pool":{"max_connections":1,"rotate_after_requests":2,
-                    "rotate_after_secs":-1,"rotate_after_sessions":-1}}),
-                XhttpVersion::H2,
-                XhttpMode::PacketUp,
-            );
-            let dialer = rotation_dialer(address);
-            let route: Arc<dyn CarrierDialer> = dialer.clone();
-            let session = Session::default();
-            let download = client.lease(&route, false, session.clone()).await.unwrap();
-            let mut upload = client.lease(&route, false, session).await.unwrap();
-            upload.reservation.take();
-            let next = client
-                .lease(&route, false, Session::default())
-                .await
-                .unwrap();
-            assert!(Arc::ptr_eq(&download.carrier, &next.carrier));
-            assert_eq!(dialer.opens.load(Ordering::Relaxed), 1);
         })
         .await
         .unwrap();
@@ -1656,6 +1732,8 @@ mod tests {
                 route: RouteKey(vec![1]),
                 opens: AtomicUsize::new(0),
                 started,
+                release: Arc::new(tokio::sync::Notify::new()),
+                failures: AtomicUsize::new(0),
             });
             let route: Arc<dyn CarrierDialer> = dialer.clone();
             let client = rotation_client(
@@ -1690,148 +1768,151 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_limit_is_exact_with_concurrent_sessions() {
+    async fn background_rotation_dials_once_and_retries_failure() {
         tokio::time::timeout(HANG_LIMIT, async {
-            let (address, received, server) = h2_server().await;
-            let recorded = record_h2_requests(received, &server);
-            let client = rotation_client(
-                json!({"pool":{"max_connections":1,"rotate_after_requests":4,
-                    "rotate_after_secs":-1,"rotate_after_sessions":-1}}),
-                XhttpVersion::H2,
-                XhttpMode::StreamOne,
-            );
-            let dialer = rotation_dialer(address);
-            let mut sessions = tokio::task::JoinSet::new();
-            for _ in 0..20 {
-                let client = client.clone();
-                let dialer = dialer.clone();
-                sessions.spawn(async move { get(&client, &dialer).await });
+            for failures in [0, 1] {
+                let (address, received, server) = h2_server().await;
+                let recorded = record_h2_requests(received, &server);
+                let (started, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+                let release = Arc::new(tokio::sync::Notify::new());
+                let dialer = Arc::new(HangingDialer {
+                    address,
+                    route: RouteKey(vec![1]),
+                    opens: AtomicUsize::new(0),
+                    started,
+                    release: release.clone(),
+                    failures: AtomicUsize::new(failures),
+                });
+                let route: Arc<dyn CarrierDialer> = dialer.clone();
+                let client = rotation_client(
+                    json!({"sc_max_each_post_bytes":1,"sc_min_posts_interval_ms":1,
+                        "pool":{"max_connections":1,"rotate_after_requests":2,
+                        "rotate_after_secs":-1,"rotate_after_sessions":-1}}),
+                    XhttpVersion::H2,
+                    XhttpMode::PacketUp,
+                );
+                let first = unreserved_upload(&client, &route).await;
+                let second = unreserved_upload(&client, &route).await;
+                let (first_upload, mut first_writer) =
+                    spawn_packets(&client, route.clone(), first, "first");
+                let (second_upload, mut second_writer) =
+                    spawn_packets(&client, route.clone(), second, "second");
+                first_writer.write_all(b"a").await.unwrap();
+                first_writer.flush().await.unwrap();
+                second_writer.write_all(b"b").await.unwrap();
+                second_writer.flush().await.unwrap();
+                first_writer.write_all(b"c").await.unwrap();
+                first_writer.flush().await.unwrap();
+                attempts.recv().await.unwrap();
+                second_writer.write_all(b"d").await.unwrap();
+                first_writer.flush().await.unwrap();
+                second_writer.flush().await.unwrap();
+                if failures != 0 {
+                    attempts.recv().await.unwrap();
+                }
+                while recorded.lock().len() < 4 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(dialer.opens.load(Ordering::Relaxed), 2 + failures);
+                release.notify_one();
+                while !client
+                    .slots
+                    .lock()
+                    .iter()
+                    .any(|slot| slot.carrier.get().is_some_and(|carrier| !carrier.rotated()))
+                {
+                    tokio::task::yield_now().await;
+                }
+                first_writer.write_all(b"e").await.unwrap();
+                second_writer.write_all(b"f").await.unwrap();
+                first_writer.shutdown().await.unwrap();
+                second_writer.shutdown().await.unwrap();
+                first_upload.await.unwrap().unwrap();
+                second_upload.await.unwrap().unwrap();
+                let recorded = recorded.lock();
+                assert_eq!(recorded.len(), 6);
+                assert!(recorded[4..].iter().all(|record| record.connection == 1));
             }
-            while let Some(result) = sessions.join_next().await {
-                result.unwrap();
-            }
-            let recorded = recorded.lock();
-            assert_eq!(recorded.len(), 20);
-            let mut counts = std::collections::BTreeMap::new();
-            for request in recorded.iter() {
-                *counts.entry(request.connection).or_insert(0usize) += 1;
-            }
-            assert_eq!(counts.len(), 5);
-            assert!(counts.values().all(|count| *count == 4), "{counts:?}");
-            assert_eq!(dialer.opens.load(Ordering::Relaxed), 5);
         })
         .await
         .unwrap();
     }
 
     #[tokio::test]
-    async fn rotated_long_download_drains_without_consuming_pool_capacity() {
-        tokio::time::timeout(HANG_LIMIT, async {
-            let (address, mut received, _server) = h2_server().await;
-            let client = rotation_client(
-                json!({"pool":{"max_connections":1,"rotate_after_requests":1,
-                    "rotate_after_secs":-1,"rotate_after_sessions":-1}}),
-                XhttpVersion::H2,
-                XhttpMode::StreamOne,
-            );
-            let dialer = rotation_dialer(address);
-            let route: Arc<dyn CarrierDialer> = dialer.clone();
-            let mut first_lane = client
-                .lease(&route, false, Session::default())
-                .await
-                .unwrap();
-            let first_carrier = first_lane.carrier.clone();
-            let first_tasks = Arc::new(Tasks::new());
-            let request_tasks = first_tasks.clone();
-            let first_client = client.clone();
-            let first_request = tokio::spawn(async move {
-                let request = first_client.request("", None, false, Body::Empty).unwrap();
-                let memory = Memory::new(first_client.memory.clone(), None);
-                first_lane
-                    .request(&first_client, request, memory, &request_tasks, false)
-                    .await
-            });
-            let first_server = received.recv().await.unwrap();
-            assert_eq!(first_server.connection, 0);
-
-            let _replacement = client
-                .lease(&route, false, Session::default())
-                .await
-                .unwrap();
-            assert_eq!(dialer.opens.load(Ordering::Relaxed), 2);
-            assert!(!first_carrier.closed());
-
-            let payload = vec![42; 128 * 1024];
-            let mut first_send =
-                first_server.respond_data(bytes::Bytes::from(payload.clone()), false);
-            let first_response = first_request.await.unwrap().unwrap();
-            let mut first_body = first_response.into_body();
-            let mut downloaded = vec![0; payload.len()];
-            first_body.read_exact(&mut downloaded).await.unwrap();
-            assert_eq!(downloaded, payload);
-            assert!(!first_carrier.closed());
-            first_send.send_data(bytes::Bytes::new(), true).unwrap();
-            assert_eq!(first_body.read(&mut [0; 1]).await.unwrap(), 0);
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn packet_up_switches_connections_without_losing_or_reordering_posts() {
+    async fn packet_up_switches_survives_full_pool_and_preserves_download() {
         tokio::time::timeout(HANG_LIMIT, async {
             let (address, mut received, _server) = h2_server().await;
             let client = rotation_client(
                 json!({"sc_max_each_post_bytes":1,"sc_min_posts_interval_ms":1,
-                    "pool":{"max_connections":1,"rotate_after_requests":2,
+                    "limits":{"max_requests_per_connection":2},
+                    "pool":{"max_connections":1,"rotate_after_requests":3,
                     "rotate_after_secs":-1,"rotate_after_sessions":-1}}),
                 XhttpVersion::H2,
                 XhttpMode::PacketUp,
             );
             let dialer = rotation_dialer(address);
             let route: Arc<dyn CarrierDialer> = dialer.clone();
-            let lane = unreserved_upload(&client, &route).await;
-            let memory = Memory::new(client.memory.clone(), Some(65536));
-            let (mut writer, reader) = pipe(memory.clone());
-            let tasks = Tasks::new();
-            let upload = client.packets(lane, route, reader, "session", memory, &tasks);
-            let producer = async {
-                writer.write_all(b"abcdef").await.unwrap();
-                writer.shutdown().await.unwrap();
-            };
-            let consumer = async {
-                let first = received.recv().await.unwrap().acknowledge().await;
-                assert_eq!(first.connection, 0);
-                let mut second_request = received.recv().await.unwrap();
-                assert_eq!(second_request.connection, 0);
-                let second = RecordedRequest {
-                    connection: second_request.connection,
-                    path: second_request.path().to_owned(),
-                    body: second_request.body().await,
-                };
-                let third = received.recv().await.unwrap().acknowledge().await;
-                assert_eq!(third.connection, 1);
-                second_request
+            let mut stream = client.open(route.clone()).await.unwrap();
+            let (ready, write_last) = tokio::sync::oneshot::channel();
+            let application = tokio::spawn(async move {
+                stream.write_all(b"ab").await.unwrap();
+                stream.flush().await.unwrap();
+                write_last.await.unwrap();
+                stream.write_all(b"e").await.unwrap();
+                stream.shutdown().await.unwrap();
+                let mut data = Vec::new();
+                stream.read_to_end(&mut data).await.unwrap();
+                data
+            });
+            let get = received.recv().await.unwrap();
+            let mut download = get.respond_data(bytes::Bytes::from_static(b"before"), false);
+            let a = received.recv().await.unwrap().acknowledge().await;
+            let b = received.recv().await.unwrap().acknowledge().await;
+            client.replace_soon(route.clone());
+            while !client
+                .slots
+                .lock()
+                .iter()
+                .any(|slot| slot.carrier.get().is_some_and(|carrier| !carrier.rotated()))
+            {
+                tokio::task::yield_now().await;
+            }
+            let first = unreserved_upload(&client, &route).await;
+            let second = unreserved_upload(&client, &route).await;
+            let (first_upload, mut first_writer) =
+                spawn_packets(&client, route.clone(), first, "first");
+            let (second_upload, mut second_writer) =
+                spawn_packets(&client, route.clone(), second, "second");
+            first_writer.write_all(b"c").await.unwrap();
+            second_writer.write_all(b"d").await.unwrap();
+            first_writer.shutdown().await.unwrap();
+            second_writer.shutdown().await.unwrap();
+            let mut held = Vec::new();
+            for expected in [b"c".as_slice(), b"d"] {
+                let mut request = received.recv().await.unwrap();
+                assert_eq!(request.connection, 1);
+                assert_eq!(request.body().await, expected);
+                held.push(request);
+            }
+            ready.send(()).unwrap();
+            let last = received.recv().await.unwrap().acknowledge().await;
+            assert_eq!(last.connection, 0);
+            assert_eq!(last.body, b"e");
+            let mut original = vec![a, b, last];
+            assert_packet_order(&mut original, b"abe");
+            for mut request in held {
+                request
                     .respond
                     .send_response(http::Response::new(()), true)
                     .unwrap();
-                let mut recorded = vec![first, second, third];
-                while recorded.len() < 6 {
-                    recorded.push(received.recv().await.unwrap().acknowledge().await);
-                }
-                recorded
-            };
-            let (result, (), mut recorded) = tokio::join!(upload, producer, consumer);
-            result.unwrap();
-            assert_packet_order(&mut recorded, b"abcdef");
-            assert_eq!(
-                recorded
-                    .iter()
-                    .map(|record| record.connection)
-                    .collect::<Vec<_>>(),
-                [0, 0, 1, 1, 2, 2]
-            );
-            assert_eq!(dialer.opens.load(Ordering::Relaxed), 3);
+            }
+            first_upload.await.unwrap().unwrap();
+            second_upload.await.unwrap().unwrap();
+            download
+                .send_data(bytes::Bytes::from_static(b"after"), true)
+                .unwrap();
+            assert_eq!(application.await.unwrap(), b"beforeafter");
+            assert_eq!(dialer.opens.load(Ordering::Relaxed), 2);
         })
         .await
         .unwrap();
@@ -2261,117 +2342,170 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn h3_packet_lane_replaces_closed_and_rotated_carriers() {
+    async fn h3_retired_packet_lane_releases_its_slot_before_replacement() {
         tokio::time::timeout(HANG_LIMIT, async {
-            for mode in ["closed", "rotation"] {
-                let posts = if mode == "rotation" { 6 } else { 2 };
-                let expected = if mode == "rotation" { 3 } else { 2 };
-                let mut endpoints = Vec::new();
-                let mut carriers = std::collections::VecDeque::new();
-                let peer = Tasks::new();
-                let (seen, mut received) = tokio::sync::mpsc::channel(posts);
-                for index in 0..expected {
-                    let (outgoing, incoming, endpoint) =
-                        super::super::lifecycle_tests::quic_pair(16).await;
-                    carriers.push_back(outgoing);
-                    endpoints.push(endpoint);
-                    let seen = seen.clone();
-                    peer.spawn(async move {
-                        let mut driver: h3::server::Connection<_, bytes::Bytes> =
-                            h3::server::builder()
-                                .build(h3_quinn::Connection::new(incoming))
-                                .await
-                                .unwrap();
-                        while let Ok(Some(resolver)) = driver.accept().await {
-                            let Ok((request, mut stream)) = resolver.resolve_request().await else {
-                                continue;
-                            };
-                            let path = request.uri().path().to_owned();
-                            let mut body = Vec::new();
-                            while let Some(mut data) = stream.recv_data().await.unwrap() {
-                                use bytes::Buf;
-                                while data.has_remaining() {
-                                    body.extend_from_slice(data.chunk());
-                                    let len = data.chunk().len();
-                                    data.advance(len);
-                                }
+            let mut endpoints = Vec::new();
+            let mut carriers = std::collections::VecDeque::new();
+            let peer = Tasks::new();
+            let (seen, mut received) = tokio::sync::mpsc::channel(2);
+            for index in 0..3 {
+                let (outgoing, incoming, endpoint) =
+                    super::super::lifecycle_tests::quic_pair(1).await;
+                carriers.push_back(outgoing);
+                endpoints.push(endpoint);
+                let seen = seen.clone();
+                peer.spawn(async move {
+                    let mut driver: h3::server::Connection<_, bytes::Bytes> = h3::server::builder()
+                        .build(h3_quinn::Connection::new(incoming))
+                        .await
+                        .unwrap();
+                    while let Ok(Some(resolver)) = driver.accept().await {
+                        let (request, mut stream) = resolver.resolve_request().await.unwrap();
+                        let mut body = Vec::new();
+                        while let Some(mut data) = stream.recv_data().await.unwrap() {
+                            use bytes::Buf;
+                            while data.has_remaining() {
+                                body.extend_from_slice(data.chunk());
+                                let len = data.chunk().len();
+                                data.advance(len);
                             }
-                            stream.send_response(http::Response::new(())).await.unwrap();
-                            stream.finish().await.unwrap();
-                            drop(stream);
-                            if mode == "closed" && index == 0 && path.ends_with("/0") {
-                                driver.shutdown(0).await.unwrap();
-                            }
-                            seen.send(RecordedRequest {
-                                connection: index,
-                                path,
-                                body,
-                            })
+                        }
+                        stream.send_response(http::Response::new(())).await.unwrap();
+                        stream.finish().await.unwrap();
+                        drop(stream);
+                        seen.send((index, request.uri().path().to_owned(), body))
                             .await
                             .unwrap();
+                        if index == 1 {
+                            driver.shutdown(0).await.unwrap();
                         }
-                    });
-                }
-                let dialer = Arc::new(QuicDialer {
-                    carriers: parking_lot::Mutex::new(carriers),
-                    key: RouteKey(vec![1]),
-                    opens: AtomicUsize::new(0),
+                    }
+                    std::future::pending::<()>().await;
                 });
-                let route: Arc<dyn CarrierDialer> = dialer.clone();
-                let requests = if mode == "rotation" { 2 } else { -1 };
-                let client = rotation_client(
-                    json!({"sc_max_each_post_bytes":1,"sc_min_posts_interval_ms":1,
-                        "pool":{"max_connections":3,"rotate_after_requests":requests,
-                        "rotate_after_secs":-1,"rotate_after_sessions":-1}}),
+            }
+            let dialer = Arc::new(QuicDialer {
+                carriers: parking_lot::Mutex::new(carriers),
+                key: RouteKey(vec![1]),
+                opens: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let route: Arc<dyn CarrierDialer> = dialer.clone();
+            let config = crate::config::test_support::from_json(json!({
+                "sc_max_each_post_bytes":1,"sc_min_posts_interval_ms":1,
+                "pool":{"max_connections":2},"protocol":{"type":"socks"}
+            }))
+            .unwrap();
+            let client = Arc::new(
+                Client::new(
+                    config,
+                    NetLocation::from_str("localhost:443", None).unwrap(),
+                    "localhost".into(),
                     XhttpVersion::H3,
                     XhttpMode::PacketUp,
-                );
-                let lane = unreserved_upload(&client, &route).await;
-                let failed = lane.carrier.clone();
-                let memory = Memory::new(client.memory.clone(), Some(65536));
-                let (mut writer, reader) = pipe(memory.clone());
-                let tasks = Tasks::new();
-                let (continue_upload, proceed) = tokio::sync::oneshot::channel();
-                let upload = client.packets(lane, route, reader, "session", memory, &tasks);
-                let producer = async {
+                    Security::Plain,
+                )
+                .unwrap(),
+            );
+            let download = client
+                .lease(&route, true, Session::default())
+                .await
+                .unwrap();
+            let upload = client
+                .lease(&route, false, Session::default())
+                .await
+                .unwrap();
+            let retired = Arc::downgrade(&upload.carrier);
+            let memory = Memory::new(client.memory.clone(), Some(65536));
+            let (mut writer, reader) = pipe(memory.clone());
+            let tasks = Tasks::new();
+            let (result, ()) = tokio::join!(
+                client.packets(upload, route, reader, "session", memory, &tasks),
+                async {
                     writer.write_all(b"a").await.unwrap();
-                    writer.flush().await.unwrap();
-                    proceed.await.unwrap();
-                    if posts == 6 {
-                        writer.write_all(b"bcdef").await.unwrap();
-                    } else {
-                        writer.write_all(b"b").await.unwrap();
-                    }
-                    writer.shutdown().await.unwrap();
-                };
-                let consumer = async {
-                    let first = received.recv().await.unwrap();
-                    while mode == "closed" && !failed.closed() {
+                    assert_eq!(
+                        received.recv().await.unwrap(),
+                        (1, "/session/0".into(), b"a".to_vec())
+                    );
+                    while retired.upgrade().is_some_and(|carrier| !carrier.closed()) {
                         tokio::task::yield_now().await;
                     }
-                    continue_upload.send(()).unwrap();
-                    let mut recorded = vec![first];
-                    while recorded.len() < posts {
-                        recorded.push(received.recv().await.unwrap());
-                    }
-                    recorded
-                };
-                let (result, (), mut recorded) = tokio::join!(upload, producer, consumer);
-                result.unwrap();
-                assert_packet_order(&mut recorded, &b"abcdef"[..posts]);
-                if mode == "rotation" {
+                    writer.write_all(b"b").await.unwrap();
+                    writer.shutdown().await.unwrap();
                     assert_eq!(
-                        recorded
-                            .iter()
-                            .map(|record| record.connection)
-                            .collect::<Vec<_>>(),
-                        [0, 0, 1, 1, 2, 2]
+                        received.recv().await.unwrap(),
+                        (2, "/session/1".into(), b"b".to_vec())
                     );
-                } else {
-                    assert!(recorded[1..].iter().all(|record| record.connection == 1));
                 }
-                assert_eq!(dialer.opens.load(Ordering::Relaxed), expected);
+            );
+            result.unwrap();
+            assert_eq!(dialer.opens.load(std::sync::atomic::Ordering::Relaxed), 3);
+            assert_eq!(client.slots.lock().len(), 2);
+            assert!(!download.carrier.closed());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn h3_rotated_packet_lane_uses_ready_replacement() {
+        tokio::time::timeout(HANG_LIMIT, async {
+            let mut endpoints = Vec::new();
+            let mut carriers = std::collections::VecDeque::new();
+            let peer = Tasks::new();
+            let (seen, mut received) = tokio::sync::mpsc::channel(2);
+            for index in 0..2 {
+                let (outgoing, incoming, endpoint) =
+                    super::super::lifecycle_tests::quic_pair(16).await;
+                carriers.push_back(outgoing);
+                endpoints.push(endpoint);
+                let seen = seen.clone();
+                peer.spawn(async move {
+                    let mut driver: h3::server::Connection<_, bytes::Bytes> = h3::server::builder()
+                        .build(h3_quinn::Connection::new(incoming))
+                        .await
+                        .unwrap();
+                    while let Ok(Some(resolver)) = driver.accept().await {
+                        let Ok((_, mut stream)) = resolver.resolve_request().await else {
+                            continue;
+                        };
+                        while stream.recv_data().await.unwrap().is_some() {}
+                        stream.send_response(http::Response::new(())).await.unwrap();
+                        stream.finish().await.unwrap();
+                        seen.send(index).await.unwrap();
+                    }
+                });
             }
+            let dialer = Arc::new(QuicDialer {
+                carriers: parking_lot::Mutex::new(carriers),
+                key: RouteKey(vec![1]),
+                opens: AtomicUsize::new(0),
+            });
+            let route: Arc<dyn CarrierDialer> = dialer.clone();
+            let client = rotation_client(
+                json!({"sc_max_each_post_bytes":1,"sc_min_posts_interval_ms":1,
+                    "pool":{"max_connections":1,"rotate_after_requests":1,
+                    "rotate_after_secs":-1,"rotate_after_sessions":-1}}),
+                XhttpVersion::H3,
+                XhttpMode::PacketUp,
+            );
+            let lane = unreserved_upload(&client, &route).await;
+            let (upload, mut writer) = spawn_packets(&client, route.clone(), lane, "session");
+            writer.write_all(b"a").await.unwrap();
+            writer.flush().await.unwrap();
+            client.replace_soon(route.clone());
+            while !client
+                .slots
+                .lock()
+                .iter()
+                .any(|slot| slot.carrier.get().is_some_and(|carrier| !carrier.rotated()))
+            {
+                tokio::task::yield_now().await;
+            }
+            writer.write_all(b"b").await.unwrap();
+            writer.shutdown().await.unwrap();
+            upload.await.unwrap().unwrap();
+            assert_eq!(received.recv().await.unwrap(), 0);
+            assert_eq!(received.recv().await.unwrap(), 1);
+            assert_eq!(dialer.opens.load(Ordering::Relaxed), 2);
         })
         .await
         .unwrap();

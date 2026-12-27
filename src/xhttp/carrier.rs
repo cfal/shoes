@@ -2,7 +2,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -29,78 +29,33 @@ const H2_RECEIVE_IDLE: Duration = Duration::from_secs(45);
 const H2_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Rotation {
-    requests_left: AtomicU64,
+    requests: AtomicU32,
+    limit: Option<u32>,
     reusable_until: Option<tokio::time::Instant>,
 }
 
 impl Rotation {
     fn new(bounds: XhttpRotationBounds) -> Self {
-        let requests = if bounds.requests.0 == 0 {
-            u64::MAX
-        } else {
-            super::wire::sample_exclusive(bounds.requests).into()
-        };
-        let reusable_until = (bounds.seconds.0 != 0).then(|| {
-            tokio::time::Instant::now()
-                + Duration::from_secs(super::wire::sample_exclusive(bounds.seconds).into())
-        });
         Self {
-            requests_left: AtomicU64::new(requests),
-            reusable_until,
+            requests: AtomicU32::new(0),
+            limit: (bounds.requests.0 != 0).then(|| super::wire::sample_exclusive(bounds.requests)),
+            reusable_until: (bounds.seconds.0 != 0).then(|| {
+                tokio::time::Instant::now()
+                    + Duration::from_secs(super::wire::sample_exclusive(bounds.seconds).into())
+            }),
         }
     }
 
     fn rotated(&self) -> bool {
-        self.requests_left.load(Ordering::Relaxed) == 0
+        self.limit
+            .is_some_and(|limit| self.requests.load(Ordering::Relaxed) >= limit)
             || self
                 .reusable_until
                 .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
     }
-
-    /// Takes one request from the lifetime limit.
-    fn claim(self: &Arc<Self>) -> Option<Arc<Self>> {
-        self.requests_left
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| match left {
-                u64::MAX => Some(left),
-                _ => left.checked_sub(1),
-            })
-            .ok()
-            .map(|_| self.clone())
-    }
-
-    fn release(&self) {
-        if self.requests_left.load(Ordering::Relaxed) != u64::MAX {
-            self.requests_left.fetch_add(1, Ordering::Relaxed);
-        }
-    }
 }
 
-pub struct Reservation {
-    stream: Option<super::h3::Bidi>,
-    rotation: Option<Arc<Rotation>>,
-}
-
-impl Reservation {
-    fn new(stream: Option<super::h3::Bidi>, rotation: Arc<Rotation>) -> Self {
-        Self {
-            stream,
-            rotation: Some(rotation),
-        }
-    }
-
-    fn commit(mut self) -> Option<super::h3::Bidi> {
-        self.rotation.take();
-        self.stream.take()
-    }
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        if let Some(rotation) = &self.rotation {
-            rotation.release();
-        }
-    }
-}
+pub struct Reservation(Option<super::h3::Bidi>);
 
 #[derive(Clone)]
 pub(super) struct ReceiveGuard {
@@ -201,7 +156,7 @@ enum Sender {
 pub struct Carrier {
     sender: Sender,
     retired: AtomicBool,
-    rotation: Arc<Rotation>,
+    rotation: Rotation,
     _tasks: Tasks,
     _quic: Option<QuicCarrier>,
 }
@@ -302,7 +257,7 @@ impl Carrier {
         Ok(Arc::new(Self {
             sender,
             retired: AtomicBool::new(false),
-            rotation: Arc::new(Rotation::new(rotation)),
+            rotation: Rotation::new(rotation),
             _tasks: tasks,
             _quic: None,
         }))
@@ -334,7 +289,7 @@ impl Carrier {
                 headers: tokio::sync::Mutex::new(()),
             },
             retired: AtomicBool::new(false),
-            rotation: Arc::new(Rotation::new(rotation)),
+            rotation: Rotation::new(rotation),
             _tasks: tasks,
             _quic: Some(carrier),
         }))
@@ -405,24 +360,17 @@ impl Carrier {
     }
 
     pub fn try_reserve(&self) -> io::Result<Option<Reservation>> {
-        if self.closed() || self.rotated() {
+        if self.closed() {
             return Ok(None);
         }
-        let Some(credit) = self.rotation.claim() else {
-            return Ok(None);
-        };
-        let mut reservation = Reservation::new(None, credit);
         let Sender::H3 { opener, .. } = &self.sender else {
-            return Ok(Some(reservation));
+            return Ok(Some(Reservation(None)));
         };
         match opener
             .clone()
             .poll_reserve(&mut std::task::Context::from_waker(std::task::Waker::noop()))
         {
-            std::task::Poll::Ready(Ok(stream)) => {
-                reservation.stream = Some(stream);
-                Ok(Some(reservation))
-            }
+            std::task::Poll::Ready(Ok(stream)) => Ok(Some(Reservation(Some(stream)))),
             std::task::Poll::Ready(Err(error)) => {
                 self.retired.store(true, Ordering::Relaxed);
                 Err(io::Error::other(error))
@@ -435,20 +383,14 @@ impl Carrier {
         if self.closed() {
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
-        let Some(credit) = self.rotation.claim() else {
-            return Err(io::Error::other("XHTTP carrier rotated"));
-        };
-        let mut reservation = Reservation::new(None, credit);
         let Sender::H3 { opener, .. } = &self.sender else {
-            return Ok(reservation);
+            return Ok(Reservation(None));
         };
         let mut opener = opener.clone();
-        reservation.stream = Some(
-            futures::future::poll_fn(|cx| opener.poll_reserve(cx))
-                .await
-                .map_err(io::Error::other)?,
-        );
-        Ok(reservation)
+        futures::future::poll_fn(|cx| opener.poll_reserve(cx))
+            .await
+            .map(|stream| Reservation(Some(stream)))
+            .map_err(io::Error::other)
     }
 
     #[cfg(test)]
@@ -478,7 +420,7 @@ impl Carrier {
         timeouts: Timeouts,
         reservation: Reservation,
     ) -> io::Result<Response<Reader>> {
-        let reservation = reservation.commit();
+        self.rotation.requests.fetch_add(1, Ordering::Relaxed);
         let (writer, reader) = pipe(memory);
         let (mut upload, watch) = match timeouts.upload_idle {
             Some(_) => {
@@ -617,7 +559,7 @@ impl Carrier {
                 let mut sender = sender.clone();
                 let request = tokio::time::timeout(timeouts.headers, async {
                     let _lock = headers.lock().await;
-                    let _handoff = opener.install(reservation.unwrap());
+                    let _handoff = opener.install(reservation.0.unwrap());
                     sender.send_request(Request::from_parts(parts, ())).await
                 })
                 .await
