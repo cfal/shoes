@@ -55,7 +55,9 @@ Each limit is a number or a `min-max` range, from which every connection draws i
 own value. As in Xray, `600-900` means 600 to 899. `0` selects the default and `-1`
 turns the limit off.
 
-Requests that are already running finish on the old connection, which then closes.
+The limits are checked when a connection is chosen, so a connection can carry
+some more requests. Requests that are already running finish on the old
+connection, which then closes.
 Uploads move once the new connection is ready; if no other connection is
 available, an upload stays on its old connection. Meanwhile the rotated
 connection does not count towards `pool.max_connections`, so a long download does

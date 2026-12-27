@@ -32,6 +32,7 @@ struct Rotation {
     requests: AtomicU32,
     limit: Option<u32>,
     reusable_until: Option<tokio::time::Instant>,
+    replace_after: parking_lot::Mutex<tokio::time::Instant>,
 }
 
 impl Rotation {
@@ -43,6 +44,7 @@ impl Rotation {
                 tokio::time::Instant::now()
                     + Duration::from_secs(super::wire::sample_exclusive(bounds.seconds).into())
             }),
+            replace_after: parking_lot::Mutex::new(tokio::time::Instant::now()),
         }
     }
 
@@ -293,6 +295,14 @@ impl Carrier {
             _tasks: tasks,
             _quic: Some(carrier),
         }))
+    }
+
+    pub fn keep_for(&self, duration: Duration) {
+        *self.rotation.replace_after.lock() = tokio::time::Instant::now() + duration;
+    }
+
+    pub fn kept(&self) -> bool {
+        *self.rotation.replace_after.lock() > tokio::time::Instant::now()
     }
 
     pub fn rotated(&self) -> bool {
