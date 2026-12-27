@@ -13,6 +13,8 @@ use shoes_test_support::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::connection_relay::Relay;
+
 pub const UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
 pub const POST_BYTES: usize = 32 * 1024;
 pub type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -134,7 +136,7 @@ pub struct Pair {
     _xray: Option<xray::Peer>,
     _mihomo: Option<(ProcessGuard, tempfile::NamedTempFile)>,
     _reference: Option<xray::Peer>,
-    _relay: Option<LatencyRelay>,
+    _relay: Option<Relay>,
 }
 
 impl Pair {
@@ -154,88 +156,16 @@ impl Pair {
     }
 }
 
-struct LatencyRelay {
-    task: tokio::task::JoinHandle<()>,
-    connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl Drop for LatencyRelay {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl LatencyRelay {
-    async fn start(remote: u16, latency_ms: u64) -> io::Result<(u16, Option<Self>)> {
-        if latency_ms == 0 {
+impl Fixture {
+    async fn start_relay(&self, remote: u16) -> io::Result<(u16, Option<Relay>)> {
+        if self.latency_ms == 0 {
             return Ok((remote, None));
         }
-        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-        let port = listener.local_addr()?.port();
-        let delay = std::time::Duration::from_micros(latency_ms * 500);
-        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let count = connections.clone();
-        let task = tokio::spawn(async move {
-            let mut connections = tokio::task::JoinSet::new();
-            loop {
-                let accepted = tokio::select! {
-                    accepted = listener.accept() => accepted,
-                    _ = connections.join_next(), if !connections.is_empty() => continue,
-                };
-                let Ok((incoming, _)) = accepted else { break };
-                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                connections.spawn(async move {
-                    let outgoing =
-                        tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, remote))
-                            .await?;
-                    let (read_client, write_client) = incoming.into_split();
-                    let (read_server, write_server) = outgoing.into_split();
-                    tokio::try_join!(
-                        delayed_copy(read_client, write_server, delay),
-                        delayed_copy(read_server, write_client, delay),
-                    )?;
-                    Ok::<_, io::Error>(())
-                });
-            }
-        });
-        Ok((port, Some(Self { task, connections })))
+        let delay = Duration::from_micros(self.latency_ms * 500);
+        let relay = Relay::start(remote, delay).await?;
+        Ok((relay.port, Some(relay)))
     }
-}
 
-async fn delayed_copy(
-    mut read: tokio::net::tcp::OwnedReadHalf,
-    mut write: tokio::net::tcp::OwnedWriteHalf,
-    delay: std::time::Duration,
-) -> io::Result<()> {
-    let (send, mut receive) = tokio::sync::mpsc::channel::<(tokio::time::Instant, Vec<u8>)>(512);
-    tokio::try_join!(
-        async {
-            loop {
-                let mut data = vec![0; 16384];
-                let size = read.read(&mut data).await?;
-                if size == 0 {
-                    break;
-                }
-                data.truncate(size);
-                send.send((tokio::time::Instant::now() + delay, data))
-                    .await
-                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
-            }
-            drop(send);
-            Ok::<_, io::Error>(())
-        },
-        async {
-            while let Some((ready, data)) = receive.recv().await {
-                tokio::time::sleep_until(ready).await;
-                write.write_all(&data).await?;
-            }
-            write.shutdown().await
-        }
-    )?;
-    Ok(())
-}
-
-impl Fixture {
     pub async fn new(peer: Peer) -> Result<Self> {
         // REALITY's combined-flight mimicry needs an encrypted flight over 512 bytes.
         let names: Vec<String> = std::iter::once("localhost".into())
@@ -567,7 +497,7 @@ impl Fixture {
             peer != Peer::Shoes || self.latency_ms == 0,
             "latency qualification requires a separate peer process"
         );
-        let (client_remote, relay) = LatencyRelay::start(remote, self.latency_ms).await?;
+        let (client_remote, relay) = self.start_relay(remote).await?;
         let socks_reservation = PortReservation::new()?;
         let socks_port = socks_reservation.port();
         let mut socks_reservation = Some(socks_reservation);
@@ -654,7 +584,7 @@ impl Fixture {
         let remote = remote_reservation.port();
         let socks_reservation = PortReservation::new()?;
         let socks_port = socks_reservation.port();
-        let (client_remote, relay) = LatencyRelay::start(remote, self.latency_ms).await?;
+        let (client_remote, relay) = self.start_relay(remote).await?;
         let mut case = Case {
             peer: Peer::Xray,
             shoes_client: true,

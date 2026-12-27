@@ -143,7 +143,7 @@ async fn cold_bursts_share_one_connection_for_naiveproxy_and_http2() -> io::Resu
                 &serde_yaml::to_string(&server_config).unwrap(),
             )?;
             ports.wait_for_all_ports().await?;
-            let relay = super::connection_relay::Relay::start(server).await?;
+            let relay = super::connection_relay::Relay::start(server, std::time::Duration::ZERO).await?;
             let echo = common::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0).await?;
             let (_, entry) = ports.get_localhost_listener_port();
             let client_config = json!([support::relay_config(entry, relay.port, json!({

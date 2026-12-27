@@ -17,6 +17,7 @@ use std::error::Error;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
@@ -132,7 +133,7 @@ async fn check(mut ports: PortHelper, cases: Vec<Case>) -> Result<(), Box<dyn Er
         let mut relays = Vec::new();
         let mut chain = Vec::new();
         for (server, protocol, _) in &case.hops {
-            let relay = Relay::start(*server).await?;
+            let relay = Relay::start(*server, Duration::ZERO).await?;
             chain.push(json!({
                 "address": format!("127.0.0.1:{}", relay.port),
                 "protocol": protocol,

@@ -228,7 +228,7 @@ async fn exercise_single_carrier(
         let config = json!([{"address": format!("0.0.0.0:{shoes_port}"), "protocol": protocol}]);
         let (_shoes, _shoes_config) = start_shoes_server(&config.to_string())?;
         ports.wait_for_all_ports().await?;
-        let relay = Relay::start(shoes_port).await?;
+        let relay = Relay::start(shoes_port, Duration::ZERO).await?;
         let (_, socks_port) = ports.get_localhost_listener_port();
         let singbox_config = json!({
             "log": {"level": "warn"},
