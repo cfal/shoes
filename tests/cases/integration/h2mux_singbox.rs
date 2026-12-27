@@ -135,13 +135,13 @@ async fn sing_box_uses_each_server_protocol() -> Result<(), Box<dyn Error>> {
     let other_udp_echo = start_udp_echo_server_with_suffix("127.0.0.1", 0, b" [OTHER]").await?;
     let (tcp_echo, udp_echo) = (tcp_echo.local_addr(), udp_echo.local_addr());
     let other_udp_echo = other_udp_echo.local_addr();
-    let large = vec![7; 64 * 1024];
+    let large: Vec<_> = (0..64 * 1024).map(|index| (index % 251) as u8).collect();
 
     let checks = entries.into_iter().map(|(name, socks, udp)| {
         let requests = [b"first".as_slice(), &large, b"last"];
         async move {
             let association = Socks5UdpAssociation::connect("127.0.0.1", socks).await?;
-            for request in requests {
+            for (round, request) in requests.into_iter().enumerate() {
                 let mut stream = connect(socks, SocksDestination::Ip(tcp_echo)).await?;
                 stream.write_all(request).await?;
                 // The server answers only when it has seen the end of the request.
@@ -151,14 +151,16 @@ async fn sing_box_uses_each_server_protocol() -> Result<(), Box<dyn Error>> {
                 assert!(reply == [request, b" [ECHO]"].concat(), "{name}: TCP");
 
                 if udp {
-                    let reply = association.send_to(udp_echo, b"packet").await?;
-                    assert_eq!(reply, b"packet [ECHO]", "{name}");
-                    let reply = association.send_to(other_udp_echo, b"packet").await?;
-                    assert_eq!(reply, b"packet [OTHER]", "{name}");
+                    for (target, suffix) in [(udp_echo, "ECHO"), (other_udp_echo, "OTHER")] {
+                        let packet = format!("packet {round} for {target}");
+                        let reply = association.send_to(target, packet.as_bytes()).await?;
+                        assert_eq!(reply, format!("{packet} [{suffix}]").as_bytes(), "{name}");
+                    }
+                    let packet = format!("packet {round} for a hostname");
                     let reply = association
-                        .send_to_hostname("localhost", udp_echo.port(), b"packet")
+                        .send_to_hostname("localhost", udp_echo.port(), packet.as_bytes())
                         .await?;
-                    assert_eq!(reply, b"packet [ECHO]", "{name}: hostname");
+                    assert_eq!(reply, format!("{packet} [ECHO]").as_bytes(), "{name}");
                 }
             }
             if !udp {

@@ -908,7 +908,7 @@ protocol:
         let conflict = "h2mux max_streams cannot be combined with max_connections or min_streams";
         for (value, expected) in [
             ("{}", connections(4, 4)),
-            ("{max_connections: 1}", connections(1, 4)),
+            ("{max_connections: 1, padding: true}", connections(1, 4)),
             ("{min_streams: 8}", connections(4, 8)),
             (
                 "{max_connections: 2, min_streams: 0, max_streams: 0}",

@@ -11,7 +11,8 @@ use shoes_test_support::test_fixture::{
     SingBoxCapability, generate_reality_keypair, start_shoes_server, start_singbox_server_with,
 };
 use shoes_test_support::test_servers::{
-    start_reality_tls_template, start_tcp_stream_echo_server, start_udp_echo_server,
+    start_reality_tls_template, start_tcp_eof_echo_server, start_tcp_stream_echo_server,
+    start_udp_echo_server,
 };
 use std::error::Error;
 use std::io;
@@ -122,11 +123,16 @@ fn cases(
     ]
 }
 
-async fn check(mut ports: PortHelper, cases: Vec<Case>) -> Result<(), Box<dyn Error>> {
+async fn check(
+    mut ports: PortHelper,
+    cases: Vec<Case>,
+    half_close: bool,
+) -> Result<(), Box<dyn Error>> {
     // A reserved port is free until its process binds it, so the relays start between the servers
     // and the reservations for the client. They could take one of those ports otherwise.
     ports.wait_for_all_ports().await?;
     let tcp_echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
+    let eof_echo = start_tcp_eof_echo_server("127.0.0.1", 0).await?;
     let udp_echo = start_udp_echo_server("127.0.0.1", 0).await?;
     let mut relayed = Vec::new();
     for case in cases {
@@ -157,7 +163,7 @@ async fn check(mut ports: PortHelper, cases: Vec<Case>) -> Result<(), Box<dyn Er
     }
     let (_client, _config) = start_shoes_server(&json!(config).to_string())?;
     ports.wait_for_all_ports().await?;
-    let tcp_echo_addr = tcp_echo.local_addr();
+    let (tcp_echo_addr, eof_echo_addr) = (tcp_echo.local_addr(), eof_echo.local_addr());
 
     for (case, socks, relays) in running {
         let name = case.name;
@@ -199,6 +205,15 @@ async fn check(mut ports: PortHelper, cases: Vec<Case>) -> Result<(), Box<dyn Er
             drop(concurrent);
             for index in case.streams..case.streams + 5 {
                 open(index).await?;
+            }
+            if half_close {
+                // This server answers only when it has seen the end of the request.
+                let mut stream = connect(socks, SocksDestination::Ip(eof_echo_addr)).await?;
+                stream.write_all(b"request").await?;
+                stream.shutdown().await?;
+                let mut reply = Vec::new();
+                stream.read_to_end(&mut reply).await?;
+                assert_eq!(reply, b"request [ECHO]", "{name}: half-closed");
             }
             check_connections("streams after the burst");
             Ok::<(), Box<dyn Error>>(())
@@ -274,7 +289,7 @@ async fn shoes_client_shares_connections_to_shoes() -> Result<(), Box<dyn Error>
         streams: 6,
         udp: true,
     });
-    check(ports, cases).await
+    check(ports, cases, true).await
 }
 
 #[tokio::test]
@@ -345,5 +360,6 @@ async fn shoes_client_shares_connections_to_sing_box() -> Result<(), Box<dyn Err
         streams: 12,
         udp: true,
     });
-    check(ports, cases).await
+    // sing-box 1.14.1 closes the destination after a half-close and loses the reply.
+    check(ports, cases, false).await
 }

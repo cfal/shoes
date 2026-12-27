@@ -243,7 +243,7 @@ mod tests {
     async fn assert_pool_forwarding(connector: &ProxyConnectorImpl) {
         assert!(connector.client_handler.has_session_pool());
         assert!(connector.needs_carrier_dialer());
-        let dialer = transport(1, None).route;
+        let dialer = crate::tcp::carrier_dialer::test_route(vec![1]);
         let target = NetLocation::from_str("example.com:443", None)
             .unwrap()
             .into();
