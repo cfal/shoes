@@ -148,6 +148,38 @@ async fn serve(service: Arc<Service>, conn: Connection) -> io::Result<()> {
     }
 }
 
+async fn skip_extension(
+    recv: &mut (impl AsyncRead + Unpin),
+    kind: u64,
+    length: u64,
+) -> io::Result<()> {
+    // RFC 9114 forbids control, push and reserved HTTP/2 frame types on requests.
+    // Other unknown frames, including GREASE, may be larger than the HEADERS limit.
+    if matches!(kind, 0..=9 | 13) {
+        return Err(invalid());
+    }
+    if tokio::io::copy(&mut recv.take(length), &mut tokio::io::sink()).await? != length {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+async fn read_headers(recv: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
+    loop {
+        let kind = number(recv).await?.ok_or_else(invalid)?;
+        let length = number(recv).await?.ok_or_else(invalid)?;
+        if kind == 1 {
+            if length > capsules::MAX_CAPSULE as u64 {
+                return Err(invalid());
+            }
+            let mut block = vec![0; length as usize];
+            recv.read_exact(&mut block).await?;
+            return Ok(block);
+        }
+        skip_extension(recv, kind, length).await?;
+    }
+}
+
 async fn request(
     service: Arc<Service>,
     send: SendStream,
@@ -156,9 +188,7 @@ async fn request(
     enabled: bool,
     sessions: Sessions,
 ) -> io::Result<()> {
-    let Some((1, block)) = timeout_stream_setup(capsules::read(&mut recv)).await? else {
-        return Err(invalid());
-    };
+    let block = timeout_stream_setup(read_headers(&mut recv)).await?;
     let headers = decode_stateless(&mut &block[..], 16384).map_err(|_| invalid())?;
     let field = |name: &[u8]| -> io::Result<Option<&str>> {
         let mut values = headers.fields.iter().filter(|h| h.name.as_ref() == name);
@@ -251,12 +281,8 @@ impl DataStream {
                     let length = number(&mut recv).await?.ok_or_else(invalid)?;
                     if kind == 0 {
                         remaining = length;
-                    } else if matches!(kind, 1 | 3..=5 | 7 | 13)
-                        || tokio::io::copy(&mut (&mut recv).take(length), &mut tokio::io::sink())
-                            .await?
-                            != length
-                    {
-                        return Err(invalid());
+                    } else {
+                        skip_extension(&mut recv, kind, length).await?;
                     }
                 }
                 let chunk = recv

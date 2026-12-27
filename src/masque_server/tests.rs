@@ -476,7 +476,12 @@ impl H3Client {
         }
         let mut block = Vec::new();
         encode_stateless(&mut block, &headers).unwrap();
-        let mut frame = vec![1];
+        // Exercise GREASE padding before HEADERS on real classic CONNECT streams.
+        let mut frame = if protocol.is_none() {
+            vec![0x21, 2, 0, 0, 1]
+        } else {
+            vec![1]
+        };
         capsules::put(&mut frame, block.len() as u64);
         frame.extend(block);
         send.write_all(&frame).await.unwrap();

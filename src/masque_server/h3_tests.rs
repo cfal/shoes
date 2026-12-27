@@ -5,6 +5,23 @@ use tokio::{
     time::{Duration, timeout},
 };
 
+#[tokio::test]
+async fn request_headers_skip_extensions_but_reject_data_and_forbidden_frames() {
+    let mut frames = vec![0x21, 0, 0x20];
+    put(&mut frames, 65536);
+    frames.resize(frames.len() + 65536, 0);
+    frames.extend([1, 2, 42, 43, 0, 1, 44]);
+    let mut input = frames.as_slice();
+    assert_eq!(read_headers(&mut input).await.unwrap(), [42, 43]);
+    assert_eq!(input, [0, 1, 44]);
+
+    for kind in [0, 2, 3, 4, 5, 6, 7, 8, 9, 13] {
+        let frames = [0x21, 0, kind, 0, 1, 0];
+        assert!(read_headers(&mut &frames[..]).await.is_err());
+    }
+    assert!(read_headers(&mut &[0x21, 3, 1, 0][..]).await.is_err());
+}
+
 #[test]
 fn malformed_datagram_context_is_dropped_before_dispatch() {
     let sessions = Sessions::default();
