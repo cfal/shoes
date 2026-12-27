@@ -774,13 +774,15 @@ impl SocketConnector for Connector {
             // stale cached session can trigger a single reconnect.
             let mut deadline = Instant::now() + self.setup_timeout();
             let mut last = io::Error::other("no MASQUE destination");
-            for addr in addresses {
+            let mut addresses = addresses.into_iter();
+            while let Some(addr) = addresses.next() {
                 loop {
-                    match tokio::time::timeout_at(
-                        deadline,
-                        client.clone().connect(addr.to_string()),
-                    )
-                    .await?
+                    let budget = deadline.saturating_duration_since(Instant::now())
+                        / (addresses.len() as u32 + 1);
+                    match timeout(budget, client.clone().connect(addr.to_string()))
+                        .await
+                        .map_err(io::Error::from)
+                        .and_then(|r| r)
                     {
                         Ok(stream) => return Ok(stream),
                         Err(_) if cached && client.closed() => {

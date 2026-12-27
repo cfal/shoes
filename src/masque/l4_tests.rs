@@ -186,6 +186,59 @@ async fn shared_connect_rejection_half_close_and_reconnect() {
 }
 
 #[tokio::test]
+async fn stalled_l4_destination_leaves_time_for_next_address() {
+    use crate::resolver::{ResolveFuture, Resolver};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct TwoAddresses;
+    impl Resolver for TwoAddresses {
+        fn resolve_location(&self, _: &NetLocation) -> ResolveFuture {
+            Box::pin(async {
+                Ok(vec![
+                    ([192, 0, 2, 1], 443).into(),
+                    ([192, 0, 2, 2], 443).into(),
+                ])
+            })
+        }
+    }
+
+    let (mut client, server) = setup().await;
+    client.config.handshake_timeout_secs = 2;
+    let resolver: Arc<dyn Resolver> = Arc::new(TwoAddresses);
+    let target = NetLocation::from_str("example.test:443", None)
+        .unwrap()
+        .into();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let serve = async {
+            let (peer, mut driver) = requests(&server, 0).await;
+            let mut streams = Vec::new();
+            for expected in ["192.0.2.1:443", "192.0.2.2:443"] {
+                let (req, stream) = driver
+                    .accept()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .resolve_request()
+                    .await
+                    .unwrap();
+                assert_eq!(req.uri().authority().unwrap().as_str(), expected);
+                streams.push(stream);
+            }
+            streams[1]
+                .send_response(http::Response::new(()))
+                .await
+                .unwrap();
+            (peer, driver, streams)
+        };
+        let (opened, _server) = tokio::join!(client.connect(&resolver, &target), serve);
+        opened.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn stalled_l4_setup_backs_off() {
     let (mut client, _peer) = http2_tests::setup(true).await;
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
