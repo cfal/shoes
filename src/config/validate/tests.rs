@@ -710,16 +710,19 @@ fn shadowsocks_identity_keys_validate_programmatic_clients_and_reject_servers() 
                 identity_keys: vec![vec![0x11; identity_len].into_boxed_slice()],
                 cipher,
             };
-            let mut client = ClientProxyConfig::Shadowsocks {
-                config: config.clone(),
-                udp_enabled: true,
-            };
-            assert_eq!(
-                validate_client_proxy_config(&mut client, &HashMap::new(), None).is_ok(),
-                user_len == required
-                    && identity_len == required
-                    && matches!(cipher.name(), "aes-128-gcm" | "aes-256-gcm")
-            );
+            for h2mux in [None, Some(Default::default())] {
+                let mut client = ClientProxyConfig::Shadowsocks {
+                    config: config.clone(),
+                    udp_enabled: true,
+                    h2mux,
+                };
+                assert_eq!(
+                    validate_client_proxy_config(&mut client, &HashMap::new(), None).is_ok(),
+                    user_len == required
+                        && identity_len == required
+                        && matches!(cipher.name(), "aes-128-gcm" | "aes-256-gcm")
+                );
+            }
             assert!(
                 validate_server_auth(&ServerProxyConfig::Shadowsocks {
                     config,

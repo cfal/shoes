@@ -1,5 +1,9 @@
 use common::test_fixture::ProxyTestFixture;
 use futures::future::join_all;
+use serde_json::json;
+use std::io;
+
+use crate::http_proxy_support as support;
 /// Integration tests for NaiveProxy protocol
 ///
 /// Tests NaiveProxy server/client implementations
@@ -140,6 +144,61 @@ async fn test_shoes_naiveproxy_concurrent_requests() -> Result<(), Box<dyn std::
     }
 
     Ok(())
+}
+
+#[tokio::test]
+async fn cold_bursts_share_one_connection_for_naiveproxy_and_http2() -> io::Result<()> {
+    tokio::time::timeout(common::HANG_LIMIT, async {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        for naive in [true, false] {
+            let mut ports = common::port_helper::PortHelper::new();
+            let (_, server) = ports.get_localhost_listener_port();
+            let (server_protocol, client_protocol) = if naive {
+                (
+                    json!({"type": "naiveproxy", "users": [{"username": "user", "password": "pass"}], "padding": false}),
+                    json!({"type": "naiveproxy", "username": "user", "password": "pass", "padding": false}),
+                )
+            } else {
+                (
+                    json!({"type": "http"}),
+                    json!({"type": "http", "http_version": "h2"}),
+                )
+            };
+            let server_config = json!([{"address": format!("0.0.0.0:{server}"), "protocol": {
+                "type": "tls", "default_tls_target": {
+                    "cert": cert.cert.pem(), "key": cert.signing_key.serialize_pem(),
+                    "alpn_protocols": ["h2"], "protocol": server_protocol
+                }
+            }}]);
+            let _server = common::test_fixture::start_shoes_server(
+                &serde_yaml::to_string(&server_config).unwrap(),
+            )?;
+            ports.wait_for_all_ports().await?;
+            let relay = super::connection_relay::Relay::start(server).await?;
+            let echo = common::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0).await?;
+            let (_, entry) = ports.get_localhost_listener_port();
+            let client_config = json!([support::relay_config(entry, relay.port, json!({
+                "type": "tls", "sni_hostname": "localhost", "verify": false,
+                "alpn_protocols": ["h2"], "protocol": client_protocol
+            }))]);
+            let _client = common::test_fixture::start_shoes_server(
+                &serde_yaml::to_string(&client_config).unwrap(),
+            )?;
+            ports.wait_for_all_ports().await?;
+            let target = format!("127.0.0.1:{}", echo.local_addr().port());
+            let connections = join_all((0..16).map(|_| support::connect(entry, &target))).await;
+            let mut streams = Vec::new();
+            for stream in connections {
+                streams.push(stream?);
+            }
+            assert_eq!(relay.connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+            for result in join_all(streams.into_iter().map(support::exchange)).await {
+                result?;
+            }
+            assert_eq!(relay.connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+        Ok::<_, io::Error>(())
+    }).await?
 }
 
 // Authentication Failure Tests

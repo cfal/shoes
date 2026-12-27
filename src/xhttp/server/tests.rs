@@ -559,6 +559,7 @@ async fn streaming_carrier_with_h3_limit(
             _endpoint: client,
         },
         8192,
+        Default::default(),
     )
     .await
     .unwrap();

@@ -87,9 +87,15 @@ async fn h2_download_count_fits_platform_semaphore_bounds() {
         let mut connection = h2::server::handshake(peer).await.unwrap();
         while connection.accept().await.is_some() {}
     });
-    let carrier = Carrier::tcp_with_windows(Box::new(client), XhttpVersion::H2, 8192, (1, 1 << 30))
-        .await
-        .unwrap();
+    let carrier = Carrier::tcp_with_windows(
+        Box::new(client),
+        XhttpVersion::H2,
+        8192,
+        (1, 1 << 30),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let Sender::H2 { downloads, .. } = &carrier.sender else {
         unreachable!()
     };

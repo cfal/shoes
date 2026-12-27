@@ -200,6 +200,43 @@ async fn shoes_default_http_versions_follow_the_transport() -> fixture::Result {
 }
 
 #[tokio::test]
+async fn shoes_client_rotates_h2_connections_against_xray() -> fixture::Result {
+    let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
+    let target: SocketAddr = ([127, 0, 0, 1], echo.local_addr().port()).into();
+    let mut fixture = Fixture::new(Peer::Xray).await?;
+    fixture.latency_ms = 1;
+    let pair = fixture
+        .start_with_client_patch(
+            fixture::Case {
+                peer: Peer::Xray,
+                shoes_client: true,
+                protocol: "vless",
+                version: "h2",
+                mode: "stream-one",
+            },
+            |client| {
+                fixture::shoes_xhttp(client)["pool"] = json!({
+                    "max_connections":1,
+                    "rotate_after_requests":2,
+                    "rotate_after_secs":-1,
+                    "rotate_after_sessions":-1,
+                });
+            },
+        )
+        .await?;
+    tokio::time::timeout(HANG_LIMIT, async {
+        for (session, connections) in (0..3).zip([1, 1, 2]) {
+            let stream = exchange(pair.socks, target, session).await?;
+            drop(stream);
+            assert_eq!(pair.xhttp_connections(), Some(connections));
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn udp_datagrams_cross_post_boundaries_without_mixing_associations() -> fixture::Result {
     let first = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"first").await?;
     let second = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"second").await?;

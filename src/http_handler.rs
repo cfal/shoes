@@ -1,4 +1,3 @@
-use crate::tcp::carrier_dialer::CarrierDialer;
 use crate::tcp::tcp_handler::ClientTransport;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -13,7 +12,7 @@ use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::config::HttpVersion;
-use crate::http2::client::{H2ClientSession, StreamReservation};
+use crate::http2::route_cache::RouteCache;
 use crate::resolver::{Resolver, resolve_single_address};
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{
@@ -345,12 +344,7 @@ pub struct HttpTcpClientHandler {
     auth_header: Option<String>,
     resolver: Option<Arc<dyn Resolver>>,
     version: HttpVersion,
-    sessions: parking_lot::Mutex<Vec<CachedSession>>,
-}
-
-struct CachedSession {
-    route: Arc<dyn CarrierDialer>,
-    session: H2ClientSession,
+    sessions: RouteCache,
 }
 
 impl std::fmt::Debug for HttpTcpClientHandler {
@@ -379,7 +373,7 @@ impl HttpTcpClientHandler {
             auth_header,
             resolver,
             version,
-            sessions: parking_lot::Mutex::new(Vec::new()),
+            sessions: RouteCache::new(Some(16 * 1024), false),
         }
     }
 
@@ -422,13 +416,7 @@ impl HttpTcpClientHandler {
         })
     }
 
-    async fn open_h2(
-        &self,
-        session: H2ClientSession,
-        reservation: StreamReservation,
-        target: &ResolvedLocation,
-        warm: bool,
-    ) -> std::io::Result<Option<TcpClientSetupResult>> {
+    async fn request(&self, target: &ResolvedLocation) -> std::io::Result<http::Request<()>> {
         let location = self.connect_location(target).await?;
         let mut request = http::Request::builder()
             .method(http::Method::CONNECT)
@@ -439,39 +427,23 @@ impl HttpTcpClientHandler {
             value.set_sensitive(true);
             request = request.header(http::header::PROXY_AUTHORIZATION, value);
         }
-        let result = reservation
-            .open(request.body(()).map_err(std::io::Error::other)?)
-            .await;
-        let (response, stream) = match result {
-            Ok(result) => result,
-            Err(error) => {
-                if !error.error.is_reset() {
-                    let retired = {
-                        let mut sessions = self.sessions.lock();
-                        sessions
-                            .iter()
-                            .position(|entry| entry.session.same_generation(&session))
-                            .map(|index| sessions.remove(index))
-                    };
-                    drop(retired);
-                }
-                // A pre-send miss is safe to redial, but submitted CONNECTs are never replayed.
-                if warm && !error.sent {
-                    return Ok(None);
-                }
-                return Err(error.into());
-            }
-        };
+        request.body(()).map_err(std::io::Error::other)
+    }
+
+    fn result(
+        response: http::response::Parts,
+        stream: crate::http2::stream::H2MultiStream,
+    ) -> std::io::Result<TcpClientSetupResult> {
         if !response.status.is_success() {
             return Err(std::io::Error::other(format!(
                 "HTTP CONNECT failed: {}",
                 response.status
             )));
         }
-        Ok(Some(TcpClientSetupResult {
+        Ok(TcpClientSetupResult {
             client_stream: Box::new(stream),
             early_data: None,
-        }))
+        })
     }
 }
 
@@ -517,47 +489,11 @@ impl TcpClientHandler for HttpTcpClientHandler {
                 .setup_client_tcp_stream(transport.open.await?, target)
                 .await;
         }
-        let cached = {
-            let mut sessions = self.sessions.lock();
-            sessions
-                .iter()
-                .rposition(|entry| entry.route.route_key() == transport.route.route_key())
-                .map(|index| {
-                    let session = sessions[index].session.clone();
-                    if index + 1 != sessions.len() {
-                        let entry = sessions.remove(index);
-                        sessions.push(entry);
-                    }
-                    session
-                })
-        };
-        if let Some(session) = cached
-            && let Some(reservation) = session.try_reserve()
-            && let Some(result) = self.open_h2(session, reservation, &target, true).await?
-        {
-            return Ok(result);
-        }
-        let session = H2ClientSession::new(transport.open.await?).await?;
-        let reservation = session.reserve();
-        let mut retired = Vec::new();
-        {
-            const MAX_ROUTES: usize = 16;
-            let mut sessions = self.sessions.lock();
-            retired.extend(sessions.extract_if(.., |entry| {
-                entry.route.route_key() == transport.route.route_key() || !entry.session.is_ready()
-            }));
-            if sessions.len() == MAX_ROUTES {
-                retired.push(sessions.remove(0));
-            }
-            sessions.push(CachedSession {
-                route: transport.route,
-                session: session.clone(),
-            });
-        }
-        drop(retired);
-        self.open_h2(session, reservation, &target, false)
-            .await
-            .map(|result| result.expect("cold CONNECT cannot be a reuse miss"))
+        let (response, stream) = self
+            .sessions
+            .connect(transport, self.request(&target).await?)
+            .await?;
+        Self::result(response, stream)
     }
 
     async fn setup_client_tcp_stream(
@@ -567,12 +503,11 @@ impl TcpClientHandler for HttpTcpClientHandler {
     ) -> std::io::Result<TcpClientSetupResult> {
         if self.version == HttpVersion::H2 {
             // The supplied carrier already embodies the selected route and wrappers.
-            let session = H2ClientSession::new(client_stream).await?;
-            let reservation = session.reserve();
-            return self
-                .open_h2(session, reservation, &remote_location, false)
-                .await
-                .map(|result| result.expect("cold CONNECT cannot be a reuse miss"));
+            let (response, stream) = self
+                .sessions
+                .connect_uncached(client_stream, self.request(&remote_location).await?)
+                .await?;
+            return Self::result(response, stream);
         }
         let connect_location = self.connect_location(&remote_location).await?;
 

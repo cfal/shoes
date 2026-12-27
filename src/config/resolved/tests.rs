@@ -40,6 +40,7 @@ fn resolved_client_protocol_serialization_matches_source_bytes() {
         json!({"type":"http"}),
         json!({"type":"socks5","username":"user","password":"secret"}),
         json!({"type":"ss","cipher":"aes-128-gcm","password":"secret"}),
+        json!({"type":"ss","cipher":"aes-128-gcm","password":"secret","h2mux":{"max_connections":2,"padding":true}}),
         json!({"type":"snell","cipher":"aes-128-gcm","password":"secret","udp_enabled":false}),
         json!({"type":"vless","user_id":"550e8400-e29b-41d4-a716-446655440000","vision":true,"udp_enabled":false,"h2mux":{}}),
         json!({"type":"trojan","password":"secret"}),

@@ -58,8 +58,8 @@ pub(super) async fn connect(
     let tls = dial_tls(endpoint, config, bind_interface, carrier).await?;
     let (mut client, mut connection) = crate::http2::client_builder()
         .enable_push(false)
-        .initial_window_size(crate::http2::STREAM_WINDOW)
-        .initial_connection_window_size(crate::http2::CONNECTION_WINDOW)
+        .initial_window_size(crate::http2::CLIENT_STREAM_WINDOW)
+        .initial_connection_window_size(crate::http2::CLIENT_CONNECTION_WINDOW)
         .handshake(tls)
         .await
         .map_err(io::Error::other)?;

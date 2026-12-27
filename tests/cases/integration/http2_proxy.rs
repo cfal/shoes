@@ -1,4 +1,4 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{io, time::Duration};
 
 use serde_json::json;
 use shoes_test_support::{
@@ -8,8 +8,7 @@ use shoes_test_support::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-#[path = "../http_proxy_support.rs"]
-mod support;
+use crate::http_proxy_support as support;
 
 #[tokio::test]
 async fn h2_and_h1_through_http_and_mixed_with_optional_auth_and_tls() -> io::Result<()> {
@@ -212,83 +211,6 @@ async fn pooled_prefixes_do_not_share_a_subsequent_h2_carrier() -> io::Result<()
             stream.read_to_end(&mut Vec::new()).await?;
         }
         while let Some(task) = tasks.join_next().await { task.unwrap()?; }
-        Ok::<_, io::Error>(())
-    }).await?
-}
-
-#[tokio::test]
-async fn h2_tls_tunnels_share_one_socket_and_handshake() -> io::Result<()> {
-    tokio::time::timeout(HANG_LIMIT, async {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut tls_config = shoes_test_support::tls::server_builder(rustls::DEFAULT_VERSIONS)
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.cert.der().clone()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-            ).unwrap();
-        tls_config.alpn_protocols = vec![b"h2".to_vec()];
-        let listener = TcpListener::bind("0.0.0.0:0").await?;
-        let mut ports = PortHelper::new();
-        let (_, entry) = ports.get_localhost_listener_port();
-        let config = json!([support::relay_config(entry, listener.local_addr()?.port(), json!({
-            "type": "tls", "sni_hostname": "localhost", "verify": false, "alpn_protocols": ["h2"],
-            "protocol": {"type": "http", "http_version": "h2", "username": "user", "password": "pass"}
-        }))]);
-        let _shoes = start_shoes_server(&serde_yaml::to_string(&config).unwrap())?;
-        ports.wait_for_all_ports().await?;
-        let (finished, mut done) = tokio::sync::oneshot::channel();
-        let server = async {
-            let (socket, _) = listener.accept().await?;
-            let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config)).accept(socket).await?;
-            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
-            let mut connection = h2::server::handshake(tls).await.map_err(io::Error::other)?;
-            let mut tasks = tokio::task::JoinSet::new();
-            let mut requests = 0;
-            loop {
-                tokio::select! {
-                    incoming = connection.accept() => {
-                        let (request, mut respond) = incoming.expect("carrier closed before tunnels finished")
-                            .map_err(io::Error::other)?;
-                        requests += 1;
-                        assert_eq!(request.method(), http::Method::CONNECT);
-                        assert_eq!(request.version(), http::Version::HTTP_2);
-                        assert_eq!(request.uri().authority().unwrap(), "example.test:443");
-                        assert_eq!(request.headers()["proxy-authorization"], "Basic dXNlcjpwYXNz");
-                        let mut send = respond.send_response(http::Response::new(()), false).map_err(io::Error::other)?;
-                        tasks.spawn(async move {
-                            let mut receive = request.into_body();
-                            let mut payload = Vec::new();
-                            while let Some(data) = receive.data().await {
-                                let data = data.map_err(io::Error::other)?;
-                                receive.flow_control().release_capacity(data.len()).map_err(io::Error::other)?;
-                                payload.extend_from_slice(&data);
-                            }
-                            send.send_data(payload.into(), true).map_err(io::Error::other)
-                        });
-                    }
-                    extra = listener.accept() => {
-                        extra?;
-                        panic!("warm HTTP/2 tunnel opened another TCP connection");
-                    }
-                    task = tasks.join_next(), if !tasks.is_empty() => { task.unwrap().unwrap()?; }
-                    result = &mut done => { result.unwrap(); break; }
-                }
-            }
-            while let Some(task) = tasks.join_next().await { task.unwrap()?; }
-            assert_eq!(requests, 3);
-            Ok::<_, io::Error>(())
-        };
-        let client = async {
-            let first = support::connect(entry, "example.test:443").await?;
-            let (second, third) = tokio::try_join!(
-                support::connect(entry, "example.test:443"),
-                support::connect(entry, "example.test:443"),
-            )?;
-            tokio::try_join!(support::exchange(first), support::exchange(second), support::exchange(third))?;
-            finished.send(()).unwrap();
-            Ok::<_, io::Error>(())
-        };
-        tokio::try_join!(server, client)?;
         Ok::<_, io::Error>(())
     }).await?
 }

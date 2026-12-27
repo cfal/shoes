@@ -113,6 +113,15 @@ fn sample_layout((min, max): (u32, u32)) -> u32 {
     }
 }
 
+/// Draws a connection's own value of a rotation limit. `(0, 0)` means unlimited.
+pub fn sample_limit(bounds: (u32, u32)) -> u32 {
+    if bounds == (0, 0) {
+        u32::MAX
+    } else {
+        sample_layout(bounds)
+    }
+}
+
 /// A new session ID: from `session_id_table` when one is set, a UUID otherwise.
 pub fn session_id(config: &ResolvedXhttpClientConfig) -> io::Result<String> {
     let Some(table) = config.session_id_table() else {

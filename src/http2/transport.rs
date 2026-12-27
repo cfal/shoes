@@ -16,6 +16,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 #[path = "transport_tests.rs"]
 pub(crate) mod tests;
 
+pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// h2 copies transport errors as kind and text, discarding errno and typed causes.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TransportErrors(Arc<State>);
@@ -65,6 +67,23 @@ impl TransportErrors {
     pub(crate) fn start_driver(&self) {
         // The preface write retries Interrupted; only driver errors are terminal.
         self.0.running.store(true, Ordering::Relaxed);
+    }
+
+    /// Bounds a dial that several requests wait for, and lets them all have its error.
+    pub(crate) async fn share<T>(dial: impl Future<Output = io::Result<T>>) -> Result<T, Self> {
+        tokio::time::timeout(DIAL_TIMEOUT, dial)
+            .await
+            .unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "HTTP/2 connection setup timed out",
+                ))
+            })
+            .map_err(|error| {
+                let shared = Self::default();
+                shared.fail(error);
+                shared
+            })
     }
 
     pub(crate) fn terminal_error(&self) -> io::Error {

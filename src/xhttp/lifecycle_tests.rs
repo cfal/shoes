@@ -2676,7 +2676,9 @@ async fn h3_peer(
     quinn::Endpoint,
 ) {
     let (outgoing, incoming, server) = quic_pair(limit).await;
-    let carrier = super::carrier::Carrier::quic(outgoing, 8192).await.unwrap();
+    let carrier = super::carrier::Carrier::quic(outgoing, 8192, Default::default())
+        .await
+        .unwrap();
     let driver = h3::server::builder()
         .build(h3_quinn::Connection::new(incoming))
         .await
@@ -2697,7 +2699,9 @@ async fn h3_packet_fin_does_not_write_frames_after_the_payload() {
 
     tokio::time::timeout(HANG_LIMIT, async {
         let (outgoing, incoming, _endpoint) = quic_pair(1).await;
-        let carrier = super::carrier::Carrier::quic(outgoing, 8192).await.unwrap();
+        let carrier = super::carrier::Carrier::quic(outgoing, 8192, Default::default())
+            .await
+            .unwrap();
         let tasks = Arc::new(Tasks::new());
         let memory = Memory::new(Arc::new(Budget::new(Some(4096))), Some(4096));
         let reservation = carrier.reserve().await.unwrap();
@@ -2743,7 +2747,9 @@ async fn h3_packet_upload_inactivity_and_early_or_deferred_ack() {
     tokio::time::timeout(Duration::from_secs(20), async {
         for stalled in [false, true] {
             let (outgoing, incoming, _endpoint) = quic_pair_with_window(2, Some(8192)).await;
-            let carrier = Carrier::quic(outgoing, 8192).await.unwrap();
+            let carrier = Carrier::quic(outgoing, 8192, Default::default())
+                .await
+                .unwrap();
             let mut driver: h3::server::Connection<_, Bytes> = h3::server::builder()
                 .build(h3_quinn::Connection::new(incoming))
                 .await

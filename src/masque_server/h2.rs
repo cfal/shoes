@@ -41,8 +41,8 @@ impl MasqueH2Server {
         let mut conn = crate::util::timeout_stream_setup(async {
             crate::http2::server_builder()
                 .enable_connect_protocol()
-                .initial_window_size(crate::http2::STREAM_WINDOW)
-                .initial_connection_window_size(crate::http2::CONNECTION_WINDOW)
+                .initial_window_size(crate::http2::SERVER_STREAM_WINDOW)
+                .initial_connection_window_size(crate::http2::SERVER_CONNECTION_WINDOW)
                 .max_header_list_size(16384)
                 .max_concurrent_streams(limit as u32)
                 .handshake(stream)

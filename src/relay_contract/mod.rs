@@ -789,9 +789,10 @@ async fn http2_reset_before_response_cancels_dial() {
             selector(socket, Arc::default(), false),
             Arc::new(NativeResolver::new()),
         ));
-        let mut session = crate::http2::client::H2ClientSession::new(Box::new(client))
-            .await
-            .unwrap();
+        let mut session =
+            crate::http2::client::H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
+                .await
+                .unwrap();
         let req = http::Request::builder()
             .method(http::Method::CONNECT)
             .uri(TARGET)

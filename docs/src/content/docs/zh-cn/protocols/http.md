@@ -36,6 +36,8 @@ protocol:
   resolve_hostname: false      # Resolve destinations locally before CONNECT
 ```
 
-两个版本都建立 TCP CONNECT 隧道。H1 为每条隧道建立一个连接。当 H2 代理是唯一一跳，代理链包含 XHTTP、NaiveProxy 或 AnyTLS，或第一跳为 Hysteria2 或 TUIC 时，多条并发隧道可以复用同一个 H2 连接。其他常规多跳代理链为每条隧道建立新连接。通过 ShadowTLS 和 WebSocket 也可以复用连接。每个 H2 代理最多缓存 16 个会话，每条选定的路由独享一个会话。已提交的 CONNECT 请求不会重发，也不会自动回退到其他 HTTP 版本。
+两个版本都建立 TCP CONNECT 隧道。H1 为每条隧道建立一个连接。当 H2 代理是唯一一跳，代理链包含 XHTTP、NaiveProxy 或 AnyTLS，或第一跳为 Hysteria2 或 TUIC 时，多条并发隧道可以复用同一个 H2 连接。其他常规多跳代理链为每条隧道建立新连接。通过 ShadowTLS 和 WebSocket 也可以复用连接。每个 H2 代理最多缓存 16 个会话，每条选定的路由独享一个会话。并发首次请求共享一个连接，代理在该连接上不再接受更多隧道时会打开新连接。已提交的 CONNECT 请求不会重发，也不会自动回退到其他 HTTP 版本。
+
+暂停的隧道最多可占用 1 MiB 内存，而不会拖慢其他隧道。连接停止响应后约 45 秒会被发现，不再用于新隧道，现有隧道不受影响。
 
 对于 TLS 上的 H2，请在此处设置 `http_version: h2`，并在封闭的 TLS 客户端上设置 `alpn_protocols: [h2]`。握手必须协商`h2`。省略或显式的 `http_version: h1` 保留传统行为：它发送 HTTP/1.1 而不检查协商的 ALPN。当对等方要求 ALPN 匹配 HTTP 版本时，在封闭的 TLS 客户端上设置 `alpn_protocols: [http/1.1]`。 Cleartext H2 使用先验知识。请参阅[示例/http2-proxy.yaml](/zh-cn/examples/http2-proxy/)。

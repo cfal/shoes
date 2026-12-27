@@ -334,6 +334,9 @@ pub struct XhttpPool {
     pub max_h1_connections: usize,
     pub idle_timeout_secs: u64,
     pub h2_receive_admission: bool,
+    pub rotate_after_requests: XhttpRange,
+    pub rotate_after_secs: XhttpRange,
+    pub rotate_after_sessions: XhttpRange,
 }
 
 impl Default for XhttpPool {
@@ -343,7 +346,35 @@ impl Default for XhttpPool {
             max_h1_connections: 64,
             idle_timeout_secs: 60,
             h2_receive_admission: false,
+            rotate_after_requests: XhttpRange::Number(0),
+            rotate_after_secs: XhttpRange::Number(0),
+            rotate_after_sessions: XhttpRange::Number(0),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct XhttpRotationBounds {
+    pub requests: (u32, u32),
+    pub seconds: (u32, u32),
+    pub sessions: (u32, u32),
+}
+
+impl XhttpPool {
+    pub(crate) fn rotation_bounds(&self) -> io::Result<XhttpRotationBounds> {
+        let requests = self.rotate_after_requests.bounds((600, 900), true)?;
+        let seconds = self.rotate_after_secs.bounds((1800, 3000), true)?;
+        let sessions = self.rotate_after_sessions.bounds((0, 0), true)?;
+        for bounds in [requests, seconds, sessions] {
+            if bounds.0 == 0 && bounds.1 != 0 {
+                return Err(invalid("XHTTP rotation range minimum must be at least 1"));
+            }
+        }
+        Ok(XhttpRotationBounds {
+            requests,
+            seconds,
+            sessions,
+        })
     }
 }
 
@@ -786,6 +817,7 @@ impl<P> XhttpClientRecord<P> {
     fn validate_settings(&self, inner_direct: bool) -> io::Result<()> {
         validate_path_and_host(&self.path, self.host.as_deref())?;
         self.limits.validate()?;
+        self.pool.rotation_bounds()?;
         if self.download_idle_timeout_secs == 0 {
             return Err(invalid("XHTTP download idle timeout must be positive"));
         }
@@ -1373,6 +1405,38 @@ mod tests {
         assert_eq!(limits.h2_windows(), (16384, 8 * 1024 * 1024));
         limits.h2_connection_window_bytes = Some(i32::MAX as usize + 1);
         assert!(limits.validate().is_err());
+    }
+
+    #[test]
+    fn client_pool_rotation_bounds() {
+        let bounds = |pool: &XhttpPool| {
+            let bounds = pool.rotation_bounds().ok()?;
+            Some([bounds.requests, bounds.seconds, bounds.sessions])
+        };
+        let defaults = [(600, 900), (1800, 3000), (0, 0)];
+        assert_eq!(bounds(&XhttpPool::default()), Some(defaults));
+        let fields = ["requests", "secs", "sessions"].map(|limit| format!("rotate_after_{limit}"));
+        for (index, field) in fields.iter().enumerate() {
+            for (value, expected) in [
+                (serde_json::json!(0), Some(defaults[index])),
+                (serde_json::json!(-1), Some((0, 0))),
+                (serde_json::json!(1), Some((1, 1))),
+                (serde_json::json!("2-4"), Some((2, 4))),
+                (serde_json::json!(-2), None),
+                (serde_json::json!("0-2"), None),
+                (serde_json::json!("2-1"), None),
+            ] {
+                let config: XhttpClientConfig = serde_json::from_value(serde_json::json!({
+                    "pool": {field: value}, "protocol": {"type": "socks"}
+                }))
+                .unwrap();
+                let valid = config.validate().is_ok();
+                assert_eq!(valid, expected.is_some(), "{field}={value}");
+                assert_eq!(bounds(&config.pool).map(|bounds| bounds[index]), expected);
+                let saved = serde_json::to_value(&config.pool).unwrap();
+                assert_eq!(saved[field], value);
+            }
+        }
     }
 
     #[test]
