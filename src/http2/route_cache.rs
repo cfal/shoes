@@ -14,12 +14,42 @@ use super::stream::H2MultiStream;
 use super::transport::TransportErrors;
 
 const MAX_ROUTES: usize = 16;
+/// Same as Go's HTTP/2 client.
+const INITIAL_MAX_STREAMS: usize = 100;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
-struct Slot {
+/// Connection attempt that requests of a route share.
+struct Dial {
     session: OnceCell<Result<H2ClientSession, TransportErrors>>,
-    // Retains connector identities so pointer-based route keys cannot be recycled.
-    route: Arc<dyn CarrierDialer>,
+    /// Stream limit until the server announces its own.
+    initial_max_streams: usize,
+}
+
+struct Route {
+    // Retained so that the pointer-based route key cannot be recycled.
+    dialer: Arc<dyn CarrierDialer>,
+    /// Stays usable while a replacement is dialed.
+    session: Option<H2ClientSession>,
+    dial: Option<Arc<Dial>>,
+}
+
+impl Route {
+    fn usable_session(&self) -> Option<&H2ClientSession> {
+        self.session.as_ref().filter(|session| session.is_ready())
+    }
+
+    /// Returns the attempt that a request still works on. Only exact under the cache lock, which
+    /// everybody needs to join an attempt.
+    fn live_dial(&self) -> Option<&Arc<Dial>> {
+        self.dial
+            .as_ref()
+            .filter(|dial| Arc::strong_count(dial) > 1)
+    }
+}
+
+enum Checkout {
+    Session(H2ClientSession),
+    Dial(Arc<Dial>),
 }
 
 enum Acquisition<'a> {
@@ -30,7 +60,7 @@ enum Acquisition<'a> {
 
 /// Shares one dial per route and retains the sixteen most recently used routes.
 pub(crate) struct RouteCache {
-    slots: Mutex<Vec<Arc<Slot>>>,
+    routes: Mutex<Vec<Route>>,
     header_limit: Option<u32>,
     wait_for_stream: bool,
 }
@@ -38,61 +68,81 @@ pub(crate) struct RouteCache {
 impl RouteCache {
     pub(crate) fn new(header_limit: Option<u32>, wait_for_stream: bool) -> Self {
         Self {
-            slots: Mutex::default(),
+            routes: Mutex::default(),
             header_limit,
             wait_for_stream,
         }
     }
 
-    /// Returns the route's slot, or a new one if the session is unusable or `full`. A full session
-    /// stays cached until its replacement is connected.
+    /// Returns the route's session unless it is `full`, or else the attempt to connect one.
     fn checkout(
         &self,
-        route: &Arc<dyn CarrierDialer>,
+        dialer: &Arc<dyn CarrierDialer>,
         full: Option<&H2ClientSession>,
-    ) -> Arc<Slot> {
+    ) -> Checkout {
+        let mut routes = self.routes.lock();
+        // Dropped after the lock.
         let mut removed = Vec::new();
-        let slot = {
-            let mut slots = self.slots.lock();
-            if let Some(index) = slots.iter().rposition(|slot| {
-                slot.route.route_key() == route.route_key() && !same_generation(slot, full)
-            }) {
-                let usable = match slots[index].session.get() {
-                    None => Arc::strong_count(&slots[index]) > 1,
-                    Some(Ok(session)) => session.is_ready(),
-                    Some(Err(_)) => false,
-                };
-                if usable {
-                    let slot = slots[index].clone();
-                    if index + 1 != slots.len() {
-                        let slot = slots.remove(index);
-                        slots.push(slot);
-                    }
-                    return slot;
+        let index = routes
+            .iter()
+            .position(|route| route.dialer.route_key() == dialer.route_key());
+        let mut route = match index {
+            Some(index) => routes.remove(index),
+            None => {
+                removed.extend(routes.extract_if(.., |route| {
+                    route.usable_session().is_none() && route.live_dial().is_none()
+                }));
+                if routes.len() == MAX_ROUTES {
+                    removed.push(routes.remove(0));
+                }
+                Route {
+                    dialer: dialer.clone(),
+                    session: None,
+                    dial: None,
                 }
             }
-            removed.extend(slots.extract_if(.., |slot| {
-                if same_generation(slot, full) {
-                    return false;
-                }
-                match slot.session.get() {
-                    None => Arc::strong_count(slot) == 1,
-                    Some(Ok(session)) => !session.is_ready(),
-                    Some(Err(_)) => true,
-                }
-            }));
-            if slots.len() == MAX_ROUTES {
-                removed.push(slots.remove(0));
-            }
-            let slot = Arc::new(Slot {
-                session: OnceCell::new(),
-                route: route.clone(),
-            });
-            slots.push(slot.clone());
-            slot
         };
+        let session = route
+            .usable_session()
+            .filter(|session| !full.is_some_and(|full| full.same_generation(session)));
+        let checkout = if let Some(session) = session {
+            Checkout::Session(session.clone())
+        } else if let Some(dial) = route.live_dial() {
+            Checkout::Dial(dial.clone())
+        } else {
+            let dial = Arc::new(Dial {
+                session: OnceCell::new(),
+                initial_max_streams: full.map_or(INITIAL_MAX_STREAMS, |full| {
+                    full.max_streams().clamp(1, INITIAL_MAX_STREAMS)
+                }),
+            });
+            route.dial = Some(dial.clone());
+            Checkout::Dial(dial)
+        };
+        routes.push(route);
+        drop(routes);
         drop(removed);
-        slot
+        checkout
+    }
+
+    /// Ends an attempt. A route that was evicted meanwhile keeps nothing of it.
+    fn finish(&self, dial: &Arc<Dial>, session: Option<&H2ClientSession>) {
+        let mut routes = self.routes.lock();
+        let Some(index) = routes.iter().position(|route| {
+            route
+                .dial
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, dial))
+        }) else {
+            return;
+        };
+        let route = &mut routes[index];
+        route.dial = None;
+        let replaced = session.and_then(|session| route.session.replace(session.clone()));
+        let removed = route.session.is_none().then(|| routes.remove(index));
+        // Dropped after the lock.
+        drop(routes);
+        drop((replaced, removed));
     }
 
     async fn session<'a>(
@@ -100,59 +150,46 @@ impl RouteCache {
         transport: ClientTransport<'a>,
         full: Option<&H2ClientSession>,
     ) -> io::Result<Acquisition<'a>> {
-        let slot = self.checkout(&transport.route, full);
+        let dial = match self.checkout(&transport.route, full) {
+            Checkout::Session(session) => {
+                return Ok(Acquisition::Joined(session, transport));
+            }
+            Checkout::Dial(dial) => dial,
+        };
         let mut unused = Some(transport);
         let mut reservation = None;
-        let header_limit = self.header_limit;
-        let initial_max = full.map_or(100, |session| session.max_streams().min(100));
-        let dial = async {
+        let connect = async {
             let stream = unused.take().unwrap().open.await?;
-            let session = H2ClientSession::new(stream, header_limit, initial_max).await?;
+            let session =
+                H2ClientSession::new(stream, self.header_limit, dial.initial_max_streams).await?;
             reservation = Some(session.reserve());
-            let removed: Vec<_> = self
-                .slots
-                .lock()
-                .extract_if(.., |other| {
-                    other.route.route_key() == slot.route.route_key() && !Arc::ptr_eq(other, &slot)
-                })
-                .collect();
-            drop(removed);
             Ok::<_, io::Error>(session)
         };
-        let result = slot
+        let result = dial
             .session
-            .get_or_init(|| async move {
-                tokio::time::timeout(DIAL_TIMEOUT, dial)
+            .get_or_init(|| async {
+                let result = tokio::time::timeout(DIAL_TIMEOUT, connect)
                     .await
                     .unwrap_or_else(|_| {
                         Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "HTTP/2 connection setup timed out",
                         ))
-                    })
-                    .map_err(|error| {
-                        let shared = TransportErrors::default();
-                        shared.fail(error);
-                        shared
-                    })
+                    });
+                self.finish(&dial, result.as_ref().ok());
+                result.map_err(|error| {
+                    let shared = TransportErrors::default();
+                    shared.fail(error);
+                    shared
+                })
             })
             .await
             .clone();
-        match result {
-            Ok(session) => match reservation {
-                Some(reservation) => Ok(Acquisition::Dialed(reservation)),
-                None => Ok(Acquisition::Joined(session, unused.take().unwrap())),
-            },
-            Err(error) => {
-                let removed: Vec<_> = self
-                    .slots
-                    .lock()
-                    .extract_if(.., |other| Arc::ptr_eq(other, &slot))
-                    .collect();
-                drop(removed);
-                Err(error.terminal_error())
-            }
-        }
+        let session = result.map_err(|error| error.terminal_error())?;
+        Ok(match reservation {
+            Some(reservation) => Acquisition::Dialed(reservation),
+            None => Acquisition::Joined(session, unused.unwrap()),
+        })
     }
 
     /// Opens a tunnel on the route's session. A request that was not sent moves to another
@@ -178,11 +215,14 @@ impl RouteCache {
                         transport = unused;
                         continue;
                     };
-                    (reservation, Some(unused))
+                    (reservation, Some((session, unused)))
                 }
             };
             match (reservation.open(request.clone()).await, unused) {
-                (Err(error), Some(unused)) if !error.sent => transport = unused,
+                // The session ended before it took the request. Other errors are the request's.
+                (Err(error), Some((session, unused))) if !error.sent && !session.is_ready() => {
+                    transport = unused;
+                }
                 (result, _) => return result.map_err(Into::into),
             }
         }
@@ -190,35 +230,22 @@ impl RouteCache {
 
     #[cfg(test)]
     pub(crate) fn get(&self, index: usize) -> H2ClientSession {
-        self.slots.lock()[index]
-            .session
-            .get()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .clone()
+        self.routes.lock()[index].session.clone().unwrap()
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.slots.lock().len()
+        self.routes.lock().len()
     }
 
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.slots.lock().is_empty()
+        self.routes.lock().is_empty()
     }
 
     #[cfg(test)]
     pub(crate) fn is_unlocked(&self) -> bool {
-        self.slots.try_lock().is_some()
-    }
-}
-
-fn same_generation(slot: &Arc<Slot>, other: Option<&H2ClientSession>) -> bool {
-    match (slot.session.get(), other) {
-        (Some(Ok(current)), Some(other)) => current.same_generation(other),
-        _ => false,
+        self.routes.try_lock().is_some()
     }
 }
 

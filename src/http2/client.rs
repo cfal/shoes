@@ -28,13 +28,34 @@ struct DriverHandle {
     retired: Arc<AtomicBool>,
 }
 
+/// Ends the session for requests that wait for a place, also when the driver is aborted.
+struct DriverExit {
+    active: Arc<ActiveStreams>,
+    retired: Arc<AtomicBool>,
+}
+
+impl DriverExit {
+    fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        self.active.changed.notify_waiters();
+    }
+}
+
+impl Drop for DriverExit {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
 #[derive(Default)]
 struct ActiveStreams {
     count: AtomicUsize,
     /// Tells the driver that the last stream ended.
     idle: Notify,
-    /// Tells requests that wait for a place to look again.
+    /// Tells the waiting request to look for a place again.
     changed: Notify,
+    /// Lets one request at a time wait for `changed`, in order of arrival.
+    turn: tokio::sync::Mutex<()>,
 }
 
 impl ActiveStreams {
@@ -110,15 +131,17 @@ impl H2ClientSession {
         let ping = connection.ping_pong().unwrap();
         let (drain_tx, mut drain_rx) = oneshot::channel();
         let retired = Arc::new(AtomicBool::new(false));
-        let driver_retired = retired.clone();
         let active = Arc::new(ActiveStreams::default());
-        let driver_active = active.clone();
+        let exit = DriverExit {
+            active: active.clone(),
+            retired: retired.clone(),
+        };
         let abort_handle = crate::network_tasks::spawn(async move {
             let connection = &mut connection;
-            // Any frame can change the stream limit or end the session.
             let mut drive = std::future::poll_fn(|cx| {
                 let result = std::pin::Pin::new(&mut *connection).poll(cx);
-                driver_active.changed.notify_waiters();
+                // Any frame can change the stream limit or end the session.
+                exit.active.changed.notify_waiters();
                 result
             });
             let completed = tokio::select! {
@@ -127,13 +150,12 @@ impl H2ClientSession {
                 overdue = pong_overdue(ping, received, Duration::from_secs(30), Duration::from_secs(15)) => {
                     if overdue {
                         debug!("HTTP/2 client session retired after receive-idle PING timeout");
-                        driver_retired.store(true, Ordering::SeqCst);
-                        driver_active.changed.notify_waiters();
+                        exit.retire();
                     }
                     // A delayed PONG stops reuse, not already-established tunnels.
                     tokio::select! {
                         result = &mut drive => Some(result),
-                        _ = driver_active.wait_idle() => None,
+                        _ = exit.active.wait_idle() => None,
                     }
                 },
             };
@@ -148,7 +170,6 @@ impl H2ClientSession {
             if let Some(Err(e)) = result {
                 debug!("HTTP/2 client connection ended: {}", e);
             }
-            driver_active.changed.notify_waiters();
         })
         .abort_handle();
 
@@ -207,6 +228,7 @@ impl H2ClientSession {
 
     /// Waits for a place on the connection. Returns `None` once it takes no new streams.
     pub async fn reserve_when_free(&self) -> Option<StreamReservation> {
+        let _turn = self.driver_handle.active.turn.lock().await;
         loop {
             let notified = self.driver_handle.active.changed.notified();
             tokio::pin!(notified);
@@ -282,6 +304,15 @@ mod tests {
     use http::Method;
     use shoes_test_support::HANG_LIMIT;
 
+    fn request() -> Request<()> {
+        Request::builder()
+            .method(Method::CONNECT)
+            .uri("example.com:443")
+            .version(http::Version::HTTP_2)
+            .body(())
+            .unwrap()
+    }
+
     #[tokio::test(start_paused = true)]
     async fn keepalive_retires_blackholed_but_not_responsive_carriers() {
         for responsive in [false, true] {
@@ -309,6 +340,77 @@ mod tests {
             server.abort();
             let _ = server.await;
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parked_waiter_notices_every_change() {
+        use tokio::io::AsyncWriteExt;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Change {
+            PlaceFreed,
+            LimitRaised,
+            Goaway,
+            ConnectionLost,
+            PongMissed,
+            DriverAborted,
+        }
+        use Change::*;
+        const LIMIT_ONE: &[u8] = &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1];
+        const LIMIT_TWO: &[u8] = &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 2];
+        const ACCEPTED: &[u8] = &[0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88];
+        const GOAWAY: &[u8] = &[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        let mut missed = Vec::new();
+        for change in [
+            PlaceFreed,
+            LimitRaised,
+            Goaway,
+            ConnectionLost,
+            PongMissed,
+            DriverAborted,
+        ] {
+            let (client, mut peer) = tokio::io::duplex(8192);
+            let session = H2ClientSession::new(Box::new(client), None, 1)
+                .await
+                .unwrap();
+            peer.write_all(LIMIT_ONE).await.unwrap();
+            let (_tunnel, mut reservation) = if change == PlaceFreed {
+                (None, Some(session.reserve()))
+            } else {
+                let mut opening = Box::pin(session.reserve().open(request()));
+                assert!(futures::poll!(&mut opening).is_pending());
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                peer.write_all(ACCEPTED).await.unwrap();
+                (Some(opening.await.unwrap()), None)
+            };
+            let mut waiter = tokio::spawn({
+                let session = session.clone();
+                async move { session.reserve_when_free().await.is_some() }
+            });
+            // Lets the connection become silent, so that only the change can wake the waiter.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(!waiter.is_finished());
+            let mut peer = Some(peer);
+            match change {
+                PlaceFreed => drop(reservation.take()),
+                LimitRaised => peer.as_mut().unwrap().write_all(LIMIT_TWO).await.unwrap(),
+                Goaway => peer.as_mut().unwrap().write_all(GOAWAY).await.unwrap(),
+                ConnectionLost => drop(peer.take()),
+                PongMissed => {}
+                DriverAborted => session.driver_handle.driver.abort(),
+            }
+            let patience = Duration::from_secs(if change == PongMissed { 46 } else { 10 });
+            match tokio::time::timeout(patience, &mut waiter).await {
+                Ok(reserved) => assert_eq!(
+                    reserved.unwrap(),
+                    matches!(change, PlaceFreed | LimitRaised),
+                    "{change:?}"
+                ),
+                Err(_) => missed.push(change),
+            }
+            waiter.abort();
+        }
+        assert!(missed.is_empty(), "never woken after {missed:?}");
     }
 
     #[tokio::test(start_paused = true)]

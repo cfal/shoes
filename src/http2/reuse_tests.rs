@@ -11,7 +11,7 @@ use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncStream;
 use crate::config::HttpVersion;
 use crate::http_handler::HttpTcpClientHandler;
-use crate::http_handler::h2_tests::{marker_carrier, transport};
+use crate::http_handler::h2_tests::{goaware_marker_carrier, marker_carrier, transport};
 use crate::naiveproxy::NaiveProxyTcpClientHandler;
 use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler};
 
@@ -72,6 +72,30 @@ fn counted(
 fn abort_all(servers: Vec<JoinHandle<()>>) {
     for server in servers {
         server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_target_is_not_retried() {
+    for client in Client::all() {
+        let (stream, server) = marker_carrier(10, b'A', false);
+        let mut first = client
+            .open(transport(1, Some(stream)), target())
+            .await
+            .unwrap();
+        assert_eq!(first.read_u8().await.unwrap(), b'A');
+        let dials = Arc::new(AtomicUsize::new(0));
+        let (replacement, replacement_server) = marker_carrier(10, b'B', false);
+        let target = NetLocation::from_str("/example:443", None).unwrap().into();
+        let result = tokio::time::timeout(
+            HANG_LIMIT,
+            client.open(counted(transport(1, Some(replacement)), &dials), target),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err(), "{}", client.name());
+        assert_eq!(dials.load(Ordering::SeqCst), 0, "{}", client.name());
+        abort_all(vec![server, replacement_server]);
     }
 }
 
@@ -158,27 +182,50 @@ async fn joined_dial_preserves_each_clients_stream_limit_policy() {
 }
 
 #[tokio::test]
-async fn naive_waiter_recovers_from_goaway_and_closed_connection() {
-    for closed in [false, true] {
+async fn naive_waiter_recovers_from_goaway_and_aborted_driver() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum End {
+        Goaway,
+        Aborted,
+    }
+    for end in [End::Goaway, End::Aborted] {
         tokio::time::timeout(HANG_LIMIT, async {
             let handler = NaiveProxyTcpClientHandler::new("user", "pass", false);
-            let (first, first_server) = marker_carrier(1, b'A', !closed);
-            let mut first = handler
-                .connect_client_tcp(transport(1, Some(first)), target())
-                .await
-                .unwrap()
-                .client_stream;
+            let (first, first_server, goaway) = if end == End::Goaway {
+                let signal = Arc::new(tokio::sync::Notify::new());
+                let (stream, server) = goaware_marker_carrier(1, b'A', signal.clone());
+                (stream, server, Some(signal))
+            } else {
+                let (stream, server) = marker_carrier(1, b'A', false);
+                (stream, server, None)
+            };
+            let network = crate::network_tasks::NetworkLifetime::default();
+            let mut first = if end == End::Aborted {
+                network
+                    .scope(handler.connect_client_tcp(transport(1, Some(first)), target()))
+                    .await
+            } else {
+                handler
+                    .connect_client_tcp(transport(1, Some(first)), target())
+                    .await
+            }
+            .unwrap()
+            .client_stream;
             assert_eq!(first.read_u8().await.unwrap(), b'A');
+            let dials = Arc::new(AtomicUsize::new(0));
             let (second, second_server) = marker_carrier(1, b'B', false);
-            let waiting = handler.connect_client_tcp(transport(1, Some(second)), target());
+            let waiting =
+                handler.connect_client_tcp(counted(transport(1, Some(second)), &dials), target());
             tokio::pin!(waiting);
             assert!(futures::poll!(&mut waiting).is_pending());
-            if closed {
-                first_server.abort();
+            assert_eq!(dials.load(Ordering::SeqCst), 0);
+            match end {
+                End::Goaway => goaway.unwrap().notify_one(),
+                End::Aborted => network.cancel(),
             }
             let mut second = waiting.await.unwrap().client_stream;
             assert_eq!(second.read_u8().await.unwrap(), b'B');
-            if !closed {
+            if end == End::Goaway {
                 first.shutdown().await.unwrap();
                 assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
             }
@@ -200,7 +247,11 @@ async fn naive_waiter_recovers_from_keepalive_retirement() {
     let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
     let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
     let first_server = tokio::spawn(async move {
-        let mut connection = h2::server::handshake(peer).await.unwrap();
+        let mut connection = h2::server::Builder::new()
+            .max_concurrent_streams(1)
+            .handshake(peer)
+            .await
+            .unwrap();
         let (request, mut respond) = connection.accept().await.unwrap().unwrap();
         let send = respond
             .send_response(http::Response::new(()), false)
@@ -228,17 +279,21 @@ async fn naive_waiter_recovers_from_keepalive_retirement() {
         .client_stream;
     pause_tx.send(()).unwrap();
     paused_rx.await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_secs(46)).await;
+    let dials = Arc::new(AtomicUsize::new(0));
     let (replacement, second_server) = marker_carrier(1, b'B', false);
-    let mut second = tokio::time::timeout(
-        HANG_LIMIT,
-        handler.connect_client_tcp(transport(1, Some(replacement)), target()),
-    )
-    .await
-    .unwrap()
-    .unwrap()
-    .client_stream;
+    let waiting =
+        handler.connect_client_tcp(counted(transport(1, Some(replacement)), &dials), target());
+    tokio::pin!(waiting);
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert_eq!(dials.load(Ordering::SeqCst), 0);
+    tokio::time::sleep(std::time::Duration::from_secs(46)).await;
+    let mut second = tokio::time::timeout(HANG_LIMIT, waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .client_stream;
     assert_eq!(second.read_u8().await.unwrap(), b'B');
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
     resume_tx.send(()).unwrap();
     first.write_all(b"tail").await.unwrap();
     first.shutdown().await.unwrap();

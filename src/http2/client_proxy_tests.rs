@@ -122,18 +122,27 @@ async fn hostname_resolution_is_shared_by_cold_and_warm_opens() {
     );
 }
 
+pub(crate) fn goaware_marker_carrier(
+    limit: u32,
+    marker: u8,
+    goaway: Arc<tokio::sync::Notify>,
+) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+    marker_carrier_inner(limit, marker, false, Some(goaway))
+}
+
 pub(crate) fn marker_carrier(
     limit: u32,
     marker: u8,
     goaway: bool,
 ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
-    marker_carrier_inner(limit, marker, goaway)
+    marker_carrier_inner(limit, marker, goaway, None)
 }
 
 fn marker_carrier_inner(
     limit: u32,
     marker: u8,
     goaway: bool,
+    trigger: Option<Arc<tokio::sync::Notify>>,
 ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
     let (client, peer) = tokio::io::duplex(8192);
     let server = tokio::spawn(async move {
@@ -166,6 +175,13 @@ fn marker_carrier_inner(
                     });
                     if goaway { connection.graceful_shutdown(); }
                 }
+                _ = async {
+                    if let Some(trigger) = &trigger {
+                        trigger.notified().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => connection.graceful_shutdown(),
                 _ = tasks.join_next(), if !tasks.is_empty() => {}
             }
         }
