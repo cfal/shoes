@@ -327,7 +327,7 @@ async fn non_vision_server_rejects_flow_with_backend_specific_guidance() {
 async fn h2mux_multiplexes_concurrent_streams_over_one_encrypted_connection() {
     use crate::{
         address::{Address, NetLocation, ResolvedLocation},
-        h2mux::{H2MuxClientSession, H2MuxOptions, MUX_DESTINATION_HOST, MUX_DESTINATION_PORT},
+        h2mux::{H2MuxClientSession, MUX_DESTINATION_HOST, MUX_DESTINATION_PORT},
         tcp::tcp_handler::TcpClientHandler,
         vless::vless_client_handler::VlessTcpClientHandler,
     };
@@ -375,9 +375,7 @@ async fn h2mux_multiplexes_concurrent_streams_over_one_encrypted_connection() {
                     .await
                     .unwrap()
                     .client_stream;
-                let mut session = H2MuxClientSession::new(carrier, &H2MuxOptions { padding })
-                    .await
-                    .unwrap();
+                let mut session = H2MuxClientSession::new(carrier, padding).await.unwrap();
                 let mut streams = Vec::new();
                 for _ in 0..16 {
                     streams.push(session.open_tcp(&target).await.unwrap());

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::address::NetLocation;
-use crate::h2mux::{H2MuxOptions, ReuseLimits};
+use crate::h2mux::ReuseLimits;
 use crate::option_util::{NoneOrOne, NoneOrSome};
 
 use super::common::{
@@ -38,13 +38,6 @@ pub struct H2MuxConfig {
 }
 
 impl H2MuxConfig {
-    /// Converts this config to H2MuxOptions for the client handler.
-    pub fn to_options(&self) -> H2MuxOptions {
-        H2MuxOptions {
-            padding: self.padding,
-        }
-    }
-
     /// Validates the connection limits and applies their defaults.
     pub(crate) fn reuse_limits(&self) -> std::io::Result<ReuseLimits> {
         let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);

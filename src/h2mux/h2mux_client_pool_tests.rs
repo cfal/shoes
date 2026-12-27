@@ -1,7 +1,6 @@
 use super::*;
 use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncStream;
-use crate::h2mux::H2MuxOptions;
 use crate::h2mux::h2mux_client_handler::H2MuxClientHandler;
 use crate::h2mux::h2mux_protocol::{SessionRequest, StreamRequest};
 use crate::h2mux::h2mux_server_stream::H2MuxServerStream;
@@ -95,11 +94,7 @@ impl Server {
 }
 
 fn client(limits: ReuseLimits) -> H2MuxClientHandler {
-    H2MuxClientHandler::new(
-        Box::new(PortForwardClientHandler),
-        H2MuxOptions::default(),
-        limits,
-    )
+    H2MuxClientHandler::new(Box::new(PortForwardClientHandler), false, limits)
 }
 
 const ONE_CONNECTION: ReuseLimits = ReuseLimits::Connections {
@@ -438,9 +433,7 @@ async fn a_request_that_was_not_sent_moves_to_a_new_connection() {
         let client = client(ONE_CONNECTION);
         let lease = client.pool.checkout(&server.transport(1).route);
         let (stream, peer) = tokio::io::duplex(65536);
-        let session = H2MuxClientSession::new(stream, &H2MuxOptions::default())
-            .await
-            .unwrap();
+        let session = H2MuxClientSession::new(stream, false).await.unwrap();
         drop(peer);
         while session.is_ready() {
             tokio::task::yield_now().await;
@@ -479,9 +472,7 @@ async fn an_invalid_target_returns_without_sending_connect() {
                 result = ping.ping(h2::Ping::opaque()) => result.unwrap(),
             }
         });
-        let mut session = H2MuxClientSession::new(stream, &H2MuxOptions::default())
-            .await
-            .unwrap();
+        let mut session = H2MuxClientSession::new(stream, false).await.unwrap();
         let target = NetLocation::new(Address::Hostname("a".repeat(256)), 443);
         let error = match session.open_stream(&target, true) {
             Err(error) => error,

@@ -136,10 +136,9 @@ impl Peer {
                         crate::h2mux::handle_h2mux_session(server, None, false, selector, resolver)
                             .await;
                 });
-                let mut session =
-                    crate::h2mux::H2MuxClientSession::new(peer.io, &Default::default())
-                        .await
-                        .unwrap();
+                let mut session = crate::h2mux::H2MuxClientSession::new(peer.io, false)
+                    .await
+                    .unwrap();
                 peer.io = session.open_tcp(&target).await.unwrap();
                 peer.mux = Some(session);
                 assert_eq!(peer.io.write(&[]).await.unwrap(), 0);

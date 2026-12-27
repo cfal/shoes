@@ -10,17 +10,7 @@
 //! 2. HTTP/2 layer: Stream multiplexing via standard HTTP/2 framing
 //! 3. Stream layer: Destination addressing for each logical stream
 //!
-//! ## Usage
-//!
-//! As a client handler wrapper:
-//! ```ignore
-//! let mux_handler = H2MuxClientHandler::new(inner_handler, mux_options, reuse_limits);
-//! ```
-//!
-//! As a server handler:
-//! ```ignore
-//! // Detected via magic destination "sp.mux.sing-box.arpa:444"
-//! ```
+//! Servers detect it by the magic destination `sp.mux.sing-box.arpa:444`.
 
 mod activity_tracked_stream;
 mod activity_tracker;
@@ -66,13 +56,6 @@ impl MuxProtocol {
             _ => None,
         }
     }
-}
-
-/// Configuration options for h2mux.
-#[derive(Debug, Clone, Default)]
-pub struct H2MuxOptions {
-    /// Enable padding
-    pub padding: bool,
 }
 
 /// Decides when a new client stream shares a connection and when it opens another one.

@@ -21,11 +21,11 @@ use crate::async_stream::AsyncStream;
 use crate::http2::transport::{TransportErrors, pong_overdue};
 use crate::http2::{INITIAL_MAX_STREAMS, PING_INTERVAL, PING_TIMEOUT};
 
+use super::MuxProtocol;
 use super::activity_tracker::SHUTDOWN_DRAIN_TIMEOUT;
 use super::h2mux_client_stream::H2MuxClientStream;
 use super::h2mux_padding::H2MuxPaddingStream;
 use super::h2mux_protocol::{SessionRequest, StreamRequest};
-use super::{H2MuxOptions, MuxProtocol};
 
 const STREAM_WINDOW_SIZE: u32 = 256 * 1024;
 
@@ -41,16 +41,16 @@ pub struct H2MuxClientSession {
 
 impl H2MuxClientSession {
     /// Sends the session header, applies padding, and starts the HTTP/2 connection driver.
-    pub async fn new<IO>(mut conn: IO, options: &H2MuxOptions) -> io::Result<Self>
+    pub async fn new<IO>(mut conn: IO, padding: bool) -> io::Result<Self>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         // Send session request header on RAW stream (before padding)
-        let session_req = SessionRequest::new(MuxProtocol::H2Mux, options.padding);
+        let session_req = SessionRequest::new(MuxProtocol::H2Mux, padding);
         session_req.write(&mut conn).await?;
 
         // Apply padding and perform handshake
-        if options.padding {
+        if padding {
             let padded = H2MuxPaddingStream::new(conn);
             Self::handshake_and_spawn(padded).await
         } else {
@@ -178,8 +178,7 @@ mod tests {
                             accepted_tx.send(inbound).ok().unwrap();
                             while session.accept().await.is_some() {}
                         });
-                        let options = H2MuxOptions { padding };
-                        let mut session = H2MuxClientSession::new(fault.wrap(client), &options)
+                        let mut session = H2MuxClientSession::new(fault.wrap(client), padding)
                             .await
                             .unwrap();
                         let mut stream = session
@@ -227,9 +226,7 @@ mod tests {
                 inbound.stream.flush().await.unwrap();
                 while session.accept().await.is_some() {}
             });
-            let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
-                .await
-                .unwrap();
+            let mut session = H2MuxClientSession::new(client, false).await.unwrap();
             let owner = Arc::downgrade(&session._driver_handle);
             let destination = NetLocation::from_str("example.com:443", None).unwrap();
             let mut stream = session.open_tcp(&destination).await.unwrap();
@@ -293,8 +290,7 @@ mod tests {
                 }
             }
         });
-        let options = H2MuxOptions { padding: false };
-        let mut session = H2MuxClientSession::new(client, &options).await.unwrap();
+        let mut session = H2MuxClientSession::new(client, false).await.unwrap();
         let destination = NetLocation::from_str("example.com:443", None).unwrap();
         let mut stream = session.open_tcp(&destination).await.unwrap();
         drop(session);
@@ -318,9 +314,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn only_silent_connections_are_closed_without_a_pong() {
         let (client, peer) = tokio::io::duplex(65536);
-        let session = H2MuxClientSession::new(client, &H2MuxOptions::default())
-            .await
-            .unwrap();
+        let session = H2MuxClientSession::new(client, false).await.unwrap();
         crate::http2::transport::tests::check_receive_idle(peer, || session.is_ready()).await;
     }
 
@@ -329,9 +323,8 @@ mod tests {
         const PAUSED: usize = 8;
         tokio::time::timeout(HANG_LIMIT, async {
             let (client, peer) = tokio::io::duplex(65536);
-            let options = H2MuxOptions::default();
             let (client, server) = tokio::join!(
-                H2MuxClientSession::new(client, &options),
+                H2MuxClientSession::new(client, false),
                 super::super::H2MuxServerSession::new(peer),
             );
             let mut client = client.unwrap();
@@ -366,9 +359,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn last_owner_drain_is_bounded_when_peer_stalls() {
         let (client, mut peer) = tokio::io::duplex(64);
-        let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
-            .await
-            .unwrap();
+        let mut session = H2MuxClientSession::new(client, false).await.unwrap();
         let destination = NetLocation::from_str("example.com:443", None).unwrap();
         let stream = session.open_tcp(&destination).await.unwrap();
         drop((session, stream));
@@ -377,11 +368,5 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         let error = peer.write_u8(0).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-    }
-
-    #[test]
-    fn test_session_clone() {
-        fn assert_clone<T: Clone>() {}
-        assert_clone::<H2MuxClientSession>();
     }
 }

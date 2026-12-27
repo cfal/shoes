@@ -2,7 +2,7 @@ crate::stream_contract::contract!(
     stream_contract,
     crate::stream_contract::bounded(async {
         use crate::h2mux::{
-            H2MuxOptions, h2mux_protocol::{SessionRequest, StreamRequest},
+            h2mux_protocol::{SessionRequest, StreamRequest},
             h2mux_server_stream::H2MuxServerStream,
         };
         use crate::http2::stream::H2MultiStream;
@@ -29,7 +29,7 @@ crate::stream_contract::contract!(
             );
             while conn.accept().await.is_some() {}
         });
-        let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default()).await?;
+        let mut session = H2MuxClientSession::new(client, false).await?;
         let target = NetLocation::from_str("example.com:443", None).unwrap();
         let mut client = session.open_tcp(&target).await?;
         let (mut raw, mut ping) = rx.await.unwrap();

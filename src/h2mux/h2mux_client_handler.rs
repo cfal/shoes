@@ -16,7 +16,7 @@ use crate::vless::VlessMessageStream;
 use super::h2mux_client_pool::SessionPool;
 use super::h2mux_client_session::H2MuxClientSession;
 use super::h2mux_client_stream::H2MuxClientStream;
-use super::{H2MuxOptions, MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, ReuseLimits};
+use super::{MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, ReuseLimits};
 
 /// H2MUX client handler that multiplexes streams over HTTP/2.
 ///
@@ -26,21 +26,16 @@ use super::{H2MuxOptions, MUX_DESTINATION_HOST, MUX_DESTINATION_PORT, ReuseLimit
 pub struct H2MuxClientHandler {
     /// Inner protocol handler used to establish connections to the proxy server
     inner: Box<dyn TcpClientHandler>,
-    /// H2MUX configuration options
-    options: H2MuxOptions,
+    padding: bool,
     pub(super) pool: SessionPool,
 }
 
 impl H2MuxClientHandler {
     /// Create a new H2MUX client handler wrapping the given inner handler.
-    pub fn new(
-        inner: Box<dyn TcpClientHandler>,
-        options: H2MuxOptions,
-        limits: ReuseLimits,
-    ) -> Self {
+    pub fn new(inner: Box<dyn TcpClientHandler>, padding: bool, limits: ReuseLimits) -> Self {
         Self {
             inner,
-            options,
+            padding,
             pool: SessionPool::new(limits),
         }
     }
@@ -59,7 +54,7 @@ impl H2MuxClientHandler {
 
         // Session handles padding internally: sends request header on raw stream,
         // then applies padding layer before HTTP/2 handshake.
-        H2MuxClientSession::new(inner_result.client_stream, &self.options).await
+        H2MuxClientSession::new(inner_result.client_stream, self.padding).await
     }
 
     async fn open_pooled(

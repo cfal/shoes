@@ -317,7 +317,6 @@ impl AsyncStream for H2MuxClientStream {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::h2mux::H2MuxOptions;
     use crate::h2mux::h2mux_protocol::{SessionRequest, encode_error_response};
     use shoes_test_support::HANG_LIMIT;
     use tokio::io::AsyncReadExt;
@@ -338,9 +337,7 @@ mod tests {
             while connection.accept().await.is_some() {}
         });
         let result = tokio::time::timeout(HANG_LIMIT, async {
-            let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
-                .await
-                .unwrap();
+            let mut session = H2MuxClientSession::new(client, false).await.unwrap();
             let destination = NetLocation::from_str("example.com:443", None).unwrap();
             let mut stream = session.open_tcp(&destination).await.unwrap();
             let mut result = Vec::new();
@@ -371,9 +368,7 @@ mod tests {
                 .unwrap();
             while connection.accept().await.is_some() {}
         });
-        let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
-            .await
-            .unwrap();
+        let mut session = H2MuxClientSession::new(client, false).await.unwrap();
         let destination = NetLocation::from_str("example.com:443", None).unwrap();
         let mut stream = session.open_stream(&destination, true).unwrap();
         assert_eq!(stream.read_u8().await.unwrap(), b'k');
@@ -426,9 +421,7 @@ mod tests {
     async fn check_response_credit(window: u32) {
         // Keeps session accounting intact while substituting a connection with a tiny receive window.
         let (owner, _peer) = tokio::io::duplex(65536);
-        let mut session = H2MuxClientSession::new(owner, &H2MuxOptions::default())
-            .await
-            .unwrap();
+        let mut session = H2MuxClientSession::new(owner, false).await.unwrap();
         let dest = NetLocation::from_str("example.com:443", None).unwrap();
         let mut stream = session.open_stream(&dest, true).unwrap();
         let (client, peer) = tokio::io::duplex(65536);
@@ -552,10 +545,7 @@ mod tests {
 #[cfg(test)]
 mod write_tests {
     use super::*;
-    use crate::h2mux::{
-        H2MuxOptions,
-        h2mux_protocol::{SessionRequest, StreamRequest},
-    };
+    use crate::h2mux::h2mux_protocol::{SessionRequest, StreamRequest};
     use crate::http2::transport::tests::Fault;
     use shoes_test_support::HANG_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -607,9 +597,7 @@ mod write_tests {
                 );
                 while conn.accept().await.is_some() {}
             });
-            let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
-                .await
-                .unwrap();
+            let mut session = H2MuxClientSession::new(client, false).await.unwrap();
             let mut stream = session.open_stream(&dest, tcp).unwrap();
             let (mut recv, mut ping) = rx.await.unwrap();
             ping.ping(h2::Ping::opaque()).await.unwrap();
@@ -786,9 +774,7 @@ mod write_tests {
                 .await
                 .unwrap();
             });
-            let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
-                .await
-                .unwrap();
+            let mut session = H2MuxClientSession::new(client, false).await.unwrap();
             let mut stream = session.open_tcp(&dest).await.unwrap();
             let (mut app, mut relay) = tokio::io::duplex(1024);
             if half_close {
@@ -852,7 +838,7 @@ mod write_tests {
             while conn.accept().await.is_some() {}
         });
         let fault = Fault::new(crate::resources::exhausted);
-        let mut session = H2MuxClientSession::new(fault.wrap(client), &H2MuxOptions::default())
+        let mut session = H2MuxClientSession::new(fault.wrap(client), false)
             .await
             .unwrap();
         let dest = NetLocation::from_str("example.com:443", None).unwrap();
