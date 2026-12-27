@@ -9,22 +9,7 @@ use crate::{hysteria2::client as hysteria2, tuic::client as tuic};
 
 pub(crate) const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 
-// Exposes the inner io::Error to resource-exhaustion checks; Arc's Error impl skips it.
-#[derive(Clone, Debug)]
-struct Failure(Arc<io::Error>);
-
-impl std::fmt::Display for Failure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-impl std::error::Error for Failure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.0.as_ref())
-    }
-}
-
-type Outcome = Option<Result<Arc<Generation>, Failure>>;
+type Outcome = Option<Result<Arc<Generation>, Arc<io::Error>>>;
 
 struct Slot {
     result: watch::Receiver<Outcome>,
@@ -60,7 +45,7 @@ impl Pool {
         };
         loop {
             if let Some(result) = receiver.borrow_and_update().clone() {
-                return result.map_err(|error| io::Error::new(error.0.kind(), error));
+                return result.map_err(crate::util::shared_error);
             }
             receiver.changed().await.map_err(|_| {
                 io::Error::new(io::ErrorKind::ConnectionAborted, "QUIC client retired")
@@ -82,7 +67,7 @@ impl Pool {
                     ))
                 })
                 .map(Arc::new)
-                .map_err(|error| Failure(Arc::new(error)));
+                .map_err(Arc::new);
             let watcher = result
                 .as_ref()
                 .ok()

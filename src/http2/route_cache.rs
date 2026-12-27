@@ -12,7 +12,7 @@ use crate::tcp::tcp_handler::ClientTransport;
 
 use super::client::{H2ClientSession, StreamReservation};
 use super::stream::H2MultiStream;
-use super::transport::TransportErrors;
+use super::transport::shared_dial;
 
 const MAX_ROUTES: usize = 16;
 /// How long a request waits for a place on a full session. Places can be stuck for much longer, for
@@ -23,7 +23,7 @@ const INITIAL_MAX_STREAMS: usize = 100;
 
 /// Connection attempt that requests of a route share.
 struct Dial {
-    session: OnceCell<Result<H2ClientSession, TransportErrors>>,
+    session: OnceCell<Result<H2ClientSession, Arc<io::Error>>>,
     /// Stream limit until the server announces its own.
     initial_max_streams: usize,
 }
@@ -142,13 +142,13 @@ impl RouteCache {
         let result = dial
             .session
             .get_or_init(|| async {
-                let result = TransportErrors::share(connect).await;
+                let result = shared_dial(connect).await;
                 self.finish(dial, result.as_ref().ok());
                 result
             })
             .await
             .clone();
-        let session = result.map_err(|error| error.terminal_error())?;
+        let session = result.map_err(crate::util::shared_error)?;
         Ok((session, reservation))
     }
 

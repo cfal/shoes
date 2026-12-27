@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
-use crate::http2::transport::TransportErrors;
+use crate::http2::transport::shared_dial;
 use crate::tcp::carrier_dialer::CarrierDialer;
 
 use super::ReuseLimits;
@@ -29,7 +29,7 @@ struct Usage {
 
 struct Slot {
     /// Empty while dialing. If that request is cancelled, a waiting one dials instead.
-    session: OnceCell<Result<H2MuxClientSession, TransportErrors>>,
+    session: OnceCell<Result<H2MuxClientSession, Arc<io::Error>>>,
     usage: Mutex<Usage>,
     // Retains connector identities so that the pointer-based route key cannot be recycled.
     route: Arc<dyn CarrierDialer>,
@@ -164,7 +164,7 @@ impl SessionPool {
             .0
             .session
             .get_or_init(|| async move {
-                let result = TransportErrors::share(dial).await;
+                let result = shared_dial(dial).await;
                 if result.is_ok() {
                     crate::network_tasks::spawn(expire(
                         Arc::downgrade(&self.slots),
@@ -175,7 +175,7 @@ impl SessionPool {
             })
             .await
             .clone()
-            .map_err(|error| error.terminal_error())
+            .map_err(crate::util::shared_error)
     }
 }
 

@@ -29,20 +29,19 @@ struct State {
     terminal: OnceLock<Option<Arc<io::Error>>>,
 }
 
-#[derive(Debug)]
-struct TerminalError(Arc<io::Error>);
-
-impl fmt::Display for TerminalError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl Error for TerminalError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        // Arc<io::Error>::source skips the io::Error and can lose its errno.
-        Some(self.0.as_ref())
-    }
+/// Bounds the shared setup attempt and retains the same failure for all waiters.
+pub(crate) async fn shared_dial<T>(
+    dial: impl Future<Output = io::Result<T>>,
+) -> Result<T, Arc<io::Error>> {
+    tokio::time::timeout(DIAL_TIMEOUT, dial)
+        .await
+        .unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP/2 connection setup timed out",
+            ))
+        })
+        .map_err(Arc::new)
 }
 
 impl TransportErrors {
@@ -69,26 +68,9 @@ impl TransportErrors {
         self.0.running.store(true, Ordering::Relaxed);
     }
 
-    /// Bounds a dial that several requests wait for, and lets them all have its error.
-    pub(crate) async fn share<T>(dial: impl Future<Output = io::Result<T>>) -> Result<T, Self> {
-        tokio::time::timeout(DIAL_TIMEOUT, dial)
-            .await
-            .unwrap_or_else(|_| {
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "HTTP/2 connection setup timed out",
-                ))
-            })
-            .map_err(|error| {
-                let shared = Self::default();
-                shared.fail(error);
-                shared
-            })
-    }
-
     pub(crate) fn terminal_error(&self) -> io::Error {
         match self.0.terminal.get() {
-            Some(Some(error)) => io::Error::new(error.kind(), TerminalError(error.clone())),
+            Some(Some(error)) => crate::util::shared_error(error.clone()),
             _ => io::ErrorKind::ConnectionAborted.into(),
         }
     }
