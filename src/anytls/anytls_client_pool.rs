@@ -192,21 +192,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn reaper_prunes_dead_sessions_below_the_retention_floor() {
-        #[derive(Debug)]
-        struct Route(RouteKey);
-
-        #[async_trait::async_trait]
-        impl CarrierDialer for Route {
-            fn route_key(&self) -> &RouteKey {
-                &self.0
-            }
-            async fn open_stream(
-                &self,
-            ) -> std::io::Result<Box<dyn crate::async_stream::AsyncStream>> {
-                panic!("reaping must not dial");
-            }
-        }
-
         let pool = SessionPool::new(PoolOptions {
             idle_session_check_interval_secs: 6,
             idle_session_timeout_secs: 6,
@@ -223,7 +208,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let route = Arc::new(Route(RouteKey(vec![1])));
+        let route = crate::tcp::carrier_dialer::test_route(vec![1]);
         let retained_route = Arc::downgrade(&route);
         pool.release(session.clone(), route);
         assert_eq!(pool.state.lock().idle.len(), 1);

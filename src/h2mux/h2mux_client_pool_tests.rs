@@ -8,7 +8,7 @@ use crate::http2::stream::H2MultiStream;
 use crate::http2::transport::DIAL_TIMEOUT;
 use crate::port_forward_handler::PortForwardClientHandler;
 use crate::stream_contract::{flush, receive, send};
-use crate::tcp::carrier_dialer::RouteKey;
+use crate::tcp::carrier_dialer::{RouteKey, test_route};
 use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler};
 use shoes_test_support::HANG_LIMIT;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,7 +49,7 @@ impl Server {
     fn transport(&self, route: usize) -> ClientTransport<'static> {
         let server = self.clone();
         ClientTransport {
-            route: crate::http_handler::h2_tests::transport(route, None).route,
+            route: test_route(vec![route]),
             open: Box::pin(async move {
                 server.dials.fetch_add(1, Ordering::SeqCst);
                 server.gate.acquire().await.unwrap().forget();
@@ -431,7 +431,7 @@ async fn a_request_that_was_not_sent_moves_to_a_new_connection() {
     timeout(HANG_LIMIT, async {
         let server = Server::new();
         let client = client(ONE_CONNECTION);
-        let lease = client.pool.checkout(&server.transport(1).route);
+        let lease = client.pool.checkout(&test_route(vec![1]));
         let (stream, peer) = tokio::io::duplex(65536);
         let session = H2MuxClientSession::new(stream, false).await.unwrap();
         drop(peer);

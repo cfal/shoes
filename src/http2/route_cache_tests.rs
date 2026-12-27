@@ -5,8 +5,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
 use super::*;
-use crate::http_handler::h2_tests::{self, marker_carrier, transport};
-use crate::tcp::carrier_dialer::RouteKey;
+use crate::http_handler::h2_tests::{marker_carrier, transport};
+use crate::tcp::carrier_dialer::test_route;
 
 fn cache() -> RouteCache {
     RouteCache::new(None, false)
@@ -41,7 +41,7 @@ async fn open_marked(cache: &RouteCache, transport: ClientTransport<'_>) -> (H2M
 
 fn stalled(id: usize) -> ClientTransport<'static> {
     ClientTransport {
-        route: transport(id, None).route,
+        route: test_route(vec![id]),
         open: Box::pin(std::future::pending()),
     }
 }
@@ -83,7 +83,7 @@ async fn failed_dial_is_shared_and_not_cached() {
         let cache = cache();
         let release = Notify::new();
         let failing = ClientTransport {
-            route: transport(1, None).route,
+            route: test_route(vec![1]),
             open: Box::pin(async {
                 release.notified().await;
                 Err(crate::resources::exhausted())
@@ -136,7 +136,7 @@ async fn replacement_inherits_the_announced_stream_limit() {
         let (stream, _server) = marker_carrier(1, b'A');
         let _first = open_marked(&cache, transport(1, Some(stream))).await;
         for given_up in [true, false] {
-            let Checkout::Dial(dial) = cache.checkout(&transport(1, None).route, false) else {
+            let Checkout::Dial(dial) = cache.checkout(&test_route(vec![1]), false) else {
                 panic!("the session is full")
             };
             if given_up {
@@ -203,7 +203,7 @@ async fn sent_request_is_not_repeated_when_its_connection_dies() {
             });
             let _first = open(&cache, transport(1, Some(client))).await.unwrap();
             let unused = ClientTransport {
-                route: transport(1, None).route,
+                route: test_route(vec![1]),
                 open: Box::pin(async { panic!("the request was repeated") }),
             };
             assert!(open(&cache, unused).await.is_err());
@@ -248,7 +248,7 @@ async fn cache_distinguishes_routes_with_shared_hops() {
             let marker = index as u8;
             let stream = (dials <= keys.len()).then(|| marker_carrier(10, marker).0);
             let transport = ClientTransport {
-                route: Arc::new(h2_tests::Route(RouteKey(keys[index].clone()))),
+                route: test_route(keys[index].clone()),
                 open: transport(0, stream).open,
             };
             assert_eq!(open_marked(&cache, transport).await.1, marker);

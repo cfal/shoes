@@ -147,25 +147,12 @@ async fn every_success_status_establishes_cold_and_warm_connect_tunnels() {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct Route(pub crate::tcp::carrier_dialer::RouteKey);
-
-#[async_trait]
-impl crate::tcp::carrier_dialer::CarrierDialer for Route {
-    fn route_key(&self) -> &crate::tcp::carrier_dialer::RouteKey {
-        &self.0
-    }
-    async fn open_stream(&self) -> std::io::Result<Box<dyn AsyncStream>> {
-        unreachable!()
-    }
-}
-
 pub(crate) fn transport(
     id: usize,
     stream: Option<tokio::io::DuplexStream>,
-) -> crate::tcp::tcp_handler::ClientTransport<'static> {
-    crate::tcp::tcp_handler::ClientTransport {
-        route: Arc::new(Route(crate::tcp::carrier_dialer::RouteKey(vec![id]))),
+) -> ClientTransport<'static> {
+    ClientTransport {
+        route: crate::tcp::carrier_dialer::test_route(vec![id]),
         open: Box::pin(async move {
             stream
                 .map(|s| Box::new(s) as Box<dyn AsyncStream>)
