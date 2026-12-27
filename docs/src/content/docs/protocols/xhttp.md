@@ -44,7 +44,17 @@ while its download waits for the old reader to consume or release those bytes.
 
 ## Connection pool
 
-The client replaces a pooled connection when it reaches one of these `pool` limits:
+`pool` bounds connections and idle retention. A full pool refuses new sessions
+rather than exceeding `max_connections`. A session's upload and download may use
+different connections of the same route.
+
+`limits.max_requests_per_connection` bounds the requests running at the same time on
+an H2/H3 connection. `global_settings.max_streams_per_connection` and the peer's stream
+limit can lower it. Split modes need room for two requests: two H1 connections, or
+`pool.max_connections` times the lower configured limit of at least 2 for H2/H3.
+Stream-one needs only one, including REALITY's automatic mode.
+
+The client replaces a connection when it reaches one of these `pool` limits:
 
 - `rotate_after_requests`: HTTP requests sent on the connection, including every
   packet POST. Default: `600-900`.
@@ -58,9 +68,8 @@ turns the limit off.
 A connection that reached a limit finishes its running requests and then closes.
 Uploads move to the new connection once it is ready. Until then, or if it fails,
 they stay on the old one, which can therefore exceed its limits. The old
-connection does not count towards `pool.max_connections`.
-`limits.max_requests_per_connection` is a different setting: it limits how many
-requests run at the same time.
+connection does not count towards `max_connections`. A connection that the server
+is closing does, until its requests finish.
 
 ## Request layout
 
@@ -194,17 +203,6 @@ reads numbered data headers and cookies before the body.
   setup/header deadlines and packet inactivity remain bounded by default.
   An inner TLS client with no explicit `sni_hostname` does not send wire SNI,
   but still verifies the certificate against the proxy hop address.
-  `pool` bounds connections and idle retention.
-  Split legs may use different carriers on the same selected route. H2/H3 admission
-  respects peer stream capacity. A connection that the server is closing still counts
-  towards `max_connections` until its requests finish.
-  A full pool refuses new sessions rather than exceeding its configured cap.
-  Split modes require at least two effective request lanes: two H1 connections,
-  or `pool.max_connections * effective_requests_per_connection >= 2` for H2/H3.
-  The effective per-connection limit is the smaller of
-  `limits.max_requests_per_connection` and `global_settings.max_streams_per_connection`
-  when the latter is configured. Peer stream limits can reduce runtime capacity further.
-  Stream-one needs only one lane, including REALITY's automatic mode.
 - Server `x_padding_bytes` is an acceptance range, independent of
   `server_max_header_bytes` (8192 by default). A wide range can accept clients
   using smaller padding without raising the header cap. To use larger Referer

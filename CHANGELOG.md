@@ -23,7 +23,7 @@
 - DNS resolver logs and debug output now omit credentials and private DNS-over-HTTPS paths from upstream URLs.
 - DNS lookups now reuse unexpired answers after an idle connection or transport failure triggers a resolver rebuild.
 - Proxy chains now pass bytes that arrive together with an intermediate proxy's reply on to the next hop. They used to be dropped or to fail the connection.
-- HTTP/2 CONNECT sessions are now also reused behind ShadowTLS and WebSocket, and after XHTTP, NaiveProxy, AnyTLS, Hysteria2 and TUIC hops. Different routes never share a session.
+- HTTP/2 CONNECT sessions are now also reused behind ShadowTLS and WebSocket, and after XHTTP, H2MUX, NaiveProxy, AnyTLS, Hysteria2 and TUIC hops. Different routes never share a session.
 - NaiveProxy and HTTP/2 CONNECT clients open one connection for concurrent first requests, and a paused tunnel no longer stalls the others. NaiveProxy also keeps its connection when a single destination fails, and replaces one that the server is closing or that stops answering.
 - VLESS and AnyTLS fallback now tries every address of the destination.
 - SOCKS5 and Hysteria2 clients are no longer told that a rule blocked a connection when the dial was refused for another reason, such as a rejected upstream login or a local firewall.
