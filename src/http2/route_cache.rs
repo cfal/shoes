@@ -182,17 +182,17 @@ impl RouteCache {
                     (session, None) => session,
                 },
             };
-            let reservation = if self.wait_for_stream {
-                session.reserve_when_free().await
+            let opened = if self.wait_for_stream {
+                session.open_in_turn(request.clone()).await
+            } else if let Some(reservation) = session.try_reserve() {
+                reservation.open(request.clone()).await
             } else {
-                session.try_reserve()
+                continue;
             };
-            if let Some(reservation) = reservation {
-                match reservation.open(request.clone()).await {
-                    // The session ended before it took the request. Other errors are the request's.
-                    Err(error) if !error.sent && !session.is_ready() => {}
-                    result => return Ok(result?),
-                }
+            match opened {
+                // The session ended before it took the request. Other errors are the request's.
+                Err(error) if !error.sent && !session.is_ready() => {}
+                result => return Ok(result?),
             }
         }
     }

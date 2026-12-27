@@ -128,11 +128,14 @@ async fn cold_burst_above_the_initial_limit_follows_client_policy() {
             let mut tasks = tokio::task::JoinSet::new();
             for _ in 0..101 {
                 let dials = dials.clone();
-                let transport =
-                    transport(1, Some(marker_carrier(100, b'A').0)).wrap(|stream| async move {
+                let transport = ClientTransport {
+                    route: transport(1, None).route,
+                    open: Box::pin(async move {
                         dials.fetch_add(1, Ordering::SeqCst);
+                        let stream: Box<dyn AsyncStream> = Box::new(marker_carrier(100, b'A').0);
                         Ok(stream)
-                    });
+                    }),
+                };
                 let client = client.clone();
                 tasks.spawn(async move { open(&*client, transport, "example.com").await });
             }
