@@ -88,9 +88,7 @@ async fn outer_pool_reconnects_through_an_alternate_member_without_restarting_fl
         let mut ports = PortHelper::new();
         let (_, entry) = ports.get_localhost_listener_port();
         let (_, primary) = ports.get_localhost_listener_port();
-        let backup_socket = tokio::net::TcpSocket::new_v4()?;
-        backup_socket.bind("127.0.0.1:0".parse().unwrap())?;
-        let backup = backup_socket.local_addr()?.port();
+        let backup = shoes_test_support::free_port();
         let proxy = |port| json!([{
             "address": format!("0.0.0.0:{port}"), "protocol": config::vless_protocol(),
             "rules": [{"masks": "192.0.2.200/32", "action": "allow", "override_address": "127.0.0.1:0"}],
@@ -113,7 +111,6 @@ async fn outer_pool_reconnects_through_an_alternate_member_without_restarting_fl
         let udp = Socks5UdpAssociation::connect("127.0.0.1", entry).await?;
         udp_echo(&udp, target(false, echo.udp().port()), b"pool").await?;
         drop(primary_process);
-        drop(backup_socket);
         let _backup = start(&proxy(backup))?;
         // An encrypted association is rebuilt, not the inner TCP/UDP connections.
         tokio::time::timeout(Duration::from_secs(45), async {

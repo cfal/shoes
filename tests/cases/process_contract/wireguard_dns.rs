@@ -59,8 +59,8 @@ async fn serve_dns_connection(
 
 impl DnsPeer {
     async fn start() -> io::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let port = listener.local_addr()?.port();
+        let port = shoes_test_support::free_port();
+        let listener = TcpListener::bind(("127.0.0.1", port)).await?;
         let (query_tx, query_rx) = mpsc::unbounded_channel();
         let (closed_tx, closed_rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {

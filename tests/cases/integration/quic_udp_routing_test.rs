@@ -13,10 +13,10 @@ async fn check_proxy_routing(
     stream_mode: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut ports = PortHelper::new();
-    let (_, quic_port) = ports.get_quic_listener_port();
+    let (_, quic_port) = ports.get_port();
     let (_, downstream_port) = ports.get_localhost_listener_port();
     let (_, socks_port) = ports.get_localhost_listener_port();
-    let (_, echo_port) = ports.get_quic_listener_port();
+    let (_, echo_port) = ports.get_port();
     let _echo = start_udp_echo_server("0.0.0.0", echo_port).await?;
     let (cert, key) = generate_test_cert_files()?;
 

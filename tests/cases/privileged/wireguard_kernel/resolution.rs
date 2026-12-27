@@ -110,12 +110,10 @@ fn peer_hostname_is_resolved_again_on_process_reload() -> io::Result<()> {
         async {
             let hosts = isolated_hosts("127.0.0.1 localhost peer.wireguard.test\n")?;
             let port = shoes_test_support::free_port();
-            let second = std::net::UdpSocket::bind(("127.0.0.2", port))?;
             let mut server = config::server(port);
             server["address"] = json!(format!("127.0.0.1:{port}"));
             let first = start_shoes_server(&serde_yaml::to_string(&json!([server])).unwrap())?;
             server["address"] = json!(format!("127.0.0.2:{port}"));
-            drop(second);
             let _second = start_shoes_server(&serde_yaml::to_string(&json!([server])).unwrap())?;
             let mut endpoint = config::client(port);
             endpoint["client_chains"][0]["address"] = json!(format!("peer.wireguard.test:{port}"));

@@ -74,7 +74,7 @@ fn start_singbox_tuic_socks_client(
 #[tokio::test]
 async fn test_tuic_udp_relay_basic() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_quic_listener_port();
+    let (shoes_ip, shoes_port) = port_helper.get_port();
     let (socks_ip, socks_port) = port_helper.get_listener_port();
     let (echo_ip, echo_port) = port_helper.get_port();
 
@@ -151,7 +151,7 @@ async fn test_tuic_udp_relay_basic() -> Result<(), Box<dyn std::error::Error + S
 async fn test_tuic_udp_relay_multiple_packets()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_quic_listener_port();
+    let (shoes_ip, shoes_port) = port_helper.get_port();
     let (socks_ip, socks_port) = port_helper.get_listener_port();
     let (echo_ip, echo_port) = port_helper.get_port();
 
@@ -222,7 +222,7 @@ async fn test_tuic_udp_relay_multiple_packets()
 async fn test_tuic_udp_relay_various_sizes() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_quic_listener_port();
+    let (shoes_ip, shoes_port) = port_helper.get_port();
     let (socks_ip, socks_port) = port_helper.get_listener_port();
     let (echo_ip, echo_port) = port_helper.get_port();
 
@@ -303,7 +303,7 @@ async fn test_tuic_udp_relay_various_sizes() -> Result<(), Box<dyn std::error::E
 async fn test_tuic_udp_relay_multi_destination()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut port_helper = PortHelper::new();
-    let (shoes_ip, shoes_port) = port_helper.get_quic_listener_port();
+    let (shoes_ip, shoes_port) = port_helper.get_port();
     let (socks_ip, socks_port) = port_helper.get_listener_port();
     let (echo_ip1, echo_port1) = port_helper.get_port();
     let (echo_ip2, echo_port2) = port_helper.get_port();

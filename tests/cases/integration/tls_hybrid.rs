@@ -191,7 +191,7 @@ async fn hybrid_quic_and_tls_udp_over_tcp() -> Result<(), Box<dyn std::error::Er
             for group in ["X25519MLKEM768", "SecP256r1MLKEM768"] {
                 let mut ports = PortHelper::new();
                 let (_, server_port) = if transport == "quic" {
-                    ports.get_quic_listener_port()
+                    ports.get_port()
                 } else {
                     ports.get_localhost_listener_port()
                 };

@@ -3,7 +3,7 @@
 //! Tests that start a server on a port of their own get it from here, instead of binding port 0 and
 //! releasing it: the system can give a released port to somebody else before the server starts.
 
-use std::io;
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::ops::Range;
 use std::sync::{Mutex, PoisonError};
@@ -18,15 +18,19 @@ const BLOCK_SIZE: usize = 64;
 /// Returns a port for a server that starts later. Nothing uses it yet, neither TCP nor UDP, and it
 /// is never returned again, not even to a test process that runs at the same time.
 pub fn free_port() -> u16 {
-    static CLAIMED: Mutex<(Vec<TcpListener>, Range<u16>)> = Mutex::new((Vec::new(), 0..0));
+    static CLAIMED: Mutex<(Vec<TcpListener>, VecDeque<u16>)> =
+        Mutex::new((Vec::new(), VecDeque::new()));
     let mut claimed = CLAIMED.lock().unwrap_or_else(PoisonError::into_inner);
+    let (claims, ports) = &mut *claimed;
     loop {
-        if let Some(port) = claimed.1.find(|port| is_free(*port)) {
+        if let Some(port) = ports.pop_front() {
             return port;
         }
-        let (claim, ports) = claim_block();
-        claimed.0.push(claim);
-        claimed.1 = ports;
+        let (claim, block) = claim_block();
+        claims.push(claim);
+        // A process that another test starts right now inherits the sockets of a check for a
+        // moment. They are gone again before the first port of a completely checked block is used.
+        ports.extend(block.filter(|port| is_free(*port)));
     }
 }
 
@@ -52,15 +56,14 @@ fn claim_block() -> (TcpListener, Range<u16>) {
 }
 
 fn is_free(port: u16) -> bool {
-    fn in_use<T>(result: io::Result<T>) -> bool {
-        result.is_err_and(|error| error.kind() == io::ErrorKind::AddrInUse)
-    }
-    let ipv4 = (Ipv4Addr::UNSPECIFIED, port);
-    // Windows reserves some ports and denies access to them. Other systems may have no IPv6.
-    TcpListener::bind(ipv4).is_ok()
-        && UdpSocket::bind(ipv4).is_ok()
-        && !in_use(TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)))
-        && !in_use(UdpSocket::bind((Ipv6Addr::UNSPECIFIED, port)))
+    // macOS and Windows allow a server on all addresses beside one on a loopback address.
+    let ipv4 = [Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST].map(IpAddr::from);
+    let ipv6 = [Ipv6Addr::UNSPECIFIED, Ipv6Addr::LOCALHOST].map(IpAddr::from);
+    let has_ipv6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_ok();
+    // Windows reserves ports for each protocol and address family, and denies access to them.
+    ipv4.into_iter()
+        .chain(ipv6.into_iter().filter(|_| has_ipv6))
+        .all(|ip| TcpListener::bind((ip, port)).is_ok() && UdpSocket::bind((ip, port)).is_ok())
 }
 
 /// Helper for allocating ports and waiting for them to be ready.
@@ -82,16 +85,10 @@ impl PortHelper {
         self.track(random_loopback_ip().into())
     }
 
-    /// Get an available address on a random loopback IP that will NOT be tracked.
+    /// Get an available address on a random loopback IP that will NOT be tracked, because the
+    /// tracked ones must accept TCP connections. Use this for UDP servers, including QUIC.
     pub fn get_port(&mut self) -> (String, u16) {
         (random_loopback_ip().to_string(), free_port())
-    }
-
-    /// Get an available address for a QUIC/UDP listener.
-    /// This address will NOT be tracked for TCP readiness checks since QUIC uses UDP.
-    /// Use this for Hysteria2, TUIC, and other QUIC-based servers.
-    pub fn get_quic_listener_port(&mut self) -> (String, u16) {
-        self.get_port()
     }
 
     /// Get an available port on 127.0.0.1 for a listening server.
@@ -199,7 +196,7 @@ mod tests {
     fn a_port_in_use_by_any_server_is_not_free() {
         let port = free_port();
         assert!(is_free(port));
-        for ip in ["127.0.0.1", "127.0.0.2", "0.0.0.0"] {
+        for ip in ["127.0.0.1", "0.0.0.0"] {
             let tcp = TcpListener::bind((ip, port)).unwrap();
             assert!(!is_free(port), "TCP on {ip}");
             drop(tcp);

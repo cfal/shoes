@@ -46,17 +46,23 @@ pub async fn wait_socks(address: SocketAddr) -> io::Result<()> {
         stream.read_exact(&mut response).await?;
         Ok::<_, io::Error>(response)
     };
-    tokio::time::timeout(HANG_LIMIT, async {
+    let mut last_error = None;
+    let ready = tokio::time::timeout(HANG_LIMIT, async {
         loop {
             // A starting server can also reset a connection that it already took.
             match greet().await {
                 Ok([5, 0]) => return Ok(()),
                 Ok(_) => return Err(io::Error::other("invalid SOCKS readiness response")),
-                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                Err(error) => last_error = Some(error),
             }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await?
+    .await;
+    ready.unwrap_or_else(|_| {
+        let message = format!("no SOCKS server at {address}: {last_error:?}");
+        Err(io::Error::new(io::ErrorKind::TimedOut, message))
+    })
 }
 
 pub async fn start(mut config: Value) -> io::Result<Peer> {

@@ -159,7 +159,7 @@ async fn static_hosts_dns_reload_replaces_answers_and_rejects_invalid_candidates
     tokio::time::timeout(Duration::from_secs(30), async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
-        let port = free_address().port();
+        let port = shoes_test_support::free_port();
         let trap = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let mut config = json!([
             {"dns_group": "shared", "dns_servers": format!("udp://127.0.0.1:{}", trap.local_addr().unwrap().port()),

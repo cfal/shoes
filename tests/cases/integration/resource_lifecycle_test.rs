@@ -213,7 +213,7 @@ async fn hysteria2_control_streams_survive_small_application_caps()
 
     for limit in [1, 2] {
         let mut ports = PortHelper::new();
-        let (_, quic_port) = ports.get_quic_listener_port();
+        let (_, quic_port) = ports.get_port();
         let (_, readiness_port) = ports.get_localhost_listener_port();
         let config = format!(
             r#"- address: '0.0.0.0:{quic_port}'
@@ -282,7 +282,7 @@ async fn quic_reload_disconnects_old_connections_and_allows_reconnect()
     use std::sync::Arc;
 
     let mut ports = PortHelper::new();
-    let (_, quic_port) = ports.get_quic_listener_port();
+    let (_, quic_port) = ports.get_port();
     let (_, readiness_port) = ports.get_localhost_listener_port();
     let (_, echo_port) = ports.get_localhost_listener_port();
     let _echo = start_tcp_stream_echo_server("0.0.0.0", echo_port).await?;

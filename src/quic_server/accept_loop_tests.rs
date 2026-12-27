@@ -12,6 +12,7 @@ use tokio::time::timeout;
 
 pub(super) const CHILD: &str = "SHOES_QUIC_ACCEPT_LOOP_CHILD";
 const LOCALHOST: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
 /// One logged record with the module that emitted it.
 type Record = (String, log::Level, String);
 

@@ -190,8 +190,8 @@ mod tests {
             }),
         )
         .unwrap();
-        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
-        let address = listener.local_addr().unwrap();
+        let address = shoes_test_support::free_address();
+        let listener = Arc::new(TcpListener::bind(address).await.unwrap());
         let weak = Arc::downgrade(&listener);
         let mut serving = Box::pin(serve(vec![listener], source.clone()));
         assert!(futures::poll!(&mut serving).is_pending());
@@ -214,8 +214,8 @@ mod tests {
                 challenge: super::super::ChallengeConfig::Http01 { listen: vec![] }, ca_cert: None,
             })).unwrap();
             source.challenges.write().push(Pending { domain: "proxy.test".into(), token: "known-token".into(), authorization: "known-token.authorization".into(), expires: Instant::now() + Duration::from_secs(60), tls: None });
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
+            let address = shoes_test_support::free_address();
+            let listener = TcpListener::bind(address).await.unwrap();
             let mut serving = JoinSet::new();
             let serving_source = source.clone();
             serving.spawn(async move { serve(vec![Arc::new(listener)], serving_source).await });

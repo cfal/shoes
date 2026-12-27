@@ -109,7 +109,7 @@ async fn udp_case(protocol: &str) -> Result<()> {
     let mut ports = PortHelper::new();
     let quic = matches!(protocol, "hysteria2" | "tuic");
     let (_, ingress_port) = if quic {
-        ports.get_quic_listener_port()
+        ports.get_port()
     } else {
         ports.get_localhost_listener_port()
     };

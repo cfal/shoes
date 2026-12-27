@@ -76,7 +76,7 @@ struct Proxy {
 
 impl Proxy {
     async fn start(xhttp: bool) -> Self {
-        let address = SocketAddr::from(([127, 0, 0, 1], shoes_test_support::free_port()));
+        let address = shoes_test_support::free_address();
         let protocol = json!({"type":"vless", "user_id":"550e8400-e29b-41d4-a716-446655440000"});
         let (server, client) = if xhttp {
             let server =

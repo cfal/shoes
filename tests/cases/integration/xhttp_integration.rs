@@ -282,10 +282,10 @@ async fn udp_datagrams_cross_post_boundaries_without_mixing_associations() -> fi
 
 #[tokio::test]
 async fn tcp_prefix_and_quic_suffix_chains_carry_tcp_and_udp() -> fixture::Result {
-    let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
-    let udp =
-        start_udp_echo_server_with_suffix("0.0.0.0", echo.local_addr().port(), b"chain").await?;
-    let target = ([127, 0, 0, 1], udp.local_addr().port()).into();
+    let echo_port = free_port();
+    let _echo = start_tcp_stream_echo_server("0.0.0.0", echo_port).await?;
+    let _udp = start_udp_echo_server_with_suffix("0.0.0.0", echo_port, b"chain").await?;
+    let target = ([127, 0, 0, 1], echo_port).into();
     for (peer, suffix) in [
         (Peer::Shoes, false),
         (Peer::Xray, false),

@@ -715,9 +715,9 @@ mod tests {
         use std::future::poll_fn;
 
         tokio::time::timeout(HANG_LIMIT, async {
-            let destination = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = shoes_test_support::free_address();
+            let destination = UdpSocket::bind(address).await.unwrap();
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let address = destination.local_addr().unwrap();
             let target = NetLocation::from_str(&address.to_string(), None).unwrap();
             let resolver: Arc<dyn Resolver> = Arc::new(FixedResolver(vec![]));
             let mut stream = SocketConnectorImpl::new_tcp(None, true)

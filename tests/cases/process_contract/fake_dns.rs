@@ -33,7 +33,7 @@ async fn fake_dns_reload_shutdown_and_crash_preserve_safe_mapping_state() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
         let state = directory.path().join("fake.json");
-        let port = free_address().port();
+        let port = shoes_test_support::free_port();
         let mut config = json!([
             {"dns_group":"shared", "dns_servers":"udp://127.0.0.1:9",
              "fake_ip":{"state_file":state,"max_entries":16,"ipv4_range":"198.18.0.0/24"}},
@@ -103,7 +103,7 @@ async fn fake_dns_reload_checkpoint_failure_keeps_the_service_available() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
         let state = directory.path().join("fake.json");
-        let port = free_address().port();
+        let port = shoes_test_support::free_port();
         let config = json!([
             {"dns_group":"shared", "dns_servers":"udp://127.0.0.1:9",
              "fake_ip":{"state_file":state,"max_entries":16}},

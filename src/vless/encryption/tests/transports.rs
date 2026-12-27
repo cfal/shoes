@@ -34,8 +34,8 @@ impl Tasks {
 }
 
 pub(super) async fn echo() -> (u16, Tasks) {
-    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let port = shoes_test_support::free_port();
+    let listener = TcpListener::bind(("0.0.0.0", port)).await.unwrap();
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
         loop {
@@ -126,7 +126,7 @@ async fn legacy_and_native_address_forms_and_empty_udp_responses() {
             payload.to_vec()
         }
     };
-    let udp = start_udp_response_server("0.0.0.0", 0, udp_response)
+    let udp = start_udp_response_server("0.0.0.0", shoes_test_support::free_port(), udp_response)
         .await
         .unwrap();
     let (tcp_port, mut target) = echo().await;
