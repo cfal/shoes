@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 #[cfg(test)]
 use super::http2;
 use super::{
-    MasqueClientConfig,
+    ResolvedMasqueConfig,
     capsules::{self, Address, Capsule},
     h3,
 };
@@ -69,7 +69,7 @@ impl Writer {
 impl Channel {
     pub(super) async fn negotiate(
         mut self,
-        config: &MasqueClientConfig,
+        config: &ResolvedMasqueConfig,
     ) -> io::Result<(Tunnel, Vec<IpAddr>)> {
         let addresses = config.addresses();
         if config.is_warp() {

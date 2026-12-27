@@ -271,7 +271,7 @@ async fn tunnel_dns_timeout_tcp_retry_cache_and_no_leak() {
         }),
         carrier: None,
         cache: Default::default(),
-        config: super::MasqueClientConfig {
+        config: super::ResolvedMasqueConfig {
             handshake_timeout_secs: 15,
             protocol_mode: Default::default(),
             verify: true,
@@ -579,7 +579,7 @@ async fn carrier_receives_unresolved_endpoint() {
     }
 }
 
-fn config(mut input: serde_json::Value) -> super::MasqueClientConfig {
+fn config(mut input: serde_json::Value) -> super::ResolvedMasqueConfig {
     input["type"] = serde_json::json!("masque");
     let crate::config::ResolvedClientProxyConfig::Masque(config) =
         crate::config::test_support::from_json(input).unwrap()
@@ -968,7 +968,7 @@ mod proxy {
                     let (send, mut recv) = peer.accept_bi().await.unwrap();
                     let (kind, data) = h3::frame(&mut recv).await.unwrap();
                     assert_eq!(kind, 1);
-                    let fields: tcp_proxy_tests::Fields =
+                    let fields: tcp_proxy_tests::DecodedFields =
                         ::h3::qpack::decode_stateless(&mut data.as_slice(), 8192)
                             .unwrap()
                             .fields

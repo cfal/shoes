@@ -9,12 +9,12 @@ use super::{
 use crate::{
     crypto::{CryptoTlsStream, TlsConnection, TlsReadMode},
     http2::stream::H2MultiStream,
-    masque::MasqueClientConfig,
+    masque::ResolvedMasqueConfig,
 };
 
 pub(super) async fn dial_tls(
     endpoint: SocketAddr,
-    config: &MasqueClientConfig,
+    config: &ResolvedMasqueConfig,
     bind_interface: Option<String>,
     carrier: Option<Box<dyn crate::async_stream::AsyncStream>>,
 ) -> io::Result<CryptoTlsStream<Box<dyn crate::async_stream::AsyncStream>>> {
@@ -51,7 +51,7 @@ pub(super) async fn dial_tls(
 
 pub(super) async fn connect(
     endpoint: SocketAddr,
-    config: &MasqueClientConfig,
+    config: &ResolvedMasqueConfig,
     bind_interface: Option<String>,
     carrier: Option<Box<dyn crate::async_stream::AsyncStream>>,
 ) -> io::Result<(Tunnel, Vec<std::net::IpAddr>)> {

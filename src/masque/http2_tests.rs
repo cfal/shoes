@@ -52,7 +52,7 @@ pub(super) async fn setup(alpn: bool) -> (Connector, Peer) {
         outer: Arc::new(crate::resolver::NativeResolver),
         carrier: None,
         cache: Default::default(),
-        config: super::MasqueClientConfig {
+        config: super::ResolvedMasqueConfig {
             handshake_timeout_secs: 15,
             protocol_mode: Default::default(),
             verify: true,

@@ -113,15 +113,15 @@ pub(super) async fn h3_pair(settings: &[u8]) -> (quinn::Connection, H3Peer) {
     )
 }
 
-pub(super) type Fields = HashMap<String, String>;
+pub(super) type DecodedFields = HashMap<String, String>;
 
 impl H3Peer {
-    pub(super) async fn accept(&self) -> (Fields, quinn::SendStream, quinn::RecvStream) {
+    pub(super) async fn accept(&self) -> (DecodedFields, quinn::SendStream, quinn::RecvStream) {
         let (send, mut recv) = self.conn.accept_bi().await.unwrap();
         assert_eq!(number(&mut recv).await.unwrap(), 1);
         let mut data = vec![0; number(&mut recv).await.unwrap() as usize];
         recv.read_exact(&mut data).await.unwrap();
-        let fields: Fields = decode_stateless(&mut data.as_slice(), 65536)
+        let fields: DecodedFields = decode_stateless(&mut data.as_slice(), 65536)
             .unwrap()
             .fields
             .into_iter()

@@ -17,13 +17,13 @@ use tokio_util::sync::ReusableBoxFuture;
 
 use crate::async_stream::{AsyncPing, AsyncStream};
 
-type Sender = SendRequest<h3_quinn::OpenStreams, Bytes>;
-type Upload = RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+type H3SendRequest = SendRequest<h3_quinn::OpenStreams, Bytes>;
+type H3Upload = RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 
 #[derive(Clone)]
 pub(super) struct Client {
     conn: quinn::Connection,
-    sender: Sender,
+    sender: H3SendRequest,
     retired: Arc<AtomicBool>,
 }
 
@@ -106,13 +106,13 @@ impl Client {
 }
 
 struct Stream {
-    send: Option<Upload>,
+    send: Option<H3Upload>,
     recv: RequestStream<h3_quinn::RecvStream, Bytes>,
     buffered: Bytes,
-    pending: ReusableBoxFuture<'static, io::Result<Option<Upload>>>,
+    pending: ReusableBoxFuture<'static, io::Result<Option<H3Upload>>>,
     pending_active: bool,
     // Dropping the last H3 sender closes the connection, including active flows.
-    _owner: Sender,
+    _owner: H3SendRequest,
 }
 
 impl AsyncPing for Stream {}

@@ -291,11 +291,11 @@ mod portable {
         closed: bool,
     }
 
-    type Shared = Arc<(Mutex<WakeState>, Condvar)>;
+    type SharedWakeState = Arc<(Mutex<WakeState>, Condvar)>;
 
     // Only producer clones own the sender, so the receiver cannot keep it open.
     struct Sender {
-        shared: Shared,
+        shared: SharedWakeState,
     }
 
     impl Drop for Sender {
@@ -309,11 +309,11 @@ mod portable {
     #[derive(Clone)]
     pub(crate) struct Wake(Arc<Sender>);
 
-    pub(crate) struct WakeReceiver(Shared);
+    pub(crate) struct WakeReceiver(SharedWakeState);
 
     impl Wake {
         pub fn new() -> io::Result<(Self, WakeReceiver)> {
-            let shared = Shared::default();
+            let shared = SharedWakeState::default();
             Ok((
                 Self(Arc::new(Sender {
                     shared: shared.clone(),

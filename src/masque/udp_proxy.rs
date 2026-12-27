@@ -240,9 +240,12 @@ fn capsule(payload: &[u8], with_context: bool) -> Bytes {
     data.into()
 }
 
-type Packets = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
+type UdpProxyPackets = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
 
-fn capsules(reader: impl AsyncRead + Unpin + Send + 'static, with_context: bool) -> Packets {
+fn capsules(
+    reader: impl AsyncRead + Unpin + Send + 'static,
+    with_context: bool,
+) -> UdpProxyPackets {
     Box::pin(stream::try_unfold(reader, move |mut reader| async move {
         while let Some(kind) = next_number(&mut reader).await? {
             let len = number(&mut reader).await?;
@@ -272,7 +275,7 @@ fn capsules(reader: impl AsyncRead + Unpin + Send + 'static, with_context: bool)
 }
 
 struct UdpStream {
-    packets: Packets,
+    packets: UdpProxyPackets,
     writer: WriteHalf<Box<dyn AsyncStream>>,
     route: Option<Route>,
     with_context: bool,

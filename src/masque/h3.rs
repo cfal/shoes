@@ -1,7 +1,7 @@
 // WARP uses a custom extended CONNECT protocol that h3's Protocol enum cannot express.
 // Use one request on stream zero, with the QPACK dynamic table disabled.
 use super::{
-    MasqueClientConfig,
+    ResolvedMasqueConfig,
     stack::{Channel, Tunnel, Writer},
     transport,
 };
@@ -264,7 +264,7 @@ pub(super) async fn write_data(send: &mut SendStream, data: &[u8]) -> io::Result
 
 pub(super) async fn handshake(
     conn: &Connection,
-    config: &MasqueClientConfig,
+    config: &ResolvedMasqueConfig,
 ) -> io::Result<(Tunnel, Vec<std::net::IpAddr>)> {
     let uri = config.connect_uri()?;
     let warp = config.is_warp();

@@ -33,7 +33,7 @@ struct Answer {
     ips: Vec<IpAddr>,
 }
 
-type Key = (Name, RecordType);
+type DnsQueryKey = (Name, RecordType);
 type QueryFuture = BoxFuture<'static, Result<Vec<IpAddr>, Arc<io::Error>>>;
 
 enum Entry {
@@ -41,7 +41,7 @@ enum Entry {
     Pending(WeakShared<QueryFuture>),
 }
 
-pub(super) struct Cache(Arc<Mutex<LruCache<Key, Entry>>>);
+pub(super) struct Cache(Arc<Mutex<LruCache<DnsQueryKey, Entry>>>);
 
 impl Default for Cache {
     fn default() -> Self {
@@ -97,7 +97,7 @@ impl Cache {
         stack: &Arc<Stack>,
         servers: &[IpAddr],
         assigned: &[IpAddr],
-        key: Key,
+        key: DnsQueryKey,
     ) -> impl Future<Output = io::Result<Vec<IpAddr>>> + Unpin + use<> {
         let supported = |v4| assigned.iter().any(|ip| ip.is_ipv4() == v4);
         if !supported(key.1 == RecordType::A) {
@@ -129,7 +129,12 @@ impl Cache {
             .right_future()
     }
 
-    fn resolve(&self, stack: Arc<Stack>, servers: Vec<IpAddr>, key: Key) -> Shared<QueryFuture> {
+    fn resolve(
+        &self,
+        stack: Arc<Stack>,
+        servers: Vec<IpAddr>,
+        key: DnsQueryKey,
+    ) -> Shared<QueryFuture> {
         let cache = self.0.clone();
         async move {
             let mut last = io::Error::other("no reachable MASQUE DNS server");

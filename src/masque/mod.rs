@@ -49,7 +49,7 @@ use crate::{
 use tcp_proxy::{ConnectTcpH2Client, ConnectTcpH3Client, TcpProxyMode};
 use udp_proxy::{ConnectUdpH2Client, ConnectUdpH3Client};
 
-type MasqueClientConfig = crate::config::MasqueClientConfig<crate::config::ResolvedClientChain>;
+type ResolvedMasqueConfig = crate::config::MasqueClientConfig<crate::config::ResolvedClientChain>;
 
 struct Connector {
     carrier: Option<Arc<OnceLock<ClientProxyChain>>>,
@@ -57,7 +57,7 @@ struct Connector {
     bind_interface: Option<String>,
     limits: GlobalLimits,
     outer: Arc<dyn Resolver>,
-    config: MasqueClientConfig,
+    config: ResolvedMasqueConfig,
     session: Mutex<Session>,
     cache: dns::Cache,
 }
@@ -179,7 +179,7 @@ pub(crate) fn connector(
     bind_interface: Option<String>,
     limits: GlobalLimits,
     outer: Arc<dyn Resolver>,
-    config: impl Into<MasqueClientConfig>,
+    config: impl Into<ResolvedMasqueConfig>,
 ) -> io::Result<Arc<dyn SocketConnector>> {
     let mut config = config.into();
     let carrier = config

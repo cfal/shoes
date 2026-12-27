@@ -402,9 +402,10 @@ async fn response(recv: &mut RecvStream) -> io::Result<()> {
     }
 }
 
-type Reader = StreamReader<Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send + Sync>>, Bytes>;
+type TcpProxyReader =
+    StreamReader<Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send + Sync>>, Bytes>;
 
-fn data_reader(recv: RecvStream) -> Reader {
+fn data_reader(recv: RecvStream) -> TcpProxyReader {
     let chunks = stream::try_unfold((recv, 0u64), |(mut recv, mut remaining)| async move {
         while remaining == 0 {
             let Some(kind) = next_number(&mut recv).await? else {
@@ -430,7 +431,7 @@ fn data_reader(recv: RecvStream) -> Reader {
 struct H3Stream {
     _session: Arc<H3Session>,
     send: DataWriter,
-    recv: Reader,
+    recv: TcpProxyReader,
 }
 
 impl AsyncPing for H3Stream {}

@@ -10,7 +10,7 @@ use tokio::{
 
 use super::{
     tcp_proxy::{frame, number},
-    tcp_proxy_tests::{Fields, h2_ok, h2_pair, h3_pair, headers, respond, target},
+    tcp_proxy_tests::{DecodedFields, h2_ok, h2_pair, h3_pair, headers, respond, target},
     udp_proxy::*,
 };
 use crate::async_stream::AsyncMessageStream;
@@ -41,7 +41,7 @@ async fn read(stream: &mut dyn AsyncMessageStream) -> Vec<u8> {
     data
 }
 
-fn check(fields: &Fields, host: &str, port: u16) {
+fn check(fields: &DecodedFields, host: &str, port: u16) {
     assert_eq!(fields[":authority"], "proxy.test:443");
     assert_eq!(fields[":scheme"], "https");
     assert_eq!(fields[":protocol"], "connect-udp");
