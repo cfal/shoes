@@ -141,6 +141,7 @@ struct PreparedServers {
     validated: ValidatedConfigs,
     dns: DnsRegistry,
     tcp: TcpListeners,
+    masque: crate::masque::Prepared,
     #[cfg(unix)]
     wireguard: crate::wireguard::Prepared,
     #[cfg(unix)]
@@ -235,6 +236,11 @@ async fn prepare_tracking(
                 )
             })?;
     }
+    let masque = crate::masque::Prepared::with_forbidden(
+        &mut validated,
+        previous.map_or(&[], DnsRegistry::forbidden_ranges),
+        previous_servers.map(|previous| &previous.masque),
+    )?;
     #[cfg(unix)]
     let wireguard = if let Some(previous) = previous {
         crate::wireguard::Prepared::with_forbidden(&mut validated, previous.forbidden_ranges())
@@ -242,6 +248,7 @@ async fn prepare_tracking(
     } else {
         crate::wireguard::Prepared::new(&mut validated).await?
     };
+    masque.finalize_carriers(&validated)?;
     for config in &mut validated.configs {
         let ResolvedConfig::Server(server) = config else {
             continue;
@@ -357,6 +364,7 @@ async fn prepare_tracking(
         validated,
         dns,
         tcp: TcpListeners::default(),
+        masque,
         #[cfg(unix)]
         wireguard,
         #[cfg(unix)]

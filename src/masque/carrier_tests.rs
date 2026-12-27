@@ -61,7 +61,12 @@ async fn carrier_only_even_on_failure() {
             }])).unwrap();
             let (mut client, h2) = http2_tests::setup(true).await;
             client.endpoint = NetLocation::from_ip_addr(target.ip(), target.port());
-            client.carrier = Some(crate::tcp_factory::chain_builder::build_client_proxy_chain(route.hops, Arc::new(NativeResolver)));
+            client.carrier = Some(Arc::new(std::sync::OnceLock::from(
+                crate::tcp_factory::chain_builder::build_client_proxy_chain(
+                    route.hops,
+                    Arc::new(NativeResolver),
+                ),
+            )));
             if udp {
                 let (server, key) = transport::tests::server();
                 client.config.network = crate::config::MasqueNetwork::H3;

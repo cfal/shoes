@@ -2037,3 +2037,148 @@ fn supervisor_preserves_shutdown_error_precedence() {
         );
     }
 }
+
+#[tokio::test]
+async fn masque_preparation_shares_and_retains_connectors_across_reload() {
+    use std::sync::Arc;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("masque.json");
+    let paths = [path.to_str().unwrap().to_owned()];
+    let topology = crate::desktop::NetworkSession::default().topology();
+    let mut control = None;
+
+    let make_config = |token: &str| {
+        serde_json::json!([
+            {"clash_api_address": "127.0.0.1:0", "secret": "test"},
+            {
+                "client_group": "m1",
+                "client_chain": {
+                    "name": "masque-leaf",
+                    "address": "edge.example:443",
+                    "protocol": {
+                        "type": "masque",
+                        "network": "h3-proxy",
+                        "bearer_token": token,
+                    }
+                }
+            },
+            {
+                "dns_group": "d1",
+                "dns_servers": [{"url": "tcp://192.0.2.53", "client_chain": "m1"}]
+            },
+            {
+                "address": "127.0.0.1:0",
+                "protocol": {"type": "socks"},
+                "dns": {"servers": "d1"},
+                "rules": [
+                    {"masks": "a.example", "action": "allow", "client_chain": "m1"},
+                    {
+                        "masks": "b.example",
+                        "action": "allow",
+                        "client_chain": {
+                            "address": "EDGE.EXAMPLE:443",
+                            "protocol": {
+                                "type": "masque",
+                                "network": "h3-proxy",
+                                "bearer_token": token,
+                            }
+                        }
+                    }
+                ]
+            }
+        ])
+    };
+
+    let extract_rule_connectors = |prepared: &mut PreparedServers| {
+        let mut conns = Vec::new();
+        prepared
+            .validated
+            .visit_clients(&mut |client| {
+                if let config::ResolvedClientProxyConfig::Masque(masque) = &client.protocol {
+                    conns.push(masque.connector.clone().expect("MASQUE connector attached"));
+                }
+                Ok(())
+            })
+            .unwrap();
+        conns
+    };
+
+    let extract_probe_connector = |prepared: &PreparedServers| {
+        let generation = prepared.generation.as_ref().expect("control generation");
+        let crate::control::catalog::CatalogNode::Leaf(leaf) =
+            &generation.catalog.nodes["masque-leaf"]
+        else {
+            panic!("expected catalog leaf");
+        };
+        let config::ResolvedClientProxyConfig::Masque(masque) = &leaf.protocol else {
+            panic!("expected MASQUE leaf");
+        };
+        masque
+            .connector
+            .clone()
+            .expect("probe leaf MASQUE connector attached")
+    };
+
+    std::fs::write(&path, make_config("token-1").to_string()).unwrap();
+    let mut first = prepare_tracking(
+        &paths,
+        config::load_config_files(&paths).await.unwrap(),
+        None,
+        None,
+        &mut |_, _, _| {},
+        &mut control,
+        &topology,
+    )
+    .await
+    .unwrap();
+    let first_conns = extract_rule_connectors(&mut first);
+    assert_eq!(first_conns.len(), 3); // 2 rules + 1 DNS route
+    let first_probe = extract_probe_connector(&first);
+    for conn in &first_conns {
+        assert!(Arc::ptr_eq(&first_probe, conn));
+    }
+
+    // Hot-reload with identical MASQUE settings retains the exact Arc<Connector>.
+    let mut reloaded = prepare_tracking(
+        &paths,
+        config::load_config_files(&paths).await.unwrap(),
+        Some(&first.dns),
+        Some(&first),
+        &mut |_, _, _| {},
+        &mut control,
+        &topology,
+    )
+    .await
+    .unwrap();
+    let reloaded_conns = extract_rule_connectors(&mut reloaded);
+    let reloaded_probe = extract_probe_connector(&reloaded);
+    assert!(Arc::ptr_eq(&first_probe, &reloaded_probe));
+    for conn in &reloaded_conns {
+        assert!(Arc::ptr_eq(&first_probe, conn));
+    }
+
+    // Hot-reload with a modified token rebuilds a fresh Arc<Connector>.
+    std::fs::write(&path, make_config("token-2").to_string()).unwrap();
+    let mut updated = prepare_tracking(
+        &paths,
+        config::load_config_files(&paths).await.unwrap(),
+        Some(&reloaded.dns),
+        Some(&reloaded),
+        &mut |_, _, _| {},
+        &mut control,
+        &topology,
+    )
+    .await
+    .unwrap();
+    let updated_conns = extract_rule_connectors(&mut updated);
+    let updated_probe = extract_probe_connector(&updated);
+    assert!(!Arc::ptr_eq(&first_probe, &updated_probe));
+    for conn in &updated_conns {
+        assert!(Arc::ptr_eq(&updated_probe, conn));
+    }
+
+    if let Some(mut service) = control {
+        service.shutdown().await;
+    }
+}

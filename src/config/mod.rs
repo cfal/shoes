@@ -21,6 +21,7 @@ pub(crate) use dns_chain::DnsChainKey;
 mod fake_dns;
 pub(crate) mod layers;
 mod lower;
+pub(crate) mod masque_devices;
 mod pem;
 mod plan_ops;
 pub mod resolved;

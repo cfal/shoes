@@ -549,10 +549,12 @@ async fn carrier_receives_unresolved_endpoint() {
         client.config.network = network;
         client.endpoint = NetLocation::from_str("remote.invalid:8443", None).unwrap();
         client.outer = Arc::new(NoDns);
-        client.carrier = Some(crate::tcp_factory::chain_builder::build_client_proxy_chain(
-            route.hops,
-            client.outer.clone(),
-        ));
+        client.carrier = Some(Arc::new(std::sync::OnceLock::from(
+            crate::tcp_factory::chain_builder::build_client_proxy_chain(
+                route.hops,
+                client.outer.clone(),
+            ),
+        )));
         let dial = async {
             if network == MasqueNetwork::H3L4Proxy {
                 client.l4_client().await.map(drop)
@@ -584,7 +586,7 @@ fn config(mut input: serde_json::Value) -> super::MasqueClientConfig {
     else {
         panic!()
     };
-    *config
+    config.settings
 }
 
 #[tokio::test]

@@ -136,6 +136,7 @@ pub struct MasqueClientConfig<C = super::ClientChain> {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_headers",
         deserialize_with = "crate::option_util::deserialize_credential"
     )]
     pub headers: Option<HashMap<String, String>>,
@@ -761,6 +762,10 @@ impl ClientProxyConfig {
         matches!(self, Self::Hysteria2(_) | Self::Tuic(_))
     }
 
+    pub fn is_masque(&self) -> bool {
+        matches!(self, Self::Masque(_))
+    }
+
     pub fn is_wireguard(&self) -> bool {
         matches!(self, Self::Wireguard(_))
     }
@@ -900,7 +905,7 @@ pub enum ResolvedClientProxyConfig {
     #[serde(rename = "sudoku_mask")]
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ResolvedClientProxyConfig>),
     Direct,
-    Masque(Box<MasqueClientConfig<crate::config::ResolvedClientChain>>),
+    Masque(Box<crate::config::resolved::ResolvedMasqueClientConfig>),
     Wireguard(Box<crate::config::resolved::ResolvedWireguardClientConfig>),
     Hysteria2(super::quic_client::Hysteria2ClientConfig),
     Tuic(super::quic_client::ResolvedTuicClientConfig),
@@ -1032,6 +1037,10 @@ impl ResolvedClientProxyConfig {
 
     pub fn is_native_quic(&self) -> bool {
         matches!(self, Self::Hysteria2(_) | Self::Tuic(_))
+    }
+
+    pub fn is_masque(&self) -> bool {
+        matches!(self, Self::Masque(_))
     }
 
     pub fn is_wireguard(&self) -> bool {

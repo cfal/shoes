@@ -21,7 +21,13 @@ mod udp_proxy;
 #[cfg(test)]
 mod udp_proxy_tests;
 
-use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt, io,
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use tokio::{
@@ -44,7 +50,7 @@ use udp_proxy::{ConnectUdpH2Client, ConnectUdpH3Client};
 type MasqueClientConfig = crate::config::MasqueClientConfig<crate::config::ResolvedClientChain>;
 
 struct Connector {
-    carrier: Option<ClientProxyChain>,
+    carrier: Option<Arc<OnceLock<ClientProxyChain>>>,
     endpoint: NetLocation,
     bind_interface: Option<String>,
     limits: GlobalLimits,
@@ -171,8 +177,9 @@ pub(crate) fn connector(
     bind_interface: Option<String>,
     limits: GlobalLimits,
     outer: Arc<dyn Resolver>,
-    mut config: MasqueClientConfig,
+    config: impl Into<MasqueClientConfig>,
 ) -> io::Result<Arc<dyn SocketConnector>> {
+    let mut config = config.into();
     let carrier = config
         .peer_client_chain
         .take()
@@ -182,6 +189,7 @@ pub(crate) fn connector(
                 outer.clone(),
                 limits,
             )
+            .map(|built| Arc::new(OnceLock::from(built)))
         })
         .transpose()?;
     Ok(Arc::new(Connector {
@@ -194,6 +202,231 @@ pub(crate) fn connector(
         config,
         session: Mutex::default(),
     }))
+}
+
+struct PreparedEndpoint {
+    id: String,
+    canonical_key: serde_yaml::Value,
+    connector: Arc<Connector>,
+    reusable: bool,
+    outer_resolver: Arc<dyn Resolver>,
+}
+
+#[derive(Default)]
+pub(crate) struct Prepared {
+    endpoints: Vec<PreparedEndpoint>,
+    limits: GlobalLimits,
+    forbidden: Arc<[ipnetwork::IpNetwork]>,
+    private: Option<Arc<crate::config::PrivateDns>>,
+}
+
+fn chain_contains_wireguard(chain: &crate::config::ResolvedClientChain) -> bool {
+    chain.hops.iter().any(|hop| match hop {
+        crate::config::ResolvedClientHop::Single(client) => {
+            client.protocol.is_wireguard()
+                || client
+                    .protocol
+                    .peer_chain()
+                    .is_some_and(chain_contains_wireguard)
+        }
+        crate::config::ResolvedClientHop::Choice(choice) => {
+            choice.members.iter().any(chain_contains_wireguard)
+        }
+    })
+}
+
+fn chain_is_generation_scoped(chain: &crate::config::ResolvedClientChain) -> bool {
+    chain.hops.iter().any(|hop| match hop {
+        crate::config::ResolvedClientHop::Single(client) => {
+            client.protocol.is_wireguard()
+                || client
+                    .protocol
+                    .peer_chain()
+                    .is_some_and(chain_is_generation_scoped)
+        }
+        crate::config::ResolvedClientHop::Choice(choice) => {
+            choice.group_type != crate::config::GroupType::RoundRobin
+                || choice.members.iter().any(chain_is_generation_scoped)
+        }
+    })
+}
+
+fn attach_connector_to_client(
+    client: &mut crate::config::ResolvedClientConfig,
+    connectors: &HashMap<String, Arc<dyn SocketConnector>>,
+    required: bool,
+) -> io::Result<()> {
+    if let crate::config::ResolvedClientProxyConfig::Masque(reference) = &mut client.protocol {
+        if let Some(connector) = connectors.get(&reference.endpoint_id) {
+            reference.connector = Some(connector.clone());
+        } else if required {
+            return Err(io::Error::other("unknown MASQUE endpoint"));
+        }
+    }
+    Ok(())
+}
+
+impl Prepared {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn new(
+        validated: &mut crate::config::ValidatedConfigs,
+        previous: Option<&Self>,
+    ) -> io::Result<Self> {
+        Self::with_forbidden(validated, &[], previous)
+    }
+
+    pub(crate) fn with_forbidden(
+        validated: &mut crate::config::ValidatedConfigs,
+        inherited: &[ipnetwork::IpNetwork],
+        previous: Option<&Self>,
+    ) -> io::Result<Self> {
+        let ranges: Result<Vec<ipnetwork::IpNetwork>, _> = validated
+            .dns_groups
+            .iter()
+            .filter_map(|group| group.fake_ip.as_ref())
+            .flat_map(|options| options.ipv4_range.iter().chain(options.ipv6_range.iter()))
+            .map(|range| range.parse())
+            .collect();
+        let mut ranges = ranges.map_err(io::Error::other)?;
+        ranges.extend_from_slice(inherited);
+        if !ranges.is_empty()
+            || (!validated.masque_endpoints.is_empty()
+                && crate::config::protects_tun_endpoints(&validated.configs))
+        {
+            ranges.extend(
+                crate::config::tun_endpoint_ips(&validated.configs)
+                    .map(|ip| ipnetwork::IpNetwork::from(ip.to_canonical())),
+            );
+            validated.validate_network_endpoints(&ranges)?;
+        }
+        ranges.sort_unstable();
+        ranges.dedup();
+        let forbidden: Arc<[_]> = ranges.into();
+        let private = validated.dns_groups.private.clone();
+        let limits = validated.global_limits;
+        let resolver = crate::dns::direct_system_resolver(forbidden.clone(), private.as_deref());
+
+        let previous_reusable: HashMap<&serde_yaml::Value, Arc<Connector>> = match previous {
+            Some(prev)
+                if prev.limits == limits
+                    && prev.forbidden == forbidden
+                    && prev.private == private =>
+            {
+                prev.endpoints
+                    .iter()
+                    .filter(|endpoint| endpoint.reusable)
+                    .map(|endpoint| (&endpoint.canonical_key, endpoint.connector.clone()))
+                    .collect()
+            }
+            _ => HashMap::new(),
+        };
+
+        let mut endpoints = Vec::with_capacity(validated.masque_endpoints.len());
+        let mut connectors: HashMap<String, Arc<dyn SocketConnector>> =
+            HashMap::with_capacity(validated.masque_endpoints.len());
+
+        // masque_endpoints is populated in bottom-up post-order, so inner MASQUE
+        // carriers are already present in `connectors` before building outer endpoints.
+        for spec in &validated.masque_endpoints {
+            let generation_scoped = spec
+                .settings
+                .peer_client_chain
+                .as_ref()
+                .is_some_and(chain_is_generation_scoped);
+            let reusable = !generation_scoped;
+            let connector = if reusable
+                && let Some(existing) = previous_reusable.get(&spec.canonical_key)
+            {
+                existing.clone()
+            } else {
+                let mut settings = spec.settings.clone();
+                let carrier = match settings.peer_client_chain.take() {
+                    None => None,
+                    Some(chain) if chain_contains_wireguard(&chain) => {
+                        // WireGuard connectors are prepared right after MASQUE so WireGuard
+                        // carrier snapshots also receive shared MASQUE connectors; finalize_carriers
+                        // completes WireGuard-backed MASQUE carriers immediately afterward.
+                        Some(Arc::new(OnceLock::new()))
+                    }
+                    Some(mut chain) => {
+                        crate::config::resolved_visit::visit_chain(&mut chain, &mut |client| {
+                            attach_connector_to_client(client, &connectors, true)
+                        })?;
+                        let built =
+                            crate::tcp_factory::chain_builder::build_client_proxy_chain_with_limits(
+                                chain.hops,
+                                resolver.clone(),
+                                limits,
+                            )?;
+                        Some(Arc::new(OnceLock::from(built)))
+                    }
+                };
+                Arc::new(Connector {
+                    carrier,
+                    endpoint: spec.endpoint.clone(),
+                    bind_interface: spec.bind_interface.clone(),
+                    limits,
+                    outer: resolver.clone(),
+                    cache: Default::default(),
+                    config: settings,
+                    session: Mutex::default(),
+                })
+            };
+            let shared: Arc<dyn SocketConnector> = connector.clone();
+            connectors.insert(spec.id.clone(), shared);
+            endpoints.push(PreparedEndpoint {
+                id: spec.id.clone(),
+                canonical_key: spec.canonical_key.clone(),
+                connector,
+                reusable,
+                outer_resolver: resolver.clone(),
+            });
+        }
+
+        validated.visit_clients(&mut |client| attach_connector_to_client(client, &connectors, true))?;
+        if let Some(catalog) = &mut validated.catalog {
+            for node in catalog.nodes.values_mut() {
+                if let crate::control::catalog::CatalogNode::Leaf(client) = node {
+                    crate::config::resolved_visit::visit_client(client, &mut |client| {
+                        attach_connector_to_client(client, &connectors, false)
+                    })?;
+                }
+            }
+        }
+
+        Ok(Self {
+            endpoints,
+            limits,
+            forbidden,
+            private,
+        })
+    }
+
+    pub(crate) fn finalize_carriers(
+        &self,
+        validated: &crate::config::ValidatedConfigs,
+    ) -> io::Result<()> {
+        for (prepared, spec) in self.endpoints.iter().zip(&validated.masque_endpoints) {
+            debug_assert_eq!(prepared.id, spec.id);
+            if let Some(cell) = &prepared.connector.carrier
+                && cell.get().is_none()
+            {
+                let chain = spec
+                    .settings
+                    .peer_client_chain
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("missing deferred MASQUE carrier chain"))?;
+                let built =
+                    crate::tcp_factory::chain_builder::build_client_proxy_chain_with_limits(
+                        chain.hops.clone(),
+                        prepared.outer_resolver.clone(),
+                        self.limits,
+                    )?;
+                let _ = cell.set(built);
+            }
+        }
+        Ok(())
+    }
 }
 
 async fn open_endpoint<T, F: Future<Output = io::Result<T>>>(
@@ -246,6 +479,18 @@ async fn open_endpoint<T, F: Future<Output = io::Result<T>>>(
 }
 
 impl Connector {
+    fn carrier(&self) -> io::Result<Option<&ClientProxyChain>> {
+        match &self.carrier {
+            None => Ok(None),
+            Some(cell) => cell.get().map(Some).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "MASQUE carrier chain has not been prepared",
+                )
+            }),
+        }
+    }
+
     fn setup_timeout(&self) -> Duration {
         Duration::from_secs(self.config.handshake_timeout_secs.into())
     }
@@ -267,7 +512,7 @@ impl Connector {
     }
 
     async fn quic(&self, endpoint: SocketAddr) -> io::Result<quinn::Connection> {
-        let socket = if let Some(chain) = &self.carrier {
+        let socket = if let Some(chain) = self.carrier()? {
             let target = self.endpoint.clone().into();
             Some(chain.connect_udp_bidirectional(&self.outer, target).await?)
         } else {
@@ -284,7 +529,7 @@ impl Connector {
     }
 
     async fn tcp_carrier(&self) -> io::Result<Option<Box<dyn AsyncStream>>> {
-        let Some(chain) = &self.carrier else {
+        let Some(chain) = self.carrier()? else {
             return Ok(None);
         };
         let target = self.endpoint.clone().into();
@@ -500,7 +745,7 @@ impl Connector {
 #[async_trait]
 impl SocketConnector for Connector {
     fn record_demand(&self) {
-        if let Some(carrier) = &self.carrier {
+        if let Ok(Some(carrier)) = self.carrier() {
             carrier.record_carrier_demand();
         }
     }
@@ -604,3 +849,416 @@ impl SocketConnector for Connector {
 
 #[cfg(test)]
 mod http2_tests;
+
+#[cfg(test)]
+mod prepared_tests {
+    use super::*;
+    use crate::config::{Config, ResolvedClientProxyConfig, ValidatedConfigs, create_server_configs};
+    use serde_json::{Value, json};
+
+    fn compile(configs: Value) -> ValidatedConfigs {
+        let configs: Vec<Config> = serde_json::from_value(configs).unwrap();
+        create_server_configs(configs).unwrap()
+    }
+
+    fn masque_client(mut protocol: Value) -> Value {
+        protocol["type"] = json!("masque");
+        json!({
+            "address": "edge.example:443",
+            "protocol": protocol,
+        })
+    }
+
+    fn attached_connectors(
+        validated: &mut ValidatedConfigs,
+    ) -> Vec<(String, Arc<dyn SocketConnector>)> {
+        let mut found = Vec::new();
+        validated
+            .visit_clients(&mut |client| {
+                if let ResolvedClientProxyConfig::Masque(masque) = &client.protocol {
+                    found.push((
+                        masque.endpoint_id.clone(),
+                        masque
+                            .connector
+                            .clone()
+                            .expect("MASQUE connector must be attached"),
+                    ));
+                }
+                Ok(())
+            })
+            .unwrap();
+        found
+    }
+
+    #[test]
+    fn identical_configs_across_rules_groups_dns_and_probes_share_connector() {
+        let mut client_a = masque_client(json!({
+            "network": "h3-proxy",
+            "username": "alice",
+            "password": "secret",
+            "headers": {"X-One": "1", "X-Two": "2"},
+        }));
+        client_a["name"] = json!("masque-a");
+        let mut client_b = masque_client(json!({
+            "network": "h3-proxy",
+            "username": "alice",
+            "password": "secret",
+            "sni": "EDGE.EXAMPLE",
+            "keepalive_secs": 15,
+            "congestion_controller": "cubic",
+            "headers": {"x-two": "2", "x-one": "1"},
+        }));
+        client_b["name"] = json!("masque-b");
+        client_b["address"] = json!("EDGE.EXAMPLE:443");
+
+        let mut validated = compile(json!([
+            {"clash_api_address": "127.0.0.1:0", "secret": "test"},
+            {"client_group": "g1", "client_chain": client_a},
+            {"client_group": "g2", "client_chain": client_b},
+            {"dns_group": "d1", "dns_servers": [{"url": "tcp://192.0.2.53", "client_chain": "g1"}]},
+            {
+                "address": "127.0.0.1:0",
+                "protocol": {"type": "socks"},
+                "dns": {"servers": "d1"},
+                "rules": [
+                    {"masks": "a.example", "action": "allow", "client_chain": "g1"},
+                    {"masks": "b.example", "action": "allow", "client_chain": "g2"},
+                    {"masks": "c.example", "action": "allow", "client_chain": masque_client(json!({
+                        "network": "h3-proxy",
+                        "username": "alice",
+                        "password": "secret",
+                        "headers": {"x-one": "1", "x-two": "2"},
+                    }))},
+                ]
+            }
+        ]));
+
+        let prepared = Prepared::new(&mut validated, None).unwrap();
+        assert_eq!(prepared.endpoints.len(), 1);
+        assert_eq!(validated.masque_endpoints.len(), 1);
+
+        let attached = attached_connectors(&mut validated);
+        // 3 server rules + 1 DNS route.
+        assert_eq!(attached.len(), 4);
+        let (first_id, first_conn) = &attached[0];
+        for (id, conn) in &attached[1..] {
+            assert_eq!(id, first_id);
+            assert!(Arc::ptr_eq(first_conn, conn));
+        }
+
+        // Controller catalog leaves for probes must share the exact same connector.
+        let catalog = validated.catalog.as_ref().unwrap();
+        for name in ["masque-a", "masque-b"] {
+            let crate::control::catalog::CatalogNode::Leaf(leaf) = &catalog.nodes[name] else {
+                panic!("expected catalog leaf {name}");
+            };
+            let ResolvedClientProxyConfig::Masque(masque) = &leaf.protocol else {
+                panic!("expected MASQUE leaf {name}");
+            };
+            assert_eq!(&masque.endpoint_id, first_id);
+            assert!(Arc::ptr_eq(
+                first_conn,
+                masque.connector.as_ref().expect("catalog leaf connector")
+            ));
+        }
+    }
+
+    #[test]
+    fn distinct_configs_to_same_endpoint_get_distinct_ids_and_connectors() {
+        let variants = [
+            masque_client(json!({"network": "h3-proxy", "username": "alice", "password": "pw"})),
+            masque_client(json!({"network": "h2-proxy", "username": "alice", "password": "pw"})),
+            masque_client(json!({"network": "h3-proxy", "uri": "https://edge.example/", "username": "alice", "password": "pw"})),
+            masque_client(json!({"network": "h3-proxy", "username": "bob", "password": "pw"})),
+            masque_client(json!({"network": "h3-proxy", "username": "alice", "password": "pw", "headers": {"x-tag": "v2"}})),
+            masque_client(json!({"network": "h3-proxy", "username": "alice", "password": "pw", "cwnd": 32})),
+        ];
+        let rules: Vec<Value> = variants
+            .into_iter()
+            .enumerate()
+            .map(|(i, client)| {
+                json!({
+                    "masks": format!("r{i}.example"),
+                    "action": "allow",
+                    "client_chain": client,
+                })
+            })
+            .collect();
+
+        let mut validated = compile(json!([{
+            "address": "127.0.0.1:0",
+            "protocol": {"type": "socks"},
+            "rules": rules,
+        }]));
+        let prepared = Prepared::new(&mut validated, None).unwrap();
+        assert_eq!(prepared.endpoints.len(), 6);
+
+        let attached = attached_connectors(&mut validated);
+        assert_eq!(attached.len(), 6);
+        for i in 0..attached.len() {
+            for j in (i + 1)..attached.len() {
+                assert_ne!(attached[i].0, attached[j].0);
+                assert!(!Arc::ptr_eq(&attached[i].1, &attached[j].1));
+            }
+        }
+    }
+
+    #[test]
+    fn hot_reload_reuses_unchanged_connector_and_rebuilds_on_any_change() {
+        let base_protocol = json!({
+            "network": "h3-proxy",
+            "username": "alice",
+            "password": "secret",
+            "headers": {"X-Key": "1"},
+            "keepalive_secs": 15,
+            "idle_timeout_secs": 30,
+            "connection_rotation_secs": 600,
+            "handshake_timeout_secs": 15,
+            "cwnd": 32,
+            "congestion_controller": "cubic",
+        });
+        let make_config = |protocol: Value, extra_limit: Option<Value>, extra_rule: Option<Value>| {
+            let mut rules = vec![json!({
+                "masks": "a.example",
+                "action": "allow",
+                "client_chain": masque_client(protocol),
+            })];
+            if let Some(extra) = extra_rule {
+                rules.push(extra);
+            }
+            let mut entries = Vec::new();
+            if let Some(limits) = extra_limit {
+                entries.push(json!({"global_settings": limits}));
+            }
+            entries.push(json!({
+                "address": "127.0.0.1:0",
+                "protocol": {"type": "socks"},
+                "rules": rules,
+            }));
+            Value::Array(entries)
+        };
+
+        let mut v1 = compile(make_config(base_protocol.clone(), None, None));
+        let p1 = Prepared::new(&mut v1, None).unwrap();
+        let c1 = p1.endpoints[0].connector.clone();
+
+        // Reload with canonically identical settings + an unrelated second MASQUE client.
+        let mut equivalent = base_protocol.clone();
+        equivalent["sni"] = json!("EDGE.EXAMPLE");
+        equivalent["headers"] = json!({"x-key": "1"});
+        let mut v2 = compile(make_config(
+            equivalent,
+            None,
+            Some(json!({
+                "masks": "other.example",
+                "action": "allow",
+                "client_chain": masque_client(json!({"network": "h2-proxy"})),
+            })),
+        ));
+        let p2 = Prepared::new(&mut v2, Some(&p1)).unwrap();
+        assert_eq!(p2.endpoints.len(), 2);
+        assert!(Arc::ptr_eq(&c1, &p2.endpoints[0].connector));
+        assert!(!Arc::ptr_eq(&c1, &p2.endpoints[1].connector));
+
+        // Mutating any MASQUE setting must rebuild a fresh Connector.
+        let mutations: Vec<(&str, Value)> = vec![
+            ("network", {
+                let mut m = base_protocol.clone();
+                m["network"] = json!("connect-udp");
+                m
+            }),
+            ("uri", {
+                let mut m = base_protocol.clone();
+                m["uri"] = json!("https://edge.example/");
+                m
+            }),
+            ("username", {
+                let mut m = base_protocol.clone();
+                m["username"] = json!("bob");
+                m
+            }),
+            ("password", {
+                let mut m = base_protocol.clone();
+                m["password"] = json!("other");
+                m
+            }),
+            ("headers", {
+                let mut m = base_protocol.clone();
+                m["headers"] = json!({"x-key": "2"});
+                m
+            }),
+            ("sni", {
+                let mut m = base_protocol.clone();
+                m["sni"] = json!("alt.example");
+                m
+            }),
+            ("verify", {
+                let mut m = base_protocol.clone();
+                m["verify"] = json!(false);
+                m
+            }),
+            ("keepalive_secs", {
+                let mut m = base_protocol.clone();
+                m["keepalive_secs"] = json!(30);
+                m
+            }),
+            ("idle_timeout_secs", {
+                let mut m = base_protocol.clone();
+                m["idle_timeout_secs"] = json!(60);
+                m
+            }),
+            ("connection_rotation_secs", {
+                let mut m = base_protocol.clone();
+                m["connection_rotation_secs"] = json!(1200);
+                m
+            }),
+            ("handshake_timeout_secs", {
+                let mut m = base_protocol.clone();
+                m["handshake_timeout_secs"] = json!(25);
+                m
+            }),
+            ("cwnd", {
+                let mut m = base_protocol.clone();
+                m["cwnd"] = json!(64);
+                m
+            }),
+            ("congestion_controller", {
+                let mut m = base_protocol.clone();
+                m["congestion_controller"] = json!("bbr");
+                m
+            }),
+        ];
+        for (label, mutated) in mutations {
+            let mut next = compile(make_config(mutated, None, None));
+            let next_prepared = Prepared::new(&mut next, Some(&p1)).unwrap();
+            assert!(
+                !Arc::ptr_eq(&c1, &next_prepared.endpoints[0].connector),
+                "expected rebuild when {label} changed"
+            );
+        }
+
+        // Changing GlobalLimits must also rebuild a fresh Connector.
+        let mut next = compile(make_config(
+            base_protocol,
+            Some(json!({"quic_memory_bytes": 16 * 1024 * 1024})),
+            None,
+        ));
+        let next_prepared = Prepared::new(&mut next, Some(&p1)).unwrap();
+        assert!(!Arc::ptr_eq(&c1, &next_prepared.endpoints[0].connector));
+    }
+
+    #[test]
+    fn nested_masque_carrier_shares_connector_and_retains_on_reload() {
+        let inner = masque_client(json!({
+            "network": "h3-proxy",
+            "username": "inner",
+            "password": "pw",
+        }));
+        let outer = masque_client(json!({
+            "network": "h2-proxy",
+            "username": "outer",
+            "password": "pw",
+            "peer_client_chain": [inner.clone()],
+        }));
+        let config = json!([{
+            "address": "127.0.0.1:0",
+            "protocol": {"type": "socks"},
+            "rules": [
+                {"masks": "outer.example", "action": "allow", "client_chain": outer},
+                {"masks": "inner.example", "action": "allow", "client_chain": inner},
+            ]
+        }]);
+
+        let mut v1 = compile(config.clone());
+        let p1 = Prepared::new(&mut v1, None).unwrap();
+        assert_eq!(p1.endpoints.len(), 2);
+        let attached = attached_connectors(&mut v1);
+        // Visit order: outer's inner carrier, outer, standalone inner, plus masque_endpoints[1]'s inner carrier.
+        let inner_id = &p1.endpoints[0].id;
+        let inner_conns: Vec<_> = attached
+            .iter()
+            .filter(|(id, _)| id == inner_id)
+            .map(|(_, c)| c)
+            .collect();
+        assert!(inner_conns.len() >= 2);
+        for conn in &inner_conns[1..] {
+            assert!(Arc::ptr_eq(inner_conns[0], conn));
+        }
+
+        let mut v2 = compile(config);
+        let p2 = Prepared::new(&mut v2, Some(&p1)).unwrap();
+        assert!(Arc::ptr_eq(
+            &p1.endpoints[0].connector,
+            &p2.endpoints[0].connector
+        ));
+        assert!(Arc::ptr_eq(
+            &p1.endpoints[1].connector,
+            &p2.endpoints[1].connector
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wireguard_over_masque_and_masque_over_wireguard_share_connectors() {
+        use base64::Engine;
+        let wg_key = base64::engine::general_purpose::STANDARD.encode([42u8; 32]);
+        let wg_pub = base64::engine::general_purpose::STANDARD.encode(
+            gotatun::x25519::PublicKey::from(&gotatun::x25519::StaticSecret::from([41u8; 32]))
+                .as_bytes(),
+        );
+        let shared_masque = masque_client(json!({
+            "network": "h3-proxy",
+            "bearer_token": "tok",
+        }));
+        let wg_over_masque = json!({
+            "address": "192.0.2.10:51820",
+            "protocol": {
+                "type": "wireguard",
+                "private_key": wg_key,
+                "public_key": wg_pub,
+                "addresses": ["10.77.0.2/32"],
+                "peer_client_chain": [shared_masque.clone()],
+            }
+        });
+        let masque_over_wg = masque_client(json!({
+            "network": "h2-proxy",
+            "bearer_token": "outer-tok",
+            "peer_client_chain": [wg_over_masque.clone()],
+        }));
+
+        let mut validated = compile(json!([{
+            "address": "127.0.0.1:0",
+            "protocol": {"type": "socks"},
+            "rules": [
+                {"masks": "a.example", "action": "allow", "client_chain": masque_over_wg},
+                {"masks": "b.example", "action": "allow", "client_chain": shared_masque},
+            ]
+        }]));
+
+        let masque = Prepared::new(&mut validated, None).unwrap();
+        let _wireguard = crate::wireguard::Prepared::new(&mut validated).await.unwrap();
+        masque.finalize_carriers(&validated).unwrap();
+
+        // Both the standalone rule and WireGuard's peer_client_chain must share the same MASQUE connector.
+        let wg_carrier_chain = validated.wireguard_endpoints[0]
+            .peer_client_chain
+            .as_ref()
+            .unwrap();
+        let crate::config::ResolvedClientHop::Single(wg_carrier_client) =
+            wg_carrier_chain.hops.iter().next().unwrap()
+        else {
+            panic!("expected single MASQUE carrier hop");
+        };
+        let ResolvedClientProxyConfig::Masque(wg_carrier_masque) = &wg_carrier_client.protocol
+        else {
+            panic!("expected MASQUE carrier");
+        };
+        let expected: Arc<dyn SocketConnector> = masque.endpoints[0].connector.clone();
+        assert!(Arc::ptr_eq(
+            &expected,
+            wg_carrier_masque.connector.as_ref().unwrap()
+        ));
+        // The deferred carrier on outer MASQUE (over WireGuard) must now be initialized.
+        assert!(masque.endpoints[1].connector.carrier().unwrap().is_some());
+    }
+}

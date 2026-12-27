@@ -2875,7 +2875,7 @@ mod masque {
             else {
                 panic!()
             };
-            let limits = config.resource_limits.unwrap();
+            let limits = config.resource_limits.as_ref().unwrap();
             assert_eq!(limits.max_udp_sessions, Some(2));
             assert_eq!(limits.max_tcp_connections, Some(256));
             input["protocol"]["resource_limits"]["max_udp_sessions"] = json!(0);
