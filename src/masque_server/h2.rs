@@ -1,4 +1,4 @@
-use super::{CHALLENGE, Datagrams, Request, Response, Service};
+use super::{Datagrams, Request, Response, Service};
 use crate::{
     async_stream::AsyncStream,
     client_proxy_selector::ClientProxySelector,
@@ -85,7 +85,11 @@ impl MasqueH2Server {
                     peer,
                 };
                 if let Err(error) = service
-                    .serve(request, H2Response(respond, recv), CapsulesOnly)
+                    .serve(
+                        request,
+                        H2Response(respond, recv, service.challenges),
+                        CapsulesOnly,
+                    )
                     .await
                 {
                     log::debug!("MASQUE H2 stream ended: {error}");
@@ -115,7 +119,7 @@ impl TcpServerHandler for MasqueH2Server {
     }
 }
 
-struct H2Response(SendResponse<Bytes>, RecvStream);
+struct H2Response(SendResponse<Bytes>, RecvStream, &'static [&'static str]);
 
 impl Response for H2Response {
     type Stream = H2MultiStream;
@@ -127,7 +131,9 @@ impl Response for H2Response {
     ) -> io::Result<Option<Self::Stream>> {
         let mut builder = http::Response::builder().status(status);
         if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-            builder = builder.header(header::PROXY_AUTHENTICATE, CHALLENGE);
+            for &challenge in self.2 {
+                builder = builder.header(header::PROXY_AUTHENTICATE, challenge);
+            }
         }
         if extended {
             builder = builder.header("capsule-protocol", "?1");

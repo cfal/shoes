@@ -28,8 +28,6 @@ use crate::{
     util::timeout_stream_setup,
 };
 
-const CHALLENGE: &str = "Basic realm=\"masque\"";
-
 pub(crate) fn validate(config: &mut MasqueServerConfig) -> io::Result<()> {
     let invalid = |msg| io::Error::new(io::ErrorKind::InvalidInput, msg);
     for user in config.users.iter() {
@@ -62,6 +60,7 @@ pub(crate) fn validate(config: &mut MasqueServerConfig) -> io::Result<()> {
 struct Service {
     config: MasqueServerConfig,
     users: Vec<auth::Credential>,
+    challenges: &'static [&'static str],
     selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
     pool: Arc<ip_pool::IpPool>,
@@ -135,10 +134,11 @@ impl Service {
             .users
             .iter()
             .map(auth::Credential::new)
-            .collect::<io::Result<_>>()?;
+            .collect::<io::Result<Vec<_>>>()?;
         let (pools, routes) = ip_pool::networks(&config)?;
         Ok(Arc::new(Self {
             config,
+            challenges: auth::challenges(&users),
             users,
             selector,
             resolver,

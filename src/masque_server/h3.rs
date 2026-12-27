@@ -18,7 +18,7 @@ use tokio::{
 };
 
 use super::{
-    CHALLENGE, Datagrams, Request, Response, Service,
+    Datagrams, Request, Response, Service,
     capsules::{self, invalid, number, put, take},
 };
 use crate::{
@@ -228,13 +228,13 @@ async fn request(
     };
     let stopped = send.stopped();
     tokio::select! {
-        result = service.serve(request,H3Response(send,recv),datagrams) => result,
+        result = service.serve(request,H3Response(send,recv,service.challenges),datagrams) => result,
         // Acknowledging our FIN still leaves the upload half open.
         Ok(Some(_)) = stopped => Ok(()),
     }
 }
 
-struct H3Response(SendStream, RecvStream);
+struct H3Response(SendStream, RecvStream, &'static [&'static str]);
 
 impl Response for H3Response {
     type Stream = DataStream;
@@ -245,7 +245,9 @@ impl Response for H3Response {
     ) -> io::Result<Option<DataStream>> {
         let mut headers = vec![HeaderField::new(":status", status.as_str())];
         if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-            headers.push(HeaderField::new("proxy-authenticate", CHALLENGE));
+            for &challenge in self.2 {
+                headers.push(HeaderField::new("proxy-authenticate", challenge));
+            }
         }
         if extended {
             headers.push(HeaderField::new("capsule-protocol", "?1"));

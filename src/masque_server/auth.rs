@@ -47,6 +47,19 @@ impl Credential {
     }
 }
 
+pub(super) fn challenges(users: &[Credential]) -> &'static [&'static str] {
+    const BASIC: &str = r#"Basic realm="masque""#;
+    const BEARER: &str = r#"Bearer realm="masque""#;
+    let basic = users.iter().any(|user| user.scheme == "Basic");
+    let bearer = users.iter().any(|user| user.scheme == "Bearer");
+    match (basic, bearer) {
+        (true, true) => &[BASIC, BEARER],
+        (true, false) => &[BASIC],
+        (false, true) => &[BEARER],
+        (false, false) => &[],
+    }
+}
+
 pub(super) fn authenticate<'a>(users: &'a [Credential], header: Option<&str>) -> Option<&'a str> {
     if users.is_empty() {
         return Some("anonymous");

@@ -227,9 +227,6 @@ async fn h2_request(
         .unwrap();
     let response = response.await.unwrap();
     assert_eq!(response.status(), expected);
-    if expected == 407 {
-        assert_eq!(response.headers()["proxy-authenticate"], CHALLENGE);
-    }
     if protocol.is_some() && expected == 200 {
         assert_eq!(response.headers()["capsule-protocol"], "?1");
     }
@@ -243,6 +240,44 @@ async fn tcp_roundtrip(mut stream: impl AsyncRead + AsyncWrite + Unpin) {
     let mut echoed = Vec::new();
     stream.read_to_end(&mut echoed).await.unwrap();
     assert_eq!(echoed, data);
+}
+
+#[tokio::test]
+async fn h2_challenges_advertise_each_configured_scheme_once() {
+    timeout(HANG_LIMIT, async {
+        let basic = json!({"username":"u","password":"p"});
+        let bearer = json!({"bearer_token":"token"});
+        let basic_challenge = r#"Basic realm="masque""#;
+        let bearer_challenge = r#"Bearer realm="masque""#;
+        for (users, expected) in [
+            (json!([basic]), vec![basic_challenge]),
+            (json!([bearer]), vec![bearer_challenge]),
+            (
+                json!([bearer, basic, {"bearer_token":"other"}]),
+                vec![basic_challenge, bearer_challenge],
+            ),
+        ] {
+            let mut client = h2_client(json!({"users":users})).await;
+            let request = http::Request::builder()
+                .method("CONNECT")
+                .version(http::Version::HTTP_2)
+                .uri("127.0.0.1:80")
+                .body(())
+                .unwrap();
+            let (response, _send) = client.send_request(request, false).unwrap();
+            let response = response.await.unwrap();
+            assert_eq!(response.status(), 407);
+            let challenges: Vec<_> = response
+                .headers()
+                .get_all("proxy-authenticate")
+                .iter()
+                .map(|h| h.to_str().unwrap())
+                .collect();
+            assert_eq!(challenges, expected);
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -532,7 +567,12 @@ impl H3Client {
             "{fields:?}"
         );
         if expected == 407 {
-            assert!(fields.contains(&HeaderField::new("proxy-authenticate", CHALLENGE)));
+            let challenges: Vec<_> = fields
+                .iter()
+                .filter(|h| h.name.as_ref() == b"proxy-authenticate")
+                .map(|h| std::str::from_utf8(&h.value).unwrap())
+                .collect();
+            assert_eq!(challenges, [r#"Bearer realm="masque""#]);
         }
         if expected == 200 && protocol.is_some() {
             assert!(fields.contains(&HeaderField::new("capsule-protocol", "?1")));
