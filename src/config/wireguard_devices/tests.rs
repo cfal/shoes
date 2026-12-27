@@ -538,6 +538,7 @@ fn copied_clients_share_after_defaults_and_normalization() {
     config["allowed_ips"] = json!(["::/0", "0.0.0.0/0", "::/0"]);
     config["addresses"] = json!(["fd77:0::2/128", "10.77.0.2/32"]);
     config["pre_shared_key"] = json!(key(0));
+    config["reserved"] = json!([0, 0, 0]);
     #[cfg(target_os = "ios")]
     let expected_tcp_memory_bytes = 33_554_432;
     #[cfg(not(target_os = "ios"))]
@@ -553,6 +554,7 @@ fn copied_clients_share_after_defaults_and_normalization() {
     config["private_key"] = json!(base64::engine::general_purpose::STANDARD.encode(equivalent_key));
     let mut validated = validate(copies(second)).unwrap();
     assert_eq!(validated.wireguard_endpoints.len(), 1);
+    assert_eq!(validated.wireguard_endpoints[0].reserved, None);
     assert_eq!(validated.wireguard_endpoints[0].peers.len(), 1);
     let mut ids = Vec::new();
     validated
@@ -575,6 +577,7 @@ fn conflicting_copies_reject_every_device_setting_without_disclosing_keys() {
         ("allowed_ips", json!(["192.0.2.0/24"])),
         ("persistent_keepalive", json!(25)),
         ("pre_shared_key", json!(key(99))),
+        ("reserved", json!([0, 17, 255])),
         ("resource_limits", json!({"max_udp_sessions": 2})),
         (
             "peer_client_chain",
@@ -915,6 +918,8 @@ fn old_endpoint_forms_and_client_peer_lists_are_rejected() {
 fn client_reserved_requires_three_bytes_and_reaches_device() {
     let mut node = client();
     for invalid in [
+        json!("AQID"),
+        json!([1, "2", 3]),
         json!([]),
         json!([1, 2]),
         json!([1, 2, 3, 4]),
@@ -931,4 +936,13 @@ fn client_reserved_requires_three_bytes_and_reaches_device() {
     )
     .unwrap();
     assert_eq!(cfg.wireguard_endpoints[0].reserved, Some([0, 17, 255]));
+}
+
+#[test]
+fn server_rejects_reserved_even_when_zero() {
+    let mut node = server();
+    for bytes in [[0, 0, 0], [1, 2, 3]] {
+        node["protocol"]["reserved"] = json!(bytes);
+        assert!(validate(json!([node])).is_err());
+    }
 }

@@ -48,9 +48,10 @@ A client has one remote peer. Its ordinary `address` identifies that peer;
 ```
 
 For a Cloudflare WARP client, set `reserved: [12, 34, 56]` under `protocol`
-using the three bytes from your profile (each from 0 to 255). Shoes writes
-them just before sending and clears them before WireGuard processes incoming
-packets. Omit this field for standard WireGuard.
+using a list of exactly three integers from 0 to 255. Decode a base64 client
+ID into bytes first. Shoes sets these bytes on outgoing WireGuard packets
+and clears them on incoming WireGuard packets. Omitting the field or setting
+`[0, 0, 0]` disables rewriting. Servers reject `reserved`.
 
 Omitted client `allowed_ips` defaults to `["0.0.0.0/0", "::/0"]`; an explicit
 empty list rejects. `addresses` remains required. Routes for an address family

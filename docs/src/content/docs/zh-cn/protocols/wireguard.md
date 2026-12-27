@@ -36,7 +36,7 @@ WireGuard 默认为 128 MiB TCP 内存预算、128 KiB TCP 缓冲区（iOS 上�
         persistent_keepalive: 25
 ```
 
-对于 Cloudflare WARP 客户端，可以在 `protocol` 中设置 `reserved: [12, 34, 56]`。请使用配置文件中的三个字节（每个值为 0 到 255）。Shoes 在发送前写入这些字节，并在处理接收的数据包前将其清零。普通 WireGuard 连接请省略此项。
+对于 Cloudflare WARP 客户端，可以在 `protocol` 中设置 `reserved: [12, 34, 56]`。列表必须包含三个 0 到 255 之间的整数。如果客户端 ID 是 base64 字符串，请先将其解码为字节。Shoes 在发送 WireGuard 数据包前写入这三个字节，收到 WireGuard 数据包后将其清零。省略此项或设置为 `[0, 0, 0]` 可禁用改写。服务端不接受 `reserved`。
 
 省略的客户端`allowed_ips`默认为`["0.0.0.0/0", "::/0"]`；明确的空列表拒绝。 `addresses` 仍然是必需的。没有本地隧道地址的地址族的路由无法关闭。这些设置不会安装主机路由。对于多个上游，配置单独的客户端或组池。
 
