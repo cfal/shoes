@@ -28,8 +28,8 @@ pub fn free_port() -> u16 {
         }
         let (claim, block) = claim_block();
         claims.push(claim);
-        // A process that another test starts right now inherits the sockets of a check for a
-        // moment. They are gone again before the first port of a completely checked block is used.
+        // A process that another test starts right now inherits the sockets of a check until its
+        // exec. Checking the whole block first gives it time for that, but no guarantee.
         ports.extend(block.filter(|port| is_free(*port)));
     }
 }
