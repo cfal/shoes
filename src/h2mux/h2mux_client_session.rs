@@ -6,7 +6,6 @@
 
 use std::io;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use http::{Method, Request, Version};
@@ -20,21 +19,15 @@ use crate::address::NetLocation;
 #[cfg(test)]
 use crate::async_stream::AsyncStream;
 use crate::http2::transport::{TransportErrors, pong_overdue};
+use crate::http2::{INITIAL_MAX_STREAMS, PING_INTERVAL, PING_TIMEOUT};
 
-use super::activity_tracker::{PING_INTERVAL, PING_TIMEOUT, SHUTDOWN_DRAIN_TIMEOUT};
+use super::activity_tracker::SHUTDOWN_DRAIN_TIMEOUT;
 use super::h2mux_client_stream::H2MuxClientStream;
 use super::h2mux_padding::H2MuxPaddingStream;
 use super::h2mux_protocol::{SessionRequest, StreamRequest};
 use super::{H2MuxOptions, MuxProtocol};
 
-/// HTTP/2 window and frame size configuration.
-const STREAM_WINDOW_SIZE: u32 = 256 * 1024; // 256 KB per stream
-// Matches Go's http2 client. Streams are bounded by their own window, and a smaller shared one
-// would let a few paused streams stall the others.
-const CONNECTION_WINDOW_SIZE: u32 = 1 << 30;
-const MAX_FRAME_SIZE: u32 = 16 * 1024;
-/// Streams allowed before the server announces its own limit (matches Go's http2 client).
-pub(super) const INITIAL_MAX_STREAMS: usize = 100;
+const STREAM_WINDOW_SIZE: u32 = 256 * 1024;
 
 /// Client session managing multiplexed streams over a single H2 connection.
 ///
@@ -72,15 +65,11 @@ impl H2MuxClientSession {
     {
         let errors = TransportErrors::default();
         let received = Arc::new(Mutex::new(Instant::now()));
-        let (send_request, mut connection) = crate::http2::client_builder()
-            .initial_window_size(STREAM_WINDOW_SIZE)
-            .initial_connection_window_size(CONNECTION_WINDOW_SIZE)
-            .max_frame_size(MAX_FRAME_SIZE)
-            .max_concurrent_streams(1024)
-            .initial_max_send_streams(INITIAL_MAX_STREAMS)
-            .handshake(errors.wrap(conn).observe_receive(received.clone()))
-            .await
-            .map_err(|e| errors.map_with("H2 client handshake failed", e))?;
+        let (send_request, mut connection) =
+            crate::http2::tunnel_builder(STREAM_WINDOW_SIZE, INITIAL_MAX_STREAMS)
+                .handshake(errors.wrap(conn).observe_receive(received.clone()))
+                .await
+                .map_err(|e| errors.map_with("H2 client handshake failed", e))?;
         errors.start_driver();
 
         let ping = connection.ping_pong().unwrap();
@@ -112,13 +101,7 @@ impl H2MuxClientSession {
 
     /// Check if the session is still usable.
     pub fn is_ready(&self) -> bool {
-        // h2 also fails here after a GOAWAY and when the driver was aborted by a network reset.
-        matches!(
-            self.send_request
-                .clone()
-                .poll_ready(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(Ok(()))
-        )
+        crate::http2::sender_ready(&self.send_request)
     }
 
     /// Returns how many concurrent streams the server allows.
@@ -334,22 +317,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn only_silent_connections_are_closed_without_a_pong() {
-        const SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
-        const WINDOW_UPDATE: &[u8] = &[0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        let second = std::time::Duration::from_secs(1);
-        let (client, mut peer) = tokio::io::duplex(65536);
+        let (client, peer) = tokio::io::duplex(65536);
         let session = H2MuxClientSession::new(client, &H2MuxOptions::default())
             .await
             .unwrap();
-        peer.write_all(SETTINGS).await.unwrap();
-        for _ in 0..30 {
-            tokio::time::sleep(10 * second).await;
-            peer.write_all(WINDOW_UPDATE).await.unwrap();
-        }
-        tokio::time::sleep(PING_INTERVAL + PING_TIMEOUT - second).await;
-        assert!(session.is_ready());
-        tokio::time::sleep(2 * second).await;
-        assert!(!session.is_ready());
+        crate::http2::transport::tests::check_receive_idle(peer, || session.is_ready()).await;
     }
 
     #[tokio::test]

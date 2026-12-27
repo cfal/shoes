@@ -16,7 +16,7 @@ use crate::http2::transport::shared_dial;
 use crate::tcp::carrier_dialer::CarrierDialer;
 
 use super::ReuseLimits;
-use super::h2mux_client_session::{H2MuxClientSession, INITIAL_MAX_STREAMS};
+use super::h2mux_client_session::H2MuxClientSession;
 
 /// sing-box closes a connection after 30 idle seconds, and expiring first keeps new streams from
 /// racing with that. A Shoes server never closes one, because it counts PINGs as activity.
@@ -39,7 +39,7 @@ impl Slot {
     /// Returns how many streams the connection can carry, or `None` if it takes no new ones.
     fn capacity(&self) -> Option<usize> {
         match self.session.get() {
-            None => Some(INITIAL_MAX_STREAMS),
+            None => Some(crate::http2::INITIAL_MAX_STREAMS),
             Some(Ok(session)) if session.is_ready() => Some(session.max_streams()),
             Some(_) => None,
         }

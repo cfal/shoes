@@ -10,6 +10,7 @@ use crate::async_stream::AsyncStream;
 use crate::tcp::carrier_dialer::CarrierDialer;
 use crate::tcp::tcp_handler::ClientTransport;
 
+use super::INITIAL_MAX_STREAMS;
 use super::client::{H2ClientSession, StreamReservation};
 use super::stream::H2MultiStream;
 use super::transport::shared_dial;
@@ -18,8 +19,6 @@ const MAX_ROUTES: usize = 16;
 /// How long a request waits for a place on a full session. Places can be stuck for much longer, for
 /// example with tunnels that nobody reads.
 const STREAM_PATIENCE: Duration = Duration::from_secs(5);
-/// Same as Go's HTTP/2 client.
-const INITIAL_MAX_STREAMS: usize = 100;
 
 /// Connection attempt that requests of a route share.
 struct Dial {

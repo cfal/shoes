@@ -1,8 +1,6 @@
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::task::{Context, Poll, Waker};
-use std::time::Duration;
 
 use bytes::Bytes;
 use http::Request;
@@ -13,6 +11,7 @@ use crate::async_stream::AsyncStream;
 
 use super::stream::H2MultiStream;
 use super::transport::{TransportErrors, pong_overdue};
+use super::{PING_INTERVAL, PING_TIMEOUT};
 
 #[derive(Clone)]
 pub struct H2ClientSession {
@@ -103,18 +102,11 @@ impl H2ClientSession {
         header_limit: Option<u32>,
         initial_max_send_streams: usize,
     ) -> io::Result<Self> {
-        const MAX_FRAME_SIZE: u32 = 16 * 1024;
-
         let errors = TransportErrors::default();
         let received = Arc::new(parking_lot::Mutex::new(tokio::time::Instant::now()));
-        let mut builder = super::client_builder();
-        builder
-            .initial_window_size(super::CLIENT_STREAM_WINDOW)
-            .initial_connection_window_size(super::CLIENT_CONNECTION_WINDOW)
-            .enable_push(false)
-            .max_frame_size(MAX_FRAME_SIZE)
-            .max_concurrent_streams(1024)
-            .initial_max_send_streams(initial_max_send_streams);
+        let mut builder =
+            super::tunnel_builder(super::CLIENT_STREAM_WINDOW, initial_max_send_streams);
+        builder.enable_push(false);
         if let Some(limit) = header_limit {
             builder.max_header_list_size(limit);
         }
@@ -139,7 +131,7 @@ impl H2ClientSession {
             let completed = tokio::select! {
                 result = &mut drive => Some(result),
                 _ = &mut drain_rx => None,
-                overdue = pong_overdue(ping, received, Duration::from_secs(30), Duration::from_secs(15)) => {
+                overdue = pong_overdue(ping, received, PING_INTERVAL, PING_TIMEOUT) => {
                     if overdue {
                         debug!("HTTP/2 client session retired after receive-idle PING timeout");
                         exit.0.retire();
@@ -182,12 +174,7 @@ impl H2ClientSession {
     pub fn is_ready(&self) -> bool {
         !self.driver_handle.active.retired.load(Ordering::SeqCst)
             && !self.driver_handle.driver.is_finished()
-            && matches!(
-                self.send_request
-                    .clone()
-                    .poll_ready(&mut Context::from_waker(Waker::noop())),
-                Poll::Ready(Ok(()))
-            )
+            && super::sender_ready(&self.send_request)
     }
 
     pub fn try_reserve(&self) -> Option<StreamReservation> {
@@ -284,6 +271,7 @@ mod tests {
     use super::*;
     use http::Method;
     use shoes_test_support::HANG_LIMIT;
+    use std::time::Duration;
 
     fn request() -> Request<()> {
         Request::builder()
@@ -396,23 +384,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn receive_activity_defers_keepalive() {
-        use tokio::io::AsyncWriteExt;
-
-        const SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
-        const WINDOW_UPDATE: &[u8] = &[0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        let (client, mut peer) = tokio::io::duplex(8192);
+        let (client, peer) = tokio::io::duplex(8192);
         let session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
             .await
             .unwrap();
-        peer.write_all(SETTINGS).await.unwrap();
-        for _ in 0..6 {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            peer.write_all(WINDOW_UPDATE).await.unwrap();
-        }
-        tokio::time::sleep(Duration::from_secs(44)).await;
-        assert!(session.is_ready());
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert!(!session.is_ready());
+        crate::http2::transport::tests::check_receive_idle(peer, || session.is_ready()).await;
     }
 
     #[tokio::test(start_paused = true)]

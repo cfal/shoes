@@ -14,8 +14,6 @@ use std::time::{Duration, Instant};
 /// wraps the connection with ActivityTrackedStream so that ALL HTTP/2 frames
 /// (including PING, SETTINGS, WINDOW_UPDATE) count as activity.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-pub const PING_INTERVAL: Duration = Duration::from_secs(30);
-pub const PING_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Grace period after graceful shutdown before forcing connection close.
 /// Allows in-flight streams to complete while preventing indefinite hangs.
