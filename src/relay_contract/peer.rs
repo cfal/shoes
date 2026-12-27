@@ -116,9 +116,10 @@ impl Peer {
                     let _ = crate::http2::server::serve(Box::new(server), None, selector, resolver)
                         .await;
                 });
-                let mut session = crate::http2::client::H2ClientSession::new(peer.io)
-                    .await
-                    .unwrap();
+                let mut session =
+                    crate::http2::client::H2ClientSession::new(peer.io, Some(16 * 1024), 100)
+                        .await
+                        .unwrap();
                 let request = http::Request::builder()
                     .method(http::Method::CONNECT)
                     .uri(target.to_string())

@@ -6,6 +6,7 @@ use crate::h2mux::h2mux_client_handler::H2MuxClientHandler;
 use crate::h2mux::h2mux_protocol::{SessionRequest, StreamRequest};
 use crate::h2mux::h2mux_server_stream::H2MuxServerStream;
 use crate::h2mux::h2mux_stream::H2MuxStream;
+use crate::http2::transport::DIAL_TIMEOUT;
 use crate::port_forward_handler::PortForwardClientHandler;
 use crate::stream_contract::{flush, receive, send};
 use crate::tcp::carrier_dialer::RouteKey;

@@ -457,9 +457,10 @@ async fn established_streams_share_transport_cause_but_not_remote_resets() {
     tokio::time::timeout(HANG_LIMIT, async {
         for (make_error, local) in cases() {
             let (client, fault, mut sends, driver) = peer(make_error);
-            let mut session = crate::http2::client::H2ClientSession::new(Box::new(client))
-                .await
-                .unwrap();
+            let mut session =
+                crate::http2::client::H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
+                    .await
+                    .unwrap();
             let mut streams = Vec::new();
             let mut peers = Vec::new();
             for _ in 0..3 {

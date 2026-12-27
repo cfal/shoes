@@ -22,9 +22,6 @@ use super::h2mux_client_session::{H2MuxClientSession, INITIAL_MAX_STREAMS};
 /// racing with that. A Shoes server never closes one, because it counts PINGs as activity.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(25);
 
-/// Bounds how long a stalled dial can hold the requests that wait for it.
-const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
-
 struct Usage {
     streams: usize,
     idle_since: Instant,
@@ -167,19 +164,7 @@ impl SessionPool {
             .0
             .session
             .get_or_init(|| async move {
-                let result = tokio::time::timeout(DIAL_TIMEOUT, dial)
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "H2MUX connection setup timed out",
-                        ))
-                    })
-                    .map_err(|error| {
-                        let shared = TransportErrors::default();
-                        shared.fail(error);
-                        shared
-                    });
+                let result = TransportErrors::share(dial).await;
                 if result.is_ok() {
                     crate::network_tasks::spawn(expire(
                         Arc::downgrade(&self.slots),

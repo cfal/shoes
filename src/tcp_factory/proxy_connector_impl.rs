@@ -458,7 +458,7 @@ mod tests {
             async fn open_stream(&self) -> std::io::Result<Box<dyn AsyncStream>> {
                 self.opened
                     .store(true, std::sync::atomic::Ordering::Relaxed);
-                Ok(Box::new(marker_carrier(10, self.key.0[0] as u8, false).0))
+                Ok(Box::new(marker_carrier(10, self.key.0[0] as u8).0))
             }
         }
         let proxy = ProxyConnectorImpl {
@@ -504,7 +504,7 @@ mod tests {
         let entries = (*b"AB")
             .into_iter()
             .map(|marker| {
-                let (client, _server) = marker_carrier(10, marker, false);
+                let (client, _server) = marker_carrier(10, marker);
                 InitialHopEntry::Direct(Arc::new(OneTransport {
                     stream: std::sync::Mutex::new(Some(client)),
                     connects: connects.clone(),
@@ -672,7 +672,7 @@ mod tests {
         let mut cold = std::time::Duration::ZERO;
         let mut warm = std::time::Duration::ZERO;
         for _ in 0..20 {
-            let (client, server) = marker_carrier(1000, b'A', false);
+            let (client, server) = marker_carrier(1000, b'A');
             let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let chain = ClientProxyChain::new(
                 vec![InitialHopEntry::Proxy {
