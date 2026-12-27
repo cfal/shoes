@@ -5,7 +5,9 @@ use super::{
 };
 use crate::{
     address::{NetLocation, ResolvedLocation},
-    async_stream::{AsyncFlushMessage, AsyncReadMessage, AsyncStream, AsyncWriteMessage},
+    async_stream::{
+        AsyncFlushMessage, AsyncMessageStream, AsyncReadMessage, AsyncStream, AsyncWriteMessage,
+    },
     config::ResolvedClientProxyConfig,
     masque,
     quic_endpoint::QuicEndpoint,
@@ -19,7 +21,7 @@ use shoes_test_support::HANG_LIMIT;
 use std::{future::poll_fn, io, net::SocketAddr, pin::Pin, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, ReadBuf},
-    net::TcpListener,
+    net::{TcpListener, UdpSocket},
     time::timeout,
 };
 use tokio_util::task::AbortOnDropHandle;
@@ -118,12 +120,13 @@ impl Proxy {
             let pin: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
             client["server_fingerprints"] = json!([pin]);
         }
+        let has_addresses = client.get("addresses").is_some();
         let ResolvedClientProxyConfig::Masque(config) =
             crate::config::test_support::from_json(client).unwrap()
         else {
             panic!("expected a MASQUE client")
         };
-        assert!(config.addresses.is_none());
+        assert_eq!(config.addresses.is_some(), has_addresses);
         let client = masque::connector(
             location(address),
             None,
@@ -159,12 +162,14 @@ impl Proxy {
         assert_eq!(reply, payload);
     }
 
-    async fn udp(&self, id: u8) {
-        let mut stream = self
-            .client
-            .connect_udp_bidirectional(&self.resolver, location(udp_echo().await).into())
+    async fn connect_udp(&self, target: SocketAddr) -> io::Result<Box<dyn AsyncMessageStream>> {
+        self.client
+            .connect_udp_bidirectional(&self.resolver, location(target).into())
             .await
-            .unwrap();
+    }
+
+    async fn udp(&self, id: u8) {
+        let mut stream = self.connect_udp(udp_echo().await).await.unwrap();
         for sequence in 0..3 {
             let payload = [id, sequence, 0, 0xff];
             poll_fn(|cx| Pin::new(&mut stream).poll_write_message(cx, &payload))
@@ -209,6 +214,71 @@ async fn h3_connect_ip_dynamic_basic() {
 #[tokio::test]
 async fn h2_connect_ip_dynamic_bearer_and_pin() {
     connect_ip("h2", "10.201.0.0/24", json!({"bearer_token":"token"})).await;
+}
+
+#[tokio::test]
+async fn connect_ip_static_address() {
+    for network in ["h2", "h3"] {
+        timeout(HANG_LIMIT, async {
+            let server = json!({"connect_ip":true, "ip_pool":["10.200.0.0/29"]});
+            // Ask for a different address than the server's initial lease (.2).
+            let proxy =
+                Proxy::new(network, server.clone(), json!({"addresses":["10.200.0.5"]})).await;
+            proxy.udp(1).await;
+
+            let rejected = Proxy::new(network, server, json!({"addresses":["10.201.0.5"]})).await;
+            let error = rejected
+                .connect_udp(udp_echo().await)
+                .await
+                .err()
+                .expect("accepted an out-of-pool address");
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::AddrNotAvailable,
+                "{network}: {error}"
+            );
+        })
+        .await
+        .expect(network);
+    }
+}
+
+#[tokio::test]
+async fn connect_ip_oversized_reply_preserves_shared_tunnel() {
+    for network in ["h2", "h3"] {
+        timeout(HANG_LIMIT, async {
+            let proxy = Proxy::new(
+                network,
+                json!({"connect_ip":true, "mtu":1500, "ip_pool":["10.200.0.0/30"]}),
+                json!({"mtu":1280}),
+            )
+            .await;
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut stream = proxy
+                .connect_udp(socket.local_addr().unwrap())
+                .await
+                .unwrap();
+            poll_fn(|cx| Pin::new(&mut stream).poll_write_message(cx, b"ping"))
+                .await
+                .unwrap();
+            poll_fn(|cx| Pin::new(&mut stream).poll_flush_message(cx))
+                .await
+                .unwrap();
+            let (_, peer) = socket.recv_from(&mut [0; 4]).await.unwrap();
+            // Only the second reply fits the client's MTU. Wait for it before opening another flow.
+            socket.send_to(&[42; 1300], peer).await.unwrap();
+            socket.send_to(b"pong", peer).await.unwrap();
+            let mut data = [0; 1500];
+            let mut buf = ReadBuf::new(&mut data);
+            poll_fn(|cx| Pin::new(&mut stream).poll_read_message(cx, &mut buf))
+                .await
+                .unwrap();
+            assert_eq!(buf.filled(), b"pong", "{network}");
+            proxy.udp(2).await;
+        })
+        .await
+        .expect(network);
+    }
 }
 
 #[tokio::test]

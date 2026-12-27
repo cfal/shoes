@@ -35,6 +35,7 @@ pub(super) enum Tunnel {
     #[cfg(test)]
     H3(quinn::Connection),
     Connect(Channel),
+    Warp(Channel),
 }
 
 pub(super) struct Channel {
@@ -70,52 +71,70 @@ impl Channel {
         mut self,
         config: &MasqueClientConfig,
     ) -> io::Result<(Tunnel, Vec<IpAddr>)> {
-        let mut addresses = config.addresses().to_vec();
-        if !config.is_warp() {
-            let exchange = async {
-                if !addresses.is_empty() {
-                    let requested = addresses
-                        .iter()
-                        .enumerate()
-                        .map(|(index, &ip)| Address {
-                            request_id: index as u64 + 1,
-                            ip,
-                            prefix_len: if ip.is_ipv4() { 32 } else { 128 },
-                        })
-                        .collect();
-                    let request = Capsule::AddressRequest(requested).encode(self.context)?;
-                    return self.writer.capsule(&request).await;
+        let addresses = config.addresses();
+        if config.is_warp() {
+            return Ok((Tunnel::Warp(self), addresses.to_vec()));
+        }
+
+        let exchange = async {
+            if !addresses.is_empty() {
+                let requested = addresses
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &ip)| Address::host(index as u64 + 1, ip))
+                    .collect();
+                let request = Capsule::AddressRequest(requested).encode(self.context)?;
+                self.writer.capsule(&request).await?;
+            }
+            loop {
+                let Capsule::AddressAssign(assigned) =
+                    Capsule::read(&mut self.reader, self.context).await?
+                else {
+                    continue;
+                };
+                if addresses.is_empty() {
+                    // PacketStack uses one source address per family.
+                    let mut selected = Vec::<IpAddr>::new();
+                    for entry in assigned {
+                        let ip = entry.ip;
+                        if !ip.is_unspecified()
+                            && !ip.is_multicast()
+                            && !ip.is_loopback()
+                            && !selected.iter().any(|a| a.is_ipv4() == ip.is_ipv4())
+                        {
+                            selected.push(ip);
+                        }
+                    }
+                    if selected.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AddrNotAvailable,
+                            "CONNECT-IP assigned no usable address",
+                        ));
+                    }
+                    return Ok(selected);
                 }
-                loop {
-                    if let Capsule::AddressAssign(assigned) =
-                        Capsule::read(&mut self.reader, self.context).await?
-                    {
-                        // PacketStack uses one source address per family. Zero denotes rejection.
-                        for entry in assigned {
-                            let ip = entry.ip;
-                            if !ip.is_unspecified()
-                                && !ip.is_multicast()
-                                && !ip.is_loopback()
-                                && !addresses.iter().any(|a| a.is_ipv4() == ip.is_ipv4())
-                            {
-                                addresses.push(ip);
-                            }
-                        }
-                        if addresses.is_empty() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::AddrNotAvailable,
-                                "CONNECT-IP assigned no usable address",
-                            ));
-                        }
-                        return Ok(());
+
+                // A proxy can send its initial lease before processing our request.
+                if assigned.iter().all(|entry| entry.request_id == 0) {
+                    continue;
+                }
+                for (index, &ip) in addresses.iter().enumerate() {
+                    let id = index as u64 + 1;
+                    let mut replies = assigned.iter().filter(|entry| entry.request_id == id);
+                    if replies.next() != Some(&Address::host(id, ip)) || replies.next().is_some() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AddrNotAvailable,
+                            format!("CONNECT-IP did not grant requested address {ip}"),
+                        ));
                     }
                 }
-            };
-            tokio::select! {
-                result = exchange => result?,
-                _ = &mut self.driver => return Err(io::Error::other("CONNECT-IP closed during address assignment")),
+                return Ok(addresses.to_vec());
             }
-        }
+        };
+        let addresses = tokio::select! {
+            result = exchange => result?,
+            _ = &mut self.driver => return Err(io::Error::other("CONNECT-IP closed during address assignment")),
+        };
         Ok((Tunnel::Connect(self), addresses))
     }
 }
@@ -268,9 +287,9 @@ pub(super) fn start_with_limits(
     limits: TunResourceLimits,
 ) -> io::Result<Stack> {
     let mtu = u16::try_from(mtu).map_err(|_| io::Error::other("invalid MASQUE MTU"))?;
-    #[cfg_attr(not(test), allow(clippy::infallible_destructuring_match))]
+    let assigned = matches!(tunnel, Tunnel::Connect(_)).then(|| addresses.to_vec());
     let channel = match tunnel {
-        Tunnel::Connect(channel) => channel,
+        Tunnel::Connect(channel) | Tunnel::Warp(channel) => channel,
         #[cfg(test)]
         Tunnel::H3(conn) => {
             check_capacity(&conn, mtu)?;
@@ -294,7 +313,7 @@ pub(super) fn start_with_limits(
     let mut owner = StackOwner(Some(stack));
     let task = tokio::spawn(crate::network_tasks::inherit(async move {
         let stack = owner.stack();
-        forward(stack, channel, mtu.into()).await;
+        forward(stack, channel, mtu.into(), assigned.as_deref()).await;
     }));
     Ok(Stack {
         handle,
@@ -354,7 +373,12 @@ async fn update_datagram_mtu(
     Ok(true)
 }
 
-async fn forward(stack: &mut PacketStack, channel: Channel, mtu: usize) {
+async fn forward(
+    stack: &mut PacketStack,
+    channel: Channel,
+    mtu: usize,
+    assigned: Option<&[IpAddr]>,
+) {
     let Channel {
         conn,
         datagrams,
@@ -407,10 +431,9 @@ async fn forward(stack: &mut PacketStack, channel: Channel, mtu: usize) {
     };
     let deliver = async |data: &[u8]| -> io::Result<()> {
         if data.len() > mtu {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "oversized MASQUE packet",
-            ));
+            // Peers can have different MTUs. A single large reply must not end the shared tunnel.
+            stack.drops.mtu_exceeded.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
         }
         if idle.is_some() {
             activity.notify_one();
@@ -426,8 +449,22 @@ async fn forward(stack: &mut PacketStack, channel: Channel, mtu: usize) {
     // Never cancel a partially read capsule when a QUIC datagram arrives.
     let stream_input = async {
         loop {
-            if let Capsule::Datagram(packet) = Capsule::read(&mut reader, context).await? {
-                deliver(&packet).await?;
+            match Capsule::read(&mut reader, context).await? {
+                Capsule::Datagram(packet) => deliver(&packet).await?,
+                // Each assignment replaces the full list. Live flows cannot change sources.
+                Capsule::AddressAssign(entries) => {
+                    if let Some(active) = assigned
+                        && let Some(ip) = active
+                            .iter()
+                            .find(|&&ip| !entries.iter().any(|a| a.contains(ip)))
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AddrNotAvailable,
+                            format!("CONNECT-IP revoked address {ip}"),
+                        ));
+                    }
+                }
+                _ => {}
             }
         }
     };

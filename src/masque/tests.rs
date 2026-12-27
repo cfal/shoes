@@ -668,14 +668,13 @@ async fn standard_h3_assigns_addresses_and_falls_back_to_data_frames() {
                     } else {
                         let (kind, data) = h3::frame(&mut recv).await.unwrap();
                         assert_eq!(kind, 0);
+                        let requested = vec![Address::host(1, source)];
                         assert_eq!(
                             Capsule::read(&mut data.as_slice(), true).await.unwrap(),
-                            Capsule::AddressRequest(vec![Address {
-                                request_id: 1,
-                                ip: source,
-                                prefix_len: 32
-                            }])
+                            Capsule::AddressRequest(requested.clone())
                         );
+                        let reply = Capsule::AddressAssign(requested).encode(true).unwrap();
+                        h3::write_data(&mut send, &reply).await.unwrap();
                     }
                     (send, recv)
                 });
@@ -723,6 +722,21 @@ async fn standard_h3_assigns_addresses_and_falls_back_to_data_frames() {
             packet[12..20].rotate_left(4);
             packet[20..24].rotate_left(2);
             let mut reply = if dynamic { vec![0] } else { Vec::new() };
+            // Refreshing the lease or widening its prefix still permits the active source.
+            for assignment in [
+                Address::host(0, source),
+                Address {
+                    request_id: 0,
+                    ip: "192.0.2.0".parse().unwrap(),
+                    prefix_len: 24,
+                },
+            ] {
+                reply.extend(
+                    Capsule::AddressAssign(vec![assignment])
+                        .encode(true)
+                        .unwrap(),
+                );
+            }
             reply.extend(capsules::datagram(&packet, true).unwrap());
             h3::write_data(&mut send, &reply).await.unwrap();
             let mut bytes = [0; 32];
@@ -731,6 +745,17 @@ async fn standard_h3_assigns_addresses_and_falls_back_to_data_frames() {
                 .await
                 .unwrap();
             assert_eq!(buf.filled(), b"ping");
+
+            let replacement = if dynamic {
+                vec![]
+            } else {
+                vec![Address::host(0, "192.0.2.3".parse().unwrap())]
+            };
+            let revoke = Capsule::AddressAssign(replacement).encode(true).unwrap();
+            h3::write_data(&mut send, &revoke).await.unwrap();
+            while !stack.is_closed() {
+                tokio::task::yield_now().await;
+            }
         })
         .await
         .unwrap();

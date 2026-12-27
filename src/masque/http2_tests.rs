@@ -241,6 +241,8 @@ async fn udp_tcp_and_reconnect() {
             assert_eq!(&ip[28..], b"ping");
             ip[12..20].rotate_left(4);
             ip[20..24].rotate_left(2);
+            // WARP addresses are configured out of band. An empty ADDRESS_ASSIGN has no effect.
+            stream.write_all(&[1, 0]).await.unwrap();
             // Split a multibyte length and an IP packet, coalescing the unknown and data capsules.
             stream.write_all(&[7, 0x40]).await.unwrap();
             let mut frame = vec![1, 42, 0, ip.len() as u8];
@@ -468,6 +470,74 @@ async fn extended_connect_requires_the_peer_setting() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn static_assignment_requires_a_grant_for_each_request_id() {
+    use super::capsules::{Address, Capsule};
+    use tokio::io::AsyncWriteExt;
+
+    let v4 = "192.0.2.1".parse().unwrap();
+    let v6 = "2001:db8::1".parse().unwrap();
+    let initial = Address::host(0, v4);
+    let requested = vec![Address::host(1, v4), Address::host(2, v6)];
+    let denied = Address::host(1, "0.0.0.0".parse().unwrap());
+    let other = Address::host(1, "192.0.2.2".parse().unwrap());
+    for (reply, accepted) in [
+        (vec![denied, initial.clone(), requested[1].clone()], false),
+        (vec![other.clone(), requested[1].clone()], false),
+        (vec![requested[0].clone()], false),
+        (
+            vec![requested[0].clone(), requested[1].clone(), other],
+            false,
+        ),
+        (vec![Address::host(2, v4), Address::host(1, v6)], false),
+        (vec![requested[1].clone(), requested[0].clone()], true),
+    ] {
+        timeout(Duration::from_secs(5), async {
+            let (mut client, peer) = setup(true).await;
+            client.config.private_key = None;
+            client.config.addresses = Some(vec![v4, v6]);
+            let server = async {
+                let mut conn = crate::http2::server_builder()
+                    .enable_connect_protocol()
+                    .handshake(peer.accept().await.unwrap())
+                    .await
+                    .unwrap();
+                let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+                let send = respond.send_response(http::Response::new(()), false).unwrap();
+                let mut stream = H2MultiStream::new(send, req.into_body());
+                let exchange = async {
+                    // Even an unsolicited lease matching our IPv4 address is not a grant.
+                    let lease = Capsule::AddressAssign(vec![initial.clone()]);
+                    stream.write_all(&lease.encode(true).unwrap()).await.unwrap();
+                    assert_eq!(
+                        Capsule::read(&mut stream, true).await.unwrap(),
+                        Capsule::AddressRequest(requested.clone())
+                    );
+                    let grant = Capsule::AddressAssign(reply);
+                    stream.write_all(&grant.encode(true).unwrap()).await.unwrap();
+                    std::future::pending::<()>().await;
+                };
+                tokio::select! {
+                    _ = exchange => (),
+                    _ = conn.accept() => (),
+                }
+            };
+            tokio::select! {
+                _ = server => panic!("peer closed during address negotiation"),
+                result = client.stack() => {
+                    if accepted {
+                        assert_eq!(result.unwrap().addresses, [v4, v6]);
+                    } else {
+                        assert_eq!(result.err().unwrap().kind(), std::io::ErrorKind::AddrNotAvailable);
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]

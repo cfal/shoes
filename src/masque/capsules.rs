@@ -96,6 +96,18 @@ fn ip(data: &mut &[u8], version: u8) -> io::Result<IpAddr> {
 }
 
 impl Address {
+    pub(super) fn host(request_id: u64, ip: IpAddr) -> Self {
+        Self {
+            request_id,
+            ip,
+            prefix_len: if ip.is_ipv4() { 32 } else { 128 },
+        }
+    }
+
+    pub(super) fn contains(&self, ip: IpAddr) -> bool {
+        ipnetwork::IpNetwork::new(self.ip, self.prefix_len).is_ok_and(|prefix| prefix.contains(ip))
+    }
+
     fn validate(&self, request: bool) -> io::Result<()> {
         let aligned = match self.ip {
             IpAddr::V4(ip) => {
