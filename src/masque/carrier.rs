@@ -150,6 +150,7 @@ impl AsyncUdpSocket for Socket {
         let State {
             stream, scratch, ..
         } = &mut *state;
+        let mut dropped = 0;
         let len = loop {
             let mut buf = ReadBuf::new(scratch);
             ready!(Pin::new(&mut **stream).poll_read_message(cx, &mut buf))
@@ -161,6 +162,12 @@ impl AsyncUdpSocket for Socket {
             if packet.len() <= bufs[0].len() {
                 bufs[0][..packet.len()].copy_from_slice(packet);
                 break packet.len();
+            }
+            // Release the shared send lock even if the carrier is continuously readable.
+            dropped += 1;
+            if dropped == 32 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
             }
         };
         meta[0] = RecvMeta {
@@ -272,17 +279,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_packet_is_dropped() {
+    async fn oversized_burst_yields_before_delivering_next_packet() {
         use tokio::io::AsyncWriteExt;
-        let (io, mut peer) = tokio::io::duplex(8192);
+        let (io, mut peer) = tokio::io::duplex(65536);
         let remote = "127.0.0.1:443".parse().unwrap();
         let socket = Socket::new(remote, Box::new(VlessMessageStream::new(io)), 1200).unwrap();
-        for len in [1400u16, 3] {
+        for len in std::iter::repeat_n(1400u16, 33).chain([3]) {
             peer.write_u16(len).await.unwrap();
             peer.write_all(&vec![7; len.into()]).await.unwrap();
         }
         let mut data = [0; 1200];
         let mut meta = [RecvMeta::default()];
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(
+            socket
+                .poll_recv(&mut cx, &mut [IoSliceMut::new(&mut data)], &mut meta)
+                .is_pending()
+        );
         let count =
             poll_fn(|cx| socket.poll_recv(cx, &mut [IoSliceMut::new(&mut data)], &mut meta))
                 .await

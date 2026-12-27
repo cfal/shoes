@@ -301,13 +301,20 @@ fn client_config(
     Ok((config, memory))
 }
 
-fn outer_mtu<C>(settings: &MasqueClientConfig<C>) -> u16 {
+fn outer_mtu<C>(settings: &MasqueClientConfig<C>, carrier_limit: Option<usize>) -> u16 {
     // Short header with a 20-byte CID, packet number, AEAD tag, Quinn's
     // DATAGRAM size bound and two zero IDs.
     if settings.network == crate::config::MasqueNetwork::H3L4Proxy {
         1200
     } else {
-        (settings.mtu() as u16 + 52).max(1200)
+        let preferred = (settings.mtu() as u16 + 52).max(1200);
+        // Proxy streams can use capsules when a datagram does not fit.
+        if !settings.network.is_ip_tunnel()
+            && let Some(limit) = carrier_limit
+        {
+            return limit.clamp(1200, usize::from(preferred)) as u16;
+        }
+        preferred
     }
 }
 
@@ -318,7 +325,10 @@ pub(super) async fn connect(
     limits: crate::config::GlobalLimits,
     carrier: Option<Box<dyn crate::async_stream::AsyncMessageStream>>,
 ) -> io::Result<quinn::Connection> {
-    let outer = outer_mtu(settings);
+    let outer = outer_mtu(
+        settings,
+        carrier.as_ref().and_then(|s| s.max_message_size()),
+    );
     let (config, memory) = client_config(settings, limits, outer, carrier.is_some())?;
     let bind = if endpoint.is_ipv4() {
         SocketAddr::from(([0; 4], 0))
@@ -542,7 +552,20 @@ pub(super) mod tests {
                 "addresses": ["192.0.2.1"], "mtu": mtu
             }))
             .unwrap();
-            assert_eq!(outer_mtu(&settings), expected);
+            assert_eq!(outer_mtu(&settings, None), expected);
+        }
+    }
+
+    #[test]
+    fn proxy_packet_size_respects_carrier_capacity() {
+        for network in ["connect-udp", "connect-tcp", "h3-proxy"] {
+            let settings: MasqueClientConfig = serde_json::from_value(serde_json::json!({
+                "network": network
+            }))
+            .unwrap();
+            for (limit, expected) in [(1199, 1200), (1232, 1232), (1252, 1252), (1500, 1332)] {
+                assert_eq!(outer_mtu(&settings, Some(limit)), expected);
+            }
         }
     }
 
