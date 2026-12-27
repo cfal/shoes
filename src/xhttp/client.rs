@@ -375,9 +375,10 @@ impl Client {
             let carrier = slot.carrier.get();
             carrier.is_some_and(|carrier| !carrier.rotated())
         });
-        let pooled = slots
-            .iter()
-            .filter(|slot| slot.key == *route.dialer.route_key());
+        // A dial can finish right now, and its slot may have served its last session already.
+        let pooled = slots.iter().filter(|slot| {
+            slot.key == *route.dialer.route_key() && slot.sessions_left.load(Ordering::Relaxed) != 0
+        });
         let (slot, lane) = last
             .iter()
             .chain(pooled)
@@ -1536,10 +1537,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn new_sessions_avoid_rotated_connections() {
         for (mode, limit, value) in [
-            (XhttpMode::StreamOne, "rotate_after_requests", 2),
-            (XhttpMode::StreamOne, "rotate_after_secs", 5),
+            (XhttpMode::StreamOne, "rotate_after_requests", json!(2)),
+            // The upper end is excluded.
+            (XhttpMode::StreamOne, "rotate_after_requests", json!("2-3")),
+            (XhttpMode::StreamOne, "rotate_after_secs", json!(5)),
             // Both legs and all requests of a session count once.
-            (XhttpMode::PacketUp, "rotate_after_sessions", 2),
+            (XhttpMode::PacketUp, "rotate_after_sessions", json!(2)),
         ] {
             let (peer, requests) = peer(XhttpVersion::H2);
             drop(requests);
@@ -1605,6 +1608,8 @@ mod tests {
         let _download = requests.recv().await.unwrap();
         peer.dial.send_replace(Dial::Refuse);
         let mut last = post(&mut stream, &mut requests).await;
+        // The next upload dials at once.
+        let refused = tokio::time::Instant::now();
         for _ in 0..3 {
             // The connection has no place for this one before the last one is answered.
             let answer = async {
@@ -1617,8 +1622,12 @@ mod tests {
         drop(last);
         assert_eq!(peer.dials.load(Ordering::Relaxed), 2);
         peer.dial.send_replace(Dial::Connect);
-        tokio::time::sleep(REPLACE_RETRY).await;
-        assert_eq!(post(&mut stream, &mut requests).await.connection, 0);
+        for (seconds, dials) in [(29, 2), (31, 3)] {
+            tokio::time::sleep_until(refused + Duration::from_secs(seconds)).await;
+            assert_eq!(post(&mut stream, &mut requests).await.connection, 0);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(peer.dials.load(Ordering::Relaxed), dials);
+        }
         until(|| replaced(&client)).await;
         assert_eq!(post(&mut stream, &mut requests).await.connection, 2);
     }
@@ -1733,9 +1742,14 @@ mod tests {
             );
             let mut stream = client.open(peer.clone()).await.unwrap();
             assert_eq!(requests.recv().await.unwrap().connection, 0);
+            let hangs = matches!(dial, Dial::Hang);
             peer.dial.send_replace(dial);
             for (sequence, connection) in connections.into_iter().enumerate() {
+                let started = tokio::time::Instant::now();
                 let request = post_byte(&mut stream, &mut requests, sequence as u8).await;
+                // Only the first upload after the limit waits for a dial, and not for long.
+                let waited = if hangs && sequence == 2 { 5 } else { 0 };
+                assert_eq!(started.elapsed().as_millis() / 100, waited * 10);
                 assert_eq!(request.path, sequence.to_string());
                 assert_eq!(request.connection, connection);
                 drop(request);
@@ -2258,6 +2272,7 @@ mod tests {
             let (new, new_server, _new_endpoint) =
                 super::super::lifecycle_tests::quic_pair(2).await;
             let replacement = new.connection.clone();
+            let replacement_server = new_server.clone();
             let occupied = [
                 replacement.open_bi().await.unwrap(),
                 replacement.open_bi().await.unwrap(),
@@ -2297,9 +2312,10 @@ mod tests {
                     }
                 }
                 assert_eq!(dialer.opens.load(Ordering::Relaxed), 2);
-                drop(occupied);
-                // Two credits return; this probe consumes one, leaving one for the POST.
+                // One update allows two more streams, so that the probe leaves one for the POST.
+                replacement_server.set_max_concurrent_bi_streams(4u32.into());
                 drop(replacement.open_bi().await.unwrap());
+                drop(occupied);
                 writer.write_all(b"d").await.unwrap();
                 assert_eq!(
                     received.recv().await.unwrap(),
