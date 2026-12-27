@@ -34,16 +34,14 @@ protocol:
   padding: true                # Default: true (enables padding protocol)
 ```
 
-NaiveProxy retains its own HTTP/2 client transport policies, independent of
-`http_version: h2` on standard HTTP proxies: 256 KiB stream and connection
-receive windows, the H2 library's 16 MiB response-header decoding limit, and no periodic
-HTTP/2 PING watchdog. Peer stream limits and timeouts still apply. In particular,
-Caddy v2.11.7 defaults to a one-minute request-body idle timeout, which can end a
-quiet CONNECT tunnel; connection-level PINGs do not reset that timeout.
+Tunnels through the same proxy path share one connection, including concurrent
+first requests. When the server accepts no more tunnels on it, a new one waits up to
+five seconds for another to close and then opens a second connection. Shoes keeps up
+to 16 connections for reuse, one per path.
 
-Session reuse is scoped to the selected proxy prefix. Each NaiveProxy handler
-retains up to 16 reusable sessions, one per selected prefix. Inserting a session
-prunes closed sessions first, then evicts the least-recently-used entry if the
-cache is still full. Eviction does not close active tunnels. Alternating cached
-prefixes reuses their sessions; this is a cache bound, not a limit on active
-connections. Concurrent cold connections may still establish separate sessions.
+A paused tunnel can hold up to 1 MiB in memory without slowing other tunnels. A
+connection that stops answering is noticed after about 45 seconds and no longer
+used for new tunnels; open tunnels are left alone.
+
+The server can still end a quiet tunnel: Caddy v2.11.7 does so after one minute
+without uploaded data by default.

@@ -6,10 +6,10 @@ use shoes_test_support::HANG_LIMIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use super::h2_multi_stream::H2MultiStream;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_chain::{ClientProxyChain, InitialHopEntry};
 use crate::config::{ResolvedClientConfig, ResolvedConfig, ResolvedRuleActionConfig};
+use crate::http2::stream::H2MultiStream;
 use crate::resolver::{NativeResolver, Resolver};
 use crate::tcp_factory::proxy_connector_impl::create_proxy_connector;
 use crate::tcp_factory::socket_connector_impl::SocketConnectorImpl;
