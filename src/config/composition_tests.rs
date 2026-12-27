@@ -631,7 +631,8 @@ fn masque_requires_a_valid_first_hop() {
             cfg!(any(
                 target_os = "linux",
                 target_os = "android",
-                target_os = "fuchsia"
+                target_os = "fuchsia",
+                target_os = "macos"
             ))
         );
         for invalid in ["", "eth\0other"] {
