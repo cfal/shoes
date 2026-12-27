@@ -382,6 +382,7 @@ async fn doh_pool_fails_over_after_proxy_setup_other_error() {
                 ..Default::default()
             },
             "proxy setup failover".into(),
+            Arc::default(),
         )
         .unwrap()
     });
