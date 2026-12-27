@@ -12,7 +12,7 @@ address: string                # Proxy server address (e.g., "proxy.example.com:
 protocol: ClientProxyConfig
 name: string?                 # Optional named group member
 transport: tcp | quic | udp    # WireGuard uses udp. MASQUE infers udp for HTTP/3 and tcp for HTTP/2.
-bind_interface: string         # Optional, Linux/Android/Fuchsia only
+bind_interface: string         # Optional, Linux/Android/Fuchsia/macOS only
 
 tcp_settings:
   no_delay: true
@@ -26,6 +26,8 @@ quic_settings:
   key: string                  # Client key for mTLS
   key_exchange_groups: [X25519MLKEM768] # Optional; see TLS key exchange
 ```
+
+`bind_interface` 影响出站 TCP、UDP 和 QUIC 套接字，包括使用直连客户端链的 UDP 和 HTTP/3 DNS 上游。所选接口必须具有到目的地的路由；shoes 不会创建路由。在 macOS 上，它仅控制出站流量，不过滤接收的数据包。
 
 [MASQUE](/zh-cn/protocols/masque/) 支持标准 IP 隧道、按目标代理 TCP 或 UDP，以及 Cloudflare WARP。将它放在代理链首跳，省略 `transport`、`tcp_settings` 和 `quic_settings`。在 `protocol.network` 中选择模式，HTTP/3 使用 UDP，HTTP/2 使用 TCP。
 

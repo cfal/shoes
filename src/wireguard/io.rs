@@ -296,6 +296,7 @@ struct Socket {
     ipv6: bool,
     gate: Arc<TxGate>,
     receive_errors: AtomicUsize,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     send_errors: AtomicUsize,
 }
 impl Drop for Socket {
@@ -368,6 +369,7 @@ impl Socket {
 
     /// Reports whether a batched send error is specific to the failing datagram so the rest of
     /// the batch for healthy peers can still be sent.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn skip_send_error(&self, error: &io::Error) -> bool {
         if !matches!(
             error.raw_os_error(),
@@ -438,6 +440,7 @@ impl Factory {
             ipv6: local.is_ipv6(),
             gate: Arc::clone(&gate),
             receive_errors: AtomicUsize::new(0),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             send_errors: AtomicUsize::new(0),
         }));
         Ok((

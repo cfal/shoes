@@ -449,6 +449,7 @@ fn wrap_resolver<T: Resolver + 'static>(resolver: T, timeout_secs: u32) -> Arc<d
 /// the old hickory connection pool entirely.
 #[derive(Clone)]
 struct HickoryResolverPlan {
+    cache: Arc<super::hickory_resolver::LookupCache>,
     parsed_url: ParsedDnsUrl,
     chain_group: Arc<crate::client_proxy_chain::ClientChainGroup>,
     bootstrap_resolver: Arc<dyn Resolver>,
@@ -548,29 +549,13 @@ impl HickoryResolverPlan {
     async fn build(&self) -> std::io::Result<Arc<dyn Resolver>> {
         let ns_pairs = self.resolved_name_server_pairs().await?;
 
-        if ns_pairs.len() > 1 {
-            let resolver = HickoryResolver::build_pooled(
-                ns_pairs,
-                self.chain_group.clone(),
-                self.bootstrap_resolver.clone(),
-                self.options,
-                self.description.clone(),
-            )?;
-            return Ok(Arc::new(resolver));
-        }
-
-        // Single IP or IP-literal upstream: build normally.
-        let resolved_ip = ns_pairs.first().map(|(ip, _)| *ip);
-        let server = self
-            .parsed_url
-            .to_parsed_server(resolved_ip)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-
-        Ok(Arc::new(HickoryResolver::from_server(
-            server,
+        Ok(Arc::new(HickoryResolver::build_pooled(
+            ns_pairs,
             self.chain_group.clone(),
             self.bootstrap_resolver.clone(),
             self.options,
+            self.description.clone(),
+            self.cache.clone(),
         )?))
     }
 }
@@ -604,6 +589,7 @@ async fn try_build_hickory_pool_from_plans(
         first.bootstrap_resolver.clone(),
         first.options,
         description,
+        first.cache.clone(),
     )?;
     Ok(Some(Arc::new(resolver)))
 }
@@ -1026,21 +1012,6 @@ async fn build_entry_and_plan(
         quic_socket_buffer: registry.limits.quic_socket_buffer,
     };
 
-    // Build plan for hickory-backed resolvers (not system)
-    let plan = if !matches!(parsed_url, ParsedDnsUrl::System) {
-        Some(HickoryResolverPlan {
-            parsed_url: parsed_url.clone(),
-            chain_group: chain_group.clone(),
-            bootstrap_resolver: bootstrap_resolver.clone(),
-            chain_key: crate::config::DnsChainKey::new(&spec.client_chains),
-            bootstrap_key: spec.bootstrap_url.clone(),
-            options,
-            description: spec.url.clone(),
-        })
-    } else {
-        None
-    };
-
     // Resolve hostname if URL contains one
     let resolved_ip = match parsed_url.hostname() {
         Some(hostname) => {
@@ -1068,6 +1039,22 @@ async fn build_entry_and_plan(
     let server = parsed_url
         .to_parsed_server(resolved_ip)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+    // Build plan for hickory-backed resolvers (not system)
+    let plan = if !matches!(parsed_url, ParsedDnsUrl::System) {
+        Some(HickoryResolverPlan {
+            cache: Arc::default(),
+            description: HickoryResolver::server_description(&server, parsed_url.hostname()),
+            parsed_url,
+            chain_group: chain_group.clone(),
+            bootstrap_resolver: bootstrap_resolver.clone(),
+            chain_key: crate::config::DnsChainKey::new(&spec.client_chains),
+            bootstrap_key: spec.bootstrap_url.clone(),
+            options,
+        })
+    } else {
+        None
+    };
 
     let mut entry = ParsedDnsServerEntry::new(
         server,

@@ -122,7 +122,7 @@ MASQUE 客户端和服务端在 Linux、macOS、Windows、Android 和 iOS 上均
 - `idle_timeout_secs`：可选整数秒。对于 HTTP/3，覆盖 Quinn 的 QUIC 最大空闲超时（`0` 表示禁用）；对于 `h2` IP 隧道，在指定时长内无数据包活动时关闭空闲隧道（`0` 表示禁用）。
 - `connection_rotation_secs`：可选正整数秒（拒绝 `0`）。当前 HTTP/3 或 HTTP/2 会话存活达到该时长后，为新流建立新的底层会话；已有流继续在旧会话上运行直至结束。
 - `peer_client_chain`：可选的前置代理链（命名客户端组、内联链或代理池），用于在保持 MASQUE 位于主链首跳的同时经由其他代理连接 MASQUE 端点。HTTP/3 模式要求前置链支持 UDP，HTTP/2 模式要求支持 TCP。使用 `h3` IP 隧道、`connect-udp` 或 `h3-proxy` 时，前置链必须支持至少 `1350` 字节或 `mtu + 52` 字节（取较大值）的 UDP 载荷（`h3-l4proxy` 至少 `1200` 字节）。Shoes 拒绝循环引用，前置链失败时不会回退到直连。使用 `peer_client_chain` 时，请在前置链的首跳设置 `bind_interface`。
-- `bind_interface`（位于客户端配置层级，与 `address` 同级）：在 Linux、Android 和 Fuchsia 上未配置 `peer_client_chain` 时，可将外层套接字绑定到指定网络接口。请勿选择托管的 TUN 接口。
+- `bind_interface`（位于客户端配置层级，与 `address` 同级）：在 Linux、macOS、Android 和 Fuchsia 上未配置 `peer_client_chain` 时，可将外层套接字绑定到指定网络接口。请勿选择托管的 TUN 接口。
 - 端点解析：当 `address` 为域名时，Shoes 每次新建或重建会话都会在隧道外解析，并在 `handshake_timeout_secs` 内依次尝试返回的地址。启用 Linux 托管 TUN 后，公共端点域名使用 `bootstrap_dns` 解析，私有域名仍由本地解析器处理。
 
 <a id="cloudflare-warp"></a>

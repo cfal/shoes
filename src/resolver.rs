@@ -309,6 +309,12 @@ impl RefreshingResolver {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn refresh_status(&self) -> (u64, bool) {
+        let state = self.refresh_state.lock();
+        (state.generation, state.invalidated)
+    }
+
     fn invalidate(&self, current: &Arc<dyn Resolver>, error: &std::io::Error) {
         let (generation, report) = {
             let mut state = self.refresh_state.lock();

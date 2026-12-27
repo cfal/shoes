@@ -20,9 +20,9 @@ blake3 = { git = "https://github.com/cfal/BLAKE3", rev = "965662a46e25fbc2adaffe
 h3 = { git = "https://github.com/cfal/h3", rev = "0499e8647bf4d95d2658370feadeeea900638502" }
 h3-quinn = { git = "https://github.com/cfal/h3", rev = "0499e8647bf4d95d2658370feadeeea900638502" }
 # Preserves transport failover, bounded receive progress and scoped DoH driver retirement.
-hickory-net = { git = "https://github.com/cfal/hickory-dns", rev = "1d80934f6b203f6e620cabe3378a6923ad059973" }
-hickory-proto = { git = "https://github.com/cfal/hickory-dns", rev = "1d80934f6b203f6e620cabe3378a6923ad059973" }
-hickory-resolver = { git = "https://github.com/cfal/hickory-dns", rev = "1d80934f6b203f6e620cabe3378a6923ad059973" }
+hickory-net = { git = "https://github.com/cfal/hickory-dns", rev = "aac633ef37aeb44643664928f8a1b64e36229c64" }
+hickory-proto = { git = "https://github.com/cfal/hickory-dns", rev = "aac633ef37aeb44643664928f8a1b64e36229c64" }
+hickory-resolver = { git = "https://github.com/cfal/hickory-dns", rev = "aac633ef37aeb44643664928f8a1b64e36229c64" }
 # Preserves TCP ACK sequences during retransmission.
 smoltcp = { git = "https://github.com/cfal/smoltcp", rev = "8b79b32f2f054b0b584cb5b1712f28cd295ec4f8" }
 # Releases handle_incoming locks before I/O, keeps persistent keepalive active after expiry,

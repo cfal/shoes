@@ -1008,6 +1008,7 @@ async fn truncated_udp_survives_failed_or_timed_out_tcp_fallback() {
                         ..Default::default()
                     },
                     "partial reply test".into(),
+                    Arc::default(),
                 )
                 .unwrap();
                 let resolver = super::super::guard::real_only(

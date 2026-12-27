@@ -217,15 +217,29 @@ mod tests {
     use crate::resolver::NativeResolver;
     use std::net::{IpAddr, Ipv4Addr};
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn socket_initialization_failure_is_returned() {
-        let config: ResolvedClientConfig = crate::config::test_support::from_yaml("address: '127.0.0.1:443'\ntransport: quic\nbind_interface: shoes-missing-interface\nprotocol: {type: socks}\n").unwrap();
-        let result = try_build_client_proxy_chain(
-            OneOrSome::One(ResolvedClientHop::Single(config)),
-            mock_resolver(),
-        );
-        assert!(result.is_err());
+        use crate::option_util::NoneOrOne;
+
+        let build = |interface: Option<&str>| {
+            let mut config: ResolvedClientConfig = crate::config::test_support::from_yaml(
+                "address: '127.0.0.1:443'\ntransport: quic\nprotocol: {type: socks}\n",
+            )
+            .unwrap();
+            config.bind_interface = match interface {
+                Some(interface) => NoneOrOne::One(interface.into()),
+                None => NoneOrOne::Unspecified,
+            };
+            try_build_client_proxy_chain(
+                OneOrSome::One(ResolvedClientHop::Single(config)),
+                mock_resolver(),
+            )
+        };
+        let error = build(Some("zz0")).err().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+        assert!(error.to_string().contains("zz0"), "{error}");
+        build(None).unwrap();
     }
 
     fn pool(clients: Vec<ResolvedClientConfig>) -> ResolvedClientHop {

@@ -17,7 +17,7 @@ address: string                # Proxy server address (e.g., "proxy.example.com:
 protocol: ClientProxyConfig
 name: string?                 # Optional named group member
 transport: tcp | quic | udp    # WireGuard uses udp. MASQUE infers udp for HTTP/3 and tcp for HTTP/2.
-bind_interface: string         # Optional, Linux/Android/Fuchsia only
+bind_interface: string         # Optional, Linux/Android/Fuchsia/macOS only
 
 tcp_settings:
   no_delay: true
@@ -31,6 +31,11 @@ quic_settings:
   key: string                  # Client key for mTLS
   key_exchange_groups: [X25519MLKEM768] # Optional; see TLS key exchange
 ```
+
+`bind_interface` affects outgoing TCP, UDP and QUIC sockets, including UDP and
+HTTP/3 DNS upstreams that use a direct client chain. The interface must have a
+route to the destination; Shoes does not create routes. On macOS, it controls
+outgoing traffic only and does not filter received packets.
 
 [MASQUE](/protocols/masque/) supports IP tunnels, per-target TCP and UDP proxies,
 and Cloudflare WARP. Use it first in the chain. Omit `transport`, `tcp_settings`

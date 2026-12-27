@@ -165,7 +165,7 @@ async fn test_bind_udp_works_directly() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn new_dns_sockets_follow_direct_selector_changes() {
     let config = r#"
