@@ -21,6 +21,19 @@ H2 客户端在 45 秒未收到传输数据后发送 PING，并要求在 10 秒�
 
 H2 正常关闭时，已接纳的响应可以继续读取。确认连接失败时，则立即取消被阻塞的会话任务并释放准入名额。已进入应用读取队列的字节仍可在错误之前读取；传输层或中间缓冲区中的字节可能被丢弃，即使已经收到线上的 END_STREAM。已进入应用队列的正常 EOF 不会被后续错误替换。保留的应用字节仍计入字节上限，因此替代会话可以建立连接，但其下载可能需要等待旧读取者消费或释放这些字节。
 
+<a id="connection-pool"></a>
+## 连接池
+
+连接达到以下任一 `pool` 限制时，客户端会用新连接替换它：
+
+- `rotate_after_requests`：该连接上发送的 HTTP 请求数，包括每个数据包 POST。默认为 `600-900`。
+- `rotate_after_secs`：连接存活时间（秒）。默认为 `1800-3000`。
+- `rotate_after_sessions`：使用过该连接的代理连接数。默认无限制。
+
+每项限制可以是数字或 `min-max` 范围，每个连接从中抽取自己的值。与 Xray 一样，`600-900` 表示 600 到 899。`0` 选择默认值，`-1` 关闭该限制。
+
+达到限制的连接会完成正在进行的请求，然后关闭。上传会在新连接就绪后转移；在此之前或新连接失败时，上传继续使用旧连接，因此旧连接可能超出其限制。旧连接不计入 `pool.max_connections`。`limits.max_requests_per_connection` 是另一项设置：它限制同时进行的请求数。
+
 <a id="request-layout"></a>
 ## 请求布局
 
@@ -67,7 +80,7 @@ protocol:
 - H3 拒绝重复的伪首部以及包含多个 `Host` 首部的请求，即使它们的值相同。空 DATA 帧不会结束空闲的消息体。如果流在声明的 DATA 载荷接收完毕前结束，H3 会以 `H3_FRAME_ERROR` 关闭连接，中断该连接上的所有流。
 - 服务器 `matching_headers` 需要每个请求上的每个配置标头，包括选项，因此没有它们的浏览器预检将被拒绝。名称不区分大小写；值必须完全匹配并且仅出现一次，空值需要存在一个空标头。检查失败的请求在每个 HTTP 版本上都会得到一个简单的 404，没有会话许可或正文读取；共享 H2/H3 连接的其他请求不受影响。将客户端的`headers`配置为相同的值，例如服务器上的`matching_headers: { X-Tunnel-Key: "replace-me" }`和客户端上的`headers: { X-Tunnel-Key: "replace-me" }`。设置`extra`的Xray客户端必须将`headers`放在`extra`内；当 `extra` 存在时，Xray 会忽略顶级 `headers`。值也可以是一个列表，例如 `X-Tunnel-Key: [old, new]`，以在轮换机密时接受其中任何一个。使用`host`，而不是`matching_headers`，来匹配Host/`:authority`。
 - XHTTP 错误响应很简单：状态代码和空正文，没有填充、缓存或 CORS 标头。
-- `host` 独立于 TLS SNI 覆盖 HTTP 权限。默认 Referer 填充、路径/查询处理、数据包大小/节奏和流式保持活动遵循现代 Xray。 `limits`可以绑定会话、缓冲字节和请求；默认情况下，设置/标头截止时间和数据包不活动仍然受到限制。没有显式 `sni_hostname` 的内部 TLS 客户端不会发送有线 SNI，但仍然根据代理跃点地址验证证书。 `pool` 限制连接和空闲保留。分程航段可以在同一选定路线上使用不同的承载层。 H2/H3 准入尊重对等流容量；正在排空的承载层保留其连接槽。满池会拒绝新会话，而不是超出其配置的上限。拆分模式需要至少两个有效请求通道：两个 H1 连接，或用于 H2/H3 的 `pool.max_connections * effective_requests_per_connection >= 2`。当配置 `limits.max_requests_per_connection` 和 `global_settings.max_streams_per_connection` 时，每个连接的有效限制为 `limits.max_requests_per_connection` 和 `global_settings.max_streams_per_connection` 中较小的一个。对等流限制会进一步降低运行时容量。 Stream-one只需要1个lane，包括REALITY的自动模式。
+- `host` 独立于 TLS SNI 覆盖 HTTP 权限。默认 Referer 填充、路径/查询处理、数据包大小/节奏和流式保持活动遵循现代 Xray。 `limits`可以绑定会话、缓冲字节和请求；默认情况下，设置/标头截止时间和数据包不活动仍然受到限制。没有显式 `sni_hostname` 的内部 TLS 客户端不会发送有线 SNI，但仍然根据代理跃点地址验证证书。 `pool` 限制连接和空闲保留。分程航段可以在同一选定路线上使用不同的承载层。 H2/H3 准入尊重对等流容量；服务器正在关闭的连接在其请求完成之前仍计入 `max_connections`。满池会拒绝新会话，而不是超出其配置的上限。拆分模式需要至少两个有效请求通道：两个 H1 连接，或用于 H2/H3 的 `pool.max_connections * effective_requests_per_connection >= 2`。当配置 `limits.max_requests_per_connection` 和 `global_settings.max_streams_per_connection` 时，每个连接的有效限制为 `limits.max_requests_per_connection` 和 `global_settings.max_streams_per_connection` 中较小的一个。对等流限制会进一步降低运行时容量。 Stream-one只需要1个lane，包括REALITY的自动模式。
 - 服务器 `x_padding_bytes` 是一个接受范围，与 `server_max_header_bytes` 无关（默认为 8192）。广泛的范围可以接受使用较小填充的客户，而无需提高标头上限。要使用更大的 Referer 填充，请提高上限以适合填充加上 URL、其他标头和 HTTP 版本帧开销。当请求超出该上限时，该范围内的填充仍会被拒绝。
 - `packet_timeout_secs` 默认为 300 秒并测量不活动状态，而不是 POST 的总生命周期。在服务器上，每个 POST 的正文必须不断接收非空字节。当内部流消耗上传字节或丢失的下一个数据包的原始接收者接收字节时，准入等待保持活动状态。重复的正文、空数据包、下载流量和资源唤醒不计为进度。在客户端，计时器仅涵盖主体传输：H2/H3 传输接受，或切换到 Hyper 的有界 H1 写入缓冲区。发送正文后，ACK 没有数据包或响应标头截止时间。 HTTP 200 确认接受服务器的有界数据包队列（如 Xray 中），而不是传送到目的地。排队的字节保留其预算许可，直到被消耗。承载层就绪和请求标头保留 `response_header_timeout_secs`；其他请求类型也保留它作为响应标头。 `setup_timeout_secs` 不变。从不确认的实时对等点可以保留有限的客户端资源，直到流被丢弃或传输失败。
 - XHTTP 客户端和服务器准入上限是可选的：`limits.max_sessions`、`max_pending_sessions`、`max_requests`、`max_requests_per_session`、`max_buffered_bytes` 和 `max_session_buffered_bytes` 默认为无限制。省略或 `null` 上限是无限的，但设置聚合字节或请求上限还可以在省略相应会话上限或 `null`：`min(max_buffered_bytes, 4194304)`字节或 128 个请求时提供每个会话的保护。当较低时，总上限仍然适用。这保留了有序数据包的净空并限制了一个会话的准入服务员。显式会话上限会覆盖这些回退。值必须为正（`max_requests_per_session` 必须至少为 2）。 `limits.max_requests_per_connection` 默认为 250。显式全局限制仍然适用。数据包大小、重新排序窗口、超时和传输流控制窗口仍然受到限制。如果没有准入或字节上限，过载会消耗更多内存；当需要资源隔离时配置显式上限。
@@ -75,5 +88,5 @@ protocol:
 - H2 接收窗口默认为每个流 4 MiB、客户端每个连接 64 MiB、服务器每个连接 8 MiB，通过 `limits.h2_stream_window_bytes` 和 `limits.h2_connection_window_bytes` 配置。流窗口受有效（配置或派生）会话字节限制和任何配置的全局字节限制的限制。连接窗口受到显式全局字节限制的限制，HTTP/2 的强制最小值为 65535 字节。客户端还将流窗口限制在连接窗口以内。更大的默认连接窗口只能缓解共享额度耗尽，不能保证任意数量的暂停读取者互不影响。客户端可显式启用 `pool.h2_receive_admission: true`，使每个承载连接最多接纳 `floor(connection_window / stream_window)` 个下载，为已接纳的下载保留接收额度，避免其他消费者暂停读取时耗尽共享额度。启用后，在默认窗口下每个连接最多 16 个下载，默认三个连接的池最多 48 个；空的分包确认和持续读取的上传响应不占下载名额。连接已满时，在 `pool.max_connections` 池上限内使用同路由的其他连接；池已满则拒绝新会话。显式设置 8 MiB 连接窗口和 4 MiB 流窗口时，每个连接只接纳两个下载。字节预算对窗口的限制也会降低准入数量：例如，全局字节上限为 1 MiB 且未显式设置会话上限时，每个连接只能接纳一个下载（默认池共三个）。packet-up 的仅下载尾部仍占用名额，直到对等端 EOF、取消或 `download_idle_timeout_secs` 到期；仅本地上传 EOF 不会释放名额。因此该选项默认为 `false`，避免普通 packet-up 连接周转被滞留的下载尾部耗尽名额；启用时建议使用流式模式。应用层全局字节预算耗尽仍可能阻塞其他会话。增加更高带宽延迟产品的窗口和有效字节限制。设置全局字节上限时，4 MiB 以上的流窗口还需要 4 MiB 以上的显式 `limits.max_session_buffered_bytes`。传输缓冲区是应用程序占用字节的附加内容：窗口限制适用于每个承载层，而不是总 RSS。暴露的服务器也需要连接限制。
 - 服务器将初始 TCP HTTP 标头/前言限制为传输设置后的四秒（或更短的配置设置超时）。 H1 保持活动空闲期和后续部分标头没有截止时间。对于暴露的监听器，设置 `global_settings.max_connections` 和 `global_settings.max_connections_per_ip`。
 - 当 Go GC 丢弃具有未读响应的池连接时，Xray 的 H1 packet-up 上传程序（在 26.10.10 版本中观察到）可能会丢失管道请求。因此，尽管服务器背压有限，向慢速目标持续上传仍可能失败。对此类客户端，应优先使用 H2/H3 或流式模式；禁用 GC 不是生产环境中的修复方案。
-- 仅客户端可配置请求布局、填充混淆和会话 ID 生成方式。Shoes 不支持单独下载、完整 XMUX 策略以及 XHTTP 上的旧版 Vision。公共 CDN 兼容性不作保证。
+- 仅客户端可配置请求布局、填充混淆和会话 ID 生成方式。Shoes 不支持单独的下载设置、随机的 XMUX 池大小或连接选择、可配置的 XMUX keepalive，以及 XHTTP 上的旧版 Vision。公共 CDN 兼容性不作保证。
 - REALITY XHTTP 通过 H2 与 Xray 26.10.29 双向互操作，包括所有三种模式和 `auto`。根据掩护目标，REALITY 优先使用 X25519MLKEM768，并以 X25519 作为后备。可选的 `mldsa65_seed` 和 `mldsa65_verify` 适用于外层 REALITY 配置，与 XHTTP 独立；参见 [REALITY 客户端配置](/zh-cn/protocols/reality/)。

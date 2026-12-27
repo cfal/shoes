@@ -2,7 +2,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -18,13 +18,36 @@ use tokio_util::sync::CancellationToken;
 use super::stream::{Body, Memory, Reader, Tasks, Upload, UploadSignal, UploadWatch, Writer, pipe};
 use crate::http2::transport::{TransportErrors, pong_overdue};
 use crate::{
-    async_stream::AsyncStream, config::xhttp::XhttpVersion, tcp::carrier_dialer::QuicCarrier,
+    async_stream::AsyncStream,
+    config::xhttp::{XhttpRotationBounds, XhttpVersion},
+    tcp::carrier_dialer::QuicCarrier,
 };
 
 type H3Sender = h3::client::SendRequest<super::h3::Opener, Bytes>;
 
 const H2_RECEIVE_IDLE: Duration = Duration::from_secs(45);
 const H2_PONG_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The limits that this connection drew, and how much of them is used.
+struct Rotation {
+    requests: AtomicU32,
+    request_limit: u32,
+    expires: tokio::time::Instant,
+    kept_until: parking_lot::Mutex<tokio::time::Instant>,
+}
+
+impl Rotation {
+    fn new(bounds: XhttpRotationBounds) -> Self {
+        let now = tokio::time::Instant::now();
+        let seconds = super::wire::sample_limit(bounds.seconds);
+        Self {
+            requests: AtomicU32::new(0),
+            request_limit: super::wire::sample_limit(bounds.requests),
+            expires: now + Duration::from_secs(seconds.into()),
+            kept_until: parking_lot::Mutex::new(now),
+        }
+    }
+}
 
 pub struct Reservation(Option<super::h3::Bidi>);
 
@@ -127,6 +150,7 @@ enum Sender {
 pub struct Carrier {
     sender: Sender,
     retired: AtomicBool,
+    rotation: Rotation,
     _tasks: Tasks,
     _quic: Option<QuicCarrier>,
 }
@@ -143,6 +167,7 @@ impl Carrier {
             version,
             header_limit,
             crate::config::xhttp::XhttpLimits::default().h2_windows(),
+            Default::default(),
         )
         .await
     }
@@ -152,6 +177,7 @@ impl Carrier {
         version: XhttpVersion,
         header_limit: usize,
         (stream_window, connection_window): (u32, u32),
+        rotation: XhttpRotationBounds,
     ) -> io::Result<Arc<Self>> {
         let tasks = Tasks::new();
         let sender = if version == XhttpVersion::H1 {
@@ -225,12 +251,17 @@ impl Carrier {
         Ok(Arc::new(Self {
             sender,
             retired: AtomicBool::new(false),
+            rotation: Rotation::new(rotation),
             _tasks: tasks,
             _quic: None,
         }))
     }
 
-    pub async fn quic(carrier: QuicCarrier, header_limit: usize) -> io::Result<Arc<Self>> {
+    pub async fn quic(
+        carrier: QuicCarrier,
+        header_limit: usize,
+        rotation: XhttpRotationBounds,
+    ) -> io::Result<Arc<Self>> {
         let connection = super::h3::Connection::new(carrier.connection.clone());
         let opener = connection.opener();
         let (mut driver, sender) = h3::client::builder()
@@ -252,9 +283,24 @@ impl Carrier {
                 headers: tokio::sync::Mutex::new(()),
             },
             retired: AtomicBool::new(false),
+            rotation: Rotation::new(rotation),
             _tasks: tasks,
             _quic: Some(carrier),
         }))
+    }
+
+    /// Lets a rotated connection serve on without dialing another replacement.
+    pub fn keep_for(&self, duration: Duration) {
+        *self.rotation.kept_until.lock() = tokio::time::Instant::now() + duration;
+    }
+
+    pub fn kept(&self) -> bool {
+        *self.rotation.kept_until.lock() > tokio::time::Instant::now()
+    }
+
+    pub fn rotated(&self) -> bool {
+        self.rotation.requests.load(Ordering::Relaxed) >= self.rotation.request_limit
+            || tokio::time::Instant::now() >= self.rotation.expires
     }
 
     pub fn closed(&self) -> bool {
@@ -378,6 +424,7 @@ impl Carrier {
         timeouts: Timeouts,
         reservation: Reservation,
     ) -> io::Result<Response<Reader>> {
+        self.rotation.requests.fetch_add(1, Ordering::Relaxed);
         let (writer, reader) = pipe(memory);
         let (mut upload, watch) = match timeouts.upload_idle {
             Some(_) => {
