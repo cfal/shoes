@@ -103,6 +103,27 @@ fn config_and_redaction() {
 }
 
 #[test]
+fn many_pools_share_one_gateway_per_family() {
+    let mut pools: Vec<_> = (0..10).map(|i| format!("10.0.{i}.0/30")).collect();
+    pools.extend(["fd00::/64".to_owned(), "fd01::/64".to_owned()]);
+    let config: MasqueServerConfig =
+        serde_json::from_value(json!({"connect_ip":true,"ip_pool":pools})).unwrap();
+    let pool = ip_pool::IpPool::new(ip_pool::networks(&config).unwrap().0);
+    assert_eq!(
+        pool.gateways(),
+        [
+            "10.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+            "fd00::1".parse().unwrap()
+        ]
+    );
+    let mut leases: Vec<_> = (0..10).map(|_| pool.lease().unwrap()).collect();
+    assert_eq!(leases[9].addresses[0].to_string(), "10.0.9.2");
+    assert!(leases[9].request("10.0.9.1".parse().unwrap()).is_none());
+    let requested = "fd01::2".parse().unwrap();
+    assert_eq!(leases[9].request(requested), Some(requested));
+}
+
+#[test]
 fn dual_stack_pool_releases_and_honors_requests() {
     let config: MasqueServerConfig =
         serde_yaml::from_str("ip_pool: ['10.0.0.0/30','fd00::/64']").unwrap();
@@ -363,7 +384,9 @@ async fn ip_roundtrip(
 #[tokio::test]
 async fn h2_ip_assign_request_udp_and_tcp() {
     timeout(HANG_LIMIT, async {
-        let mut client = h2_client(json!({"connect_ip":true,"ip_pool":"10.200.0.0/24"})).await;
+        // More CIDRs than smoltcp interface slots must still allow packet forwarding.
+        let pools: Vec<_> = (0..10).map(|i| format!("10.200.{i}.0/24")).collect();
+        let mut client = h2_client(json!({"connect_ip":true,"ip_pool":pools})).await;
         let mut stream = h2_request(
             &mut client,
             Some("connect-ip"),

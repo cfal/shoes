@@ -69,10 +69,19 @@ pub enum MasqueCongestionController {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum MasqueConnectProtocol {
+    // Only IP tunnels accept an explicit mode, including "auto".
     #[default]
+    #[serde(skip)]
+    Unspecified,
     Auto,
     CfConnectIp,
     ConnectIp,
+}
+
+impl MasqueConnectProtocol {
+    pub(crate) fn is_unspecified(&self) -> bool {
+        *self == Self::Unspecified
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
@@ -84,7 +93,11 @@ pub struct MasqueClientConfig<C = super::ClientChain> {
     pub handshake_timeout_secs: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
-    #[serde(default, alias = "connect_protocol")]
+    #[serde(
+        default,
+        alias = "connect_protocol",
+        skip_serializing_if = "MasqueConnectProtocol::is_unspecified"
+    )]
     pub protocol_mode: MasqueConnectProtocol,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub verify: bool,
@@ -233,7 +246,7 @@ impl<C> MasqueClientConfig<C> {
             MasqueConnectProtocol::CfConnectIp => true,
             MasqueConnectProtocol::ConnectIp => false,
             // Legacy WARP configs can use custom CONNECT origins and paths.
-            MasqueConnectProtocol::Auto => {
+            MasqueConnectProtocol::Unspecified | MasqueConnectProtocol::Auto => {
                 self.private_key.is_some()
                     && self.peer_public_key.is_some()
                     && !self.uri.as_deref().is_some_and(|uri| {

@@ -79,11 +79,11 @@ MASQUE 客户端和服务端在 Linux、macOS、Windows、Android 和 iOS 上均
 #### 协议与 URI
 
 - `network`：从上表选择 MASQUE 模式（默认 `h3`）。
-- `protocol_mode`（别名 `connect_protocol`）：为 `h3` 和 `h2` 选择 IP 隧道协议。
+- `protocol_mode`（别名 `connect_protocol`）：为 `h3` 和 `h2` 选择 IP 隧道协议。其他模式必须省略此字段，即使值为 `auto` 也不例外。
   - `auto`（默认）：同时设置了 `private_key` 和 `peer_public_key`，且 `uri` 不包含 `/.well-known/masque/ip/`、`{target}` 或 `{ipproto}` 时，使用 Cloudflare `cf-connect-ip`；否则使用标准 RFC 9484 `connect-ip`。
   - `cf-connect-ip`：强制使用 Cloudflare WARP 模式（需要 `private_key`、`peer_public_key` 和静态 `addresses`）。
   - `connect-ip`：强制使用标准 RFC 9484 `connect-ip`。
-- `disable_capsule_context_id`：可选布尔值，控制 `DATAGRAM` 胶囊是否省略开头的 0 值 Context ID 变长整数。WARP `h2`（`cf-connect-ip`）模式下默认为 `true`，其他模式下默认为 `false`（RFC 9297、RFC 9298 和 RFC 9484 包含 Context ID `0`）。
+- `disable_capsule_context_id`：可选布尔值，控制 `DATAGRAM` 胶囊是否省略开头的 0 值 Context ID 变长整数。WARP `h2`（`cf-connect-ip`）模式下默认为 `true`，其他模式下默认为 `false`（RFC 9297、RFC 9298 和 RFC 9484 包含 Context ID `0`）。仅 IP 隧道、`h2-connect-udp` 和 `h2-proxy` 支持此选项。
 - `uri`：可选的绝对 `https://` URI，不能包含用户信息（`@`）、片段（`#`）或未解析的模板变量。它不会改变实际连接的 `address` 或 TLS 的 `sni`。
   - 标准 `connect-ip`（`h3`、`h2`）：默认为 `https://<sni>/.well-known/masque/ip/*/*/`。支持 RFC 6570 变量 `{target}` 和 `{ipproto}`（会展开为 `*`），例如 `https://proxy.example.com/.well-known/masque/ip/{target}/{ipproto}/`。
   - WARP `cf-connect-ip`（`h3`、`h2`）：默认为 `https://cloudflareaccess.com/`。`h3` 允许路径和查询参数；`h2` 只发送权威部分（`host:port`，默认 `443`），因此只接受不含路径和查询参数的 HTTPS 源地址。不接受模板变量。
@@ -102,13 +102,13 @@ MASQUE 客户端和服务端在 Linux、macOS、Windows、Android 和 iOS 上均
 - `key_exchange_groups`：可选的 TLS 密钥交换组，参见 [TLS 密钥交换](/zh-cn/security/tls-key-exchange/)。
 - `username` 和 `password`：通过 `Proxy-Authorization` 发送的 HTTP Basic 认证凭据。必须成对提供（`username` 不能包含 `:`），且不能与 `bearer_token` 同时使用。
 - `bearer_token`：通过 `Proxy-Authorization` 发送的 HTTP Bearer 令牌。不能与 `username`/`password` 同时使用。
-- `headers`：可选的附加 HTTP 请求头映射，会随 CONNECT 请求发送。拒绝伪头部和保留头部（`proxy-authorization`、`capsule-protocol`、`connection`、`proxy-connection`、`host`、`transfer-encoding`、`upgrade`、`keep-alive`、`te`、`trailer`、`content-length`、`cf-connect-proto`、`pq-enabled`）。
+- `headers`：可选的附加 HTTP 请求头映射，会随 CONNECT 请求发送。拒绝伪头部和保留头部（`proxy-authorization`、`capsule-protocol`、`connection`、`proxy-connection`、`host`、`transfer-encoding`、`upgrade`、`keep-alive`、`te`、`trailer`、`content-length`、`cf-connect-proto`、`pq-enabled`）。`h3-l4proxy` 不接受自定义请求头、代理凭据和 `uri`。
 
 #### IP 隧道专用选项（仅 `h3` 和 `h2`）
 
 以下选项仅适用于 `h3` 和 `h2` IP 隧道，在其他模式下会被拒绝。
 
-- `addresses`：可选的本地隧道 IP 列表（每个地址族最多一个 IPv4 和/或一个 IPv6；拒绝未指定、回环和组播地址）。WARP（`cf-connect-ip`）模式下必填。标准 `connect-ip` 模式下可选：省略 `addresses` 时通过 `ADDRESS_ASSIGN` 接收服务端动态分配的地址；指定 `addresses` 时通过 `ADDRESS_REQUEST` 请求静态地址。显式空列表（`[]`）会被拒绝。
+- `addresses`：可选的本地隧道 IP 列表（每个地址族最多一个 IPv4 和/或一个 IPv6；拒绝未指定、回环和组播地址）。WARP（`cf-connect-ip`）模式下必填。标准 `connect-ip` 模式下可选：省略 `addresses` 时通过 `ADDRESS_ASSIGN` 接收服务端动态分配的地址；指定 `addresses` 时通过 `ADDRESS_REQUEST` 请求静态地址。显式空列表（`[]`）会被拒绝。Shoes 在校验端点、隧道地址和 DNS 服务器时将 IPv4 映射的 IPv6 地址视为 IPv4。若代理拒绝所请求的地址，隧道建立失败。若代理随后撤销正在使用的地址，Shoes 会关闭隧道，并在下次连接时重新协商。
 - `dns`：可选的非空 DNS 服务器 IP 列表，在隧道内通过 UDP 端口 53 查询。配置了 `addresses` 时，至少一个服务器必须与已分配的地址族匹配。Shoes 根据当前隧道的地址族查询 `A` 和/或 `AAAA` 记录，UDP 响应截断时改用 TCP，失败时切换下一台服务器，并按 TTL 缓存结果。查询失败不会回退到外部解析器，私有 [tendns](/zh-cn/dns/tendns/) 域名也不会经隧道 DNS 转发。省略 `dns` 时使用 Shoes 配置的解析器。注意按 IP 匹配的路由规则可能在选中客户端之前就在隧道外解析域名；优先使用域名规则或匹配全部流量的规则可避免外部查询。
 - `mtu`：隧道内 IP 包的最大字节数（默认 `1280`）。`h3` 允许 `1280` 到 `1400`，`h2` 允许 `1280` 到 `1500`。在 `h3` 上，QUIC 数据报需要额外两个字节（四分之一流 ID 和 Context ID）。若 QUIC 路径 MTU 发现使数据报容量低于 `mtu`，Shoes 会动态降低内部协议栈 MTU；若容量低于 `1280`，则回退到 HTTP/3 CONNECT 流上的 `DATAGRAM` 胶囊（RFC 9297），直到路径容量恢复。用户空间 IP 协议栈还会响应内部 ICMP Echo 请求，并处理内部 PMTUD（ICMPv4 Fragmentation Needed 和 ICMPv6 Packet Too Big）。
 - `resource_limits`：[与 TUN 相同的字段和约束](/zh-cn/config/tun/#resource-limits-and-device-framing)，但带有有界默认值：`tcp_buffer_size` 为 `131072`（128 KiB）、`tcp_memory_bytes` 为 128 MiB（iOS 上为 32 MiB）、`max_tcp_connections` 为 `256`、`max_udp_sessions` 为 `1024`、`max_udp_destinations` 为 `4096`、`max_udp_destinations_per_session` 为 `64`、`max_udp_queued_bytes` 为 8 MiB。
@@ -119,7 +119,7 @@ MASQUE 客户端和服务端在 Linux、macOS、Windows、Android 和 iOS 上均
 - `cwnd`：仅适用于 HTTP/3（HTTP/2 拒绝此选项）。以外层数据包数量设置初始拥塞窗口（`2` 到 `1024`），省略时使用控制器默认值。
 - `handshake_timeout_secs`：正整数秒（默认 `15`），涵盖端点解析（另设 5 秒上限）、前置代理连接、TLS/QUIC 握手和 CONNECT 建立。在按目标代理模式和 `h3-l4proxy` 模式下，每个 CONNECT 请求都有独立的建立时限。
 - `keepalive_secs`：可选整数秒（默认 `15`），用于 HTTP/3 的 QUIC 保活和 `h2` IP 隧道的 HTTP/2 `PING` 保活。设为 `0` 可禁用保活。
-- `idle_timeout_secs`：可选整数秒。对于 HTTP/3，覆盖 Quinn 的 QUIC 最大空闲超时（`0` 表示禁用）；对于 `h2` IP 隧道，在指定时长内无数据包活动时关闭空闲隧道（`0` 表示禁用）。
+- `idle_timeout_secs`：可选整数秒。对于 HTTP/3，覆盖 Quinn 的 QUIC 最大空闲超时（`0` 表示禁用）；对于 `h2` IP 隧道，在指定时长内无数据包活动时关闭空闲隧道（`0` 表示禁用）。HTTP/2 代理模式不接受 `idle_timeout_secs` 和 `keepalive_secs`。
 - `connection_rotation_secs`：可选正整数秒（拒绝 `0`）。当前 HTTP/3 或 HTTP/2 会话存活达到该时长后，为新流建立新的底层会话；已有流继续在旧会话上运行直至结束。
 - `peer_client_chain`：可选的前置代理链（命名客户端组、内联链或代理池），用于在保持 MASQUE 位于主链首跳的同时经由其他代理连接 MASQUE 端点。HTTP/3 模式要求前置链支持 UDP，HTTP/2 模式要求支持 TCP。使用 `h3` IP 隧道时，前置链必须支持至少 `mtu + 52` 字节的 UDP 载荷。其他 HTTP/3 模式至少需要 `1200` 字节。Shoes 拒绝循环引用，前置链失败时不会回退到直连。使用 `peer_client_chain` 时，请在前置链的首跳设置 `bind_interface`。
 - `bind_interface`（位于客户端配置层级，与 `address` 同级）：在 Linux、macOS、Android 和 Fuchsia 上未配置 `peer_client_chain` 时，可将外层套接字绑定到指定网络接口。请勿选择托管的 TUN 接口。

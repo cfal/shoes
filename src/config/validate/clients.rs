@@ -61,6 +61,7 @@ pub(in crate::config) fn resolve_client_config(
     client_config.validate_quic_key_exchange(true)?;
     crate::quic_client::validate(&client_config, true)?;
     if let ClientProxyConfig::Masque(config) = &mut client_config.protocol {
+        use crate::config::MasqueNetwork;
         use crate::config::composition::invalid;
         if client_config.transport != config.network.transport()
             || client_config.tcp_settings.is_some()
@@ -80,7 +81,13 @@ pub(in crate::config) fn resolve_client_config(
                 "set bind_interface on the MASQUE peer_client_chain instead",
             ));
         }
-        let endpoint = &client_config.address;
+        // Validate the same address families the packet stack and dialer will use.
+        let endpoint = &mut client_config.address;
+        if let Address::Ipv6(ip) = endpoint.address()
+            && let Some(ip) = ip.to_ipv4_mapped()
+        {
+            *endpoint = crate::address::NetLocation::new(Address::Ipv4(ip), endpoint.port());
+        }
         if endpoint.port() == 0
             || match endpoint.address().hostname() {
                 Some(host) => crate::dns::canonical_hostname(host).is_none(),
@@ -123,12 +130,6 @@ pub(in crate::config) fn resolve_client_config(
                 "MASQUE congestion_controller and cwnd require HTTP/3",
             ));
         }
-        if config.network.is_ip_tunnel() {
-            config.connect_uri()?;
-        } else if config.network == crate::config::MasqueNetwork::H3L4Proxy && config.uri.is_some()
-        {
-            return Err(invalid("h3-l4proxy does not use uri"));
-        }
         if config.handshake_timeout_secs == 0 {
             return Err(invalid("MASQUE handshake_timeout_secs must be positive"));
         }
@@ -136,6 +137,36 @@ pub(in crate::config) fn resolve_client_config(
             return Err(invalid("MASQUE cwnd must be between 2 and 1024 packets"));
         }
         if !config.network.is_ip_tunnel() {
+            if !config.protocol_mode.is_unspecified() {
+                return Err(invalid("MASQUE protocol_mode requires an IP tunnel"));
+            }
+            if config.network == MasqueNetwork::H3L4Proxy
+                && (config.uri.is_some()
+                    || config.username.is_some()
+                    || config.bearer_token.is_some()
+                    || config.headers.is_some())
+            {
+                return Err(invalid(
+                    "h3-l4proxy does not use uri, username, password, bearer_token or headers",
+                ));
+            }
+            if config.disable_capsule_context_id.is_some()
+                && !matches!(
+                    config.network,
+                    MasqueNetwork::H2ConnectUdp | MasqueNetwork::H2Proxy
+                )
+            {
+                return Err(invalid(
+                    "MASQUE disable_capsule_context_id requires an IP tunnel, h2-connect-udp or h2-proxy",
+                ));
+            }
+            if config.network.transport() == Transport::Tcp
+                && (config.keepalive_secs.is_some() || config.idle_timeout_secs.is_some())
+            {
+                return Err(invalid(
+                    "MASQUE keepalive_secs and idle_timeout_secs require HTTP/3 or an h2 IP tunnel",
+                ));
+            }
             if config.addresses.is_some()
                 || config.dns.is_some()
                 || config.mtu.is_some()
@@ -146,11 +177,15 @@ pub(in crate::config) fn resolve_client_config(
                 ));
             }
         } else {
+            config.connect_uri()?;
             let limits = crate::config::types::wireguard::device_limits(
                 &config.resource_limits.take().unwrap_or_default(),
             );
             limits.validate()?;
             config.resource_limits = Some(limits);
+            for ip in config.addresses.iter_mut().chain(&mut config.dns).flatten() {
+                *ip = ip.to_canonical();
+            }
             let addresses = config.addresses();
             if let Some(servers) = &config.dns
                 && (servers
@@ -180,7 +215,7 @@ pub(in crate::config) fn resolve_client_config(
                     "MASQUE requires one assigned IPv4 and/or IPv6 address",
                 ));
             }
-            let max_mtu = if config.network == crate::config::MasqueNetwork::H2 {
+            let max_mtu = if config.network == MasqueNetwork::H2 {
                 1500
             } else {
                 1400
@@ -427,19 +462,136 @@ mod masque_client_tests {
     use serde_json::{Value, json};
 
     fn compile(
+        protocol: Value,
+        pems: &HashMap<String, String>,
+    ) -> std::io::Result<ResolvedClientConfig> {
+        compile_at("edge.test:443", protocol, pems)
+    }
+
+    fn compile_at(
+        address: &str,
         mut protocol: Value,
         pems: &HashMap<String, String>,
     ) -> std::io::Result<ResolvedClientConfig> {
         protocol["type"] = json!("masque");
         let source =
-            serde_json::from_value(json!({"address":"edge.test:443", "protocol":protocol}))
-                .unwrap();
+            serde_json::from_value(json!({"address":address, "protocol":protocol})).unwrap();
         crate::config::compiler::compile_client(
             source,
             &Default::default(),
             pems,
             Default::default(),
         )
+    }
+
+    #[test]
+    fn mapped_ipv4_is_validated_and_used_as_ipv4() {
+        let pems = HashMap::new();
+        for ip in ["::ffff:0.0.0.0", "::ffff:224.0.0.1"] {
+            assert!(compile_at(&format!("[{ip}]:443"), json!({}), &pems).is_err());
+            assert!(compile(json!({"addresses":[ip]}), &pems).is_err());
+            assert!(compile(json!({"dns":[ip]}), &pems).is_err());
+        }
+        for fields in [
+            json!({"addresses":["::ffff:127.0.0.1"]}),
+            json!({"addresses":["10.0.0.2","::ffff:10.0.0.3"]}),
+            json!({"addresses":["fd00::2"],"dns":["::ffff:1.1.1.1"]}),
+            json!({"addresses":["::ffff:10.0.0.2"],"dns":["fd00::1"]}),
+        ] {
+            assert!(compile(fields, &pems).is_err());
+        }
+        let resolved = compile_at(
+            "[::ffff:192.0.2.1]:443",
+            json!({"addresses":["::ffff:10.0.0.2","fd00::2"],"dns":["::ffff:1.1.1.1"]}),
+            &pems,
+        )
+        .unwrap();
+        assert_eq!(resolved.address.to_string(), "192.0.2.1:443");
+        let ResolvedClientProxyConfig::Masque(c) = resolved.protocol else {
+            panic!()
+        };
+        assert_eq!(c.sni(), "192.0.2.1");
+        assert_eq!(c.addresses()[0].to_string(), "10.0.0.2");
+        assert_eq!(c.dns.as_ref().unwrap()[0].to_string(), "1.1.1.1");
+        compile(
+            json!({"addresses":["10.0.0.2"],"dns":["::ffff:1.1.1.1"]}),
+            &pems,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_unused_http_fields_on_l4proxy() {
+        for mut fields in [
+            json!({"username":"user","password":"pass"}),
+            json!({"bearer_token":"token"}),
+            json!({"headers":{"x-extra":"test"}}),
+            json!({"uri":"https://edge.test"}),
+        ] {
+            fields["network"] = json!("h3-l4proxy");
+            assert!(
+                compile(fields, &Default::default())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("h3-l4proxy")
+            );
+        }
+    }
+
+    #[test]
+    fn omitted_protocol_mode_stays_omitted_on_round_trip() {
+        let source: ClientConfig = serde_json::from_value(json!({
+            "address":"edge.test:443",
+            "protocol":{"type":"masque","network":"h2-proxy"}
+        }))
+        .unwrap();
+        let serialized = serde_json::to_value(source).unwrap();
+        assert!(serialized["protocol"].get("protocol_mode").is_none());
+        compile(serialized["protocol"].clone(), &Default::default()).unwrap();
+    }
+
+    #[test]
+    fn explicit_settings_must_apply_to_the_network() {
+        for network in [
+            "h2",
+            "h3",
+            "h3-l4proxy",
+            "connect-udp",
+            "h2-connect-udp",
+            "connect-tcp",
+            "h2-connect-tcp",
+            "h3-proxy",
+            "h2-proxy",
+        ] {
+            let accepts = |mut fields: Value| {
+                fields["network"] = json!(network);
+                compile(fields, &Default::default()).is_ok()
+            };
+            assert!(accepts(json!({})), "{network}");
+            let ip = matches!(network, "h2" | "h3");
+            if !ip {
+                assert!(
+                    !accepts(json!({"protocol_mode":"cf-connect-ip"})),
+                    "{network}"
+                );
+            }
+            for fields in [
+                json!({"protocol_mode":"auto"}),
+                json!({"connect_protocol":"connect-ip"}),
+            ] {
+                assert_eq!(accepts(fields), ip, "{network}");
+            }
+            for disabled in [false, true] {
+                assert_eq!(
+                    accepts(json!({"disable_capsule_context_id":disabled})),
+                    ip || matches!(network, "h2-connect-udp" | "h2-proxy"),
+                    "{network}"
+                );
+            }
+            for fields in [json!({"keepalive_secs":0}), json!({"idle_timeout_secs":30})] {
+                assert_eq!(accepts(fields), !network.starts_with("h2-"), "{network}");
+            }
+        }
     }
 
     #[test]

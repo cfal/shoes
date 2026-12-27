@@ -91,7 +91,12 @@ mod leases {
         }
 
         pub fn gateways(&self) -> Vec<IpAddr> {
-            self.pools.iter().map(gateway).collect()
+            // The inbound stack uses /0 routes and any_ip. Extra gateways for the
+            // same family only consume smoltcp's fixed interface address slots.
+            [true, false]
+                .into_iter()
+                .filter_map(|ipv4| self.pools.iter().find(|p| p.is_ipv4() == ipv4).map(gateway))
+                .collect()
         }
 
         pub fn lease(self: &Arc<Self>) -> Option<IpLease> {
