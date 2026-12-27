@@ -82,18 +82,45 @@ async fn exchange(client: &Connector, authority: &str) {
     assert_eq!(response, authority.as_bytes());
 }
 
+async fn setup() -> (Connector, quinn::Endpoint) {
+    let (server, key) = transport::tests::server();
+    let (mut client, _) = http2_tests::setup(true).await;
+    let endpoint = server.local_addr().unwrap();
+    client.endpoint = NetLocation::from_ip_addr(endpoint.ip(), endpoint.port());
+    client.config.network = MasqueNetwork::H3L4Proxy;
+    client.config.sni = None;
+    client.config.addresses = None;
+    client.config.mtu = None;
+    client.config.peer_public_key = key;
+    (client, server)
+}
+
+#[tokio::test]
+async fn session_wait_does_not_spend_l4_connect_timeout() {
+    let (client, server) = setup().await;
+    let session = client.session.lock().await;
+    let dial = exchange(&client, "192.0.2.1:443");
+    tokio::pin!(dial);
+    // Model a cold session queued behind another handshake without delaying QUIC I/O.
+    tokio::time::pause();
+    tokio::select! {
+        biased;
+        () = &mut dial => panic!("connected while session was locked"),
+        () = tokio::time::advance(client.setup_timeout() * 2) => {}
+    }
+    tokio::time::resume();
+    drop(session);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(dial, requests(&server, 1));
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn shared_connect_rejection_half_close_and_reconnect() {
     tokio::time::timeout(Duration::from_secs(8), async {
-        let (server, key) = transport::tests::server();
-        let (mut client, _) = http2_tests::setup(true).await;
-        let endpoint = server.local_addr().unwrap();
-        client.endpoint = NetLocation::from_ip_addr(endpoint.ip(), endpoint.port());
-        client.config.network = MasqueNetwork::H3L4Proxy;
-        client.config.sni = None;
-        client.config.addresses = None;
-        client.config.mtu = None;
-        client.config.peer_public_key = key;
+        let (client, server) = setup().await;
         let target = NetLocation::from_str("example.test:443", None)
             .unwrap()
             .into();

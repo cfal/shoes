@@ -5,11 +5,13 @@ mod carrier_tests;
 mod dns;
 #[cfg(test)]
 mod framing_tests;
-mod h3;
+pub(crate) mod h3;
 mod http2;
 mod l4;
 #[cfg(test)]
 mod l4_tests;
+#[cfg(test)]
+mod proxy_target_tests;
 mod stack;
 mod tcp_proxy;
 #[cfg(test)]
@@ -38,7 +40,7 @@ use tokio::{
 use crate::{
     address::{NetLocation, ResolvedLocation},
     async_stream::{AsyncMessageStream, AsyncStream},
-    client_proxy_chain::ClientProxyChain,
+    client_proxy_chain::{ClientProxyChain, local_target},
     config::{GlobalLimits, MasqueNetwork, Transport},
     resolver::{Resolver, resolve_addresses},
     tcp::socket_connector::SocketConnector,
@@ -634,12 +636,11 @@ impl Connector {
         &self,
         dial: impl Fn(Arc<ProxyClient>) -> F,
     ) -> io::Result<T> {
-        let deadline = Instant::now() + self.setup_timeout();
         let (client, cached) = self.proxy_client().await?;
-        match tokio::time::timeout_at(deadline, dial(client.clone())).await? {
+        match timeout(self.setup_timeout(), dial(client.clone())).await? {
             Err(_) if cached && client.closed() => {
                 let (next, _) = self.proxy_client().await?;
-                tokio::time::timeout_at(deadline, dial(next)).await?
+                timeout(self.setup_timeout(), dial(next)).await?
             }
             result => result,
         }
@@ -768,8 +769,10 @@ impl SocketConnector for Connector {
             };
             // Release the session lock before opening a stream. A slow CONNECT
             // must not delay other destinations on this connection.
-            let deadline = Instant::now() + self.setup_timeout();
             let (mut client, mut cached) = self.l4_client().await?;
+            // Address fallback shares one CONNECT budget per session. Only a
+            // stale cached session can trigger a single reconnect.
+            let mut deadline = Instant::now() + self.setup_timeout();
             let mut last = io::Error::other("no MASQUE destination");
             for addr in addresses {
                 loop {
@@ -783,6 +786,7 @@ impl SocketConnector for Connector {
                         Err(_) if cached && client.closed() => {
                             // Recheck under the lock in case another flow already replaced it.
                             (client, _) = self.l4_client().await?;
+                            deadline = Instant::now() + self.setup_timeout();
                             cached = false;
                         }
                         Err(err) => {
@@ -804,6 +808,9 @@ impl SocketConnector for Connector {
             ));
         }
         if !self.config.network.is_ip_tunnel() {
+            // This may also be the next proxy in a chain. Only public names
+            // can be delegated to the MASQUE peer.
+            let target = local_target(target.clone(), resolver).await?;
             let target = target.location();
             return self
                 .proxy_connect(|client| async move { client.connect_tcp(target).await })
@@ -833,6 +840,7 @@ impl SocketConnector for Connector {
             ));
         }
         if !self.config.network.is_ip_tunnel() {
+            let target = local_target(target, resolver).await?;
             let target = target.location();
             return self
                 .proxy_connect(|client| async move { client.connect_udp(target).await })
