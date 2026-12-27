@@ -88,6 +88,16 @@ trait Response {
     async fn respond(self, status: StatusCode, extended: bool) -> io::Result<Option<Self::Stream>>;
 }
 
+// Windows IPv6-only sockets cannot dial IPv4-mapped destinations.
+fn normalize_target(location: NetLocation) -> NetLocation {
+    if let Address::Ipv6(ip) = location.address()
+        && let Some(v4) = ip.to_ipv4_mapped()
+    {
+        return NetLocation::new(Address::Ipv4(v4), location.port());
+    }
+    location
+}
+
 fn path_target(path: &str, prefix: &str) -> Option<NetLocation> {
     let (host, port) = path
         .strip_prefix(prefix)?
@@ -111,7 +121,7 @@ fn path_target(path: &str, prefix: &str) -> Option<NetLocation> {
     if host.contains([':', '[', ']']) && !address.is_ipv6() {
         return None;
     }
-    Some(NetLocation::new(address, port))
+    Some(normalize_target(NetLocation::new(address, port)))
 }
 
 impl Service {
@@ -161,7 +171,7 @@ impl Service {
                 if target.port() == 0 {
                     return Err(bad);
                 }
-                Ok(Target::Tcp(target))
+                Ok(Target::Tcp(normalize_target(target)))
             }
             Some("connect-tcp") if config.connect_tcp => {
                 path_target(path, config.tcp_path_prefix.as_deref().unwrap())

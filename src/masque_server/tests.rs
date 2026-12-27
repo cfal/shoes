@@ -628,6 +628,11 @@ async fn h3_rejects_disabled_modes_and_malformed_targets() {
 
 #[test]
 fn ipv6_uri_template_literals() {
+    assert_eq!(
+        path_target("/tcp/%5B%3A%3Affff%3A127.0.0.1%5D/443/", "/tcp/"),
+        Some(NetLocation::from_ip_addr("127.0.0.1".parse().unwrap(), 443))
+    );
+
     for literal in ["%5B::1%5D", "::1", "%3A%3A1"] {
         let path = format!("/tcp/{literal}/443/");
         assert_eq!(
