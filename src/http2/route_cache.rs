@@ -72,7 +72,7 @@ impl RouteCache {
     }
 
     /// Returns the route's session, or else the attempt to connect one. A full session counts
-    /// only for a request that waits for a place.
+    /// only for a request that waits for a place while no replacement is on its way.
     fn checkout(&self, dialer: &Arc<dyn CarrierDialer>, waits: bool) -> Checkout {
         let mut routes = self.routes.lock();
         // Dropped after the lock.
@@ -98,7 +98,7 @@ impl RouteCache {
         };
         let session = route
             .usable_session()
-            .filter(|session| waits || session.has_room());
+            .filter(|session| session.has_room() || waits && route.live_dial().is_none());
         let checkout = if let Some(session) = session {
             Checkout::Session(session.clone())
         } else if let Some(dial) = route.live_dial() {

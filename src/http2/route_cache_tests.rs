@@ -418,15 +418,30 @@ async fn waiting_request_opens_another_connection_when_no_place_becomes_free() {
     let cache = RouteCache::new(None, true);
     let (stream, _server) = marker_carrier(1, b'A');
     let (mut first, _) = open_marked(&cache, transport(1, Some(stream))).await;
-    let (stream, _server) = marker_carrier(2, b'B');
-    let mut waiting = Box::pin(open_marked(&cache, transport(1, Some(stream))));
-    tokio::select! {
-        _ = &mut waiting => panic!("did not wait for a place"),
-        _ = tokio::time::sleep(STREAM_PATIENCE - Duration::from_millis(1)) => {}
+    let gate = Notify::new();
+    let (stream, _server) = marker_carrier(3, b'B');
+    let replacement = transport(1, Some(stream)).wrap(|stream| async {
+        gate.notified().await;
+        Ok(stream)
+    });
+    let started = tokio::time::Instant::now();
+    let mut waiting = Box::pin(open_marked(&cache, replacement));
+    for (seconds, dials) in [(4, false), (5, true)] {
+        tokio::select! {
+            _ = &mut waiting => panic!("opened without a place"),
+            _ = tokio::time::sleep_until(started + Duration::from_secs(seconds)) => {}
+        }
+        assert!(futures::poll!(&mut waiting).is_pending());
+        assert_eq!(cache.routes.lock()[0].live_dial().is_some(), dials);
     }
-    assert_eq!(waiting.await.1, b'B');
-    // The next request finds the new connection, and the old tunnel still works.
-    assert_eq!(open_marked(&cache, transport(1, None)).await.1, b'B');
+    // Another request joins the dial instead of waiting for the full connection.
+    let mut joining = Box::pin(open_marked(&cache, transport(1, None)));
+    assert!(futures::poll!(&mut joining).is_pending());
+    gate.notify_one();
+    let (waiting, joining) = tokio::join!(waiting, joining);
+    assert_eq!((waiting.1, joining.1), (b'B', b'B'));
+    assert_eq!(started.elapsed().as_secs(), 5);
+    // The old tunnel still works.
     first.write_all(b"echo").await.unwrap();
     first.shutdown().await.unwrap();
     let mut echo = Vec::new();
