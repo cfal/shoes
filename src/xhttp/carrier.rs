@@ -289,7 +289,7 @@ impl Carrier {
         }))
     }
 
-    /// Lets a rotated connection serve on, because its replacement failed.
+    /// Lets a rotated connection serve on without dialing another replacement.
     pub fn keep_for(&self, duration: Duration) {
         *self.rotation.kept_until.lock() = tokio::time::Instant::now() + duration;
     }

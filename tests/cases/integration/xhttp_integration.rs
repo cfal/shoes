@@ -217,7 +217,7 @@ async fn shoes_client_rotates_h2_connections_against_xray() -> fixture::Result {
             |client| {
                 fixture::shoes_xhttp(client)["pool"] = json!({
                     "max_connections":1,
-                    "rotate_after_requests":1,
+                    "rotate_after_requests":2,
                     "rotate_after_secs":-1,
                     "rotate_after_sessions":-1,
                 });
@@ -225,11 +225,11 @@ async fn shoes_client_rotates_h2_connections_against_xray() -> fixture::Result {
         )
         .await?;
     tokio::time::timeout(HANG_LIMIT, async {
-        for session in 0..3 {
+        for (session, connections) in (0..3).zip([1, 1, 2]) {
             let stream = exchange(pair.socks, target, session).await?;
             drop(stream);
+            assert_eq!(pair.xhttp_connections(), Some(connections));
         }
-        assert_eq!(pair.xhttp_connections(), Some(3));
         Ok::<_, std::io::Error>(())
     })
     .await??;

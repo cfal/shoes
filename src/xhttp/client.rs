@@ -31,7 +31,7 @@ use crate::{
     tcp::carrier_dialer::{CarrierDialer, RouteKey},
 };
 
-/// Pause between failed attempts to replace a rotated connection that still works.
+/// Pause between attempts to replace a rotated connection that still works.
 const REPLACE_RETRY: Duration = Duration::from_secs(30);
 /// The old connection still works, so a slow H1 redial must not hold the upload.
 const H1_REDIAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -81,11 +81,15 @@ impl Slot {
     }
 
     fn retain(&self, idle: Duration) -> bool {
-        let carrier = self.carrier.get();
+        // Read before the carrier, which is set before the dial gives up its place.
+        let active = self.active() != 0;
+        let Some(carrier) = self.carrier.get() else {
+            return active;
+        };
         self.sessions_left.load(Ordering::Relaxed) != 0
-            && !carrier.is_some_and(|carrier| carrier.rotated())
-            && (self.active() != 0
-                || carrier.is_some_and(|carrier| !carrier.closed())
+            && !carrier.rotated()
+            && (active
+                || !carrier.closed()
                     && (self.last_used.lock().elapsed() < idle
                         || self.replaces.strong_count() != 0))
     }
@@ -487,9 +491,9 @@ impl Client {
                     assert!(slot.carrier.set(carrier).is_ok());
                     Ok::<_, io::Error>(())
                 };
-                if dialed.await.is_err()
-                    && let Some(carrier) = rotated.carrier.get()
-                {
+                let _ = dialed.await;
+                // Also after a success, because an H3 connection can come without a free stream.
+                if let Some(carrier) = rotated.carrier.get() {
                     carrier.keep_for(REPLACE_RETRY);
                 }
             });
@@ -1344,6 +1348,7 @@ mod tests {
     /// A complete request. Dropping it sends an empty response.
     struct Received {
         connection: usize,
+        path: String,
         body: bytes::Bytes,
         reply: tokio::sync::oneshot::Sender<&'static [u8]>,
     }
@@ -1387,10 +1392,12 @@ mod tests {
                 hyper::service::service_fn(move |request: http::Request<hyper::body::Incoming>| {
                     let received = received.clone();
                     async move {
+                        let path = request.uri().path().rsplit('/').next().unwrap().to_owned();
                         let body = request.into_body().collect().await?.to_bytes();
                         let (reply, response) = tokio::sync::oneshot::channel();
                         let _ = received.send(Received {
                             connection,
+                            path,
                             body,
                             reply,
                         });
@@ -1459,14 +1466,18 @@ mod tests {
 
     /// Sends one byte and returns its POST, which stays unanswered until it is dropped.
     async fn post(stream: &mut Stream, requests: &mut Requests) -> Received {
+        post_byte(stream, requests, b'x').await
+    }
+
+    async fn post_byte(stream: &mut Stream, requests: &mut Requests, byte: u8) -> Received {
         let request = async {
-            stream.write_all(b"x").await.unwrap();
+            stream.write_all(&[byte]).await.unwrap();
             stream.flush().await.unwrap();
             requests.recv().await.unwrap()
         };
         let request = tokio::time::timeout(Duration::from_secs(20), request).await;
         let request = request.expect("the POST was not sent");
-        assert_eq!(request.body, b"x".as_slice());
+        assert_eq!(request.body, [byte].as_slice());
         request
     }
 
@@ -1484,6 +1495,44 @@ mod tests {
         slots.iter().any(|slot| slot.carrier.get().is_some())
     }
 
+    #[tokio::test]
+    async fn pending_dials_keep_their_connection_places() {
+        uploader_case(async {
+            let (first, _requests) = peer(XhttpVersion::H2);
+            let (mut second, _) = peer(XhttpVersion::H2);
+            let (mut third, _) = peer(XhttpVersion::H2);
+            Arc::get_mut(&mut second).unwrap().route = RouteKey(vec![2]);
+            Arc::get_mut(&mut third).unwrap().route = RouteKey(vec![3]);
+            second.dial.send_replace(Dial::Hang);
+            third.dial.send_replace(Dial::Hang);
+            let client = rotation_client(
+                XhttpVersion::H2,
+                XhttpMode::StreamOne,
+                250,
+                json!({"rotate_after_sessions":1}),
+            );
+            let _stream = client.open(first.clone()).await.unwrap();
+            let opening = {
+                let client = client.clone();
+                let second = second.clone();
+                tokio::spawn(async move { client.open(second).await })
+            };
+            until(|| second.dials.load(Ordering::Relaxed) == 1).await;
+            let result = tokio::select! {
+                result = client.open(third.clone()) => result,
+                _ = until(|| third.dials.load(Ordering::Relaxed) != 0) => {
+                    panic!("a pending dial lost its pool place")
+                }
+            };
+            assert!(result.is_err());
+            assert_eq!(second.dials.load(Ordering::Relaxed), 1);
+            assert_eq!(third.dials.load(Ordering::Relaxed), 0);
+            opening.abort();
+            let _ = opening.await;
+        })
+        .await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn new_sessions_avoid_rotated_connections() {
         for (mode, limit, value) in [
@@ -1495,12 +1544,15 @@ mod tests {
             let (peer, requests) = peer(XhttpVersion::H2);
             drop(requests);
             let client = rotation_client(XhttpVersion::H2, mode, 250, json!({limit:value}));
-            for dials in [1, 1, 2, 2, 3] {
+            for (index, dials) in [1, 1, 2, 2, 3].into_iter().enumerate() {
                 let mut stream = client.open(peer.clone()).await.unwrap();
                 stream.write_all(b"abc").await.unwrap();
                 stream.shutdown().await.unwrap();
                 stream.read_to_end(&mut Vec::new()).await.unwrap();
                 tokio::time::sleep(Duration::from_secs(3)).await;
+                if limit == "rotate_after_secs" && index % 2 == 1 {
+                    until(|| client.slots.lock().is_empty()).await;
+                }
                 assert_eq!(peer.dials.load(Ordering::Relaxed), dials, "{limit}");
             }
         }
@@ -1607,8 +1659,9 @@ mod tests {
         );
         let mut stream = client.open(peer.clone()).await.unwrap();
         let _download = requests.recv().await.unwrap();
-        for connection in [0, 0, 1, 1, 1, 2, 2, 2, 3] {
-            let request = post(&mut stream, &mut requests).await;
+        for (sequence, connection) in [0, 0, 1, 1, 1, 2, 2, 2, 3].into_iter().enumerate() {
+            let request = post_byte(&mut stream, &mut requests, sequence as u8).await;
+            assert_eq!(request.path, sequence.to_string());
             assert_eq!(request.connection, connection);
             drop(request);
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1681,8 +1734,9 @@ mod tests {
             let mut stream = client.open(peer.clone()).await.unwrap();
             assert_eq!(requests.recv().await.unwrap().connection, 0);
             peer.dial.send_replace(dial);
-            for connection in connections {
-                let request = post(&mut stream, &mut requests).await;
+            for (sequence, connection) in connections.into_iter().enumerate() {
+                let request = post_byte(&mut stream, &mut requests, sequence as u8).await;
+                assert_eq!(request.path, sequence.to_string());
                 assert_eq!(request.connection, connection);
                 drop(request);
                 tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1975,6 +2029,7 @@ mod tests {
             parking_lot::Mutex<std::collections::VecDeque<crate::tcp::carrier_dialer::QuicCarrier>>,
         key: RouteKey,
         opens: std::sync::atomic::AtomicUsize,
+        hang_from: usize,
     }
     impl std::fmt::Debug for QuicDialer {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1990,14 +2045,54 @@ mod tests {
             unreachable!()
         }
         async fn open_quic(&self) -> io::Result<crate::tcp::carrier_dialer::QuicCarrier> {
-            self.opens
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dial = self
+                .opens
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            if dial >= self.hang_from {
+                std::future::pending::<()>().await;
+            }
             Ok(self
                 .carriers
                 .lock()
                 .pop_front()
                 .expect("unexpected additional dial"))
         }
+    }
+
+    type H3Requests = tokio::sync::mpsc::UnboundedReceiver<(usize, String, Vec<u8>)>;
+
+    fn h3_peers(servers: impl IntoIterator<Item = quinn::Connection>) -> (Tasks, H3Requests) {
+        let tasks = Tasks::new();
+        let (seen, received) = tokio::sync::mpsc::unbounded_channel();
+        for (index, server) in servers.into_iter().enumerate() {
+            let seen = seen.clone();
+            tasks.spawn(async move {
+                let mut driver: h3::server::Connection<_, bytes::Bytes> = h3::server::builder()
+                    .build(h3_quinn::Connection::new(server))
+                    .await
+                    .unwrap();
+                while let Ok(Some(resolver)) = driver.accept().await {
+                    // A dropped reservation or raw credit probe is an empty stream.
+                    let Ok((request, mut stream)) = resolver.resolve_request().await else {
+                        continue;
+                    };
+                    let mut body = Vec::new();
+                    while let Some(mut data) = stream.recv_data().await.unwrap() {
+                        use bytes::Buf;
+                        while data.has_remaining() {
+                            body.extend_from_slice(data.chunk());
+                            let len = data.chunk().len();
+                            data.advance(len);
+                        }
+                    }
+                    stream.send_response(http::Response::new(())).await.unwrap();
+                    stream.finish().await.unwrap();
+                    let _ = seen.send((index, request.uri().path().to_owned(), body));
+                }
+            });
+        }
+        (tasks, received)
     }
 
     #[tokio::test]
@@ -2034,6 +2129,7 @@ mod tests {
                 carriers: parking_lot::Mutex::new([outgoing].into()),
                 key: RouteKey(vec![1]),
                 opens: std::sync::atomic::AtomicUsize::new(0),
+                hang_from: usize::MAX,
             });
             let initialized = client.lease(&Route::new(dialer.clone()), true).await;
             if exhausted {
@@ -2098,6 +2194,7 @@ mod tests {
                 carriers: parking_lot::Mutex::new(carriers),
                 key: RouteKey(vec![1]),
                 opens: std::sync::atomic::AtomicUsize::new(0),
+                hang_from: usize::MAX,
             });
             let config = crate::config::test_support::from_json(json!({
                 "sc_max_each_post_bytes":1,"sc_min_posts_interval_ms":1,
@@ -2154,6 +2251,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn h3_replacement_without_a_stream_keeps_old_connection() {
+        tokio::time::timeout(HANG_LIMIT, async {
+            let (old, old_server, _old_endpoint) =
+                super::super::lifecycle_tests::quic_pair(10).await;
+            let (new, new_server, _new_endpoint) =
+                super::super::lifecycle_tests::quic_pair(2).await;
+            let replacement = new.connection.clone();
+            let occupied = [
+                replacement.open_bi().await.unwrap(),
+                replacement.open_bi().await.unwrap(),
+            ];
+            let (_peer, mut received) = h3_peers([old_server, new_server]);
+            let dialer = Arc::new(QuicDialer {
+                carriers: parking_lot::Mutex::new([old, new].into()),
+                key: RouteKey(vec![1]),
+                opens: AtomicUsize::new(0),
+                hang_from: 3,
+            });
+            let client = rotation_client(
+                XhttpVersion::H3,
+                XhttpMode::PacketUp,
+                250,
+                json!({"rotate_after_secs":5}),
+            );
+            let route = Route::new(dialer.clone());
+            let mut lane = client.lease(&route, false).await.unwrap();
+            lane.reservation.take();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::time::resume();
+            let memory = Memory::new(client.memory.clone(), None);
+            let (mut writer, reader) = pipe(memory.clone());
+            let tasks = Tasks::new();
+            let upload = client.packets(lane, route, reader, "session", memory, &tasks);
+            let application = async {
+                for (sequence, byte) in b"abc".iter().enumerate() {
+                    writer.write_all(&[*byte]).await.unwrap();
+                    assert_eq!(
+                        received.recv().await.unwrap(),
+                        (0, format!("/session/{sequence}"), vec![*byte])
+                    );
+                    if sequence == 0 {
+                        until(|| replaced(&client)).await;
+                    }
+                }
+                assert_eq!(dialer.opens.load(Ordering::Relaxed), 2);
+                drop(occupied);
+                // Two credits return; this probe consumes one, leaving one for the POST.
+                drop(replacement.open_bi().await.unwrap());
+                writer.write_all(b"d").await.unwrap();
+                assert_eq!(
+                    received.recv().await.unwrap(),
+                    (1, "/session/3".into(), b"d".to_vec())
+                );
+                writer.shutdown().await.unwrap();
+            };
+            let (result, ()) = tokio::join!(upload, application);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn h3_rotated_upload_waits_for_a_stream_or_a_replacement() {
         for replaced in [false, true] {
             tokio::time::timeout(HANG_LIMIT, async {
@@ -2161,29 +2322,12 @@ mod tests {
                     super::super::lifecycle_tests::quic_pair(1).await;
                 let (new, new_server, _new_endpoint) =
                     super::super::lifecycle_tests::quic_pair(1).await;
-                let peer = Tasks::new();
-                for server in [old_server, new_server] {
-                    peer.spawn(async move {
-                        let mut driver: h3::server::Connection<_, bytes::Bytes> =
-                            h3::server::builder()
-                                .build(h3_quinn::Connection::new(server))
-                                .await
-                                .unwrap();
-                        while let Ok(Some(resolver)) = driver.accept().await {
-                            // A dropped reservation is an empty stream.
-                            let Ok((_, mut stream)) = resolver.resolve_request().await else {
-                                continue;
-                            };
-                            while stream.recv_data().await.unwrap().is_some() {}
-                            stream.send_response(http::Response::new(())).await.unwrap();
-                            stream.finish().await.unwrap();
-                        }
-                    });
-                }
+                let (_peer, mut received) = h3_peers([old_server, new_server]);
                 let dialer = Arc::new(QuicDialer {
                     carriers: parking_lot::Mutex::new([old, new].into()),
                     key: RouteKey(vec![1]),
                     opens: AtomicUsize::new(0),
+                    hang_from: if replaced { usize::MAX } else { 2 },
                 });
                 let client = rotation_client(
                     XhttpVersion::H3,
@@ -2197,15 +2341,13 @@ mod tests {
                 tokio::time::pause();
                 tokio::time::advance(Duration::from_secs(5)).await;
                 tokio::time::resume();
-                // As if another session were dialing, so that no replacement comes.
-                let gate = client.route_gate(&dialer.key);
-                let _dialing = (!replaced).then(|| gate.try_lock().unwrap());
                 let memory = Memory::new(client.memory.clone(), None);
                 let (mut writer, reader) = pipe(memory.clone());
                 let tasks = Tasks::new();
                 let upload = client.packets(lane, route, reader, "session", memory, &tasks);
                 let application = async {
                     writer.write_all(b"a").await.unwrap();
+                    until(|| dialer.opens.load(Ordering::Relaxed) == 2).await;
                     if !replaced {
                         only_stream.take();
                     }
@@ -2213,8 +2355,15 @@ mod tests {
                 };
                 let (result, ()) = tokio::join!(upload, application);
                 result.unwrap();
-                let dials = dialer.opens.load(Ordering::Relaxed);
-                assert_eq!(dials, if replaced { 2 } else { 1 });
+                assert_eq!(
+                    received.recv().await.unwrap(),
+                    (
+                        if replaced { 1 } else { 0 },
+                        "/session/0".into(),
+                        b"a".to_vec()
+                    )
+                );
+                assert_eq!(dialer.opens.load(Ordering::Relaxed), 2);
             })
             .await
             .unwrap();
