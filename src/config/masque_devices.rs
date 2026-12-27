@@ -141,14 +141,14 @@ fn canonicalize_masque_settings(
         NoneOrSome::Some(normalized)
     };
 
-    if let Some(headers) = config.headers.take() {
-        if !headers.is_empty() {
-            let normalized = headers
-                .into_iter()
-                .map(|(name, value)| (name.to_ascii_lowercase(), value))
-                .collect();
-            config.headers = Some(normalized);
-        }
+    if let Some(headers) = config.headers.take()
+        && !headers.is_empty()
+    {
+        let normalized = headers
+            .into_iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value))
+            .collect();
+        config.headers = Some(normalized);
     }
 
     if let Some(mut addresses) = config.addresses.take() {
@@ -486,8 +486,18 @@ mod tests {
             validated.masque_endpoints[1].settings.username.as_deref(),
             Some("outer")
         );
-        assert!(validated.masque_endpoints[0].settings.peer_client_chain.is_none());
-        assert!(validated.masque_endpoints[1].settings.peer_client_chain.is_some());
+        assert!(
+            validated.masque_endpoints[0]
+                .settings
+                .peer_client_chain
+                .is_none()
+        );
+        assert!(
+            validated.masque_endpoints[1]
+                .settings
+                .peer_client_chain
+                .is_some()
+        );
     }
 
     #[test]

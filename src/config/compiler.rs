@@ -43,7 +43,6 @@ impl DraftClient {
         }
     }
 
-    #[cfg(unix)]
     pub(super) fn resolved_mut(&mut self) -> &mut ResolvedClientConfig {
         match self {
             Self::Ready(client) => client,

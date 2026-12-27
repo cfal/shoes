@@ -299,11 +299,10 @@ impl DataStream {
                     let length = number(&mut recv).await?.ok_or_else(invalid)?;
                     if kind == 0 {
                         remaining = length;
-                    } else if matches!(kind, 1 | 3..=5 | 7 | 13) {
-                        return Err(invalid());
-                    } else if tokio::io::copy(&mut (&mut recv).take(length), &mut tokio::io::sink())
-                        .await?
-                        != length
+                    } else if matches!(kind, 1 | 3..=5 | 7 | 13)
+                        || tokio::io::copy(&mut (&mut recv).take(length), &mut tokio::io::sink())
+                            .await?
+                            != length
                     {
                         return Err(invalid());
                     }

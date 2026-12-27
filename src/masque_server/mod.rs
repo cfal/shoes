@@ -21,9 +21,8 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use crate::{
     address::{Address, NetLocation},
     async_stream::AsyncMessageStream,
-    client_proxy_selector::{ClientProxySelector, ConnectDecision},
+    client_proxy_selector::ClientProxySelector,
     config::MasqueServerConfig,
-    control::flows::FlowInfo,
     resolver::Resolver,
     tcp::ingress::PreparedTcp,
     util::timeout_stream_setup,
@@ -265,35 +264,26 @@ impl Service {
                 Ok(())
             }
             Target::Udp(target) => {
-                let upstream = timeout_stream_setup(async {
-                    match self
-                        .selector
-                        .judge(target.clone().into(), &self.resolver)
-                        .await?
-                    {
-                        ConnectDecision::Block => Ok(None),
-                        ConnectDecision::Allow {
-                            chain_group,
-                            remote_location,
-                        } => chain_group
-                            .connect_udp_with_info(
-                                &self.resolver,
-                                remote_location,
-                                FlowInfo {
-                                    source: request.peer,
-                                    inbound_type: self.selector.inbound_type(),
-                                    original: Some(target),
-                                    ..Default::default()
-                                },
-                            )
+                let prepared = match self.selector.prepare(target.into()) {
+                    Ok(prepared) => prepared,
+                    Err(_) => {
+                        return response
+                            .respond(StatusCode::BAD_GATEWAY, false)
                             .await
-                            .map(Some),
+                            .map(drop);
                     }
-                })
-                .await;
-                let udp = match upstream {
-                    Ok(Some(udp)) => udp,
-                    Ok(None) => {
+                };
+                let udp = match timeout_stream_setup(crate::routing::ingress::connect_prepared_udp(
+                    &self.selector,
+                    prepared,
+                    &self.resolver,
+                    false,
+                    request.peer,
+                ))
+                .await
+                {
+                    Ok(setup) => setup.stream,
+                    Err(error) if crate::routing::ingress::is_policy_block(&error) => {
                         return response
                             .respond(StatusCode::FORBIDDEN, false)
                             .await

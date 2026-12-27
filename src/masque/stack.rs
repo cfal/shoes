@@ -268,6 +268,7 @@ pub(super) fn start_with_limits(
     limits: TunResourceLimits,
 ) -> io::Result<Stack> {
     let mtu = u16::try_from(mtu).map_err(|_| io::Error::other("invalid MASQUE MTU"))?;
+    #[cfg_attr(not(test), allow(clippy::infallible_destructuring_match))]
     let channel = match tunnel {
         Tunnel::Connect(channel) => channel,
         #[cfg(test)]

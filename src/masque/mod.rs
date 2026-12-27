@@ -267,7 +267,7 @@ fn attach_connector_to_client(
 }
 
 impl Prepared {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "ffi")), allow(dead_code))]
     pub(crate) fn new(
         validated: &mut crate::config::ValidatedConfigs,
         previous: Option<&Self>,
@@ -383,7 +383,8 @@ impl Prepared {
             });
         }
 
-        validated.visit_clients(&mut |client| attach_connector_to_client(client, &connectors, true))?;
+        validated
+            .visit_clients(&mut |client| attach_connector_to_client(client, &connectors, true))?;
         if let Some(catalog) = &mut validated.catalog {
             for node in catalog.nodes.values_mut() {
                 if let crate::control::catalog::CatalogNode::Leaf(client) = node {
@@ -853,7 +854,9 @@ mod http2_tests;
 #[cfg(test)]
 mod prepared_tests {
     use super::*;
-    use crate::config::{Config, ResolvedClientProxyConfig, ValidatedConfigs, create_server_configs};
+    use crate::config::{
+        Config, ResolvedClientProxyConfig, ValidatedConfigs, create_server_configs,
+    };
     use serde_json::{Value, json};
 
     fn compile(configs: Value) -> ValidatedConfigs {
@@ -968,10 +971,16 @@ mod prepared_tests {
         let variants = [
             masque_client(json!({"network": "h3-proxy", "username": "alice", "password": "pw"})),
             masque_client(json!({"network": "h2-proxy", "username": "alice", "password": "pw"})),
-            masque_client(json!({"network": "h3-proxy", "uri": "https://edge.example/", "username": "alice", "password": "pw"})),
+            masque_client(
+                json!({"network": "h3-proxy", "uri": "https://edge.example/", "username": "alice", "password": "pw"}),
+            ),
             masque_client(json!({"network": "h3-proxy", "username": "bob", "password": "pw"})),
-            masque_client(json!({"network": "h3-proxy", "username": "alice", "password": "pw", "headers": {"x-tag": "v2"}})),
-            masque_client(json!({"network": "h3-proxy", "username": "alice", "password": "pw", "cwnd": 32})),
+            masque_client(
+                json!({"network": "h3-proxy", "username": "alice", "password": "pw", "headers": {"x-tag": "v2"}}),
+            ),
+            masque_client(
+                json!({"network": "h3-proxy", "username": "alice", "password": "pw", "cwnd": 32}),
+            ),
         ];
         let rules: Vec<Value> = variants
             .into_iter()
@@ -1017,26 +1026,27 @@ mod prepared_tests {
             "cwnd": 32,
             "congestion_controller": "cubic",
         });
-        let make_config = |protocol: Value, extra_limit: Option<Value>, extra_rule: Option<Value>| {
-            let mut rules = vec![json!({
-                "masks": "a.example",
-                "action": "allow",
-                "client_chain": masque_client(protocol),
-            })];
-            if let Some(extra) = extra_rule {
-                rules.push(extra);
-            }
-            let mut entries = Vec::new();
-            if let Some(limits) = extra_limit {
-                entries.push(json!({"global_settings": limits}));
-            }
-            entries.push(json!({
-                "address": "127.0.0.1:0",
-                "protocol": {"type": "socks"},
-                "rules": rules,
-            }));
-            Value::Array(entries)
-        };
+        let make_config =
+            |protocol: Value, extra_limit: Option<Value>, extra_rule: Option<Value>| {
+                let mut rules = vec![json!({
+                    "masks": "a.example",
+                    "action": "allow",
+                    "client_chain": masque_client(protocol),
+                })];
+                if let Some(extra) = extra_rule {
+                    rules.push(extra);
+                }
+                let mut entries = Vec::new();
+                if let Some(limits) = extra_limit {
+                    entries.push(json!({"global_settings": limits}));
+                }
+                entries.push(json!({
+                    "address": "127.0.0.1:0",
+                    "protocol": {"type": "socks"},
+                    "rules": rules,
+                }));
+                Value::Array(entries)
+            };
 
         let mut v1 = compile(make_config(base_protocol.clone(), None, None));
         let p1 = Prepared::new(&mut v1, None).unwrap();
@@ -1236,7 +1246,9 @@ mod prepared_tests {
         }]));
 
         let masque = Prepared::new(&mut validated, None).unwrap();
-        let _wireguard = crate::wireguard::Prepared::new(&mut validated).await.unwrap();
+        let _wireguard = crate::wireguard::Prepared::new(&mut validated)
+            .await
+            .unwrap();
         masque.finalize_carriers(&validated).unwrap();
 
         // Both the standalone rule and WireGuard's peer_client_chain must share the same MASQUE connector.
