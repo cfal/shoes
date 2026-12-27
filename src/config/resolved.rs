@@ -77,6 +77,35 @@ pub type ResolvedWebsocketClientConfig = client::WebsocketClientRecord<ResolvedC
 pub type ResolvedXhttpClientConfig = xhttp::XhttpClientRecord<ResolvedClientProxyConfig>;
 pub type ResolvedXhttpServerConfig = xhttp::XhttpServerRecord<ResolvedServerProxyConfig>;
 #[derive(Debug, Clone, Serialize)]
+pub struct ResolvedMasqueClientConfig {
+    #[serde(flatten)]
+    pub(crate) settings: client::MasqueClientConfig<ResolvedClientChain>,
+    #[serde(skip)]
+    pub(crate) endpoint_id: String,
+    #[serde(skip)]
+    pub(crate) connector: Option<std::sync::Arc<dyn crate::tcp::socket_connector::SocketConnector>>,
+}
+
+impl std::ops::Deref for ResolvedMasqueClientConfig {
+    type Target = client::MasqueClientConfig<ResolvedClientChain>;
+    fn deref(&self) -> &Self::Target {
+        &self.settings
+    }
+}
+
+impl std::ops::DerefMut for ResolvedMasqueClientConfig {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.settings
+    }
+}
+
+impl From<ResolvedMasqueClientConfig> for client::MasqueClientConfig<ResolvedClientChain> {
+    fn from(config: ResolvedMasqueClientConfig) -> Self {
+        config.settings
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ResolvedWireguardClientConfig {
     #[serde(flatten)]
     pub(crate) settings: wireguard::WireguardClientRecord<ResolvedClientChain>,
@@ -282,6 +311,12 @@ impl<C: PartialEq> PartialEq for ChainPlan<C> {
     }
 }
 // Device IDs and prepared connectors belong to one running generation.
+impl PartialEq for ResolvedMasqueClientConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.settings == other.settings
+    }
+}
+
 impl PartialEq for ResolvedWireguardClientConfig {
     fn eq(&self, other: &Self) -> bool {
         self.settings == other.settings

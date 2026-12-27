@@ -93,13 +93,17 @@ pub(crate) fn build_client_proxy_chain_with_limits(
         })?;
         InitialHopEntry::Wireguard(connector)
     } else if let crate::config::ResolvedClientProxyConfig::Masque(settings) = &config.protocol {
-        InitialHopEntry::Masque(crate::masque::connector(
-            config.address.clone(),
-            config.bind_interface.clone().into_option(),
-            limits,
-            resolver.clone(),
-            (**settings).clone(),
-        )?)
+        let connector = match &settings.connector {
+            Some(connector) => connector.clone(),
+            None => crate::masque::connector(
+                config.address.clone(),
+                config.bind_interface.clone().into_option(),
+                limits,
+                resolver.clone(),
+                settings.settings.clone(),
+            )?,
+        };
+        InitialHopEntry::Masque(connector)
     } else {
         let socket = SocketConnectorImpl::from_config_with_limits(
             config,

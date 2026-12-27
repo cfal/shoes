@@ -145,6 +145,11 @@ impl ValidatedConfigs {
                 visit_rules(&mut inbound.rules, visitor)?;
             }
         }
+        for endpoint in &mut self.masque_endpoints {
+            if let Some(chain) = &mut endpoint.settings.peer_client_chain {
+                visit_chain(chain, visitor)?;
+            }
+        }
         for group in &mut self.dns_groups {
             for spec in &mut group.specs {
                 for chain in &mut spec.client_chains {
