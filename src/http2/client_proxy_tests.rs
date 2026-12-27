@@ -85,35 +85,32 @@ pub(crate) fn marker_carrier(
         let mut requests = 0;
         loop {
             tokio::select! {
-                           incoming = connection.accept() => {
-                               let Some(Ok((request, mut respond))) = incoming else { break requests };
-                               requests += 1;
-                               let status = match request.uri().host().unwrap() {
-                                   "reset.test" => {
-                                       respond.send_reset(h2::Reason::REFUSED_STREAM);
-                                       continue;
-                                   }
-                                   "reject.test" => 403,
-                                   "created.test" => 201,
-                                   "no-content.test" => 204,
-                                   "other-success.test" => 299,
-                                   _ => 200,
-                               };
-                               let Ok(send) = respond.send_response(http::Response::builder().status(status).body(()).unwrap(), false) else {
-            // The client gave up a request that waited for room.
-            continue;
-            };
-                               tasks.spawn(async move {
-                                   let mut stream = crate::http2::stream::H2MultiStream::new(send, request.into_body());
-                                   let mut data = Vec::new();
-                                   let _ = stream.write_all(&[marker]).await;
-                                   let _ = stream.read_to_end(&mut data).await;
-                                   let _ = stream.write_all(&data).await;
-                                   let _ = stream.shutdown().await;
-                               });
-                           }
-                           _ = tasks.join_next(), if !tasks.is_empty() => {}
-                       }
+                incoming = connection.accept() => {
+                    let Some(Ok((request, mut respond))) = incoming else { break requests };
+                    requests += 1;
+                    let status = match request.uri().host().unwrap() {
+                        "reset.test" => {
+                            respond.send_reset(h2::Reason::REFUSED_STREAM);
+                            continue;
+                        }
+                        "reject.test" => 403,
+                        "created.test" => 201,
+                        "no-content.test" => 204,
+                        "other-success.test" => 299,
+                        _ => 200,
+                    };
+                    let send = respond.send_response(http::Response::builder().status(status).body(()).unwrap(), false).unwrap();
+                    tasks.spawn(async move {
+                        let mut stream = crate::http2::stream::H2MultiStream::new(send, request.into_body());
+                        let mut data = Vec::new();
+                        let _ = stream.write_all(&[marker]).await;
+                        let _ = stream.read_to_end(&mut data).await;
+                        let _ = stream.write_all(&data).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+                _ = tasks.join_next(), if !tasks.is_empty() => {}
+            }
         }
     });
     (client, server)

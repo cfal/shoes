@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use shoes_test_support::HANG_LIMIT;
@@ -107,23 +106,6 @@ async fn failed_dial_is_shared_and_not_cached() {
 }
 
 #[tokio::test]
-async fn failed_dial_removes_a_route_whose_session_died() {
-    tokio::time::timeout(HANG_LIMIT, async {
-        let cache = cache();
-        let (stream, server) = marker_carrier(10, b'A');
-        let _first = open(&cache, transport(1, Some(stream))).await.unwrap();
-        server.abort();
-        while session(&cache, 0).is_ready() {
-            tokio::task::yield_now().await;
-        }
-        assert!(open(&cache, transport(1, None)).await.is_err());
-        assert!(cache.routes.lock().is_empty());
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
 async fn working_session_serves_whatever_happens_to_its_replacement() {
     tokio::time::timeout(HANG_LIMIT, async {
         for end in ["pending", "given up", "failed"] {
@@ -141,6 +123,23 @@ async fn working_session_serves_whatever_happens_to_its_replacement() {
             let warm = open_marked(&cache, transport(1, None)).await;
             assert_eq!(warm.1, b'A', "{end}");
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn failed_dial_removes_a_route_whose_session_died() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        let cache = cache();
+        let (stream, server) = marker_carrier(10, b'A');
+        let _first = open(&cache, transport(1, Some(stream))).await.unwrap();
+        server.abort();
+        while session(&cache, 0).is_ready() {
+            tokio::task::yield_now().await;
+        }
+        assert!(open(&cache, transport(1, None)).await.is_err());
+        assert!(cache.routes.lock().is_empty());
     })
     .await
     .unwrap();
@@ -409,53 +408,6 @@ async fn waiting_requests_get_places_in_order() {
             }
             current = waiting.remove(0).await.unwrap();
         }
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn waiting_request_takes_the_place_of_a_reset_tunnel() {
-    tokio::time::timeout(HANG_LIMIT, async {
-        let cache = RouteCache::new(None, true);
-        let (client, peer) = tokio::io::duplex(8192);
-        let reset = Arc::new(Notify::new());
-        let trigger = reset.clone();
-        let requests = Arc::new(AtomicUsize::new(0));
-        let seen = requests.clone();
-        tokio::spawn(async move {
-            let mut connection = h2::server::Builder::new()
-                .max_concurrent_streams(1)
-                .handshake::<_, bytes::Bytes>(peer)
-                .await
-                .unwrap();
-            let mut tunnels = Vec::new();
-            loop {
-                tokio::select! {
-                    request = connection.accept() => {
-                        let Some(Ok((_request, mut respond))) = request else { break };
-                        seen.fetch_add(1, Ordering::SeqCst);
-                        let response = http::Response::new(());
-                        tunnels.push(respond.send_response(response, false).unwrap());
-                    }
-                    _ = trigger.notified() => tunnels[0].send_reset(h2::Reason::CANCEL),
-                }
-            }
-        });
-        let _unread = open(&cache, transport(1, Some(client))).await.unwrap();
-        let mut waiting = Box::pin(open(&cache, transport(1, None)));
-        assert!(futures::poll!(&mut waiting).is_pending());
-        let mut given_up = Box::pin(open(&cache, transport(1, None)));
-        assert!(futures::poll!(&mut given_up).is_pending());
-        drop(given_up);
-        reset.notify_one();
-        drop(waiting.await.unwrap());
-        open(&cache, transport(1, None)).await.unwrap();
-        assert_eq!(
-            requests.load(Ordering::SeqCst),
-            3,
-            "the server saw a request that gave up"
-        );
     })
     .await
     .unwrap();

@@ -29,14 +29,17 @@ struct DriverHandle {
 
 #[derive(Default)]
 struct ActiveStreams {
+    /// Includes a tunnel that the server reset until the application reads that or drops it. h2
+    /// does not say which streams are open, and its own queue does not say reliably whether a
+    /// request was sent.
     count: AtomicUsize,
     /// Set once the session takes no new streams.
     retired: AtomicBool,
     /// Tells the driver that the last stream ended.
     idle: Notify,
-    /// Tells requests that h2 holds back that the session is retired.
-    retiring: Notify,
-    /// Lets h2 hold back one request at a time. One that gives up before its turn is never sent.
+    /// Tells the waiting request to look for a place again.
+    changed: Notify,
+    /// Lets one request at a time wait for `changed`, in order of arrival.
     turn: tokio::sync::Mutex<()>,
 }
 
@@ -49,7 +52,7 @@ impl ActiveStreams {
 
     fn retire(&self) {
         self.retired.store(true, Ordering::SeqCst);
-        self.retiring.notify_waiters();
+        self.changed.notify_waiters();
     }
 }
 
@@ -70,6 +73,7 @@ impl Drop for StreamReservation {
         if active.count.fetch_sub(1, Ordering::SeqCst) == 1 {
             active.idle.notify_one();
         }
+        active.changed.notify_waiters();
     }
 }
 
@@ -128,8 +132,15 @@ impl H2ClientSession {
         let active = Arc::new(ActiveStreams::default());
         let exit = DriverExit(active.clone());
         let abort_handle = crate::network_tasks::spawn(async move {
+            let connection = &mut connection;
+            let mut drive = std::future::poll_fn(|cx| {
+                let result = std::pin::Pin::new(&mut *connection).poll(cx);
+                // Any frame can change the stream limit or end the session.
+                exit.0.changed.notify_waiters();
+                result
+            });
             let completed = tokio::select! {
-                result = &mut connection => Some(result),
+                result = &mut drive => Some(result),
                 _ = &mut drain_rx => None,
                 overdue = pong_overdue(ping, received, Duration::from_secs(30), Duration::from_secs(15)) => {
                     if overdue {
@@ -138,11 +149,12 @@ impl H2ClientSession {
                     }
                     // A delayed PONG stops reuse, not already-established tunnels.
                     tokio::select! {
-                        result = &mut connection => Some(result),
+                        result = &mut drive => Some(result),
                         _ = exit.0.wait_idle() => None,
                     }
                 },
             };
+            drop(drive);
             // Retired sessions must flush queued DATA and END_STREAM before teardown.
             let result = match completed {
                 Some(result) => Some(result),
@@ -212,13 +224,20 @@ impl H2ClientSession {
         self.driver_handle.active.count.load(Ordering::SeqCst) < self.max_streams()
     }
 
-    /// Opens a stream as soon as the server has room, in order of arrival.
-    pub async fn open_in_turn(
-        &self,
-        request: Request<()>,
-    ) -> Result<(http::response::Parts, H2MultiStream), OpenError> {
-        let turn = self.driver_handle.active.turn.lock().await;
-        self.reserve().open_and_release(request, turn).await
+    /// Waits for a place on the connection. Returns `None` once it takes no new streams.
+    pub async fn reserve_when_free(&self) -> Option<StreamReservation> {
+        let _turn = self.driver_handle.active.turn.lock().await;
+        loop {
+            let notified = self.driver_handle.active.changed.notified();
+            tokio::pin!(notified);
+            if let Some(reservation) = self.try_reserve() {
+                return Some(reservation);
+            }
+            if !self.is_ready() {
+                return None;
+            }
+            notified.await;
+        }
     }
 
     pub fn reserve(&self) -> StreamReservation {
@@ -239,57 +258,30 @@ impl H2ClientSession {
 }
 
 impl StreamReservation {
-    /// Waits while h2 holds the request back because the server has no room. It is not sent then,
-    /// so it can still move when the session ends.
-    async fn opened(&mut self) -> Result<(), OpenError> {
-        let active = self.0.driver_handle.active.clone();
-        let retiring = active.retiring.notified();
-        if active.retired.load(Ordering::SeqCst) {
-            return Err(self.retired());
-        }
-        tokio::select! {
-            result = std::future::poll_fn(|cx| self.0.send_request.poll_ready(cx)) => {
-                result.map_err(|error| OpenError::new(error, false, self.errors()))
-            }
-            _ = retiring => Err(self.retired()),
-        }
-    }
-
-    fn retired(&self) -> OpenError {
-        OpenError::new(h2::Reason::REFUSED_STREAM.into(), false, self.errors())
-    }
-
     pub(super) fn errors(&self) -> &TransportErrors {
         &self.0.driver_handle.errors
     }
 
     pub async fn open(
-        self,
-        request: Request<()>,
-    ) -> Result<(http::response::Parts, H2MultiStream), OpenError> {
-        self.open_and_release(request, ()).await
-    }
-
-    /// Releases `turn` once the request is on its way.
-    async fn open_and_release(
         mut self,
         request: Request<()>,
-        turn: impl Send,
     ) -> Result<(http::response::Parts, H2MultiStream), OpenError> {
         std::future::poll_fn(|cx| self.0.send_request.poll_ready(cx))
             .await
             .map_err(|error| OpenError::new(error, false, self.errors()))?;
         // A reservation may predate keepalive retirement; it must not restart idle draining.
         if self.0.driver_handle.active.retired.load(Ordering::SeqCst) {
-            return Err(self.retired());
+            return Err(OpenError::new(
+                h2::Reason::REFUSED_STREAM.into(),
+                false,
+                self.errors(),
+            ));
         }
         let (response, send) = self
             .0
             .send_request
             .send_request(request, false)
             .map_err(|error| OpenError::new(error, false, self.errors()))?;
-        self.opened().await?;
-        drop(turn);
         let response = response
             .await
             .map_err(|error| OpenError::new(error, true, self.errors()))?;
@@ -360,7 +352,7 @@ mod tests {
         use Change::*;
         const LIMIT_ONE: &[u8] = &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1];
         const LIMIT_TWO: &[u8] = &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 2];
-        let accepted = |stream| [0, 0, 1, 1, 4, 0, 0, 0, stream, 0x88];
+        const ACCEPTED: &[u8] = &[0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88];
         const GOAWAY: &[u8] = &[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
         let mut missed = Vec::new();
         for change in [
@@ -376,45 +368,36 @@ mod tests {
                 .await
                 .unwrap();
             peer.write_all(LIMIT_ONE).await.unwrap();
-            let mut opening = Box::pin(session.reserve().open(request()));
-            assert!(futures::poll!(&mut opening).is_pending());
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            peer.write_all(&accepted(1)).await.unwrap();
-            let mut tunnel = Some(opening.await.unwrap());
+            let (_tunnel, mut reservation) = if change == PlaceFreed {
+                (None, Some(session.reserve()))
+            } else {
+                let mut opening = Box::pin(session.reserve().open(request()));
+                assert!(futures::poll!(&mut opening).is_pending());
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                peer.write_all(ACCEPTED).await.unwrap();
+                (Some(opening.await.unwrap()), None)
+            };
             let mut waiter = tokio::spawn({
                 let session = session.clone();
-                async move {
-                    let opened = session.open_in_turn(request()).await;
-                    opened.map(drop).map_err(|error| error.sent)
-                }
+                async move { session.reserve_when_free().await.is_some() }
             });
             // Lets the connection become silent, so that only the change can wake the waiter.
             tokio::time::sleep(Duration::from_secs(1)).await;
             assert!(!waiter.is_finished());
             let mut peer = Some(peer);
             match change {
-                PlaceFreed => drop(tunnel.take()),
+                PlaceFreed => drop(reservation.take()),
                 LimitRaised => peer.as_mut().unwrap().write_all(LIMIT_TWO).await.unwrap(),
                 Goaway => peer.as_mut().unwrap().write_all(GOAWAY).await.unwrap(),
                 ConnectionLost => drop(peer.take()),
                 PongMissed => {}
                 DriverAborted => session.driver_handle.driver.abort(),
             }
-            let has_room = matches!(change, PlaceFreed | LimitRaised);
-            if has_room {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                peer.as_mut()
-                    .unwrap()
-                    .write_all(&accepted(3))
-                    .await
-                    .unwrap();
-            }
             let patience = Duration::from_secs(if change == PongMissed { 46 } else { 10 });
             match tokio::time::timeout(patience, &mut waiter).await {
-                // Without room the request was never sent.
-                Ok(opened) => assert_eq!(
-                    opened.unwrap(),
-                    if has_room { Ok(()) } else { Err(false) },
+                Ok(reserved) => assert_eq!(
+                    reserved.unwrap(),
+                    matches!(change, PlaceFreed | LimitRaised),
                     "{change:?}"
                 ),
                 Err(_) => missed.push(change),
