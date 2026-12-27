@@ -117,9 +117,9 @@ impl RouteCache {
             .find(|route| route.dial.as_ptr() == Arc::as_ptr(dial));
         if let Some(route) = route {
             route.dial = Weak::new();
-            if let Some(session) = session {
-                route.session = Some(session.clone());
-            }
+            // A failed attempt keeps the last session only if it still works.
+            let last = route.session.take().filter(H2ClientSession::is_ready);
+            route.session = session.cloned().or(last);
         }
     }
 

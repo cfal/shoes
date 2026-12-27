@@ -130,6 +130,27 @@ async fn working_session_serves_whatever_happens_to_its_replacement() {
 }
 
 #[tokio::test]
+async fn failed_dial_forgets_a_session_that_died() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        let cache = cache();
+        let (stream, server) = marker_carrier(1, b'A');
+        let _first = open_marked(&cache, transport(1, Some(stream))).await;
+        assert_eq!(session(&cache, 0).max_streams(), 1);
+        server.abort();
+        while session(&cache, 0).is_ready() {
+            tokio::task::yield_now().await;
+        }
+        assert!(open(&cache, transport(1, None)).await.is_err());
+        let Checkout::Dial(dial) = cache.checkout(&test_route(vec![1]), false) else {
+            panic!("no session is left")
+        };
+        assert_eq!(dial.initial_max_streams, INITIAL_MAX_STREAMS);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn replacement_inherits_the_announced_stream_limit() {
     tokio::time::timeout(HANG_LIMIT, async {
         let cache = cache();

@@ -437,6 +437,7 @@ mod tests {
                 .err()
                 .expect("a retired carrier accepted a new request");
             assert!(!error.sent);
+            assert!(error.error.to_string().contains("refused stream"));
         }
         resume_tx.send(()).unwrap();
         stream.write_all(b"tail").await.unwrap();
