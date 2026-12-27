@@ -174,18 +174,16 @@ impl LatencyRelay {
         let port = listener.local_addr()?.port();
         let delay = std::time::Duration::from_micros(latency_ms * 500);
         let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let accepted = connections.clone();
+        let count = connections.clone();
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
-                let accepted_socket = tokio::select! {
+                let accepted = tokio::select! {
                     accepted = listener.accept() => accepted,
                     _ = connections.join_next(), if !connections.is_empty() => continue,
                 };
-                let Ok((incoming, _)) = accepted_socket else {
-                    break;
-                };
-                accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Ok((incoming, _)) = accepted else { break };
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 connections.spawn(async move {
                     let outgoing =
                         tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, remote))

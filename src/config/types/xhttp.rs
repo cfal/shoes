@@ -1408,47 +1408,33 @@ mod tests {
     }
 
     #[test]
-    fn client_pool_rotation_defaults_validation_and_round_trip() {
-        let defaults = XhttpPool::default().rotation_bounds().unwrap();
-        assert_eq!(defaults.requests, (600, 900));
-        assert_eq!(defaults.seconds, (1800, 3000));
-        assert_eq!(defaults.sessions, (0, 0));
-        for field in [
-            "rotate_after_requests",
-            "rotate_after_secs",
-            "rotate_after_sessions",
-        ] {
-            for (value, valid, expected) in [
-                (serde_json::json!(0), true, None),
-                (serde_json::json!(-1), true, Some((0, 0))),
-                (serde_json::json!(1), true, Some((1, 1))),
-                (serde_json::json!("2-4"), true, Some((2, 4))),
-                (serde_json::json!(-2), false, None),
-                (serde_json::json!("0-2"), false, None),
-                (serde_json::json!("2-1"), false, None),
+    fn client_pool_rotation_bounds() {
+        let bounds = |pool: &XhttpPool| {
+            let bounds = pool.rotation_bounds().ok()?;
+            Some([bounds.requests, bounds.seconds, bounds.sessions])
+        };
+        let defaults = [(600, 900), (1800, 3000), (0, 0)];
+        assert_eq!(bounds(&XhttpPool::default()), Some(defaults));
+        let fields = ["requests", "secs", "sessions"].map(|limit| format!("rotate_after_{limit}"));
+        for (index, field) in fields.iter().enumerate() {
+            for (value, expected) in [
+                (serde_json::json!(0), Some(defaults[index])),
+                (serde_json::json!(-1), Some((0, 0))),
+                (serde_json::json!(1), Some((1, 1))),
+                (serde_json::json!("2-4"), Some((2, 4))),
+                (serde_json::json!(-2), None),
+                (serde_json::json!("0-2"), None),
+                (serde_json::json!("2-1"), None),
             ] {
-                let pool: XhttpPool =
-                    serde_json::from_value(serde_json::json!({field: value.clone()})).unwrap();
-                assert_eq!(pool.rotation_bounds().is_ok(), valid, "{field}={value}");
-                if valid {
-                    let restored: XhttpPool =
-                        serde_json::from_value(serde_json::to_value(&pool).unwrap()).unwrap();
-                    assert_eq!(restored, pool);
-                    if let Some(expected) = expected {
-                        let bounds = pool.rotation_bounds().unwrap();
-                        let selected = match field {
-                            "rotate_after_requests" => bounds.requests,
-                            "rotate_after_secs" => bounds.seconds,
-                            _ => bounds.sessions,
-                        };
-                        assert_eq!(selected, expected);
-                    }
-                }
                 let config: XhttpClientConfig = serde_json::from_value(serde_json::json!({
                     "pool": {field: value}, "protocol": {"type": "socks"}
                 }))
                 .unwrap();
-                assert_eq!(config.validate().is_ok(), valid, "{field}");
+                let valid = config.validate().is_ok();
+                assert_eq!(valid, expected.is_some(), "{field}={value}");
+                assert_eq!(bounds(&config.pool).map(|bounds| bounds[index]), expected);
+                let saved = serde_json::to_value(&config.pool).unwrap();
+                assert_eq!(saved[field], value);
             }
         }
     }

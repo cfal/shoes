@@ -28,32 +28,24 @@ type H3Sender = h3::client::SendRequest<super::h3::Opener, Bytes>;
 const H2_RECEIVE_IDLE: Duration = Duration::from_secs(45);
 const H2_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The limits that this connection drew, and how much of them is used.
 struct Rotation {
     requests: AtomicU32,
-    limit: Option<u32>,
-    reusable_until: Option<tokio::time::Instant>,
-    replace_after: parking_lot::Mutex<tokio::time::Instant>,
+    request_limit: u32,
+    expires: tokio::time::Instant,
+    kept_until: parking_lot::Mutex<tokio::time::Instant>,
 }
 
 impl Rotation {
     fn new(bounds: XhttpRotationBounds) -> Self {
+        let now = tokio::time::Instant::now();
+        let seconds = super::wire::sample_limit(bounds.seconds);
         Self {
             requests: AtomicU32::new(0),
-            limit: (bounds.requests.0 != 0).then(|| super::wire::sample_exclusive(bounds.requests)),
-            reusable_until: (bounds.seconds.0 != 0).then(|| {
-                tokio::time::Instant::now()
-                    + Duration::from_secs(super::wire::sample_exclusive(bounds.seconds).into())
-            }),
-            replace_after: parking_lot::Mutex::new(tokio::time::Instant::now()),
+            request_limit: super::wire::sample_limit(bounds.requests),
+            expires: now + Duration::from_secs(seconds.into()),
+            kept_until: parking_lot::Mutex::new(now),
         }
-    }
-
-    fn rotated(&self) -> bool {
-        self.limit
-            .is_some_and(|limit| self.requests.load(Ordering::Relaxed) >= limit)
-            || self
-                .reusable_until
-                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
     }
 }
 
@@ -297,16 +289,18 @@ impl Carrier {
         }))
     }
 
+    /// Lets a rotated connection serve on, because its replacement failed.
     pub fn keep_for(&self, duration: Duration) {
-        *self.rotation.replace_after.lock() = tokio::time::Instant::now() + duration;
+        *self.rotation.kept_until.lock() = tokio::time::Instant::now() + duration;
     }
 
     pub fn kept(&self) -> bool {
-        *self.rotation.replace_after.lock() > tokio::time::Instant::now()
+        *self.rotation.kept_until.lock() > tokio::time::Instant::now()
     }
 
     pub fn rotated(&self) -> bool {
-        self.rotation.rotated()
+        self.rotation.requests.load(Ordering::Relaxed) >= self.rotation.request_limit
+            || tokio::time::Instant::now() >= self.rotation.expires
     }
 
     pub fn closed(&self) -> bool {
