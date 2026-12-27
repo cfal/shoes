@@ -171,7 +171,9 @@ mod groups;
 pub(crate) use groups::validate_rule_bootstrap;
 pub(super) use groups::*;
 mod dns;
-pub(super) use dns::*;
+#[cfg(unix)]
+pub(super) use dns::chain_uses_wireguard;
+use dns::*;
 mod servers;
 use servers::*;
 mod clients;
