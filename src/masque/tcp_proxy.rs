@@ -191,22 +191,20 @@ impl H2Session {
             .handshake(io)
             .await
             .map_err(io::Error::other)?;
-        if extended {
-            // h2's handshake returns before peer SETTINGS. A PONG comes after them.
-            let mut ping = connection.ping_pong().unwrap();
-            tokio::select! {
-                pong = ping.ping(h2::Ping::opaque()) => { pong.map_err(io::Error::other)?; }
-                result = &mut connection => {
-                    result.map_err(io::Error::other)?;
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
+        // h2's handshake returns before peer SETTINGS. A PONG comes after them.
+        let mut ping = connection.ping_pong().unwrap();
+        tokio::select! {
+            pong = ping.ping(h2::Ping::opaque()) => { pong.map_err(io::Error::other)?; }
+            result = &mut connection => {
+                result.map_err(io::Error::other)?;
+                return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            if !client.is_extended_connect_protocol_enabled() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "HTTP/2 peer disabled extended CONNECT",
-                ));
-            }
+        }
+        if extended && !client.is_extended_connect_protocol_enabled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "HTTP/2 peer disabled extended CONNECT",
+            ));
         }
         // h2 drives existing streams to completion even after the last client is dropped.
         network_tasks::spawn(connection);

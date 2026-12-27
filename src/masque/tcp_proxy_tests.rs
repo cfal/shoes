@@ -302,6 +302,13 @@ async fn h2_echo(mut stream: H2MultiStream) {
     stream.shutdown().await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn h2_classic_waits_for_peer_settings() {
+    let (io, _silent_peer) = tokio::io::duplex(4096);
+    let setup = ConnectTcpH2Client::new(io, TcpProxyMode::ClassicConnect, headers());
+    assert!(timeout(Duration::from_secs(1), setup).await.is_err());
+}
+
 #[tokio::test]
 async fn h2_classic_and_extended_concurrent_half_close_and_goaway() {
     for extended in [false, true] {
