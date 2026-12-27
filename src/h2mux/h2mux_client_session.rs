@@ -20,9 +20,9 @@ use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::http2::transport::{TransportErrors, pong_overdue};
 use crate::http2::{INITIAL_MAX_STREAMS, PING_INTERVAL, PING_TIMEOUT};
+use crate::util::SHUTDOWN_TIMEOUT;
 
 use super::MuxProtocol;
-use super::activity_tracker::SHUTDOWN_DRAIN_TIMEOUT;
 use super::h2mux_client_stream::H2MuxClientStream;
 use super::h2mux_padding::H2MuxPaddingStream;
 use super::h2mux_protocol::{SessionRequest, StreamRequest};
@@ -79,7 +79,7 @@ impl H2MuxClientSession {
             // Dropping the last owner must still flush queued DATA and END_STREAM.
             let result = tokio::select! {
                 result = &mut connection => Some(result),
-                _ = drain_rx => tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, connection).await.ok(),
+                _ = drain_rx => tokio::time::timeout(SHUTDOWN_TIMEOUT, connection).await.ok(),
                 _ = pong_overdue(ping, received, PING_INTERVAL, PING_TIMEOUT) => {
                     debug!("H2MUX client: PING timeout");
                     None
@@ -242,14 +242,11 @@ mod tests {
             .unwrap();
             drop(stream);
             assert!(owner.upgrade().is_none());
-            // SHUTDOWN_DRAIN_TIMEOUT would end this drain wait on its own.
-            tokio::time::timeout(
-                SHUTDOWN_DRAIN_TIMEOUT - std::time::Duration::from_secs(1),
-                peer,
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            // SHUTDOWN_TIMEOUT would end this drain wait on its own.
+            tokio::time::timeout(SHUTDOWN_TIMEOUT - std::time::Duration::from_secs(1), peer)
+                .await
+                .unwrap()
+                .unwrap();
         }
     }
 
@@ -300,14 +297,11 @@ mod tests {
         stream.flush().await.unwrap();
         stream.shutdown().await.unwrap();
         drop(stream);
-        // SHUTDOWN_DRAIN_TIMEOUT would end this drain wait on its own.
-        let tail = tokio::time::timeout(
-            SHUTDOWN_DRAIN_TIMEOUT - std::time::Duration::from_secs(1),
-            peer,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        // SHUTDOWN_TIMEOUT would end this drain wait on its own.
+        let tail = tokio::time::timeout(SHUTDOWN_TIMEOUT - std::time::Duration::from_secs(1), peer)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(tail, b"FINAL-TAIL");
     }
 
@@ -363,7 +357,7 @@ mod tests {
         let destination = NetLocation::from_str("example.com:443", None).unwrap();
         let stream = session.open_tcp(&destination).await.unwrap();
         drop((session, stream));
-        tokio::time::sleep(SHUTDOWN_DRAIN_TIMEOUT - std::time::Duration::from_millis(1)).await;
+        tokio::time::sleep(SHUTDOWN_TIMEOUT - std::time::Duration::from_millis(1)).await;
         peer.write_u8(0).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         let error = peer.write_u8(0).await.unwrap_err();

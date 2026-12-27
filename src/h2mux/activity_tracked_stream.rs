@@ -6,11 +6,12 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-
-use super::activity_tracker::ActivityTracker;
+use tokio::time::Instant;
 
 /// Stream wrapper that records activity on any successful read/write.
 ///
@@ -19,12 +20,19 @@ use super::activity_tracker::ActivityTracker;
 /// reset the idle timeout.
 pub struct ActivityTrackedStream<S> {
     inner: S,
-    activity: ActivityTracker,
+    last_activity: Arc<Mutex<Instant>>,
 }
 
 impl<S> ActivityTrackedStream<S> {
-    pub fn new(inner: S, activity: ActivityTracker) -> Self {
-        Self { inner, activity }
+    pub fn new(inner: S, last_activity: Arc<Mutex<Instant>>) -> Self {
+        Self {
+            inner,
+            last_activity,
+        }
+    }
+
+    fn record_activity(&self) {
+        *self.last_activity.lock() = Instant::now();
     }
 }
 
@@ -41,7 +49,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for ActivityTrackedStream<S> {
         if let Poll::Ready(Ok(())) = &result
             && buf.filled().len() > filled_before
         {
-            self.activity.record_activity();
+            self.record_activity();
         }
 
         result
@@ -60,7 +68,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityTrackedStream<S> {
         if let Poll::Ready(Ok(n)) = &result
             && *n > 0
         {
-            self.activity.record_activity();
+            self.record_activity();
         }
 
         result
@@ -75,7 +83,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityTrackedStream<S> {
         if let Poll::Ready(Ok(n)) = &result
             && *n > 0
         {
-            self.activity.record_activity();
+            self.record_activity();
         }
         result
     }
@@ -101,7 +109,7 @@ mod tests {
     #[tokio::test]
     async fn vectored_writes_forward_both_slices() {
         let (writer, mut reader) = tokio::io::duplex(8);
-        let mut writer = ActivityTrackedStream::new(writer, ActivityTracker::new());
+        let mut writer = ActivityTrackedStream::new(writer, Arc::new(Mutex::new(Instant::now())));
         assert!(writer.is_write_vectored());
         let written = writer
             .write_vectored(&[io::IoSlice::new(b"abc"), io::IoSlice::new(b"def")])

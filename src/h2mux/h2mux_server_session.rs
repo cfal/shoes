@@ -9,10 +9,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 use http::Response;
 use log::{debug, info};
+use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
-use tokio::time::{Duration, interval, timeout};
+use tokio::time::{Duration, Instant, interval, timeout};
 
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::copy_bidirectional::copy_spliceable;
@@ -27,7 +28,6 @@ use crate::vless::VlessMessageStream;
 
 use super::MuxProtocol;
 use super::activity_tracked_stream::ActivityTrackedStream;
-use super::activity_tracker::{ActivityTracker, IDLE_TIMEOUT, SHUTDOWN_DRAIN_TIMEOUT};
 use super::h2mux_padding::H2MuxPaddingStream;
 use super::h2mux_protocol::{SessionRequest, StreamRequest};
 use super::h2mux_server_stream::H2MuxServerStream;
@@ -39,6 +39,9 @@ const STREAM_WINDOW_SIZE: u32 = 256 * 1024; // 256 KB per stream
 // block every other stream.
 const CONNECTION_WINDOW_SIZE: u32 = 8 << 20;
 const MAX_FRAME_SIZE: u32 = 16 * 1024;
+
+/// Twice sing-mux's 30 s, for extra margin.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Channel buffer size for inbound streams
 const INBOUND_BUFFER: usize = 128;
@@ -112,12 +115,11 @@ impl H2MuxServerSession {
         // Create channel for inbound streams
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_BUFFER);
 
-        // Create activity tracker for idle timeout.
         // Wrap the connection with ActivityTrackedStream so that ALL HTTP/2 frames
         // (including PING, SETTINGS, WINDOW_UPDATE) count as activity,
         // matching Go's http2.Server.IdleTimeout behavior.
-        let activity = ActivityTracker::new();
-        let conn = ActivityTrackedStream::new(conn, activity.clone());
+        let last_activity = Arc::new(Mutex::new(Instant::now()));
+        let conn = ActivityTrackedStream::new(conn, last_activity.clone());
 
         // Perform H2 server handshake
         let connection = crate::http2::server_builder()
@@ -137,7 +139,7 @@ impl H2MuxServerSession {
 
         // Spawn acceptor task with idle timeout monitoring
         let driver =
-            crate::network_tasks::spawn(Self::accept_loop(connection, inbound_tx, activity));
+            crate::network_tasks::spawn(Self::accept_loop(connection, inbound_tx, last_activity));
 
         Ok(Self {
             driver: driver.abort_handle(),
@@ -153,7 +155,7 @@ impl H2MuxServerSession {
     async fn accept_loop(
         mut connection: h2::server::Connection<impl AsyncRead + AsyncWrite + Unpin, Bytes>,
         inbound_tx: mpsc::Sender<InboundStream>,
-        activity: ActivityTracker,
+        last_activity: Arc<Mutex<Instant>>,
     ) {
         // Check idle timeout periodically (6 times per timeout period)
         let check_interval = IDLE_TIMEOUT / 6;
@@ -191,7 +193,7 @@ impl H2MuxServerSession {
 
                 // Check for idle timeout
                 _ = idle_timer.tick() => {
-                    if activity.is_idle(IDLE_TIMEOUT) {
+                    if last_activity.lock().elapsed() >= IDLE_TIMEOUT {
                         debug!("H2MuxServerSession: idle timeout, initiating graceful shutdown");
                         // Send GOAWAY and allow existing streams to complete
                         connection.graceful_shutdown();
@@ -199,7 +201,7 @@ impl H2MuxServerSession {
                         // Drain remaining accepts with a timeout to prevent indefinite hangs.
                         // Without this timeout, if the client keeps the TCP connection open
                         // (e.g., with keepalive PINGs), accept().await can block forever.
-                        let drain_result = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+                        let drain_result = tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
                             loop {
                                 let result = tokio::select! {
                                     result = connection.accept() => result,
@@ -838,7 +840,7 @@ mod tests {
         let driver = drivers.spawn(H2MuxServerSession::accept_loop(
             server,
             inbound_tx,
-            ActivityTracker::already_idle(),
+            Arc::new(Mutex::new(Instant::now() - IDLE_TIMEOUT)),
         ));
         drivers.spawn(async move { client.await.unwrap() });
 
@@ -889,7 +891,7 @@ mod tests {
             drop(stream);
             drop(inbound);
         } else {
-            let before_deadline = SHUTDOWN_DRAIN_TIMEOUT - Duration::from_millis(1);
+            let before_deadline = SHUTDOWN_TIMEOUT - Duration::from_millis(1);
             tokio::time::advance(before_deadline).await;
             assert!(!driver.is_finished());
             let mut byte = [0];
@@ -900,7 +902,7 @@ mod tests {
 
             tokio::time::advance(Duration::from_millis(1)).await;
             assert!(read.await.is_err());
-            assert_eq!(drain_started.elapsed(), SHUTDOWN_DRAIN_TIMEOUT);
+            assert_eq!(drain_started.elapsed(), SHUTDOWN_TIMEOUT);
         }
         while let Some(result) = drivers.join_next().await {
             result.unwrap();
