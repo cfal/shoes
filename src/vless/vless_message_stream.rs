@@ -11,7 +11,7 @@ use crate::util::allocate_vec;
 
 /// A frame with its length.
 const MAX_FRAME_SIZE: usize = 2 + u16::MAX as usize;
-/// Holds a full TLS record or HTTP/2 frame. The buffer grows when a longer frame arrives.
+/// Holds a full TLS record or HTTP/2 frame. A longer frame grows the buffer to `MAX_FRAME_SIZE`.
 const INITIAL_READ_BUFFER: usize = 16 * 1024;
 
 pub struct VlessMessageStream<S> {
@@ -42,7 +42,7 @@ impl<S: AsyncStream> VlessMessageStream<S> {
             ));
         }
         if data.len() > self.read_buf.len() {
-            self.read_buf.resize(data.len(), 0);
+            self.read_buf.resize(MAX_FRAME_SIZE, 0);
         }
         self.read_buf[0..data.len()].copy_from_slice(data);
         self.read_end_index = data.len();
@@ -83,7 +83,7 @@ impl<S: AsyncStream> AsyncReadMessage for VlessMessageStream<S> {
                     return Poll::Ready(Ok(()));
                 }
                 if total_len > this.read_buf.len() {
-                    this.read_buf.resize(total_len, 0);
+                    this.read_buf.resize(MAX_FRAME_SIZE, 0);
                 }
             }
 
