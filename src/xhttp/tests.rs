@@ -20,8 +20,7 @@ async fn network_reset_retires_h2_and_h3_request_workers() {
         let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
         for version in ["h2", "h3"] {
             let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = reservation.local_addr().unwrap();
+            let address = shoes_test_support::free_address();
             let protocol = json!({"type":"xhttp", "path":"/tunnel", "http_version":version,
                 "protocol":{"type":"vless","user_id":"550e8400-e29b-41d4-a716-446655440000"}});
             let mut client_protocol = protocol.clone();
@@ -37,7 +36,6 @@ async fn network_reset_retires_h2_and_h3_request_workers() {
             };
             let server = crate::config::create_server_configs(serde_json::from_value(json!([server])).unwrap()).unwrap().configs.remove(0);
             let network = crate::network_tasks::NetworkLifetime::default();
-            drop(reservation);
             let handles = network.scope(crate::tcp::tcp_server::start_servers(server, resolver.clone())).await.unwrap();
             let config: crate::config::ResolvedClientConfig = crate::config::test_support::from_json(client).unwrap();
             let socket = SocketConnectorImpl::from_config(&config, Some(&config.address)).unwrap();
@@ -125,8 +123,7 @@ async fn all_modes_and_carriers_exchange_data_before_upload_eof() {
             eprintln!(
                 "testing {version} {mode}, peer limit {peer_limit}, local limit {local_limit}"
             );
-            let reserved = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-            let port = reserved.local_addr().unwrap().port();
+            let port = shoes_test_support::free_port();
             let address = format!("127.0.0.1:{port}");
             let server_protocol = json!({"type":"xhttp", "path":"/tunnel", "http_version":version,
                 "matching_headers":{"X-Tunnel-Key":"test-secret"},
@@ -156,7 +153,6 @@ async fn all_modes_and_carriers_exchange_data_before_upload_eof() {
                 .into_iter()
                 .next()
                 .unwrap();
-            drop(reserved);
             let handles = crate::tcp::tcp_server::start_servers(server, resolver.clone())
                 .await
                 .unwrap();
@@ -174,8 +170,7 @@ async fn all_modes_and_carriers_exchange_data_before_upload_eof() {
                 vec![],
             );
             let (chain, upstream_handles) = if version != "h3" {
-                let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-                let port = listener.local_addr().unwrap().port();
+                let port = shoes_test_support::free_port();
                 let configs = serde_json::from_value(
                     json!([{"address":format!("0.0.0.0:{port}"),"protocol":{"type":"socks"}}]),
                 )
@@ -184,7 +179,6 @@ async fn all_modes_and_carriers_exchange_data_before_upload_eof() {
                     .unwrap()
                     .configs
                     .remove(0);
-                drop(listener);
                 let handles = crate::tcp::tcp_server::start_servers(server, resolver.clone())
                     .await
                     .unwrap();

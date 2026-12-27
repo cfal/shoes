@@ -129,9 +129,10 @@ async fn sing_box_uses_each_server_protocol() -> Result<(), Box<dyn Error>> {
     ports.wait_for_all_ports().await?;
 
     let tcp_echo = start_tcp_eof_echo_server("127.0.0.1", 0).await?;
-    let udp_echo = start_udp_echo_server("127.0.0.1", 0).await?;
     // Shoes may resolve localhost to either address.
-    let _udp_echo6 = start_udp_echo_server("::1", udp_echo.local_addr().port()).await?;
+    let udp_port = shoes_test_support::free_port();
+    let udp_echo = start_udp_echo_server("127.0.0.1", udp_port).await?;
+    let _udp_echo6 = start_udp_echo_server("::1", udp_port).await?;
     let other_udp_echo = start_udp_echo_server_with_suffix("127.0.0.1", 0, b" [OTHER]").await?;
     let (tcp_echo, udp_echo) = (tcp_echo.local_addr(), udp_echo.local_addr());
     let other_udp_echo = other_udp_echo.local_addr();

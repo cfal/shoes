@@ -671,9 +671,7 @@ async fn doh_raw_goaway_eviction_does_not_abort_an_accepted_response() {
 
 #[tokio::test]
 async fn doh_lookup_preserves_connection_refused_instead_of_no_connections() {
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let address = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
-    drop(listener);
+    let address = shoes_test_support::free_address();
     let bootstrap: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
     let chain = Arc::new(crate::tcp_factory::chain_builder::build_direct_chain_group(
         bootstrap.clone(),

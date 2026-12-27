@@ -20,8 +20,7 @@ mod transports;
 #[tokio::test]
 async fn wireguard_server_client_tcp_udp_and_stream_chain() -> std::io::Result<()> {
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
-        let port = reservation.local_addr()?.port();
+        let port = shoes_test_support::free_port();
         let mut ports = PortHelper::new();
         let (_, proxy) = ports.get_localhost_listener_port();
         let protocol = config::vless_protocol();
@@ -30,7 +29,6 @@ async fn wireguard_server_client_tcp_udp_and_stream_chain() -> std::io::Result<(
             {"address": format!("0.0.0.0:{proxy}"), "protocol": protocol,
              "rules": config::server(port)["rules"]}
         ]);
-        drop(reservation);
         let _server = start_shoes_server(&serde_yaml::to_string(&server).unwrap())?;
         for chain in [false, true] {
             let (_, entry) = ports.get_localhost_listener_port();

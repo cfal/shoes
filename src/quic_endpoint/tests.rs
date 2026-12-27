@@ -184,8 +184,8 @@ async fn socket_release_waits_for_delegated_poller() {
     if !runs_without_forks("socket_release_waits_for_delegated_poller") {
         return;
     }
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap();
+    let address = shoes_test_support::free_address();
+    let socket = std::net::UdpSocket::bind(address).unwrap();
     let (release, mut released) = oneshot::channel();
     let socket = Arc::new(MemorySocket {
         inner: quinn::TokioRuntime.wrap_udp_socket(socket).unwrap(),

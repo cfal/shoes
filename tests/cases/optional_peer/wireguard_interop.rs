@@ -33,8 +33,7 @@ fn singbox_server(port: u16) -> Value {
 async fn wireguard_xray_both_roles_tcp_udp_ipv4_ipv6() -> io::Result<()> {
     tokio::time::timeout(Duration::from_secs(90), async {
         for shoes_is_server in [false, true] {
-            let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
-            let port = reservation.local_addr()?.port();
+            let port = shoes_test_support::free_port();
             let mut ports = PortHelper::new();
             let (_, entry) = ports.get_localhost_listener_port();
             let (shoes, peer) = if shoes_is_server {
@@ -84,18 +83,7 @@ async fn wireguard_xray_both_roles_tcp_udp_ipv4_ipv6() -> io::Result<()> {
                 });
                 (json!([config::client(port), config::socks(entry)]), peer)
             };
-            let peer_reservation = if shoes_is_server {
-                drop(reservation);
-                None
-            } else {
-                Some(reservation)
-            };
             let _shoes = start_shoes_server(&serde_yaml::to_string(&shoes).unwrap())?;
-            if !shoes_is_server {
-                // Xray allocates a readiness listener; bind Shoes' SOCKS port first.
-                shoes_test_support::xray::wait_socks(([127, 0, 0, 1], entry).into()).await?;
-            }
-            drop(peer_reservation);
             let _peer = shoes_test_support::xray::start(peer).await?;
             ports.wait_for_all_ports().await?;
             for ipv6 in [false, true] {
@@ -115,8 +103,7 @@ async fn wireguard_singbox_both_roles_tcp_udp_ipv4_ipv6() -> io::Result<()> {
     );
     tokio::time::timeout(Duration::from_secs(90), async {
         for shoes_is_server in [false, true] {
-            let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
-            let port = reservation.local_addr()?.port();
+            let port = shoes_test_support::free_port();
             let mut ports = PortHelper::new();
             let (_, entry) = ports.get_localhost_listener_port();
             let (shoes, peer) = if shoes_is_server {
@@ -142,7 +129,6 @@ async fn wireguard_singbox_both_roles_tcp_udp_ipv4_ipv6() -> io::Result<()> {
                     singbox_server(port),
                 )
             };
-            drop(reservation);
             let _shoes = start_shoes_server(&serde_yaml::to_string(&shoes).unwrap())?;
             let _peer = start_singbox_server_with_binary(
                 &peer.to_string(),
@@ -166,13 +152,11 @@ async fn wireguard_same_key_handoff_to_wireguard_go_preserves_timestamp_order() 
     let binary = PathBuf::from(
         std::env::var_os("SHOES_TEST_SING_BOX_BIN").expect("set SHOES_TEST_SING_BOX_BIN"),
     );
-    let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
-    let port = reservation.local_addr()?.port();
+    let port = shoes_test_support::free_port();
     let mut shoes_ports = PortHelper::new();
     let (_, shoes_entry) = shoes_ports.get_localhost_listener_port();
     let mut peer_ports = PortHelper::new();
     let (_, peer_entry) = peer_ports.get_localhost_listener_port();
-    drop(reservation);
     let _responder = start_singbox_server_with_binary(
         &singbox_server(port).to_string(),
         &binary,
@@ -292,8 +276,7 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
             std::env::var_os("SHOES_TEST_SING_BOX_BIN").expect("set SHOES_TEST_SING_BOX_BIN"),
         );
         for udp in [true, false] {
-            let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
-            let peer_port = reservation.local_addr()?.port();
+            let peer_port = shoes_test_support::free_port();
             let mut ports = PortHelper::new();
             let (_, prefix_port) = ports.get_localhost_listener_port();
             let (_, exit_port) = ports.get_localhost_listener_port();
@@ -305,7 +288,6 @@ async fn wireguard_singbox_lazy_whole_path_carrier_tracks_demand_and_reconnects(
                  ]}
             ])).unwrap())?;
             ports.wait_for_all_ports().await?;
-            drop(reservation);
             let _peer = start_singbox_server_with_binary(
                 &singbox_server(peer_port).to_string(), &binary, &[("GOMAXPROCS", "1")],
             )?;
@@ -487,8 +469,7 @@ async fn run_rekey(detour: bool) -> io::Result<()> {
         let binary = PathBuf::from(
             std::env::var_os("SHOES_TEST_SING_BOX_BIN").expect("set SHOES_TEST_SING_BOX_BIN"),
         );
-        let reservation = std::net::UdpSocket::bind("0.0.0.0:0")?;
-        let peer_port = reservation.local_addr()?.port();
+        let peer_port = shoes_test_support::free_port();
         let front = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
         let relay_port = front.local_addr()?.port();
         let back = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
@@ -548,7 +529,6 @@ async fn run_rekey(detour: bool) -> io::Result<()> {
         let mut peer = singbox_server(peer_port);
         peer["endpoints"][0]["mtu"] = json!(1280);
         peer["endpoints"][0]["peers"][0].as_object_mut().unwrap().remove("pre_shared_key");
-        drop(reservation);
         let _peer = start_singbox_server_with_binary(&peer.to_string(), &binary, &[("GOMAXPROCS", "1")])?;
         let _shoes = start_shoes_server(&serde_yaml::to_string(&shoes_config).unwrap())?;
         ports.wait_for_all_ports().await?;

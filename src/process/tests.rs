@@ -217,16 +217,12 @@ async fn reconnect_loop_defers_offline_reload_and_accepts_repairs_after_failed_s
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.json");
         let unix = directory.path().join("listener.sock");
-        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = first.local_addr().unwrap();
-        let added = second.local_addr().unwrap();
+        let [address, added] = [(); 2].map(|_| shoes_test_support::free_address());
         let mut config = vec![
             serde_json::json!({"address":address.to_string(), "protocol":{"type":"socks"}}),
             serde_json::json!({"path":unix, "protocol":{"type":"socks"}}),
         ];
         std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-        drop((first, second));
         let (events, receiver) = mpsc::channel(1);
         let (ack, mut reconciled) = mpsc::channel(1);
         let network = crate::desktop::NetworkSession::with_test_events(receiver, ack);
@@ -356,10 +352,7 @@ async fn reconnect_respects_dns_deadlines_and_remains_shutdown_cancellable() {
                     });
                 }
             }));
-            let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = reserved.local_addr().unwrap();
-            let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let added = second.local_addr().unwrap();
+            let [address, added] = [(); 2].map(|_| shoes_test_support::free_address());
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("config.json");
             let mut config = vec![
@@ -373,7 +366,6 @@ async fn reconnect_respects_dns_deadlines_and_remains_shutdown_cancellable() {
                 serde_json::json!({"address":address.to_string(), "protocol":{"type":"socks"}}),
             ];
             std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-            drop((reserved, second));
             let (events, receiver) = mpsc::channel(1);
             let (ack, _reconciled) = mpsc::channel(1);
             let network = crate::desktop::NetworkSession::with_test_events(receiver, ack);
@@ -452,15 +444,13 @@ async fn reconnect_restarts_certificate_workers_retired_by_a_rejected_candidate(
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.json");
-    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reserved.local_addr().unwrap();
+    let address = shoes_test_support::free_address();
     std::fs::write(&path, serde_json::json!([
         {"certificate_source":"managed", "type":"acme", "domains":["proxy.test"],
          "directory_url":"http://127.0.0.1:9/directory", "state_dir":directory.path().join("state"),
          "challenge":{"type":"http01", "listen":[address.to_string()]}},
         {"address":"127.0.0.1:0", "protocol":{"type":"socks"}}
     ]).to_string()).unwrap();
-    drop(reserved);
     let old = crate::network_tasks::NetworkLifetime::default();
     let mut prepared = old
         .scope(prepare(&[path.to_string_lossy().into_owned()], None))
@@ -554,8 +544,7 @@ async fn recovery_retry_restores_runtime_before_dns_bootstrap() {
         });
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.json");
-        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = reserved.local_addr().unwrap();
+        let address = shoes_test_support::free_address();
         let paths = [path.to_string_lossy().into_owned()];
         std::fs::write(&path, serde_json::json!([
             {"dns_group":"bootstrap", "dns_servers":[{
@@ -566,7 +555,6 @@ async fn recovery_retry_restores_runtime_before_dns_bootstrap() {
             }]},
             {"address":address.to_string(), "protocol":{"type":"socks"}, "dns":{"servers":"upstream"}}
         ]).to_string()).unwrap();
-        drop(reserved);
         let old = crate::network_tasks::NetworkLifetime::default();
         let mut previous = old.scope(prepare(&paths, None)).await.unwrap();
         let mut running = RunningServers::default();
@@ -731,8 +719,7 @@ async fn repair_reload_restores_runtime_and_checks_underlay_before_publication()
     tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.json");
-        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = reserved.local_addr().unwrap();
+        let address = shoes_test_support::free_address();
         let accepted = vec![
             serde_json::json!({"client_group":"chosen", "type":"selector", "client_chains":[
                 {"chain":[{"name":"direct", "protocol":{"type":"direct"}}]}
@@ -740,7 +727,6 @@ async fn repair_reload_restores_runtime_and_checks_underlay_before_publication()
             serde_json::json!({"address":address.to_string(), "protocol":{"type":"socks"}}),
         ];
         std::fs::write(&path, serde_json::to_vec(&accepted).unwrap()).unwrap();
-        drop(reserved);
         let ntp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let ntp_address = ntp.local_addr().unwrap();
         let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -883,10 +869,7 @@ async fn reconnect_uses_memory_and_cancels_current_and_draining_connections() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     tokio::time::timeout(HANG_LIMIT, async {
         let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0).await.unwrap();
-        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let listen = reserved.local_addr().unwrap();
-        let reserved_socks = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let socks = reserved_socks.local_addr().unwrap();
+        let [listen, socks] = [(); 2].map(|_| shoes_test_support::free_address());
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.json");
         std::fs::write(&path, serde_json::json!([
@@ -894,7 +877,6 @@ async fn reconnect_uses_memory_and_cancels_current_and_draining_connections() {
             {"address":listen.to_string(), "protocol":{"type":"forward", "target":echo.local_addr().to_string()}},
             {"address":socks.to_string(), "protocol":{"type":"socks"}}
         ]).to_string()).unwrap();
-        drop((reserved, reserved_socks));
         let mut lifetime = crate::network_tasks::NetworkLifetime::default();
         let mut prepared = lifetime.scope(prepare(&[path.to_string_lossy().into_owned()], None)).await.unwrap();
         let mut running = RunningServers::default();
@@ -1023,55 +1005,38 @@ async fn unchanged_tcp_socket_queues_connections_between_generations() {
     tokio::time::timeout(HANG_LIMIT, async {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
-        let attempt = || async {
-            let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = reservation.local_addr().unwrap();
-            std::fs::write(
-                &path,
-                format!("- address: '{address}'\n  protocol: {{type: socks}}\n"),
-            )
-            .unwrap();
-            let paths = [path.to_str().unwrap().to_owned()];
-            let mut previous = prepare(&paths, None).await.unwrap();
-            let mut running = RunningServers::default();
-            drop(reservation);
-            if let Err(error) = running.start(&mut previous).await {
-                running.shutdown(&[&previous]).await.unwrap();
-                return Err(error);
-            }
-            let mut next = prepare(&paths, Some(&previous.dns)).await.unwrap();
-            next.tcp = TcpListeners::prepare(&next.validated.configs, &previous.tcp, &[]).unwrap();
-            running.stop().await;
-            previous.tcp.retain_shared(&next.tcp);
-            let mut queued = tokio::net::TcpStream::connect(address).await.unwrap();
-            queued.write_all(&[5, 1, 0]).await.unwrap();
-            drop(previous);
-            assert!(std::net::TcpListener::bind(address).is_err());
-            running.start(&mut next).await.unwrap();
-            let mut response = [0; 2];
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), queued.read_exact(&mut response))
-                    .await
-                    .is_err()
-            );
-            next.tcp.activate();
-            queued.read_exact(&mut response).await.unwrap();
-            assert_eq!(response, [5, 0]);
-            drop(queued);
-            running.shutdown(&[&next]).await.unwrap();
-            drop(next);
-            crate::socket_util::new_tcp_listener(address, 128, None).map(drop)
-        };
-        let mut retries = 3;
-        loop {
-            match attempt().await {
-                Ok(()) => break,
-                Err(error) if error.kind() == io::ErrorKind::AddrInUse && retries > 0 => {
-                    retries -= 1;
-                }
-                Err(error) => panic!("TCP listener bind failed: {error}"),
-            }
-        }
+        let address = shoes_test_support::free_address();
+        std::fs::write(
+            &path,
+            format!("- address: '{address}'\n  protocol: {{type: socks}}\n"),
+        )
+        .unwrap();
+        let paths = [path.to_str().unwrap().to_owned()];
+        let mut previous = prepare(&paths, None).await.unwrap();
+        let mut running = RunningServers::default();
+        running.start(&mut previous).await.unwrap();
+        let mut next = prepare(&paths, Some(&previous.dns)).await.unwrap();
+        next.tcp = TcpListeners::prepare(&next.validated.configs, &previous.tcp, &[]).unwrap();
+        running.stop().await;
+        previous.tcp.retain_shared(&next.tcp);
+        let mut queued = tokio::net::TcpStream::connect(address).await.unwrap();
+        queued.write_all(&[5, 1, 0]).await.unwrap();
+        drop(previous);
+        assert!(std::net::TcpListener::bind(address).is_err());
+        running.start(&mut next).await.unwrap();
+        let mut response = [0; 2];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), queued.read_exact(&mut response))
+                .await
+                .is_err()
+        );
+        next.tcp.activate();
+        queued.read_exact(&mut response).await.unwrap();
+        assert_eq!(response, [5, 0]);
+        drop(queued);
+        running.shutdown(&[&next]).await.unwrap();
+        drop(next);
+        crate::socket_util::new_tcp_listener(address, 128, None).unwrap();
     })
     .await
     .unwrap();
@@ -1092,7 +1057,6 @@ async fn unix_listener_disappearing_before_commit_blocks_admission() -> io::Resu
     let first = directory.path().join("first.sock");
     let second = directory.path().join("second.sock");
     let state = directory.path().join("state");
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
     let servers = serde_json::json!([
         {
             "certificate_source": "managed",
@@ -1100,13 +1064,12 @@ async fn unix_listener_disappearing_before_commit_blocks_admission() -> io::Resu
             "domains": ["proxy.test"],
             "directory_url": "http://127.0.0.1:9/directory",
             "state_dir": state,
-            "challenge": {"type": "http01", "listen": [reservation.local_addr()?.to_string()]},
+            "challenge": {"type": "http01", "listen": [shoes_test_support::free_address().to_string()]},
         },
         unix_socks_server(&first),
         unix_socks_server(&second),
     ]);
     std::fs::write(&config, serde_json::to_vec(&servers)?)?;
-    drop(reservation);
     let mut candidate = prepare(&[config.to_str().unwrap().into()], None).await?;
     candidate.tcp =
         TcpListeners::prepare(&candidate.validated.configs, &TcpListeners::default(), &[])?;
@@ -1365,10 +1328,7 @@ async fn wireguard_region_rotation_preserves_live_flows_and_rolls_back() {
     }
     tokio::time::timeout(HANG_LIMIT, async {
         // Keep all three remote peers alive independently of the reloading client.
-        let reservations = [(); 3].map(|_| std::net::UdpSocket::bind("0.0.0.0:0").unwrap());
-        let ports = reservations
-            .each_ref()
-            .map(|s| s.local_addr().unwrap().port());
+        let ports = [(); 3].map(|_| shoes_test_support::free_port());
         let [sg, old, new] = ports;
         let mut peers = config::create_server_configs(
             serde_yaml::from_str(&serde_json::to_string(&ports.map(wg::server)).unwrap()).unwrap(),
@@ -1376,7 +1336,6 @@ async fn wireguard_region_rotation_preserves_live_flows_and_rolls_back() {
         .unwrap();
         let prepared = crate::wireguard::Prepared::new(&mut peers).await.unwrap();
         let mut remote = crate::wireguard::Running::default();
-        drop(reservations);
         prepared
             .start(&mut DnsRegistry::new(), &mut remote)
             .await

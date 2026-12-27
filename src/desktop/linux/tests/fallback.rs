@@ -90,11 +90,7 @@ pub(super) async fn proxy_delivery() -> io::Result<()> {
             }
         })));
     }
-    let port = in_peer(|| {
-        std::net::TcpListener::bind("192.0.2.2:0")?
-            .local_addr()
-            .map(|address| address.port())
-    })?;
+    let port = shoes_test_support::free_port();
     let path = "/run/fallback-proxy.yaml";
     let proxies = [format!("192.0.2.2:{port}"), format!("[fd00:1::2]:{port}")];
     let configs: Vec<_> = proxies

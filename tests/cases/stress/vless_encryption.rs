@@ -13,15 +13,6 @@ use tokio::{
     time::{interval, timeout},
 };
 
-async fn port() -> u16 {
-    TcpListener::bind("0.0.0.0:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 async fn connect(proxy: u16, target: u16) -> io::Result<TcpStream> {
     let mut stream = TcpStream::connect(("127.0.0.1", proxy)).await?;
     stream.write_all(&[5, 1, 0]).await?;
@@ -115,8 +106,8 @@ async fn run() {
                 }
             }
         });
-        let server_port = port().await;
-        let proxy = port().await;
+        let server_port = shoes_test_support::free_port();
+        let proxy = shoes_test_support::free_port();
         let directory = tempfile::Builder::new()
             .prefix("vless-stress-")
             .tempdir_in(std::env::var_os("HOME").unwrap())

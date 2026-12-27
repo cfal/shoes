@@ -307,12 +307,10 @@ async fn reload_removes_tun_and_active_upstreams_without_exiting() -> io::Result
                 assert_eq!(&data[..5], b"reply");
                 let interface = std::path::Path::new("/sys/class/net").join(&tun.name);
                 assert!(interface.try_exists()?);
-                let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
-                let address = reservation.local_addr()?;
+                let address = shoes_test_support::free_address();
                 let replacement = format!(
                     "- address: '{address}'\n  protocol: {{type: socks}}\n  rules: allow-all-direct\n"
                 );
-                drop(reservation);
                 std::fs::write(tun._config.path(), replacement)?;
                 timeout(HANG_LIMIT, async {
                     while interface.try_exists()? {

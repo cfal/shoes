@@ -119,10 +119,8 @@ async fn forward(impaired: bool, packets: &mut usize, dropped: &AtomicUsize) -> 
 #[tokio::test]
 async fn relay_survives_a_peer_that_starts_after_the_first_packet() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let reservation = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-        let port = reservation.local_addr().unwrap().port();
+        let port = shoes_test_support::free_port();
         let server = SocketAddr::from(([127, 0, 0, 1], port));
-        drop(reservation);
         let relay = Relay::start(server, 1, false).await;
         let client = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         client.connect(("127.0.0.1", relay.ports[0])).await.unwrap();

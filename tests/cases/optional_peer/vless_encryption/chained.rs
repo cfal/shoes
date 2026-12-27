@@ -14,7 +14,7 @@ async fn tls_and_anytls_consumers_survive_backpressure_and_cancelled_streams() {
                 let (encryption, decryption, _) = credentials(mode, &["x25519"]);
                 let encryption = with_padding_gap(encryption);
                 let decryption = with_padding_gap(decryption);
-                let carrier_port = free_port().await;
+                let carrier_port = free_port();
                 let carrier = start(
                     Kind::Shoes,
                     carrier_port,
@@ -22,7 +22,7 @@ async fn tls_and_anytls_consumers_survive_backpressure_and_cancelled_streams() {
                 )
                 .await;
                 let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-                let hop_port = free_port().await;
+                let hop_port = free_port();
                 let hop_protocol = if anytls {
                     json!({"type":"anytls","users":[{"name":"test","password":"test-password"}]})
                 } else {
@@ -35,7 +35,7 @@ async fn tls_and_anytls_consumers_survive_backpressure_and_cancelled_streams() {
                     }}
                 }]);
                 let hop = start(Kind::Shoes, hop_port, hop_config).await;
-                let proxy = free_port().await;
+                let proxy = free_port();
                 let mut config =
                     client_config(Kind::Shoes, proxy, carrier_port, &encryption, vision);
                 let vless_hop = config[0]["rules"][0]["client_chain"].take();

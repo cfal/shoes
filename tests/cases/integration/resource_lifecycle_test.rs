@@ -160,9 +160,7 @@ async fn tcp_reload_drains_existing_connections_within_grace() -> io::Result<()>
     ports.wait_for_all_ports().await?;
     let mut existing = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
     round_trip(&mut existing, b"before reload").await?;
-    let reserved = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let replacement_port = reserved.local_addr()?.port();
-    drop(reserved);
+    let replacement_port = shoes_test_support::free_port();
     let replacement_config = config.replace(
         &format!("0.0.0.0:{proxy_port}"),
         &format!("0.0.0.0:{replacement_port}"),

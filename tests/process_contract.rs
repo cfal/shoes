@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
-use shoes_test_support::HANG_LIMIT;
+use shoes_test_support::{HANG_LIMIT, free_address};
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(unix)]
@@ -138,8 +138,7 @@ async fn wireguard_conflicting_shared_client_reload_retains_live_flows() {
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.yaml");
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    let port = socket.local_addr().unwrap().port();
+    let port = shoes_test_support::free_port();
     let mut ports = shoes_test_support::port_helper::PortHelper::new();
     let (_, entry) = ports.get_localhost_listener_port();
     let first = wireguard_support::client(port);
@@ -149,7 +148,6 @@ async fn wireguard_conflicting_shared_client_reload_retains_live_flows() {
     socks["rules"][0]["client_chain"] = json!([{"pool": ["wg", "copy"]}]);
     let mut configs = json!([wireguard_support::server(port), first, second, socks]);
     std::fs::write(&path, serde_yaml::to_string(&configs).unwrap()).unwrap();
-    drop(socket);
     let mut process = Process::start(&path, &["--no-reload"]);
     process.wait_for("Servers ready").await;
     let echo = EchoTargets::new(false).await.unwrap();
@@ -187,8 +185,7 @@ async fn wireguard_watched_reload_preserves_direct_tcp_and_udp() -> io::Result<(
     let directory = tempfile::tempdir()?;
     let server_path = directory.path().join("server.yaml");
     let client_path = directory.path().join("client.yaml");
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
-    let port = socket.local_addr()?.port();
+    let port = shoes_test_support::free_port();
     let (_, entry) = PortHelper::new().get_localhost_listener_port();
     let client_config = [
         wireguard_support::client(port),
@@ -200,7 +197,6 @@ async fn wireguard_watched_reload_preserves_direct_tcp_and_udp() -> io::Result<(
     )?;
     let client_yaml = serde_yaml::to_string(&client_config).unwrap();
     std::fs::write(&client_path, &client_yaml)?;
-    drop(socket);
     let mut server = Process::start(&server_path, &["--no-reload"]);
     let mut client = Process::start(&client_path, &[]);
     server.wait_for("Servers ready").await;
@@ -243,8 +239,7 @@ async fn wireguard_reload(detour: bool) {
     let directory = tempfile::tempdir().unwrap();
     let server_path = directory.path().join("server.yaml");
     let client_path = directory.path().join("client.yaml");
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    let port = socket.local_addr().unwrap().port();
+    let port = shoes_test_support::free_port();
     let mut ports = shoes_test_support::port_helper::PortHelper::new();
     let (_, entry) = ports.get_localhost_listener_port();
     let mut servers = vec![wireguard_support::server(port)];
@@ -265,7 +260,6 @@ async fn wireguard_reload(detour: bool) {
     let client_config = serde_yaml::to_string(&client_configs).unwrap();
     std::fs::write(&server_path, &server_config).unwrap();
     std::fs::write(&client_path, &client_config).unwrap();
-    drop(socket);
     let mut server = Process::start(&server_path, &["--no-reload"]);
     let mut client = Process::start(&client_path, &["--no-reload"]);
     server.wait_for("Servers ready").await;
@@ -396,8 +390,7 @@ async fn wireguard_partial_startup_releases_previously_started_endpoint() {
     use serde_json::json;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.yaml");
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    let port = socket.local_addr().unwrap().port();
+    let port = shoes_test_support::free_port();
     let occupied = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let second = wireguard_support::server(occupied.local_addr().unwrap().port());
     std::fs::write(
@@ -405,7 +398,6 @@ async fn wireguard_partial_startup_releases_previously_started_endpoint() {
         serde_yaml::to_string(&json!([wireguard_support::server(port), second])).unwrap(),
     )
     .unwrap();
-    drop(socket);
     let mut child = Process::start(&path, &["--no-reload"]);
     assert_eq!(child.exit().await.code(), Some(1));
     std::net::UdpSocket::bind(("0.0.0.0", port)).unwrap();
@@ -555,7 +547,7 @@ fn vless_encryption_rejects_invalid_startup_without_credentials_in_diagnostics()
         json!({"type": "vless", "user_id": "550e8400-e29b-41d4-a716-446655440000", "vision": true}),
         json!({"type": "vless", "user_id": "550e8400-e29b-41d4-a716-446655440000", "encryption_limits": {"max_sessions": 0}}),
     ] {
-        let address = available_address();
+        let address = free_address();
         let config = directory.path().join("invalid.json");
         std::fs::write(
             &config,
@@ -590,7 +582,7 @@ fn vless_wrong_side_credentials_fail_check_and_startup() {
         .tempdir()
         .unwrap();
     for server in [false, true] {
-        let address = available_address();
+        let address = free_address();
         let mut protocol = json!({
             "type": "vless", "user_id": "550e8400-e29b-41d4-a716-446655440000",
         });
@@ -754,7 +746,7 @@ impl Drop for Process {
 async fn coverage_process_graceful_stop() {
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path().join("config.yaml");
-    std::fs::write(&config, forward(available_address(), available_address())).unwrap();
+    std::fs::write(&config, forward(free_address(), free_address())).unwrap();
     let mut process = Process::start(&config, &["--no-reload"]);
     process.wait_for("Servers ready").await;
     let pid = process.child.id();
@@ -785,20 +777,6 @@ async fn coverage_process_graceful_stop() {
     }
 }
 
-fn available_address() -> SocketAddr {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
-
-#[cfg(unix)]
-fn reserve_address() -> (std::net::TcpListener, SocketAddr) {
-    let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-    let address = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
-    (listener, address)
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn tun_worker_failure_exits_nonzero_and_releases_other_listeners() {
@@ -806,7 +784,7 @@ async fn tun_worker_failure_exits_nonzero_and_releases_other_listeners() {
     for fail_at_startup in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yaml");
-        let address = available_address();
+        let address = free_address();
         std::fs::write(&path, format!(
             "- address: '{address}'\n  protocol: {{type: socks}}\n  rules: allow-all-direct\n- device_fd: 0\n  rules: allow-all-direct\n"
         )).unwrap();
@@ -1093,7 +1071,7 @@ async fn handshake_chains_expand_groups_and_load_certificates() {
         for protocol in handshake_protocols(chain) {
             let config = json!([
                 {"client_group": "fallback", "client_chains": [{"chain": [client.clone()]}, {"chain": [client.clone()]}]},
-                {"address": available_address().to_string(), "protocol": protocol}
+                {"address": free_address().to_string(), "protocol": protocol}
             ]);
             std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
             let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
@@ -1116,7 +1094,7 @@ async fn handshake_chains_expand_groups_and_load_certificates() {
 fn check_rejects_invalid_protocol_constructor_settings() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.yaml");
-    for config in invalid_protocol_configs(available_address()) {
+    for config in invalid_protocol_configs(free_address()) {
         std::fs::write(&path, config).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
             .args(["check", "-t", "1"])
@@ -1134,9 +1112,9 @@ fn check_rejects_invalid_protocol_constructor_settings() {
 fn startup_rejects_invalid_server_protocols_without_panics_or_credentials() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.yaml");
-    for config in invalid_server_protocol_configs(available_address())
+    for config in invalid_server_protocol_configs(free_address())
         .into_iter()
-        .chain(invalid_server_auth_configs(available_address()))
+        .chain(invalid_server_auth_configs(free_address()))
     {
         std::fs::write(&path, config).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
@@ -1246,7 +1224,7 @@ async fn initial_partial_bind_failure_exits_and_releases_addresses() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.yaml");
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let first = available_address();
+    let first = free_address();
     for config in [
         format!(
             "- address: ['{first}', '{}']\n  protocol: {{type: http}}\n",
@@ -1272,7 +1250,7 @@ async fn rejected_reload_preserves_traffic_and_valid_reload_drains_tcp() {
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
-    let address = available_address();
+    let address = free_address();
     let valid = forward(address, echo.local_addr());
     std::fs::write(&path, &valid).unwrap();
     let mut child = Process::start(&path, &["--no-reload"]);
@@ -1339,7 +1317,7 @@ async fn connection_budget_changes_only_with_accepted_reloads_and_counts_drainin
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
-    let address = available_address();
+    let address = free_address();
     let config = |max_connections: usize| {
         format!(
             "- global_settings: {{max_connections: {max_connections}, reload_grace_secs: 60}}\n- address: '{address}'\n  protocol:\n    type: forward\n    target: '{}'\n",
@@ -1417,7 +1395,7 @@ async fn shutdown_interrupts_watcher_debounce() {
     let path = directory.path().join("config.yaml");
     let config = format!(
         "- address: '{}'\n  protocol: {{type: http}}\n",
-        available_address()
+        free_address()
     );
     std::fs::write(&path, &config).unwrap();
     let mut child = Process::start(&path, &[]);
@@ -1441,7 +1419,7 @@ async fn sighup_completes_pending_file_reload_without_waiting_for_debounce() {
     let path = directory.path().join("config.yaml");
     let config = format!(
         "- address: '{}'\n  protocol: {{type: http}}\n",
-        available_address()
+        free_address()
     );
     std::fs::write(&path, &config).unwrap();
     let mut child = Process::start(&path, &[]);
@@ -1473,7 +1451,7 @@ async fn atomic_replace_keeps_serving_through_debounce() {
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
-    let address = available_address();
+    let address = free_address();
     let valid = forward(address, echo.local_addr());
     std::fs::write(&path, &valid).unwrap();
     let mut child = Process::start(&path, &[]);
@@ -1497,7 +1475,7 @@ async fn hard_link_updates_trigger_reload() {
     let path = directory.path().join("config.yaml");
     let config = format!(
         "- address: '{}'\n  protocol: {{type: http}}\n",
-        available_address()
+        free_address()
     );
     std::fs::write(&path, &config).unwrap();
     let mut child = Process::start(&path, &[]);
@@ -1682,9 +1660,7 @@ async fn quic_reload_readiness_excludes_retired_sockets() {
     use std::sync::Arc;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.yaml");
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap();
-    drop(socket);
+    let address = free_address();
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
@@ -1747,7 +1723,7 @@ async fn symlink_targets_remain_watched_after_retargeting() {
     let second = targets.path().join("second.yaml");
     let config = format!(
         "- address: '{}'\n  protocol: {{type: http}}\n",
-        available_address()
+        free_address()
     );
     std::fs::write(&first, &config).unwrap();
     std::fs::write(&second, &config).unwrap();
@@ -1809,7 +1785,7 @@ async fn config_watch_directories_need_only_traverse_permission() {
     let path = alias.join("config.yaml");
     let config = format!(
         "- address: '{}'\n  protocol: {{type: http}}\n",
-        available_address()
+        free_address()
     );
     std::fs::write(&path, &config).unwrap();
     for restricted in [&private, &config_dir] {
@@ -1834,7 +1810,7 @@ async fn shutdown_interrupts_dns_preparation_without_retiring_listeners() {
         .await
         .unwrap();
     let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let address = available_address();
+    let address = free_address();
     let valid = forward(address, echo.local_addr());
     std::fs::write(&path, &valid).unwrap();
     let mut child = Process::start(&path, &["--no-reload"]);
@@ -1865,11 +1841,10 @@ async fn replacement_bind_failure_retains_service_and_allows_subsequent_reload()
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
-    let (address_reservation, address) = reserve_address();
-    let (candidate_reservation, candidate_address) = reserve_address();
+    let address = free_address();
+    let candidate_address = free_address();
     let config = forward(address, echo.local_addr());
     std::fs::write(&path, &config).unwrap();
-    drop(address_reservation);
     let mut child = Process::start(&path, &["--no-reload"]);
     child.wait_for("Servers ready").await;
     let mut retained = TcpStream::connect(address).await.unwrap();
@@ -1882,7 +1857,6 @@ async fn replacement_bind_failure_retains_service_and_allows_subsequent_reload()
         ),
     )
     .unwrap();
-    drop(candidate_reservation);
     child.signal(libc::SIGHUP);
     child
         .wait_for("Reload rejected; current servers retained")
@@ -1917,7 +1891,7 @@ async fn partial_quic_activation_rolls_back_or_shuts_down_without_leaking_listen
         let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
             .await
             .unwrap();
-        let address = available_address();
+        let address = free_address();
         let live = forward(address, echo.local_addr())
             .replace("reload_grace_secs: 2", "reload_grace_secs: 60");
         std::fs::write(&path, &live).unwrap();
@@ -1925,11 +1899,9 @@ async fn partial_quic_activation_rolls_back_or_shuts_down_without_leaking_listen
         child.wait_for("Servers ready").await;
         let mut retained = TcpStream::connect(address).await.unwrap();
         roundtrip(&mut retained).await;
-        let reservation = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let partial = reservation.local_addr().unwrap();
+        let partial = free_address();
         let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let blocked = occupied.local_addr().unwrap();
-        drop(reservation);
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let quic = |address: SocketAddr| {
             serde_json::json!({
@@ -1989,7 +1961,7 @@ async fn check_descriptor_tun_reload(initially_enabled: bool) {
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
         .await
         .unwrap();
-    let address = available_address();
+    let address = free_address();
     let config = format!(
         "{}- device_fd: 0\n  rules: allow-all-direct\n",
         forward(address, echo.local_addr())
@@ -2060,7 +2032,7 @@ async fn rollback_failure_is_reported_and_partial_services_are_stopped() {
     child.wait_for("Servers ready").await;
     std::fs::remove_file(&socket).unwrap();
     std::fs::remove_dir(parent).unwrap();
-    let partial = available_address();
+    let partial = free_address();
     std::fs::write(&path, format!("- address: '{partial}'\n  protocol: {{type: socks}}\n- path: '{}'\n  protocol: {{type: socks}}\n", directory.path().join("missing/listener.sock").display())).unwrap();
     child.signal(libc::SIGHUP);
     child.wait_for("rollback failed").await;

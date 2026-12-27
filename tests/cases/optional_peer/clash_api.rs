@@ -12,14 +12,6 @@ use tokio_util::task::AbortOnDropHandle;
 
 const SECRET: &str = "controller-differential-test";
 
-fn address() -> SocketAddr {
-    std::net::TcpListener::bind("0.0.0.0:0")
-        .unwrap()
-        .local_addr()
-        .map(|address| SocketAddr::from(([127, 0, 0, 1], address.port())))
-        .unwrap()
-}
-
 async fn request(
     address: SocketAddr,
     method: &str,
@@ -169,8 +161,8 @@ async fn clash_api_pinned_mihomo_contract() {
         "set SHOES_TEST_MIHOMO_BIN to Mihomo built at 94b13aed49b8dc41973e4bb3f721c5fa2c5c5c1f",
     );
     let directory = tempfile::tempdir().unwrap();
-    let shoes = address();
-    let mihomo = address();
+    let shoes = shoes_test_support::free_address();
+    let mihomo = shoes_test_support::free_address();
     let shoes_config = directory.path().join("shoes.yaml");
     let mihomo_config = directory.path().join("mihomo.yaml");
     std::fs::write(
@@ -295,10 +287,10 @@ async fn clash_api_quic_tcp_udp_accounting_and_stream_cancellation() {
     let udp_target = SocketAddr::from(([127, 0, 0, 1], udp.local_addr().port()));
     for protocol in ["tuic", "hysteria2"] {
         let directory = tempfile::tempdir().unwrap();
-        let controller = address();
-        let remote = address();
-        let socks = address();
-        let mihomo_api = address();
+        let controller = shoes_test_support::free_address();
+        let remote = shoes_test_support::free_address();
+        let socks = shoes_test_support::free_address();
+        let mihomo_api = shoes_test_support::free_address();
         let shoes_path = directory.path().join("shoes.yaml");
         let mihomo_path = directory.path().join("mihomo.yaml");
         let mut server = json!({"type":protocol, "password":"quic-test-password"});

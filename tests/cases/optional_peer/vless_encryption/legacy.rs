@@ -169,8 +169,8 @@ async fn decision_case(
     };
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
-    let server_port = free_port().await;
-    let client_port = free_port().await;
+    let server_port = free_port();
+    let client_port = free_port();
     let mut server_settings = wrap(
         server_kind,
         server_config(server_kind, server_port, "none", server_kind != Kind::Shoes),
@@ -301,8 +301,8 @@ async fn exchange_legacy(
     } else {
         Kind::Shoes
     };
-    let server_port = free_port().await;
-    let client_port = free_port().await;
+    let server_port = free_port();
+    let client_port = free_port();
     let mut server_config = wrap(
         server_kind,
         server_config(server_kind, server_port, "none", !shoes_server),

@@ -324,14 +324,7 @@ mod tests {
                 .unwrap()
         };
         let retirements = QuicRetirements::default();
-        // Keeps the released port out of the OS ephemeral pool used by parallel tests.
-        let start = rand::random::<u16>() % 10000;
-        let reservation = (0..10000)
-            .map(|offset| 10000 + (start + offset) % 10000)
-            .find_map(|port| std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)).ok())
-            .expect("no non-ephemeral UDP test port available");
-        let bind_address = reservation.local_addr().unwrap();
-        drop(reservation);
+        let bind_address = shoes_test_support::free_address();
         let listener = retirements
             .track(async { create_listener(bind_address) })
             .await;

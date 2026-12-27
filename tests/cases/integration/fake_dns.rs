@@ -383,8 +383,8 @@ async fn port_53_interception_does_not_probe_or_forward_non_dns() -> Result<()> 
             (true, vec![0, 3, 1, 2, 3]),
             (true, b"GET / HTTP/1.1\r\nHost: sniff.invalid\r\n\r\n".to_vec()),
         ] {
-            let tcp = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-            let echo_port = tcp.local_addr()?.port();
+            let echo_port = shoes_test_support::free_port();
+            let tcp = tokio::net::TcpListener::bind(("0.0.0.0", echo_port)).await?;
             let udp = tokio::net::UdpSocket::bind(("0.0.0.0", echo_port)).await?;
             let upstream = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
             let calls = Arc::new(AtomicUsize::new(0));

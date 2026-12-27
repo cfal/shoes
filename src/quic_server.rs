@@ -425,8 +425,7 @@ mod tests {
     use tokio::time::timeout;
 
     async fn assert_partial_startup_cleanup(protocol: ResolvedServerProxyConfig) {
-        let first = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        let first_addr = first.local_addr().unwrap();
+        let first_addr = shoes_test_support::free_address();
         let occupied = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let occupied_addr = occupied.local_addr().unwrap();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -460,7 +459,6 @@ mod tests {
             rules: NoneOrSome::One(rule),
             dns: None,
         };
-        drop(first);
         let error = start_quic_servers(config, Arc::new(NativeResolver::new()))
             .await
             .unwrap_err();

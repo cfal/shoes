@@ -4,7 +4,7 @@ use aws_lc_rs::signature::{self, KeyPair};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use shoes_test_support::{
-    HANG_LIMIT,
+    HANG_LIMIT, free_port,
     socks5::Socks5UdpAssociation,
     test_fixture::{generate_reality_keypair, start_shoes_server},
     test_servers::{start_tcp_stream_echo_server, start_udp_echo_server_with_suffix},
@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[path = "xhttp_fixture.rs"]
 mod fixture;
-use fixture::{Fixture, Peer, UUID, port};
+use fixture::{Fixture, Peer, UUID};
 
 #[path = "xhttp_wire.rs"]
 mod wire;
@@ -49,7 +49,7 @@ async fn matrix_peer(
     protocol: &str,
     versions: &[&str],
 ) -> fixture::Result {
-    let echo_port = port();
+    let echo_port = free_port();
     let _echo = start_tcp_stream_echo_server("0.0.0.0", echo_port).await?;
     let target: SocketAddr = ([127, 0, 0, 1], echo_port).into();
     let _udp_echo = start_udp_echo_server_with_suffix("0.0.0.0", echo_port, b"").await?;
@@ -293,8 +293,8 @@ async fn tcp_prefix_and_quic_suffix_chains_carry_tcp_and_udp() -> fixture::Resul
         (Peer::Shoes, true),
     ] {
         let fixture = Fixture::new(peer).await?;
-        let hop = port();
-        let readiness = port();
+        let hop = free_port();
+        let readiness = free_port();
         let hop_protocol = if suffix {
             json!({"type":"vless","user_id":UUID,"udp_enabled":true})
         } else {
@@ -1225,7 +1225,7 @@ async fn trojan_transport_independence() -> Result<(), Box<dyn std::error::Error
 #[tokio::test]
 async fn shoes_reality_client_and_udp_through_a_tcp_prefix()
 -> Result<(), Box<dyn std::error::Error>> {
-    let echo_port = port();
+    let echo_port = free_port();
     let _echo = start_tcp_stream_echo_server("0.0.0.0", echo_port).await?;
     let _udp = start_udp_echo_server_with_suffix("0.0.0.0", echo_port, b"").await?;
     let target: SocketAddr = ([127, 0, 0, 1], echo_port).into();
@@ -1263,10 +1263,10 @@ async fn shoes_reality_client_and_udp_through_a_tcp_prefix()
             "REALITY XHTTP prefix: {mode}, sign={sign}, pin={}, accepted={accepted}",
             pin.is_some()
         );
-        let destination = port();
-        let remote = port();
-        let prefix = port();
-        let socks = port();
+        let destination = free_port();
+        let remote = free_port();
+        let prefix = free_port();
+        let socks = free_port();
         let inner = json!({"type":"vless","user_id":UUID,"udp_enabled":true});
         let xhttp = json!({"type":"xhttp","path":"/reality","mode":mode,"protocol":inner});
         let config = json!([
@@ -1337,8 +1337,8 @@ async fn xray_packet_upload_survives_a_slow_consumer() -> Result<(), Box<dyn std
         }
         socket.write_all(b"ok").await.unwrap();
     });
-    let remote = port();
-    let socks_port = port();
+    let remote = free_port();
+    let socks_port = free_port();
     let _shoes = start_shoes_server(&serde_yaml::to_string(&json!([
         {"address":format!("0.0.0.0:{remote}"),"protocol":{"type":"xhttp","path":"/slow",
             "protocol":{"type":"vless","user_id":UUID}}}
@@ -1378,7 +1378,7 @@ async fn xray_packet_upload_survives_a_slow_consumer() -> Result<(), Box<dyn std
 #[tokio::test]
 async fn xhttp_tls_and_quic_enforce_key_exchange_allowlists()
 -> Result<(), Box<dyn std::error::Error>> {
-    let echo_port = port();
+    let echo_port = free_port();
     let _echo = start_tcp_stream_echo_server("0.0.0.0", echo_port).await?;
     let target: SocketAddr = ([127, 0, 0, 1], echo_port).into();
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
@@ -1387,8 +1387,8 @@ async fn xhttp_tls_and_quic_enforce_key_exchange_allowlists()
     for version in ["h2", "h3"] {
         for client_group in ["X25519MLKEM768", "X25519"] {
             for server_group in ["X25519MLKEM768", "X25519"] {
-                let remote = port();
-                let socks = port();
+                let remote = free_port();
+                let socks = free_port();
                 let xhttp = json!({"type":"xhttp", "http_version":version, "mode":"stream-one",
                     "protocol":{"type":"vless", "user_id":UUID}});
                 let server_tls = json!({"cert":certificate.cert.pem(), "key":certificate.signing_key.serialize_pem(),

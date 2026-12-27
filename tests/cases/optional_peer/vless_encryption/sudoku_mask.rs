@@ -130,7 +130,7 @@ async fn run(case: Case) {
         .unwrap();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
-    let server_port = free_port().await;
+    let server_port = free_port();
     let mut server_settings = wrap(
         server_kind,
         server_config(
@@ -155,7 +155,7 @@ async fn run(case: Case) {
     )
     .await;
     let (tap_port, captures, downlink, mut tap_task) = tap_both(server_port).await;
-    let client_port = free_port().await;
+    let client_port = free_port();
     let mut client_settings = wrap(
         client_kind,
         client_config(
@@ -365,7 +365,7 @@ async fn vision_direct_cannot_bypass_the_mask() {
 
 #[tokio::test]
 async fn later_hop_mixed_pool_preserves_masks_and_carrier_reuse() {
-    let prefix_port = free_port().await;
+    let prefix_port = free_port();
     let prefix = start(
         Kind::Shoes,
         prefix_port,
@@ -375,12 +375,12 @@ async fn later_hop_mixed_pool_preserves_masks_and_carrier_reuse() {
     )
     .await;
     let (target, _, mut echo_task) = echo().await;
-    let client_port = free_port().await;
+    let client_port = free_port();
     let mut peers = Vec::new();
     let mut taps = Vec::new();
     let mut pool = Vec::new();
     for (index, xhttp) in [false, true].into_iter().enumerate() {
-        let server_port = free_port().await;
+        let server_port = free_port();
         let mut server = server_config(Kind::Shoes, server_port, "none", false);
         let mut client = client_config(Kind::Shoes, client_port, server_port, "none", false);
         if xhttp {
@@ -454,8 +454,8 @@ async fn anytls_separate_tasks_preserve_full_duplex_under_backpressure() {
         let (target, _, mut echo_task) = echo().await;
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let (cert, key) = (cert.cert.pem(), cert.signing_key.serialize_pem());
-        let server_port = free_port().await;
-        let client_port = free_port().await;
+        let server_port = free_port();
+        let client_port = free_port();
         let mut server = server_config(Kind::Shoes, server_port, "none", false);
         *shoes_protocol_mut(&mut server, true) = json!({"type":"anytls",
             "users":[{"name":"test","password":"anytls-secret"}]});
