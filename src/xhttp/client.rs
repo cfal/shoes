@@ -1496,6 +1496,55 @@ mod tests {
         slots.iter().any(|slot| slot.carrier.get().is_some())
     }
 
+    /// Publishes the connection of another session's dial while the pool is being searched.
+    struct Publisher {
+        route: RouteKey,
+        slot: Arc<Slot>,
+        dialed: parking_lot::Mutex<Option<(Arc<Carrier>, Arc<SlotPermit>)>>,
+    }
+
+    impl std::fmt::Debug for Publisher {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Publisher").finish_non_exhaustive()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CarrierDialer for Publisher {
+        fn route_key(&self) -> &RouteKey {
+            if let Some((carrier, _permit)) = self.dialed.lock().take() {
+                assert!(self.slot.carrier.set(carrier).is_ok());
+            }
+            &self.route
+        }
+
+        async fn open_stream(&self) -> io::Result<Box<dyn crate::async_stream::AsyncStream>> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn finished_dial_of_the_last_session_is_not_shared() {
+        let (peer, _requests) = peer(XhttpVersion::H2);
+        let client = rotation_client(
+            XhttpVersion::H2,
+            XhttpMode::PacketUp,
+            250,
+            json!({"rotate_after_sessions":1}),
+        );
+        let dialer: Arc<dyn CarrierDialer> = peer.clone();
+        let (slot, permit) = client.add_slot(&dialer, 1, Weak::new()).unwrap();
+        let carrier = client.dial(&dialer).await.unwrap();
+        let route = Route::new(Arc::new(Publisher {
+            route: peer.route.clone(),
+            slot: slot.clone(),
+            dialed: parking_lot::Mutex::new(Some((carrier, permit))),
+        }));
+        assert!(client.established(&route, false).is_none());
+        assert!(slot.carrier.get().is_some());
+        assert_eq!(slot.sessions_left.load(Ordering::Relaxed), 0);
+    }
+
     #[tokio::test]
     async fn pending_dials_keep_their_connection_places() {
         uploader_case(async {
