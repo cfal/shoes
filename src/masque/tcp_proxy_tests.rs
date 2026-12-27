@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, time::Duration};
 
 use bytes::Bytes;
 use h3::qpack::{HeaderField, decode_stateless, encode_stateless};
@@ -99,32 +99,14 @@ pub(super) struct H3Peer {
 }
 
 pub(super) async fn h3_pair(settings: &[u8]) -> (quinn::Connection, H3Peer) {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert.cert.der().clone()).unwrap();
-    let config = quinn::ServerConfig::with_single_cert(
-        vec![cert.cert.der().clone()],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-    )
-    .unwrap();
-    let bind = "127.0.0.1:0".parse().unwrap();
-    let server = quinn::Endpoint::server(config, bind).unwrap();
-    let mut client = quinn::Endpoint::client(bind).unwrap();
-    client.set_default_client_config(
-        quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap(),
-    );
-    let dial = client
-        .connect(server.local_addr().unwrap(), "localhost")
-        .unwrap();
-    let (client_conn, peer) = tokio::join!(dial, async { server.accept().await.unwrap().await });
-    let conn = peer.unwrap();
+    let (endpoints, client_conn, conn) = super::h3::tests::quic_pair(None).await;
     let mut control = conn.open_uni().await.unwrap();
     control.write_all(&[0]).await.unwrap();
     control.write_all(&frame(4, settings)).await.unwrap();
     (
-        client_conn.unwrap(),
+        client_conn,
         H3Peer {
-            _endpoints: (client, server),
+            _endpoints: endpoints,
             conn,
             control,
         },

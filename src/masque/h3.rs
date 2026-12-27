@@ -5,11 +5,29 @@ use super::{
     stack::{Channel, Tunnel, Writer},
     transport,
 };
-use bytes::Bytes;
-use h3::qpack::{HeaderField, decode_stateless, encode_stateless};
-use quinn::{Connection, RecvStream, VarInt};
+use bytes::{Buf, Bytes};
+use futures::{StreamExt, stream::FuturesUnordered};
+use h3::{
+    error::Code,
+    qpack::{HeaderField, decode_stateless, encode_stateless},
+};
+use quinn::{Connection, RecvStream, SendStream, VarInt};
 use quinn_proto::coding::Codec;
-use std::io;
+use std::{
+    collections::HashSet,
+    io,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, ready},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
+    sync::oneshot,
+};
+use tokio_util::task::AbortOnDropHandle;
 
 pub(super) fn encode(packet: &[u8]) -> Bytes {
     let mut frame = Vec::with_capacity(packet.len() + 2);
@@ -61,36 +79,186 @@ pub(super) async fn frame(stream: &mut RecvStream) -> io::Result<(u64, Vec<u8>)>
     Ok((kind, data))
 }
 
-fn settings(mut data: &[u8], warp: bool) -> io::Result<bool> {
-    let mut connect = false;
-    let mut datagrams = false;
+fn settings(mut data: &[u8]) -> Result<(bool, bool), Code> {
+    let mut seen = HashSet::new();
+    let (mut extended, mut datagrams) = (false, false);
     while !data.is_empty() {
         let mut next = || {
             VarInt::decode(&mut data)
                 .map(|v| v.into_inner())
-                .map_err(|_| invalid("malformed HTTP/3 SETTINGS"))
+                .map_err(|_| Code::H3_SETTINGS_ERROR)
         };
-        match (next()?, next()?) {
-            (8, 1) => connect = true,
-            (0x33, 1) => datagrams = true,
+        let (id, value) = (next()?, next()?);
+        if !seen.insert(id) {
+            return Err(Code::H3_SETTINGS_ERROR);
+        }
+        match id {
+            8 if value <= 1 => extended = value == 1,
+            0x33 if value <= 1 => datagrams = value == 1,
+            2..=5 | 8 | 0x33 => return Err(Code::H3_SETTINGS_ERROR),
             _ => (),
         }
     }
-    if !connect {
-        return Err(invalid("MASQUE requires extended CONNECT"));
-    }
-    if warp && !datagrams {
-        return Err(invalid("WARP requires HTTP/3 datagrams"));
-    }
-    Ok(datagrams)
+    Ok((extended, datagrams))
 }
 
-pub(super) async fn write_data(send: &mut quinn::SendStream, data: &[u8]) -> io::Result<()> {
-    let mut frame = Vec::with_capacity(data.len() + 5);
-    frame.push(0);
-    VarInt::from_u32(data.len() as u32).encode(&mut frame);
-    frame.extend_from_slice(data);
-    send.write_all(&frame).await?;
+pub(crate) struct Control {
+    pub(super) extended: bool,
+    pub(crate) datagrams: bool,
+    retired: Arc<AtomicBool>,
+    driver: AbortOnDropHandle<()>,
+}
+
+impl Control {
+    pub(crate) async fn open(conn: &Connection, warp: bool) -> io::Result<Self> {
+        let mut send = conn.open_uni().await?;
+        // Control stream, SETTINGS, extended CONNECT, H3_DATAGRAM and WARP's draft 0x276.
+        if warp {
+            send.write_all(&[0, 4, 7, 8, 1, 0x33, 1, 0x42, 0x76, 1])
+                .await?;
+        } else {
+            send.write_all(&[0, 4, 4, 8, 1, 0x33, 1]).await?;
+        }
+        let (tx, rx) = oneshot::channel();
+        let retired = Arc::new(AtomicBool::new(false));
+        let retiring = retired.clone();
+        let conn = conn.clone();
+        let driver = AbortOnDropHandle::new(crate::network_tasks::spawn(async move {
+            let code = tokio::select! {
+                _ = send.stopped() => Code::H3_CLOSED_CRITICAL_STREAM,
+                code = receive_uni(&conn, tx, &retiring) => code,
+            };
+            conn.close(
+                VarInt::from_u64(code.value()).unwrap(),
+                b"HTTP/3 stream error",
+            );
+        }));
+        let (extended, datagrams) = rx
+            .await
+            .map_err(|_| invalid("HTTP/3 SETTINGS handshake failed"))?;
+        Ok(Self {
+            extended,
+            datagrams,
+            retired,
+            driver,
+        })
+    }
+
+    pub(super) fn closed(&self) -> bool {
+        self.retired.load(Ordering::Acquire) || self.driver.is_finished()
+    }
+}
+
+type SettingsSender = oneshot::Sender<(bool, bool)>;
+
+async fn receive_uni(conn: &Connection, ready: SettingsSender, retired: &AtomicBool) -> Code {
+    let mut ready = Some(ready);
+    let mut seen = HashSet::new();
+    let mut headers = FuturesUnordered::new();
+    let mut critical = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            stream = conn.accept_uni() => {
+                let Ok(mut stream) = stream else { return Code::H3_NO_ERROR };
+                // An incomplete type prefix must not stall SETTINGS on a later stream.
+                headers.push(async move { (number(&mut stream).await, stream) });
+            }
+            Some((kind, mut stream)) = headers.next(), if !headers.is_empty() => {
+                // RFC 9114 §6.2 permits FIN or RESET before the type is known.
+                let Ok(kind) = kind else { continue };
+                if kind > 3 {
+                    let _ = stream.stop(VarInt::from_u64(Code::H3_STREAM_CREATION_ERROR.value()).unwrap());
+                    continue;
+                }
+                if kind == 1 || !seen.insert(kind) {
+                    return Code::H3_STREAM_CREATION_ERROR;
+                }
+                let settings = if kind == 0 { ready.take() } else { None };
+                critical.push(watch_critical(stream, settings, retired, conn.side()));
+            }
+            Some(Err(code)) = critical.next(), if !critical.is_empty() => return code,
+        }
+    }
+}
+
+async fn watch_critical(
+    mut stream: RecvStream,
+    ready: Option<SettingsSender>,
+    retired: &AtomicBool,
+    side: quinn::Side,
+) -> Result<(), Code> {
+    let Some(ready) = ready else {
+        // Static QPACK needs no instructions, but both QPACK streams are critical.
+        while let Ok(Some(_)) = stream.read_chunk(8192, true).await {}
+        return Err(Code::H3_CLOSED_CRITICAL_STREAM);
+    };
+    let closed = |_| Code::H3_CLOSED_CRITICAL_STREAM;
+    if number(&mut stream).await.map_err(closed)? != 4 {
+        return Err(Code::H3_MISSING_SETTINGS);
+    }
+    let size = number(&mut stream).await.map_err(closed)?;
+    if size > 65536 {
+        return Err(Code::H3_EXCESSIVE_LOAD);
+    }
+    let mut data = vec![0; size as usize];
+    stream
+        .read_exact(&mut data)
+        .await
+        .map_err(|_| Code::H3_CLOSED_CRITICAL_STREAM)?;
+    let _ = ready.send(settings(&data)?);
+    let mut last_id = u64::MAX;
+    loop {
+        let kind = number(&mut stream).await.map_err(closed)?;
+        let len = number(&mut stream).await.map_err(closed)?;
+        match kind {
+            0 | 1 | 4 | 5 => return Err(Code::H3_FRAME_UNEXPECTED),
+            7 => {
+                let mut buf = [0; 8];
+                if !matches!(len, 1 | 2 | 4 | 8) {
+                    return Err(Code::H3_FRAME_ERROR);
+                }
+                stream
+                    .read_exact(&mut buf[..len as usize])
+                    .await
+                    .map_err(|_| Code::H3_CLOSED_CRITICAL_STREAM)?;
+                let mut data = &buf[..len as usize];
+                let id = VarInt::decode(&mut data)
+                    .map_err(|_| Code::H3_FRAME_ERROR)?
+                    .into_inner();
+                if !data.is_empty() {
+                    return Err(Code::H3_FRAME_ERROR);
+                }
+                if id > last_id || (side.is_client() && id % 4 != 0) {
+                    return Err(Code::H3_ID_ERROR);
+                }
+                last_id = id;
+                // A client's GOAWAY limits pushes only. Keep reading both control streams.
+                if side.is_client() {
+                    retired.store(true, Ordering::Release);
+                }
+            }
+            _ => skip(&mut stream, len).await.map_err(closed)?,
+        }
+    }
+}
+
+pub(super) async fn skip(reader: &mut (impl AsyncRead + Unpin), len: u64) -> io::Result<()> {
+    if tokio::io::copy(&mut reader.take(len), &mut tokio::io::sink()).await? != len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
+pub(super) fn encode_frame(kind: u8, payload: &[u8]) -> Bytes {
+    let mut data = Vec::with_capacity(payload.len() + 5);
+    data.push(kind);
+    VarInt::from_u32(payload.len() as u32).encode(&mut data);
+    data.extend_from_slice(payload);
+    data.into()
+}
+
+pub(super) async fn write_data(send: &mut SendStream, data: &[u8]) -> io::Result<()> {
+    send.write_all(&encode_frame(0, data)).await?;
     Ok(())
 }
 
@@ -100,30 +268,18 @@ pub(super) async fn handshake(
 ) -> io::Result<(Tunnel, Vec<std::net::IpAddr>)> {
     let uri = config.connect_uri()?;
     let warp = config.is_warp();
-    let mut control = conn.open_uni().await?;
-    // Control stream, SETTINGS, extended CONNECT, H3_DATAGRAM and Cloudflare's draft 0x276.
-    if warp {
-        control
-            .write_all(&[0, 4, 7, 8, 1, 0x33, 1, 0x42, 0x76, 1])
-            .await?;
-    } else {
-        control.write_all(&[0, 4, 4, 8, 1, 0x33, 1]).await?;
+    let control = Control::open(conn, warp).await?;
+    let datagrams = control.datagrams;
+    if !control.extended {
+        return Err(invalid("MASQUE requires extended CONNECT"));
     }
-    let mut qpack = Vec::new();
-    let mut remote = loop {
-        let mut stream = conn.accept_uni().await?;
-        match number(&mut stream).await? {
-            0 => break stream,
-            2 | 3 if qpack.len() < 2 => qpack.push(stream),
-            _ => continue,
-        }
-    };
-    let (kind, data) = frame(&mut remote).await?;
-    if kind != 4 {
-        return Err(invalid("missing HTTP/3 SETTINGS"));
+    if warp && !datagrams {
+        return Err(invalid("WARP requires HTTP/3 datagrams"));
     }
-    let datagrams = settings(&data, warp)?;
     let (mut send, mut recv) = conn.open_bi().await?;
+    if control.closed() {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
     if send.id().index() != 0 {
         return Err(invalid("MASQUE requires a fresh QUIC connection"));
     }
@@ -189,8 +345,7 @@ pub(super) async fn handshake(
         break;
     }
     let driver = Box::pin(async move {
-        let _streams = (control, qpack);
-        drain(&mut remote).await;
+        let _ = control.driver.await;
     });
     // Capsules can span DATA frames and a single frame can contain multiple
     // capsules. StreamReader retains any bytes following ADDRESS_ASSIGN.
@@ -240,6 +395,64 @@ pub(super) async fn handshake(
     .await
 }
 
-async fn drain(stream: &mut RecvStream) {
-    while let Ok(Some(_)) = stream.read_chunk(8192, true).await {}
+// Own each accepted payload until its entire frame has reached QUIC. A cancelled
+// write may be followed by shutdown or a write with a completely different buffer.
+pub(crate) struct DataWriter {
+    send: SendStream,
+    pending: Bytes,
+    shutdown: bool,
 }
+
+impl DataWriter {
+    pub(crate) fn new(send: SendStream) -> Self {
+        Self {
+            send,
+            pending: Bytes::new(),
+            shutdown: false,
+        }
+    }
+}
+
+impl AsyncWrite for DataWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.shutdown {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        ready!(self.as_mut().poll_flush(cx))?;
+        let len = buf.len().min(16384);
+        self.pending = encode_frame(0, &buf[..len]);
+        if let Poll::Ready(result) = self.poll_flush(cx) {
+            result?;
+        }
+        Poll::Ready(Ok(len))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        while !this.pending.is_empty() {
+            let sent = ready!(Pin::new(&mut this.send).poll_write(cx, &this.pending))?;
+            this.pending.advance(sent);
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.as_mut().poll_flush(cx))?;
+        if !self.shutdown {
+            self.send.finish().map_err(io::Error::other)?;
+            self.shutdown = true;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+#[path = "h3_tests.rs"]
+pub(crate) mod tests;

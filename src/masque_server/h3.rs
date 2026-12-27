@@ -5,11 +5,11 @@ use http::StatusCode;
 use parking_lot::Mutex;
 use quinn::{Connection, RecvStream, SendStream};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll, ready},
+    task::{Context, Poll},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
@@ -22,8 +22,12 @@ use super::{
     capsules::{self, invalid, number, put, take},
 };
 use crate::{
-    client_proxy_selector::ClientProxySelector, config::MasqueServerConfig,
-    quic_endpoint::Incoming, quic_server::QuicConnectionHandler, resolver::Resolver,
+    client_proxy_selector::ClientProxySelector,
+    config::MasqueServerConfig,
+    masque::h3::{Control, DataWriter},
+    quic_endpoint::Incoming,
+    quic_server::QuicConnectionHandler,
+    resolver::Resolver,
     util::timeout_stream_setup,
 };
 
@@ -102,79 +106,30 @@ impl Datagrams for H3Datagrams {
     }
 }
 
-async fn peer_settings(
-    conn: &Connection,
-    streams: &mut JoinSet<io::Result<()>>,
-) -> io::Result<bool> {
-    let mut qpack = HashSet::new();
-    let mut control = loop {
-        let mut stream = conn.accept_uni().await?;
-        match number(&mut stream).await? {
-            Some(0) => break stream,
-            Some(kind @ (2 | 3)) if qpack.insert(kind) => drain(streams, stream),
-            Some(1..=3) => return Err(invalid()),
-            _ => continue,
-        }
-    };
-    let Some((4, settings)) = capsules::read(&mut control).await? else {
-        return Err(invalid());
-    };
-    let mut data = &settings[..];
-    let mut seen = HashSet::new();
-    let mut enabled = false;
-    while !data.is_empty() {
-        let id = take(&mut data)?;
-        let value = take(&mut data)?;
-        if !seen.insert(id) {
-            return Err(invalid());
-        }
-        match id {
-            0x33 if value <= 1 => enabled = value == 1,
-            0x33 | 2..=5 => return Err(invalid()),
-            _ => (),
-        }
+fn dispatch(sessions: &Sessions, mut frame: Bytes) {
+    let mut data = &frame[..];
+    let Ok(id) = take(&mut data) else { return };
+    frame.advance(frame.len() - data.len());
+    // Malformed unreliable packets must never reach the strict capsule parser.
+    // A complete context ID alone is a valid empty UDP payload.
+    if take(&mut &frame[..]).is_ok()
+        && let Some(session) = sessions.lock().get(&id)
+    {
+        // A slow association cannot stall delivery for unrelated streams.
+        let _ = session.try_send(frame);
     }
-    crate::network_tasks::spawn_in(streams, async move {
-        while let Some((kind, _)) = capsules::read(&mut control).await? {
-            match kind {
-                7 => return Ok(()), // GOAWAY
-                0 | 1 | 4 => return Err(invalid()),
-                _ => (),
-            }
-        }
-        Err(invalid())
-    });
-    Ok(enabled)
-}
-
-fn drain(tasks: &mut JoinSet<io::Result<()>>, mut stream: RecvStream) {
-    crate::network_tasks::spawn_in(tasks, async move {
-        tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
-        Ok(())
-    });
 }
 
 async fn serve(service: Arc<Service>, conn: Connection) -> io::Result<()> {
-    let mut control = conn.open_uni().await?;
-    // Control stream, SETTINGS, ENABLE_CONNECT_PROTOCOL=1 and H3_DATAGRAM=1.
-    control.write_all(&[0, 4, 4, 8, 1, 0x33, 1]).await?;
+    let control = timeout_stream_setup(Control::open(&conn, false)).await?;
+    let enabled = control.datagrams;
     let mut tasks = JoinSet::new();
-    let enabled = timeout_stream_setup(peer_settings(&conn, &mut tasks)).await?;
     let sessions = Sessions::default();
     loop {
         tokio::select! {
-            next = conn.accept_uni() => drain(&mut tasks,next?),
-            frame = conn.read_datagram() => {
-                let mut frame = frame?;
-                let mut data = &frame[..];
-                if let Ok(id) = take(&mut data) && let Some(session) = sessions.lock().get(&id) {
-                    frame.advance(frame.len()-data.len());
-                    // A slow association cannot stall delivery for unrelated streams.
-                    let _ = session.try_send(frame);
-                }
-            }
+            frame = conn.read_datagram() => dispatch(&sessions, frame?),
             completed = tasks.join_next(), if !tasks.is_empty() => {
-                completed.unwrap().map_err(io::Error::other)??;
+                completed.unwrap().map_err(io::Error::other)?;
             }
             next = conn.accept_bi() => {
                 let (send,recv) = next?;
@@ -187,7 +142,6 @@ async fn serve(service: Arc<Service>, conn: Connection) -> io::Result<()> {
                     if let Err(error) = request(service,send,recv,conn,enabled,sessions).await {
                         log::debug!("MASQUE H3 stream ended: {error}");
                     }
-                    Ok(())
                 });
             }
         }
@@ -282,9 +236,7 @@ impl Response for H3Response {
 
 pub(super) struct DataStream {
     reader: Pin<Box<dyn AsyncRead + Send>>,
-    send: SendStream,
-    header: Bytes,
-    remaining: usize,
+    send: DataWriter,
 }
 
 impl DataStream {
@@ -317,9 +269,7 @@ impl DataStream {
             });
         Self {
             reader: Box::pin(tokio_util::io::StreamReader::new(chunks)),
-            send,
-            header: Bytes::new(),
-            remaining: 0,
+            send: DataWriter::new(send),
         }
     }
 }
@@ -336,35 +286,11 @@ impl AsyncRead for DataStream {
 
 impl AsyncWrite for DataStream {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        if this.remaining == 0 {
-            this.remaining = buf.len();
-            let mut header = vec![0];
-            put(&mut header, buf.len() as u64);
-            this.header = header.into();
-        }
-        while !this.header.is_empty() {
-            let n = ready!(AsyncWrite::poll_write(
-                Pin::new(&mut this.send),
-                cx,
-                &this.header
-            ))?;
-            this.header.advance(n);
-        }
-        let n = ready!(AsyncWrite::poll_write(
-            Pin::new(&mut this.send),
-            cx,
-            &buf[..buf.len().min(this.remaining)]
-        ))?;
-        this.remaining -= n;
-        Poll::Ready(Ok(n))
+        Pin::new(&mut self.send).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -375,3 +301,7 @@ impl AsyncWrite for DataStream {
         Pin::new(&mut self.send).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+#[path = "h3_tests.rs"]
+mod tests;

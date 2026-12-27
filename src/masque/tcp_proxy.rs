@@ -3,24 +3,21 @@
 use std::{
     io,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    task::{Context, Poll, Waker, ready},
+    sync::Arc,
+    task::{Context, Poll, Waker},
 };
 
-use bytes::{Buf, Bytes};
-use futures::{
-    Stream, StreamExt,
-    stream::{self, FuturesUnordered},
-};
+use bytes::Bytes;
+use futures::{Stream, stream};
 use h3::qpack::{HeaderField, decode_stateless, encode_stateless};
 use http::{HeaderName, HeaderValue, Request, StatusCode, Uri};
-use quinn::{Connection, RecvStream, SendStream, VarInt};
+use quinn::{Connection, RecvStream, VarInt};
 use quinn_proto::coding::Codec;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
-use tokio_util::{io::StreamReader, task::AbortOnDropHandle};
+use tokio_util::io::StreamReader;
+
+use super::h3::{Control, DataWriter};
+pub(super) use super::h3::{encode_frame as frame, skip};
 
 use crate::{
     address::NetLocation,
@@ -295,13 +292,6 @@ pub(super) async fn next_number(reader: &mut (impl AsyncRead + Unpin)) -> io::Re
     ))
 }
 
-pub(super) async fn skip(reader: &mut (impl AsyncRead + Unpin), len: u64) -> io::Result<()> {
-    if tokio::io::copy(&mut reader.take(len), &mut tokio::io::sink()).await? != len {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    Ok(())
-}
-
 async fn block(reader: &mut RecvStream, len: u64) -> io::Result<Vec<u8>> {
     if len > 65536 {
         return Err(invalid("oversized HTTP/3 control or header block"));
@@ -311,100 +301,16 @@ async fn block(reader: &mut RecvStream, len: u64) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
-fn settings(mut data: &[u8]) -> io::Result<(bool, bool)> {
-    let (mut extended, mut datagrams) = (None, None);
-    while !data.is_empty() {
-        let mut next = || {
-            VarInt::decode(&mut data)
-                .map(|v| v.into_inner())
-                .map_err(|_| invalid("malformed HTTP/3 SETTINGS"))
-        };
-        let (id, value) = (next()?, next()?);
-        let setting = match id {
-            8 => &mut extended,
-            0x33 => &mut datagrams,
-            _ => continue,
-        };
-        if value > 1 || setting.replace(value == 1).is_some() {
-            return Err(invalid("invalid HTTP/3 SETTINGS"));
-        }
-    }
-    Ok((extended.unwrap_or(false), datagrams.unwrap_or(false)))
-}
-
-async fn uni_header(mut stream: RecvStream) -> (io::Result<u64>, RecvStream) {
-    (number(&mut stream).await, stream)
-}
-
-async fn control(
-    conn: Connection,
-    retired: Arc<AtomicBool>,
-    ready: tokio::sync::oneshot::Sender<(bool, bool)>,
-) -> io::Result<()> {
-    let mut send = conn.open_uni().await?;
-    send.write_all(&[0, 4, 4, 8, 1, 0x33, 1]).await?;
-    let (tx, rx) = tokio::sync::oneshot::channel::<RecvStream>();
-    let mut control_tx = Some(tx);
-    let mut qpack = [None, None];
-    let mut incoming = FuturesUnordered::new();
-    let monitor = async {
-        let mut remote = rx
-            .await
-            .map_err(|_| invalid("missing HTTP/3 control stream"))?;
-        if number(&mut remote).await? != 4 {
-            return Err(invalid("missing HTTP/3 SETTINGS"));
-        }
-        let len = number(&mut remote).await?;
-        let _ = ready.send(settings(&block(&mut remote, len).await?)?);
-        loop {
-            let kind = number(&mut remote).await?;
-            let len = number(&mut remote).await?;
-            match kind {
-                7 => retired.store(true, Ordering::Release),
-                4 => return Err(invalid("duplicate HTTP/3 SETTINGS")),
-                _ => (),
-            }
-            skip(&mut remote, len).await?;
-        }
-    };
-    tokio::pin!(monitor);
-    loop {
-        tokio::select! {
-            result = &mut monitor => return result,
-            stream = conn.accept_uni() => {
-                incoming.push(uni_header(stream?));
-            }
-            Some((kind, stream)) = incoming.next(), if !incoming.is_empty() => match kind? {
-                0 => {
-                    let tx = control_tx.take().ok_or_else(|| invalid("duplicate HTTP/3 control stream"))?;
-                    let _ = tx.send(stream);
-                }
-                id @ (2 | 3) => qpack[(id-2) as usize] = Some(stream),
-                _ => (),
-            }
-        }
-    }
-}
-
 pub(super) struct H3Session {
     pub(super) conn: Connection,
     pub(super) datagrams: bool,
-    retired: Arc<AtomicBool>,
-    driver: AbortOnDropHandle<()>,
+    control: Control,
 }
 
 impl H3Session {
     pub(super) async fn new(conn: Connection, extended: bool) -> io::Result<Arc<Self>> {
-        let retired = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let task = control(conn.clone(), retired.clone(), tx);
-        let driver = AbortOnDropHandle::new(network_tasks::spawn(async move {
-            let _ = task.await;
-        }));
-        let (enabled, datagrams) = rx
-            .await
-            .map_err(|_| invalid("HTTP/3 SETTINGS handshake failed"))?;
-        if extended && !enabled {
+        let control = Control::open(&conn, false).await?;
+        if extended && !control.extended {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "HTTP/3 peer disabled extended CONNECT",
@@ -412,16 +318,13 @@ impl H3Session {
         }
         Ok(Arc::new(Self {
             conn,
-            datagrams,
-            retired,
-            driver,
+            datagrams: control.datagrams,
+            control,
         }))
     }
 
     pub(super) fn closed(&self) -> bool {
-        self.conn.close_reason().is_some()
-            || self.retired.load(Ordering::Acquire)
-            || self.driver.is_finished()
+        self.conn.close_reason().is_some() || self.control.closed()
     }
 
     pub(super) async fn connect<T>(
@@ -443,10 +346,8 @@ impl H3Session {
         response(&mut recv).await?;
         let stream = H3Stream {
             _session: self.clone(),
-            send,
+            send: DataWriter::new(send),
             recv: data_reader(recv),
-            pending: Bytes::new(),
-            shutdown: false,
         };
         Ok((Box::new(stream), route))
     }
@@ -501,14 +402,6 @@ async fn response(recv: &mut RecvStream) -> io::Result<()> {
     }
 }
 
-pub(super) fn frame(kind: u8, payload: &[u8]) -> Bytes {
-    let mut data = Vec::with_capacity(payload.len() + 5);
-    data.push(kind);
-    VarInt::from_u32(payload.len() as u32).encode(&mut data);
-    data.extend_from_slice(payload);
-    data.into()
-}
-
 type Reader = StreamReader<Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send + Sync>>, Bytes>;
 
 fn data_reader(recv: RecvStream) -> Reader {
@@ -536,10 +429,8 @@ fn data_reader(recv: RecvStream) -> Reader {
 
 struct H3Stream {
     _session: Arc<H3Session>,
-    send: SendStream,
+    send: DataWriter,
     recv: Reader,
-    pending: Bytes,
-    shutdown: bool,
 }
 
 impl AsyncPing for H3Stream {}
@@ -561,37 +452,15 @@ impl AsyncWrite for H3Stream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.shutdown {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        ready!(self.as_mut().poll_flush(cx))?;
-        let len = buf.len().min(16384);
-        self.pending = frame(0, &buf[..len]);
-        if let Poll::Ready(result) = self.poll_flush(cx) {
-            result?;
-        }
-        Poll::Ready(Ok(len))
+        Pin::new(&mut self.send).poll_write(cx, buf)
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        while !this.pending.is_empty() {
-            let sent = ready!(Pin::new(&mut this.send).poll_write(cx, &this.pending))?;
-            this.pending.advance(sent);
-        }
-        Poll::Ready(Ok(()))
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.send).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.as_mut().poll_flush(cx))?;
-        if !self.shutdown {
-            self.send.finish().map_err(io::Error::other)?;
-            self.shutdown = true;
-        }
-        Poll::Ready(Ok(()))
+        Pin::new(&mut self.send).poll_shutdown(cx)
     }
 }
 
