@@ -35,8 +35,9 @@ protocol:
 ```
 
 Tunnels through the same proxy path share one connection, including concurrent
-first requests. When the server accepts no more tunnels on it, new ones wait until
-another closes. Shoes keeps up to 16 connections for reuse, one per path.
+first requests. When the server accepts no more tunnels on it, a new one waits up to
+five seconds for another to close and then opens a second connection. Shoes keeps up
+to 16 connections for reuse, one per path.
 
 A paused tunnel can hold up to 1 MiB in memory without slowing other tunnels. A
 connection that stops answering is noticed after about 45 seconds and no longer

@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use shoes_test_support::HANG_LIMIT;
@@ -153,7 +152,7 @@ async fn replacement_inherits_the_announced_stream_limit() {
         let (stream, _server) = marker_carrier(1, b'A');
         let _first = open_marked(&cache, transport(1, Some(stream))).await;
         for given_up in [true, false] {
-            let Checkout::Dial(dial) = cache.checkout(&transport(1, None).route) else {
+            let Checkout::Dial(dial) = cache.checkout(&transport(1, None).route, false) else {
                 panic!("the session is full")
             };
             if given_up {
@@ -345,7 +344,7 @@ async fn dialing_request_keeps_its_reserved_place() {
         let cache = cache();
         let (stream, _server) = marker_carrier(1, b'A');
         let first = transport(1, Some(stream));
-        let Checkout::Dial(dial) = cache.checkout(&first.route) else {
+        let Checkout::Dial(dial) = cache.checkout(&first.route, false) else {
             panic!("nothing was dialed yet")
         };
         let (_, reservation) = cache.dial(&dial, first.open).await.unwrap();
@@ -414,52 +413,23 @@ async fn waiting_requests_get_places_in_order() {
     .unwrap();
 }
 
-#[tokio::test]
-async fn waiting_request_takes_the_place_of_a_reset_tunnel() {
-    tokio::time::timeout(HANG_LIMIT, async {
-        let cache = RouteCache::new(None, true);
-        let (client, peer) = tokio::io::duplex(8192);
-        let reset = Arc::new(Notify::new());
-        let trigger = reset.clone();
-        let requests = Arc::new(AtomicUsize::new(0));
-        let seen = requests.clone();
-        tokio::spawn(async move {
-            let mut connection = h2::server::Builder::new()
-                .max_concurrent_streams(1)
-                .handshake::<_, bytes::Bytes>(peer)
-                .await
-                .unwrap();
-            let mut tunnels = Vec::new();
-            loop {
-                tokio::select! {
-                    request = connection.accept() => {
-                        let Some(Ok((_request, mut respond))) = request else { break };
-                        seen.fetch_add(1, Ordering::SeqCst);
-                        let response = http::Response::new(());
-                        tunnels.push(respond.send_response(response, false).unwrap());
-                    }
-                    _ = trigger.notified() => tunnels[0].send_reset(h2::Reason::CANCEL),
-                }
-            }
-        });
-        let unread = open(&cache, transport(1, Some(client))).await.unwrap();
-        let mut waiting = Box::pin(open(&cache, transport(1, None)));
-        assert!(futures::poll!(&mut waiting).is_pending());
-        reset.notify_one();
-        let current = waiting.await.unwrap();
-        // Its place is taken already, so dropping it makes no room for another request.
-        drop(unread);
-        let mut given_up = Box::pin(open(&cache, transport(1, None)));
-        assert!(futures::poll!(&mut given_up).is_pending());
-        drop(given_up);
-        drop(current);
-        open(&cache, transport(1, None)).await.unwrap();
-        assert_eq!(
-            requests.load(Ordering::SeqCst),
-            3,
-            "the server saw a request that gave up"
-        );
-    })
-    .await
-    .unwrap();
+#[tokio::test(start_paused = true)]
+async fn waiting_request_opens_another_connection_when_no_place_becomes_free() {
+    let cache = RouteCache::new(None, true);
+    let (stream, _server) = marker_carrier(1, b'A');
+    let (mut first, _) = open_marked(&cache, transport(1, Some(stream))).await;
+    let (stream, _server) = marker_carrier(2, b'B');
+    let mut waiting = Box::pin(open_marked(&cache, transport(1, Some(stream))));
+    tokio::select! {
+        _ = &mut waiting => panic!("did not wait for a place"),
+        _ = tokio::time::sleep(STREAM_PATIENCE - Duration::from_millis(1)) => {}
+    }
+    assert_eq!(waiting.await.1, b'B');
+    // The next request finds the new connection, and the old tunnel still works.
+    assert_eq!(open_marked(&cache, transport(1, None)).await.1, b'B');
+    first.write_all(b"echo").await.unwrap();
+    first.shutdown().await.unwrap();
+    let mut echo = Vec::new();
+    first.read_to_end(&mut echo).await.unwrap();
+    assert_eq!(echo, b"echo");
 }

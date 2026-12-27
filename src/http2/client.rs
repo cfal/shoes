@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -30,11 +29,9 @@ struct DriverHandle {
 
 #[derive(Default)]
 struct ActiveStreams {
-    /// Reservations and tunnels that keep the driver and take a place.
+    /// Includes a tunnel that the server ended until the application drops it, because h2 does not
+    /// say which streams are open. Requests must not wait for a place without a limit.
     count: AtomicUsize,
-    /// Tells which tunnels the server reset, even if the application does not read. h2 reports
-    /// that to the handle for pushed streams as well, which have no other use here.
-    tunnels: parking_lot::Mutex<HashMap<h2::StreamId, h2::client::PushPromises>>,
     /// Set once the session takes no new streams.
     retired: AtomicBool,
     /// Tells the driver that the last stream ended.
@@ -52,28 +49,6 @@ impl ActiveStreams {
         }
     }
 
-    fn release(&self, places: usize) {
-        if places != 0 && self.count.fetch_sub(places, Ordering::SeqCst) == places {
-            self.idle.notify_one();
-        }
-    }
-
-    /// Releases the places of tunnels that the server reset.
-    fn release_reset(&self) {
-        let mut cx = Context::from_waker(Waker::noop());
-        let reset: Vec<_> = self
-            .tunnels
-            .lock()
-            .extract_if(|_, pushed| {
-                matches!(
-                    pushed.poll_push_promise(&mut cx),
-                    Poll::Ready(Some(Err(error))) if error.is_reset()
-                )
-            })
-            .collect();
-        self.release(reset.len());
-    }
-
     fn retire(&self) {
         self.retired.store(true, Ordering::SeqCst);
         self.changed.notify_waiters();
@@ -89,22 +64,14 @@ impl Drop for DriverExit {
     }
 }
 
-pub(crate) struct StreamReservation {
-    session: H2ClientSession,
-    tunnel: Option<h2::StreamId>,
-}
+pub(crate) struct StreamReservation(H2ClientSession);
 
 impl Drop for StreamReservation {
     fn drop(&mut self) {
-        let active = &self.session.driver_handle.active;
-        let holds_place = match self.tunnel {
-            Some(id) => {
-                let tunnel = active.tunnels.lock().remove(&id);
-                tunnel.is_some()
-            }
-            None => true,
-        };
-        active.release(holds_place.into());
+        let active = &self.0.driver_handle.active;
+        if active.count.fetch_sub(1, Ordering::SeqCst) == 1 {
+            active.idle.notify_one();
+        }
         active.changed.notify_waiters();
     }
 }
@@ -245,10 +212,7 @@ impl H2ClientSession {
                 Err(current) => active = current,
             }
         }
-        Some(StreamReservation {
-            session: self.clone(),
-            tunnel: None,
-        })
+        Some(StreamReservation(self.clone()))
     }
 
     pub(crate) fn max_streams(&self) -> usize {
@@ -265,10 +229,7 @@ impl H2ClientSession {
         loop {
             let notified = self.driver_handle.active.changed.notified();
             tokio::pin!(notified);
-            if let Some(reservation) = self.try_reserve().or_else(|| {
-                self.driver_handle.active.release_reset();
-                self.try_reserve()
-            }) {
+            if let Some(reservation) = self.try_reserve() {
                 return Some(reservation);
             }
             if !self.is_ready() {
@@ -283,10 +244,7 @@ impl H2ClientSession {
             .active
             .count
             .fetch_add(1, Ordering::SeqCst);
-        StreamReservation {
-            session: self.clone(),
-            tunnel: None,
-        }
+        StreamReservation(self.clone())
     }
 
     #[cfg(test)]
@@ -300,47 +258,32 @@ impl H2ClientSession {
 
 impl StreamReservation {
     pub(super) fn errors(&self) -> &TransportErrors {
-        &self.session.driver_handle.errors
+        &self.0.driver_handle.errors
     }
 
     pub async fn open(
         mut self,
         request: Request<()>,
     ) -> Result<(http::response::Parts, H2MultiStream), OpenError> {
-        std::future::poll_fn(|cx| self.session.send_request.poll_ready(cx))
+        std::future::poll_fn(|cx| self.0.send_request.poll_ready(cx))
             .await
             .map_err(|error| OpenError::new(error, false, self.errors()))?;
         // A reservation may predate keepalive retirement; it must not restart idle draining.
-        if self
-            .session
-            .driver_handle
-            .active
-            .retired
-            .load(Ordering::SeqCst)
-        {
+        if self.0.driver_handle.active.retired.load(Ordering::SeqCst) {
             return Err(OpenError::new(
                 h2::Reason::REFUSED_STREAM.into(),
                 false,
                 self.errors(),
             ));
         }
-        let (mut response, send) = self
-            .session
+        let (response, send) = self
+            .0
             .send_request
             .send_request(request, false)
             .map_err(|error| OpenError::new(error, false, self.errors()))?;
-        let pushed = response.push_promises();
         let response = response
             .await
             .map_err(|error| OpenError::new(error, true, self.errors()))?;
-        let id = send.stream_id();
-        self.session
-            .driver_handle
-            .active
-            .tunnels
-            .lock()
-            .insert(id, pushed);
-        self.tunnel = Some(id);
         let (parts, recv) = response.into_parts();
         let mut stream = H2MultiStream::new(send, recv);
         stream.set_reservation(self);

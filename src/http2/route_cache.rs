@@ -1,5 +1,6 @@
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use http::Request;
 use parking_lot::Mutex;
@@ -14,6 +15,9 @@ use super::stream::H2MultiStream;
 use super::transport::TransportErrors;
 
 const MAX_ROUTES: usize = 16;
+/// How long a request waits for a place on a full session. Places can be stuck for much longer, for
+/// example with tunnels that nobody reads.
+const STREAM_PATIENCE: Duration = Duration::from_secs(5);
 /// Same as Go's HTTP/2 client.
 const INITIAL_MAX_STREAMS: usize = 100;
 
@@ -68,8 +72,8 @@ impl RouteCache {
     }
 
     /// Returns the route's session, or else the attempt to connect one. A full session counts
-    /// only if requests wait for a place.
-    fn checkout(&self, dialer: &Arc<dyn CarrierDialer>) -> Checkout {
+    /// only for a request that waits for a place.
+    fn checkout(&self, dialer: &Arc<dyn CarrierDialer>, waits: bool) -> Checkout {
         let mut routes = self.routes.lock();
         // Dropped after the lock.
         let mut removed = Vec::new();
@@ -94,7 +98,7 @@ impl RouteCache {
         };
         let session = route
             .usable_session()
-            .filter(|session| self.wait_for_stream || session.has_room());
+            .filter(|session| waits || session.has_room());
         let checkout = if let Some(session) = session {
             Checkout::Session(session.clone())
         } else if let Some(dial) = route.live_dial() {
@@ -174,16 +178,22 @@ impl RouteCache {
         request: Request<()>,
     ) -> io::Result<(http::response::Parts, H2MultiStream)> {
         let ClientTransport { route, mut open } = transport;
+        let mut waits = self.wait_for_stream;
         loop {
-            let session = match self.checkout(&route) {
+            let session = match self.checkout(&route, waits) {
                 Checkout::Session(session) => session,
                 Checkout::Dial(dial) => match self.dial(&dial, &mut open).await? {
                     (_, Some(reservation)) => return Ok(reservation.open(request).await?),
                     (session, None) => session,
                 },
             };
-            let reservation = if self.wait_for_stream {
-                session.reserve_when_free().await
+            let reservation = if waits {
+                let place = tokio::time::timeout(STREAM_PATIENCE, session.reserve_when_free());
+                let Ok(reservation) = place.await else {
+                    waits = false;
+                    continue;
+                };
+                reservation
             } else {
                 session.try_reserve()
             };
