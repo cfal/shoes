@@ -5,7 +5,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
 use super::*;
-use crate::http_handler::h2_tests::{marker_carrier, transport};
+use crate::http_handler::h2_tests::{self, marker_carrier, transport};
 use crate::tcp::carrier_dialer::RouteKey;
 
 fn cache() -> RouteCache {
@@ -240,29 +240,15 @@ async fn cache_retains_sixteen_routes_and_evicts_the_least_recently_used() {
 }
 
 #[tokio::test]
-async fn cache_distinguishes_routes_with_shared_prefix_identities() {
-    #[derive(Debug)]
-    struct Route(RouteKey);
-
-    #[async_trait::async_trait]
-    impl CarrierDialer for Route {
-        fn route_key(&self) -> &RouteKey {
-            &self.0
-        }
-
-        async fn open_stream(&self) -> io::Result<Box<dyn AsyncStream>> {
-            unreachable!()
-        }
-    }
-
+async fn cache_distinguishes_routes_with_shared_hops() {
     tokio::time::timeout(HANG_LIMIT, async {
         let cache = cache();
-        let keys = [vec![1], vec![1, 2], vec![1, 2, 3], vec![1, 2, 4]];
+        let keys = [vec![1], vec![1, 2], vec![1, 2, 3], vec![4, 2, 3]];
         for (index, dials) in [0, 1, 2, 3, 3, 0, 2, 1, 3].into_iter().zip(1..) {
             let marker = index as u8;
             let stream = (dials <= keys.len()).then(|| marker_carrier(10, marker).0);
             let transport = ClientTransport {
-                route: Arc::new(Route(RouteKey(keys[index].clone()))),
+                route: Arc::new(h2_tests::Route(RouteKey(keys[index].clone()))),
                 open: transport(0, stream).open,
             };
             assert_eq!(open_marked(&cache, transport).await.1, marker);
