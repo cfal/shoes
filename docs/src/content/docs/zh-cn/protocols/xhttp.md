@@ -24,7 +24,7 @@ H2 正常关闭时，已接纳的响应可以继续读取。确认连接失败�
 <a id="connection-pool"></a>
 ## 连接池
 
-`pool` 限制连接数和空闲保留时间。连接池已满时拒绝新会话，不会超出 `max_connections`。同一会话的上传和下载可以使用同一路由的不同连接。
+`pool` 限制空闲保留时间和连接数：H2/H3 使用 `max_connections`，H1 使用 `max_h1_connections`。现有连接都没有空位且不能再打开新连接时，会拒绝新会话。同一会话的上传和下载可以使用同一路由的不同连接。
 
 `limits.max_requests_per_connection` 限制一个 H2/H3 连接上同时进行的请求数。`global_settings.max_streams_per_connection` 和对端的流限制可以进一步降低它。拆分模式需要容纳两个请求：两个 H1 连接；对于 H2/H3，`pool.max_connections` 与两项配置限制中较小者的乘积至少为 2。Stream-one 只需要一个请求，包括 REALITY 的自动模式。
 

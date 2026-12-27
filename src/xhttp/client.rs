@@ -55,7 +55,7 @@ impl Route {
         }
     }
 
-    /// Counts the session once on each connection that it moves to.
+    /// Counts the session on a connection, unless it is the one that the session used last.
     fn join(&self, slot: &Arc<Slot>) {
         let mut last = self.last.lock();
         if last.as_ptr() != Arc::as_ptr(slot) {

@@ -44,8 +44,9 @@ while its download waits for the old reader to consume or release those bytes.
 
 ## Connection pool
 
-`pool` bounds connections and idle retention. A full pool refuses new sessions
-rather than exceeding `max_connections`. A session's upload and download may use
+`pool` bounds idle retention and connections: `max_connections` for H2/H3 and
+`max_h1_connections` for H1. New sessions are refused when no connection has room
+for them and no other may be opened. A session's upload and download may use
 different connections of the same route.
 
 `limits.max_requests_per_connection` bounds the requests running at the same time on
