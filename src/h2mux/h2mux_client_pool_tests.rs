@@ -5,7 +5,7 @@ use crate::h2mux::H2MuxOptions;
 use crate::h2mux::h2mux_client_handler::H2MuxClientHandler;
 use crate::h2mux::h2mux_protocol::{SessionRequest, StreamRequest};
 use crate::h2mux::h2mux_server_stream::H2MuxServerStream;
-use crate::h2mux::h2mux_stream::H2MuxStream;
+use crate::http2::stream::H2MultiStream;
 use crate::http2::transport::DIAL_TIMEOUT;
 use crate::port_forward_handler::PortForwardClientHandler;
 use crate::stream_contract::{flush, receive, send};
@@ -76,7 +76,7 @@ impl Server {
                 request = connection.accept() => {
                     let Some(Ok((request, mut response))) = request else { return };
                     let send = response.send_response(http::Response::new(()), false).unwrap();
-                    let mut stream = H2MuxStream::new(send, request.into_body());
+                    let mut stream = H2MultiStream::new(send, request.into_body());
                     streams.spawn(async move {
                         if StreamRequest::decode_async(&mut stream).await.is_ok() {
                             let (mut read, mut write) =

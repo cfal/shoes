@@ -16,6 +16,7 @@ use tokio::time::{Duration, interval, timeout};
 
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::copy_bidirectional::copy_spliceable;
+use crate::http2::stream::H2MultiStream;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
 use crate::tcp::relay::exchange_separately;
@@ -30,7 +31,6 @@ use super::activity_tracker::{ActivityTracker, IDLE_TIMEOUT, SHUTDOWN_DRAIN_TIME
 use super::h2mux_padding::H2MuxPaddingStream;
 use super::h2mux_protocol::{SessionRequest, StreamRequest};
 use super::h2mux_server_stream::H2MuxServerStream;
-use super::h2mux_stream::H2MuxStream;
 use crate::prepend_stream::PrependStream;
 
 /// HTTP/2 window and frame size configuration
@@ -266,8 +266,7 @@ impl H2MuxServerSession {
 
         let recv_stream = request.into_body();
 
-        // Create H2MuxStream
-        let mut stream = H2MuxStream::new(send_stream, recv_stream);
+        let mut stream = H2MultiStream::new(send_stream, recv_stream);
 
         // Read stream request (destination)
         let stream_request = timeout(
@@ -622,7 +621,7 @@ mod tests {
                     ));
                     let response = response.await.unwrap();
                     assert_eq!(response.status(), http::StatusCode::OK);
-                    let mut peer = H2MuxStream::new(send, response.into_body());
+                    let mut peer = H2MultiStream::new(send, response.into_body());
                     assert_eq!(
                         peer.read_u8().await.unwrap(),
                         super::super::h2mux_protocol::STATUS_SUCCESS
@@ -703,7 +702,7 @@ mod tests {
                         protocol_failure_selector(blocked),
                         Arc::new(crate::resolver::NativeResolver),
                     )));
-                let mut peer = H2MuxStream::new(send, response.await.unwrap().into_body());
+                let mut peer = H2MultiStream::new(send, response.await.unwrap().into_body());
                 assert_eq!(
                     peer.read_u8().await.unwrap(),
                     super::super::h2mux_protocol::STATUS_SUCCESS
@@ -871,7 +870,7 @@ mod tests {
         )
         .unwrap();
         let mut inbound = inbound_rx.recv().await.unwrap();
-        let mut stream = H2MuxStream::new(body, response.await.unwrap().into_body());
+        let mut stream = H2MultiStream::new(body, response.await.unwrap().into_body());
         inbound.stream.write_all(b"before").await.unwrap();
         let mut before = [0; 7];
         stream.read_exact(&mut before).await.unwrap();
