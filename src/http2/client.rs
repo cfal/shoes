@@ -25,31 +25,13 @@ struct DriverHandle {
     driver: tokio::task::AbortHandle,
     _drain: oneshot::Sender<()>,
     active: Arc<ActiveStreams>,
-    retired: Arc<AtomicBool>,
-}
-
-/// Ends the session for requests that wait for a place, also when the driver is aborted.
-struct DriverExit {
-    active: Arc<ActiveStreams>,
-    retired: Arc<AtomicBool>,
-}
-
-impl DriverExit {
-    fn retire(&self) {
-        self.retired.store(true, Ordering::SeqCst);
-        self.active.changed.notify_waiters();
-    }
-}
-
-impl Drop for DriverExit {
-    fn drop(&mut self) {
-        self.retire();
-    }
 }
 
 #[derive(Default)]
 struct ActiveStreams {
     count: AtomicUsize,
+    /// Set once the session takes no new streams.
+    retired: AtomicBool,
     /// Tells the driver that the last stream ended.
     idle: Notify,
     /// Tells the waiting request to look for a place again.
@@ -63,6 +45,20 @@ impl ActiveStreams {
         while self.count.load(Ordering::SeqCst) != 0 {
             self.idle.notified().await;
         }
+    }
+
+    fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+}
+
+/// Retires the session however its driver ends, also when it is aborted.
+struct DriverExit(Arc<ActiveStreams>);
+
+impl Drop for DriverExit {
+    fn drop(&mut self) {
+        self.0.retire();
     }
 }
 
@@ -130,18 +126,14 @@ impl H2ClientSession {
 
         let ping = connection.ping_pong().unwrap();
         let (drain_tx, mut drain_rx) = oneshot::channel();
-        let retired = Arc::new(AtomicBool::new(false));
         let active = Arc::new(ActiveStreams::default());
-        let exit = DriverExit {
-            active: active.clone(),
-            retired: retired.clone(),
-        };
+        let exit = DriverExit(active.clone());
         let abort_handle = crate::network_tasks::spawn(async move {
             let connection = &mut connection;
             let mut drive = std::future::poll_fn(|cx| {
                 let result = std::pin::Pin::new(&mut *connection).poll(cx);
                 // Any frame can change the stream limit or end the session.
-                exit.active.changed.notify_waiters();
+                exit.0.changed.notify_waiters();
                 result
             });
             let completed = tokio::select! {
@@ -150,12 +142,12 @@ impl H2ClientSession {
                 overdue = pong_overdue(ping, received, Duration::from_secs(30), Duration::from_secs(15)) => {
                     if overdue {
                         debug!("HTTP/2 client session retired after receive-idle PING timeout");
-                        exit.retire();
+                        exit.0.retire();
                     }
                     // A delayed PONG stops reuse, not already-established tunnels.
                     tokio::select! {
                         result = &mut drive => Some(result),
-                        _ = exit.active.wait_idle() => None,
+                        _ = exit.0.wait_idle() => None,
                     }
                 },
             };
@@ -182,14 +174,13 @@ impl H2ClientSession {
                 driver: abort_handle,
                 _drain: drain_tx,
                 active,
-                retired,
             }),
         })
     }
 
     /// Check if this session is still usable for new streams.
     pub fn is_ready(&self) -> bool {
-        !self.driver_handle.retired.load(Ordering::SeqCst)
+        !self.driver_handle.active.retired.load(Ordering::SeqCst)
             && !self.driver_handle.driver.is_finished()
             && matches!(
                 self.send_request
@@ -203,7 +194,7 @@ impl H2ClientSession {
         if !self.is_ready() {
             return None;
         }
-        let limit = self.send_request.current_max_send_streams();
+        let limit = self.max_streams();
         let mut active = self.driver_handle.active.count.load(Ordering::SeqCst);
         loop {
             if active >= limit {
@@ -224,6 +215,10 @@ impl H2ClientSession {
 
     pub(crate) fn max_streams(&self) -> usize {
         self.send_request.current_max_send_streams()
+    }
+
+    pub(crate) fn has_room(&self) -> bool {
+        self.driver_handle.active.count.load(Ordering::SeqCst) < self.max_streams()
     }
 
     /// Waits for a place on the connection. Returns `None` once it takes no new streams.
@@ -250,10 +245,6 @@ impl H2ClientSession {
         StreamReservation(self.clone())
     }
 
-    pub fn same_generation(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.driver_handle, &other.driver_handle)
-    }
-
     #[cfg(test)]
     pub async fn open(
         &mut self,
@@ -276,7 +267,7 @@ impl StreamReservation {
             .await
             .map_err(|error| OpenError::new(error, false, self.errors()))?;
         // A reservation may predate keepalive retirement; it must not restart idle draining.
-        if self.0.driver_handle.retired.load(Ordering::SeqCst) {
+        if self.0.driver_handle.active.retired.load(Ordering::SeqCst) {
             return Err(OpenError::new(
                 h2::Reason::REFUSED_STREAM.into(),
                 false,

@@ -1,11 +1,11 @@
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
 
 use http::Request;
 use parking_lot::Mutex;
 use tokio::sync::OnceCell;
 
+use crate::async_stream::AsyncStream;
 use crate::tcp::carrier_dialer::CarrierDialer;
 use crate::tcp::tcp_handler::ClientTransport;
 
@@ -16,7 +16,6 @@ use super::transport::TransportErrors;
 const MAX_ROUTES: usize = 16;
 /// Same as Go's HTTP/2 client.
 const INITIAL_MAX_STREAMS: usize = 100;
-const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Connection attempt that requests of a route share.
 struct Dial {
@@ -52,12 +51,6 @@ enum Checkout {
     Dial(Arc<Dial>),
 }
 
-enum Acquisition<'a> {
-    /// The dialing request gets its place before anybody else can use the session.
-    Dialed(StreamReservation),
-    Joined(H2ClientSession, ClientTransport<'a>),
-}
-
 /// Shares one dial per route and retains the sixteen most recently used routes.
 pub(crate) struct RouteCache {
     routes: Mutex<Vec<Route>>,
@@ -74,12 +67,9 @@ impl RouteCache {
         }
     }
 
-    /// Returns the route's session unless it is `full`, or else the attempt to connect one.
-    fn checkout(
-        &self,
-        dialer: &Arc<dyn CarrierDialer>,
-        full: Option<&H2ClientSession>,
-    ) -> Checkout {
+    /// Returns the route's session, or else the attempt to connect one. A full session counts
+    /// only if requests wait for a place.
+    fn checkout(&self, dialer: &Arc<dyn CarrierDialer>) -> Checkout {
         let mut routes = self.routes.lock();
         // Dropped after the lock.
         let mut removed = Vec::new();
@@ -104,7 +94,7 @@ impl RouteCache {
         };
         let session = route
             .usable_session()
-            .filter(|session| !full.is_some_and(|full| full.same_generation(session)));
+            .filter(|session| self.wait_for_stream || session.has_room());
         let checkout = if let Some(session) = session {
             Checkout::Session(session.clone())
         } else if let Some(dial) = route.live_dial() {
@@ -112,8 +102,8 @@ impl RouteCache {
         } else {
             let dial = Arc::new(Dial {
                 session: OnceCell::new(),
-                initial_max_streams: full.map_or(INITIAL_MAX_STREAMS, |full| {
-                    full.max_streams().clamp(1, INITIAL_MAX_STREAMS)
+                initial_max_streams: route.session.as_ref().map_or(INITIAL_MAX_STREAMS, |last| {
+                    last.max_streams().clamp(1, INITIAL_MAX_STREAMS)
                 }),
             });
             route.dial = Some(dial.clone());
@@ -139,27 +129,25 @@ impl RouteCache {
         let route = &mut routes[index];
         route.dial = None;
         let replaced = session.and_then(|session| route.session.replace(session.clone()));
-        let removed = route.session.is_none().then(|| routes.remove(index));
+        let removed = route
+            .usable_session()
+            .is_none()
+            .then(|| routes.remove(index));
         // Dropped after the lock.
         drop(routes);
         drop((replaced, removed));
     }
 
-    async fn session<'a>(
+    /// Returns the session of an attempt, which the first request to get here makes with `open`.
+    /// That request also gets its place, before anybody else can use the session.
+    async fn dial(
         &self,
-        transport: ClientTransport<'a>,
-        full: Option<&H2ClientSession>,
-    ) -> io::Result<Acquisition<'a>> {
-        let dial = match self.checkout(&transport.route, full) {
-            Checkout::Session(session) => {
-                return Ok(Acquisition::Joined(session, transport));
-            }
-            Checkout::Dial(dial) => dial,
-        };
-        let mut unused = Some(transport);
+        dial: &Arc<Dial>,
+        open: impl Future<Output = io::Result<Box<dyn AsyncStream>>> + Send,
+    ) -> io::Result<(H2ClientSession, Option<StreamReservation>)> {
         let mut reservation = None;
         let connect = async {
-            let stream = unused.take().unwrap().open.await?;
+            let stream = open.await?;
             let session =
                 H2ClientSession::new(stream, self.header_limit, dial.initial_max_streams).await?;
             reservation = Some(session.reserve());
@@ -168,28 +156,14 @@ impl RouteCache {
         let result = dial
             .session
             .get_or_init(|| async {
-                let result = tokio::time::timeout(DIAL_TIMEOUT, connect)
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "HTTP/2 connection setup timed out",
-                        ))
-                    });
-                self.finish(&dial, result.as_ref().ok());
-                result.map_err(|error| {
-                    let shared = TransportErrors::default();
-                    shared.fail(error);
-                    shared
-                })
+                let result = TransportErrors::share(connect).await;
+                self.finish(dial, result.as_ref().ok());
+                result
             })
             .await
             .clone();
         let session = result.map_err(|error| error.terminal_error())?;
-        Ok(match reservation {
-            Some(reservation) => Acquisition::Dialed(reservation),
-            None => Acquisition::Joined(session, unused.unwrap()),
-        })
+        Ok((session, reservation))
     }
 
     /// Opens a tunnel on the route's session. A request that was not sent moves to another
@@ -199,53 +173,38 @@ impl RouteCache {
         transport: ClientTransport<'_>,
         request: Request<()>,
     ) -> io::Result<(http::response::Parts, H2MultiStream)> {
-        let mut transport = transport;
-        let mut full = None;
+        let ClientTransport { route, mut open } = transport;
         loop {
-            let (reservation, unused) = match self.session(transport, full.as_ref()).await? {
-                Acquisition::Dialed(reservation) => (reservation, None),
-                Acquisition::Joined(session, unused) => {
-                    let reservation = if self.wait_for_stream {
-                        session.reserve_when_free().await
-                    } else {
-                        session.try_reserve()
-                    };
-                    let Some(reservation) = reservation else {
-                        full = Some(session);
-                        transport = unused;
-                        continue;
-                    };
-                    (reservation, Some((session, unused)))
-                }
+            let session = match self.checkout(&route) {
+                Checkout::Session(session) => session,
+                Checkout::Dial(dial) => match self.dial(&dial, &mut open).await? {
+                    (_, Some(reservation)) => return Ok(reservation.open(request).await?),
+                    (session, None) => session,
+                },
             };
-            match (reservation.open(request.clone()).await, unused) {
-                // The session ended before it took the request. Other errors are the request's.
-                (Err(error), Some((session, unused))) if !error.sent && !session.is_ready() => {
-                    transport = unused;
+            let reservation = if self.wait_for_stream {
+                session.reserve_when_free().await
+            } else {
+                session.try_reserve()
+            };
+            if let Some(reservation) = reservation {
+                match reservation.open(request.clone()).await {
+                    // The session ended before it took the request. Other errors are the request's.
+                    Err(error) if !error.sent && !session.is_ready() => {}
+                    result => return Ok(result?),
                 }
-                (result, _) => return result.map_err(Into::into),
             }
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn get(&self, index: usize) -> H2ClientSession {
-        self.routes.lock()[index].session.clone().unwrap()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.routes.lock().len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.routes.lock().is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_unlocked(&self) -> bool {
-        self.routes.try_lock().is_some()
+    /// Opens a tunnel on a supplied stream, which has no route and never enters the cache.
+    pub(crate) async fn connect_uncached(
+        &self,
+        stream: Box<dyn AsyncStream>,
+        request: Request<()>,
+    ) -> io::Result<(http::response::Parts, H2MultiStream)> {
+        let session = H2ClientSession::new(stream, self.header_limit, INITIAL_MAX_STREAMS).await?;
+        Ok(session.reserve().open(request).await?)
     }
 }
 

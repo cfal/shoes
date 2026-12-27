@@ -12,7 +12,6 @@ use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::config::HttpVersion;
-use crate::http2::client::H2ClientSession;
 use crate::http2::route_cache::RouteCache;
 use crate::resolver::{Resolver, resolve_single_address};
 use crate::stream_reader::StreamReader;
@@ -504,10 +503,9 @@ impl TcpClientHandler for HttpTcpClientHandler {
     ) -> std::io::Result<TcpClientSetupResult> {
         if self.version == HttpVersion::H2 {
             // The supplied carrier already embodies the selected route and wrappers.
-            let session = H2ClientSession::new(client_stream, Some(16 * 1024), 100).await?;
-            let (response, stream) = session
-                .reserve()
-                .open(self.request(&remote_location).await?)
+            let (response, stream) = self
+                .sessions
+                .connect_uncached(client_stream, self.request(&remote_location).await?)
                 .await?;
             return Self::result(response, stream);
         }

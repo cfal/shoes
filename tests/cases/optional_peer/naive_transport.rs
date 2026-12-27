@@ -194,7 +194,6 @@ async fn transport_compatibility(peer: Peer) -> Result<(), Box<dyn std::error::E
                 "{peer:?}: active stream survived idle at {:?}",
                 started.elapsed()
             );
-            // Concurrent preflight contention may legitimately dial a spare carrier.
             phase.set("multiplexed CONNECTs");
             let second = support::connect(entry, &target).await?;
             let third = support::connect(entry, &target).await?;
