@@ -31,6 +31,12 @@ use crate::tcp::tcp_handler::TcpClientSetupResult;
 
 pub(crate) mod composition;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UdpReplySource {
+    Any,
+    TargetOnly,
+}
+
 /// Entry in the initial hop (hop 0) pool.
 ///
 /// Each entry pairs socket creation with optional protocol setup,
@@ -333,13 +339,15 @@ impl ClientProxyChain {
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        self.connect_udp_observed(resolver, target, None).await
+        self.connect_udp_observed(resolver, target, UdpReplySource::Any, None)
+            .await
     }
 
     async fn connect_udp_observed(
         &self,
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
+        reply_source: UdpReplySource,
         names: Option<&mut Vec<String>>,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
         let path = self.select(true)?;
@@ -347,7 +355,7 @@ impl ClientProxyChain {
             *names = path.route_names();
         }
         let target = path.final_target(target, resolver).await?;
-        path.with_route_activity(path.connect_udp(resolver, target))
+        path.with_route_activity(path.connect_udp(resolver, target, reply_source))
             .await
     }
 }
@@ -536,6 +544,7 @@ impl SelectedPath {
         &self,
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
+        reply_source: UdpReplySource,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
         if self.needs_carrier_dialer() {
             let route = self.selected_route(resolver);
@@ -562,6 +571,9 @@ impl SelectedPath {
                 target.location()
             );
             return match self.initial.as_ref() {
+                InitialHopEntry::Direct(socket) if reply_source == UdpReplySource::TargetOnly => {
+                    socket.connect_udp_target_only(resolver, target).await
+                }
                 InitialHopEntry::Direct(socket)
                 | InitialHopEntry::Masque(socket)
                 | InitialHopEntry::Wireguard(socket) => {
@@ -862,6 +874,7 @@ impl ClientChainGroup {
         &self,
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
+        reply_source: UdpReplySource,
         info: FlowInfo,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
         if self.udp_chain_indices.is_empty() {
@@ -875,7 +888,9 @@ impl ClientChainGroup {
         let chain_idx = self.udp_chain_indices[idx % self.udp_chain_indices.len()];
         let chain = &self.chains[chain_idx];
         let Some((description, context)) = self.tracking() else {
-            return chain.connect_udp_bidirectional(resolver, target).await;
+            return chain
+                .connect_udp_observed(resolver, target, reply_source, None)
+                .await;
         };
         if let Some(notes) = &info.notes {
             notes.event(Phase::Dial, format_args!("begin outbound setup"));
@@ -883,7 +898,7 @@ impl ClientChainGroup {
         let resolver = connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Dial);
         let mut path = Vec::new();
         let stream = chain
-            .connect_udp_observed(&resolver, target.clone(), Some(&mut path))
+            .connect_udp_observed(&resolver, target.clone(), reply_source, Some(&mut path))
             .await?;
         if let Some(notes) = &info.notes {
             notes.event(Phase::Setup, format_args!("outbound ready"));

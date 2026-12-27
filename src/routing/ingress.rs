@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncMessageStream;
-use crate::client_proxy_chain::ClientChainGroup;
+use crate::client_proxy_chain::{ClientChainGroup, UdpReplySource};
 use crate::client_proxy_selector::{ClientProxySelector, ConnectDecision, IngressTarget};
 use crate::control::connection_notes::{self, Phase};
 use crate::resolver::{Resolver, resolve_location};
@@ -112,6 +112,15 @@ impl UdpRoute<'_> {
         self
     }
     pub(crate) async fn connect(self, resolver: &Arc<dyn Resolver>) -> io::Result<UdpSetup> {
+        self.connect_with_policy(resolver, UdpReplySource::Any)
+            .await
+    }
+
+    async fn connect_with_policy(
+        self,
+        resolver: &Arc<dyn Resolver>,
+        reply_source: UdpReplySource,
+    ) -> io::Result<UdpSetup> {
         match self {
             Self::Local(setup) => Ok(setup),
             Self::Forward {
@@ -120,7 +129,9 @@ impl UdpRoute<'_> {
                 reply_identity,
                 info,
             } => Ok(UdpSetup {
-                stream: chain.connect_udp_with_info(resolver, target, info).await?,
+                stream: chain
+                    .connect_udp_with_info(resolver, target, reply_source, info)
+                    .await?,
                 reply_identity,
             }),
         }
@@ -150,6 +161,20 @@ pub(crate) async fn connect_udp(
     source: Option<std::net::SocketAddr>,
 ) -> io::Result<Box<dyn AsyncMessageStream>> {
     connect_udp_packet(selector, destination, resolver, source, &[]).await
+}
+
+// RFC 9298 requires both source IP and port to match the selected target.
+pub(crate) async fn connect_masque_udp(
+    selector: &ClientProxySelector,
+    target: IngressTarget,
+    resolver: &Arc<dyn Resolver>,
+    source: Option<std::net::SocketAddr>,
+) -> io::Result<UdpSetup> {
+    route_prepared_udp(selector, target, resolver, false)
+        .await?
+        .with_source(source)
+        .connect_with_policy(resolver, UdpReplySource::TargetOnly)
+        .await
 }
 
 pub(crate) async fn connect_prepared_udp(

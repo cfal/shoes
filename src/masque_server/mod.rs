@@ -303,11 +303,10 @@ impl Service {
                             .map(drop);
                     }
                 };
-                let udp = match timeout_stream_setup(crate::routing::ingress::connect_prepared_udp(
+                let udp = match timeout_stream_setup(crate::routing::ingress::connect_masque_udp(
                     &self.selector,
                     prepared,
                     &self.resolver,
-                    false,
                     request.peer,
                 ))
                 .await

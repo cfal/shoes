@@ -355,6 +355,31 @@ async fn h2_open_udp_capsules() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn h2_connect_udp_discards_replies_from_other_sources() {
+    timeout(HANG_LIMIT, async {
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        let mut client = h2_client(json!({})).await;
+        let path = format!("/.well-known/masque/udp/127.0.0.1/{port}/");
+        let mut stream = h2_request(&mut client, Some("connect-udp"), &path, None, 200).await;
+        tokio::join!(capsule_echo(&mut stream, b"valid"), async {
+            let (_, peer) = target.recv_from(&mut [0; 16]).await.unwrap();
+            let wrong_port = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            wrong_port.send_to(b"wrong port", peer).await.unwrap();
+            // Some platforms only configure a single loopback address.
+            #[cfg(target_os = "linux")]
+            {
+                let wrong_ip = UdpSocket::bind(("127.0.0.2", port)).await.unwrap();
+                wrong_ip.send_to(b"wrong IP", peer).await.unwrap();
+            }
+            target.send_to(b"valid", peer).await.unwrap();
+        });
+    })
+    .await
+    .unwrap();
+}
+
 async fn ip_negotiation(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
     let (kind, assigned) = capsules::read(stream).await.unwrap().unwrap();
     assert_eq!(kind, 1);

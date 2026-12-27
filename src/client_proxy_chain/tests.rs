@@ -506,7 +506,12 @@ async fn group_connect_attempts_rotate_tcp_and_udp_eligible_routes_independently
         );
         assert_eq!(
             group
-                .connect_udp_with_info(&resolver, target.clone(), Default::default())
+                .connect_udp_with_info(
+                    &resolver,
+                    target.clone(),
+                    UdpReplySource::Any,
+                    Default::default()
+                )
                 .await
                 .err()
                 .unwrap()
