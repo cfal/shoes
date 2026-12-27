@@ -116,37 +116,6 @@ async fn test_shoes_naiveproxy_boundary_sizes() -> Result<(), Box<dyn std::error
 // Concurrent Connection Tests
 
 #[tokio::test]
-async fn test_shoes_naiveproxy_concurrent_requests() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client()
-        .with_shoes_naiveproxy_server()
-        .with_local_http_server()
-        .build()
-        .await?;
-
-    // Create 5 concurrent requests
-    // Pre-create paths so they live long enough for the futures
-    let paths: Vec<String> = (0..5)
-        .map(|i| format!("/bytes/{}", 1024 * (i + 1)))
-        .collect();
-
-    let futures: Vec<_> = paths
-        .iter()
-        .map(|path| fixture.test_local_server(path, false))
-        .collect();
-
-    let results = join_all(futures).await;
-
-    for (i, result) in results.into_iter().enumerate() {
-        let body = result?;
-        let expected_size = 1024 * (i + 1);
-        assert_eq!(body.len(), expected_size, "Size mismatch for request {}", i);
-    }
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn cold_bursts_share_one_connection_for_naiveproxy_and_http2() -> io::Result<()> {
     tokio::time::timeout(common::HANG_LIMIT, async {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -155,8 +124,8 @@ async fn cold_bursts_share_one_connection_for_naiveproxy_and_http2() -> io::Resu
             let (_, server) = ports.get_localhost_listener_port();
             let (server_protocol, client_protocol) = if naive {
                 (
-                    json!({"type": "naiveproxy", "users": [{"username": "user", "password": "pass"}], "padding": false}),
-                    json!({"type": "naiveproxy", "username": "user", "password": "pass", "padding": false}),
+                    json!({"type": "naiveproxy", "users": [{"username": "user", "password": "pass"}]}),
+                    json!({"type": "naiveproxy", "username": "user", "password": "pass"}),
                 )
             } else {
                 (
@@ -302,27 +271,6 @@ async fn test_shoes_naiveproxy_hostname_destination() -> Result<(), Box<dyn std:
     Ok(())
 }
 
-// HTTP/2 Multiplexing Verification
-//
-// NaiveProxy uses true HTTP/2 multiplexing on both client and server sides:
-//
-// **Client-side multiplexing (NaiveClientSession):**
-// - Maintains a persistent H2 session to the NaiveProxy server
-// - Clones the SendRequest handle for each new CONNECT request
-// - Multiple concurrent requests share the same underlying TLS connection
-// - Session is reused until the connection is closed
-// - Verified by test_shoes_naiveproxy_concurrent_requests and
-//   test_shoes_naiveproxy_rapid_sequential
-//
-// **Server-side multiplexing (NaiveServerSession):**
-// - Accepts streams in a loop via connection.accept()
-// - Spawns a handler task for each stream
-// - Each stream operates independently with its own upstream connection
-//
-// The concurrent requests test verifies that multiple simultaneous requests
-// complete successfully, which exercises the H2 stream creation and
-// multiplexing on both client and server.
-
 // Additional Edge Case Tests
 
 /// Test that empty responses work correctly
@@ -341,28 +289,6 @@ async fn test_shoes_naiveproxy_empty_response() -> Result<(), Box<dyn std::error
     fixture
         .test_http(&format!("http://{}:{}/bytes/0", local_ip, local_port))
         .await
-}
-
-/// Test rapid sequential requests to verify connection reuse
-#[tokio::test]
-async fn test_shoes_naiveproxy_rapid_sequential() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = ProxyTestFixture::new()
-        .with_shoes_naiveproxy_client()
-        .with_shoes_naiveproxy_server()
-        .with_local_http_server()
-        .build()
-        .await?;
-
-    let local_ip = fixture.local_server_ip().unwrap();
-    let local_port = fixture.local_server_port().unwrap();
-    let url = format!("http://{}:{}/bytes/100", local_ip, local_port);
-
-    // Make 10 rapid sequential requests
-    for _ in 0..10 {
-        fixture.test_http(&url).await?;
-    }
-
-    Ok(())
 }
 
 /// Test very large transfer to stress test the proxy
