@@ -1,3 +1,7 @@
+// Allow the stack to send ICMP feedback for packets above the local MTU,
+// but bound each queued packet by the largest supported peer MTU.
+pub(crate) const MAX_IP_MTU: usize = 1500;
+
 pub(crate) mod capsules;
 mod carrier;
 #[cfg(test)]

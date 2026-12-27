@@ -430,8 +430,7 @@ async fn forward(
         Ok(())
     };
     let deliver = async |data: &[u8]| -> io::Result<()> {
-        if data.len() > mtu {
-            // Peers can have different MTUs. A single large reply must not end the shared tunnel.
+        if data.len() > super::MAX_IP_MTU {
             stack.drops.mtu_exceeded.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }

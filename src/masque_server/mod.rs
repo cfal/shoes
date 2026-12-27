@@ -35,7 +35,7 @@ pub(crate) fn validate(config: &mut MasqueServerConfig) -> io::Result<()> {
     for user in config.users.iter() {
         auth::Credential::new(user)?;
     }
-    if !(1280..=1500).contains(config.mtu.get_or_insert(1280)) {
+    if !(1280..=crate::masque::MAX_IP_MTU).contains(config.mtu.get_or_insert(1280)) {
         return Err(invalid("MASQUE mtu must be in 1280..=1500"));
     }
     for (prefix, default) in [
@@ -495,7 +495,7 @@ mod ip {
                     data = packets.datagrams.receive() => data,
                 };
                 if let Some(data) = payload(&frame)?
-                    && data.len() <= mtu
+                    && data.len() <= crate::masque::MAX_IP_MTU
                     && source(data).is_some_and(|ip| lease.addresses.contains(&ip))
                     && stack
                         .input

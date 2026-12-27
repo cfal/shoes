@@ -402,6 +402,45 @@ async fn h2_ip_assign_request_udp_and_tcp() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn h2_connect_ip_mtu_feedback_only_for_leased_source() {
+    timeout(HANG_LIMIT, async {
+        let mut client =
+            h2_client(json!({"connect_ip":true,"ip_pool":["10.200.0.0/24"],"mtu":1280})).await;
+        let mut stream = h2_request(
+            &mut client,
+            Some("connect-ip"),
+            "/.well-known/masque/ip/*/*/",
+            None,
+            200,
+        )
+        .await;
+        ip_negotiation(&mut stream).await;
+        // The old lease must not trigger an ICMP response.
+        for src in ["10.200.0.2:1234", "10.200.0.8:1234"] {
+            let packet = crate::ip_stack::udp::build_udp_packet(
+                &[42; 1300],
+                src.parse().unwrap(),
+                "192.0.2.1:53".parse().unwrap(),
+            )
+            .unwrap();
+            stream
+                .write_all(&capsules::encode(capsules::DATAGRAM, &packet).unwrap())
+                .await
+                .unwrap();
+        }
+        stream.flush().await.unwrap();
+        let (kind, data) = capsules::read(&mut stream).await.unwrap().unwrap();
+        assert_eq!(kind, capsules::DATAGRAM);
+        let reply = payload(&data).unwrap().unwrap();
+        assert_eq!(&reply[16..20], &[10, 200, 0, 8]);
+        assert_eq!(&reply[20..22], &[3, 4]); // IPv4 fragmentation needed
+        assert_eq!(&reply[26..28], &1280u16.to_be_bytes());
+    })
+    .await
+    .unwrap();
+}
+
 struct H3Client {
     conn: quinn::Connection,
     _endpoint: quinn::Endpoint,

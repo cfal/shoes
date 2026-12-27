@@ -13,6 +13,28 @@ async fn connect_ip_udp_echo_and_tcp_handshake() {
     connect_ip("connect.test:8443", "/tunnel?x=1").await;
 }
 
+#[tokio::test]
+async fn connect_ip_client_reports_ipv6_packet_too_big() {
+    let (_client, _server, conn, peer) = pair().await;
+    let local: SocketAddr = "[2001:db8::1]:1234".parse().unwrap();
+    let _stack = stack::start(stack::Tunnel::H3(conn), &[local.ip()], 1280).unwrap();
+    let packet = crate::ip_stack::udp::build_udp_packet(
+        &[42; 1250],
+        "[2001:db8::2]:53".parse().unwrap(),
+        local,
+    )
+    .unwrap();
+    peer.send_datagram(h3::encode(&packet)).unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(5), peer.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    let reply = h3::decode(&frame).unwrap();
+    assert_eq!(&reply[40..42], &[2, 0]); // ICMPv6 Packet Too Big
+    assert_eq!(&reply[44..48], &1280u32.to_be_bytes());
+    assert_eq!(&reply[48..], &packet[..1232]);
+}
+
 async fn connect_ip(authority: &str, path: &str) {
     let config = config(serde_json::json!({
         "protocol_mode":"cf-connect-ip","addresses":["192.0.2.1"],"uri":format!("https://{authority}{path}")
