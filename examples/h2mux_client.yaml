@@ -60,10 +60,3 @@
 #     user_id: "uuid"
 #     h2mux:
 #       max_streams: 8             # Limits streams per connection instead of connections
-#
-# Trojan with h2mux:
-#   protocol:
-#     type: trojan
-#     password: "secret"
-#     h2mux:
-#       padding: true

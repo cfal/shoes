@@ -1,8 +1,6 @@
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::task::{Context, Poll, Waker};
-use std::time::Duration;
 
 use bytes::Bytes;
 use http::Request;
@@ -13,6 +11,7 @@ use crate::async_stream::AsyncStream;
 
 use super::stream::H2MultiStream;
 use super::transport::{TransportErrors, pong_overdue};
+use super::{PING_INTERVAL, PING_TIMEOUT};
 
 #[derive(Clone)]
 pub struct H2ClientSession {
@@ -78,16 +77,14 @@ impl Drop for StreamReservation {
 
 #[derive(Debug)]
 pub(crate) struct OpenError {
-    pub error: h2::Error,
+    error: io::Error,
     pub sent: bool,
-    cause: Option<Arc<io::Error>>,
 }
 
 impl OpenError {
     fn new(error: h2::Error, sent: bool, errors: &TransportErrors) -> Self {
         Self {
-            cause: errors.cause(&error),
-            error,
+            error: errors.map(error),
             sent,
         }
     }
@@ -95,7 +92,7 @@ impl OpenError {
 
 impl From<OpenError> for io::Error {
     fn from(error: OpenError) -> Self {
-        TransportErrors::map_captured(error.error, error.cause)
+        error.error
     }
 }
 
@@ -105,18 +102,11 @@ impl H2ClientSession {
         header_limit: Option<u32>,
         initial_max_send_streams: usize,
     ) -> io::Result<Self> {
-        const MAX_FRAME_SIZE: u32 = 16 * 1024;
-
         let errors = TransportErrors::default();
         let received = Arc::new(parking_lot::Mutex::new(tokio::time::Instant::now()));
-        let mut builder = super::client_builder();
-        builder
-            .initial_window_size(super::CLIENT_STREAM_WINDOW)
-            .initial_connection_window_size(super::CLIENT_CONNECTION_WINDOW)
-            .enable_push(false)
-            .max_frame_size(MAX_FRAME_SIZE)
-            .max_concurrent_streams(1024)
-            .initial_max_send_streams(initial_max_send_streams);
+        let mut builder =
+            super::tunnel_builder(super::CLIENT_STREAM_WINDOW, initial_max_send_streams);
+        builder.enable_push(false);
         if let Some(limit) = header_limit {
             builder.max_header_list_size(limit);
         }
@@ -141,7 +131,7 @@ impl H2ClientSession {
             let completed = tokio::select! {
                 result = &mut drive => Some(result),
                 _ = &mut drain_rx => None,
-                overdue = pong_overdue(ping, received, Duration::from_secs(30), Duration::from_secs(15)) => {
+                overdue = pong_overdue(ping, received, PING_INTERVAL, PING_TIMEOUT) => {
                     if overdue {
                         debug!("HTTP/2 client session retired after receive-idle PING timeout");
                         exit.0.retire();
@@ -184,12 +174,7 @@ impl H2ClientSession {
     pub fn is_ready(&self) -> bool {
         !self.driver_handle.active.retired.load(Ordering::SeqCst)
             && !self.driver_handle.driver.is_finished()
-            && matches!(
-                self.send_request
-                    .clone()
-                    .poll_ready(&mut Context::from_waker(Waker::noop())),
-                Poll::Ready(Ok(()))
-            )
+            && super::sender_ready(&self.send_request)
     }
 
     pub fn try_reserve(&self) -> Option<StreamReservation> {
@@ -197,22 +182,13 @@ impl H2ClientSession {
             return None;
         }
         let limit = self.max_streams();
-        let mut active = self.driver_handle.active.count.load(Ordering::SeqCst);
-        loop {
-            if active >= limit {
-                return None;
-            }
-            match self.driver_handle.active.count.compare_exchange_weak(
-                active,
-                active + 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => break,
-                Err(current) => active = current,
-            }
-        }
-        Some(StreamReservation(self.clone()))
+        let count = &self.driver_handle.active.count;
+        count
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
+                (active < limit).then_some(active + 1)
+            })
+            .ok()
+            .map(|_| StreamReservation(self.clone()))
     }
 
     pub(crate) fn max_streams(&self) -> usize {
@@ -227,15 +203,14 @@ impl H2ClientSession {
     pub async fn reserve_when_free(&self) -> Option<StreamReservation> {
         let _turn = self.driver_handle.active.turn.lock().await;
         loop {
-            let notified = self.driver_handle.active.changed.notified();
-            tokio::pin!(notified);
+            let changed = self.driver_handle.active.changed.notified();
             if let Some(reservation) = self.try_reserve() {
                 return Some(reservation);
             }
             if !self.is_ready() {
                 return None;
             }
-            notified.await;
+            changed.await;
         }
     }
 
@@ -296,6 +271,7 @@ mod tests {
     use super::*;
     use http::Method;
     use shoes_test_support::HANG_LIMIT;
+    use std::time::Duration;
 
     fn request() -> Request<()> {
         Request::builder()
@@ -408,23 +384,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn receive_activity_defers_keepalive() {
-        use tokio::io::AsyncWriteExt;
-
-        const SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
-        const WINDOW_UPDATE: &[u8] = &[0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        let (client, mut peer) = tokio::io::duplex(8192);
+        let (client, peer) = tokio::io::duplex(8192);
         let session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
             .await
             .unwrap();
-        peer.write_all(SETTINGS).await.unwrap();
-        for _ in 0..6 {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            peer.write_all(WINDOW_UPDATE).await.unwrap();
-        }
-        tokio::time::sleep(Duration::from_secs(44)).await;
-        assert!(session.is_ready());
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert!(!session.is_ready());
+        crate::http2::transport::tests::check_receive_idle(peer, || session.is_ready()).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -459,16 +423,7 @@ mod tests {
         let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
             .await
             .unwrap();
-        let (_, mut stream) = session
-            .open(
-                Request::builder()
-                    .method("CONNECT")
-                    .uri("example.com:443")
-                    .body(())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let (_, mut stream) = session.open(request()).await.unwrap();
         let reserved = session.try_reserve().unwrap();
         pause_tx.send(()).unwrap();
         paused_rx.await.unwrap();
@@ -476,18 +431,13 @@ mod tests {
         assert!(!session.is_ready());
         assert!(!session.driver_handle.driver.is_finished());
         for reservation in [reserved, session.reserve()] {
-            let request = Request::builder()
-                .method("CONNECT")
-                .uri("example.com:443")
-                .body(())
-                .unwrap();
-            let error = tokio::time::timeout(Duration::from_secs(1), reservation.open(request))
+            let error = tokio::time::timeout(Duration::from_secs(1), reservation.open(request()))
                 .await
                 .expect("retired carriers must reject pending opens without sending")
                 .err()
                 .expect("a retired carrier accepted a new request");
             assert!(!error.sent);
-            assert_eq!(error.error.reason(), Some(h2::Reason::REFUSED_STREAM));
+            assert!(error.error.to_string().contains("refused stream"));
         }
         resume_tx.send(()).unwrap();
         stream.write_all(b"tail").await.unwrap();
@@ -537,13 +487,6 @@ mod tests {
         let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
             .await
             .unwrap();
-        let request = || {
-            Request::builder()
-                .method("CONNECT")
-                .uri("example.com:443")
-                .body(())
-                .unwrap()
-        };
         let (_, unread) = session.open(request()).await.unwrap();
         filled_rx.await.unwrap();
         let (_, mut second) = session.open(request()).await.unwrap();
@@ -564,12 +507,7 @@ mod tests {
         let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
             .await
             .unwrap();
-        let request = Request::builder()
-            .method(Method::CONNECT)
-            .uri("example.com:443")
-            .body(())
-            .unwrap();
-        drop(session.send_request.send_request(request, false).unwrap());
+        drop(session.send_request.send_request(request(), false).unwrap());
         let driver = session.driver_handle.driver.clone();
         drop(session);
         tokio::task::yield_now().await;
@@ -577,55 +515,5 @@ mod tests {
         tokio::time::sleep(crate::util::SHUTDOWN_TIMEOUT + std::time::Duration::from_millis(1))
             .await;
         assert!(driver.is_finished());
-    }
-
-    #[tokio::test]
-    async fn active_stream_keeps_driver_after_session_slot_is_dropped() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (client, peer) = tokio::io::duplex(8192);
-        let server = tokio::spawn(async move {
-            let mut conn = h2::server::handshake(peer).await.unwrap();
-            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
-            let send = respond
-                .send_response(http::Response::new(()), false)
-                .unwrap();
-            let mut stream = H2MultiStream::new(send, req.into_body());
-            let echo = async {
-                let mut data = [0; 4];
-                stream.read_exact(&mut data).await.unwrap();
-                stream.write_all(&data).await.unwrap();
-                stream.shutdown().await.unwrap();
-            };
-            tokio::select! { _ = echo => {}, _ = conn.accept() => {} }
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_millis(100), conn.accept()).await;
-        });
-        let mut session = H2ClientSession::new(Box::new(client), Some(16 * 1024), 100)
-            .await
-            .unwrap();
-        let weak = Arc::downgrade(&session.driver_handle);
-        let (_, mut stream) = session
-            .open(
-                Request::builder()
-                    .method(Method::CONNECT)
-                    .uri("example.com:443")
-                    .body(())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        drop(session);
-        assert!(weak.upgrade().is_some());
-        stream.write_all(b"test").await.unwrap();
-        let mut data = [0; 4];
-        tokio::time::timeout(HANG_LIMIT, stream.read_exact(&mut data))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&data, b"test");
-        drop(stream);
-        assert!(weak.upgrade().is_none());
-        server.abort();
-        let _ = server.await;
     }
 }

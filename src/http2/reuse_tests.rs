@@ -13,6 +13,7 @@ use crate::config::HttpVersion;
 use crate::http_handler::HttpTcpClientHandler;
 use crate::http_handler::h2_tests::{marker_carrier, transport};
 use crate::naiveproxy::NaiveProxyTcpClientHandler;
+use crate::tcp::carrier_dialer::test_route;
 use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler};
 
 /// The clients, and whether their requests wait for a place on a full connection.
@@ -138,7 +139,7 @@ async fn cold_burst_above_the_initial_limit_follows_client_policy() {
             for _ in 0..101 {
                 let dials = dials.clone();
                 let transport = ClientTransport {
-                    route: transport(1, None).route,
+                    route: test_route(vec![1]),
                     open: Box::pin(async move {
                         dials.fetch_add(1, Ordering::SeqCst);
                         let stream: Box<dyn AsyncStream> = Box::new(marker_carrier(100, b'A').0);

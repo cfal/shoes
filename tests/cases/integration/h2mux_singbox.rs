@@ -1,24 +1,31 @@
+//! Runs sing-box's H2MUX client against Shoes servers.
+
+use super::connection_relay::Relay;
+use futures::future::try_join_all;
 use serde_json::{Value, json};
+use shoes_test_support::HANG_LIMIT;
 use shoes_test_support::certs::generate_test_cert_files;
 use shoes_test_support::port_helper::PortHelper;
-use shoes_test_support::socks5::Socks5UdpAssociation;
+use shoes_test_support::socks5::{Socks5UdpAssociation, SocksDestination, connect};
 use shoes_test_support::test_fixture::{
     SingBoxCapability, generate_reality_keypair, start_shoes_server, start_singbox_server_with,
 };
 use shoes_test_support::test_servers::{
-    start_reality_tls_template, start_tcp_stream_echo_server, start_udp_echo_server,
+    start_reality_tls_template, start_tcp_eof_echo_server, start_tcp_stream_echo_server,
+    start_udp_echo_server, start_udp_echo_server_with_suffix,
 };
+use std::error::Error;
 use std::io;
-use std::net::Ipv4Addr;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::oneshot;
-use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 const TEST_UUID: &str = "a3482e88-686a-4a58-8126-99c9034e4b09";
+const PASSWORD: &str = "secret";
 
 async fn echo_round_trip(stream: &mut TcpStream, payload: &[u8]) -> io::Result<()> {
     stream.write_all(payload).await?;
@@ -57,8 +64,120 @@ async fn bulk_echo(
 }
 
 #[tokio::test]
-async fn sing_box_padded_single_carrier_survives_concurrent_streams()
--> Result<(), Box<dyn std::error::Error>> {
+async fn sing_box_uses_each_server_protocol() -> Result<(), Box<dyn Error>> {
+    let (cert_path, key_path) = generate_test_cert_files()?;
+    let tls_server = |protocol: Value| {
+        json!({"type": "tls", "tls_targets": {"test.local": {
+            "cert": AsRef::<Path>::as_ref(&cert_path),
+            "key": AsRef::<Path>::as_ref(&key_path),
+            "protocol": protocol,
+        }}})
+    };
+    let vless_server =
+        |udp: bool| tls_server(json!({"type": "vless", "user_id": TEST_UUID, "udp_enabled": udp}));
+    let tls = json!({"enabled": true, "server_name": "test.local", "insecure": true});
+    let vless = json!({"type": "vless", "uuid": TEST_UUID, "tls": tls});
+    // The last field says whether the server relays UDP. Trojan has no option for it.
+    let cases = [
+        ("VLESS", vless_server(true), vless.clone(), true),
+        ("VLESS without UDP", vless_server(false), vless, false),
+        (
+            "Shadowsocks",
+            json!({
+                "type": "shadowsocks", "cipher": "aes-128-gcm", "password": PASSWORD,
+                "udp_enabled": true,
+            }),
+            json!({"type": "shadowsocks", "method": "aes-128-gcm", "password": PASSWORD}),
+            true,
+        ),
+        (
+            "Trojan",
+            tls_server(json!({"type": "trojan", "password": PASSWORD})),
+            json!({"type": "trojan", "password": PASSWORD, "tls": tls}),
+            false,
+        ),
+    ];
+
+    let mut ports = PortHelper::new();
+    let (mut servers, mut inbounds, mut outbounds, mut rules) = (vec![], vec![], vec![], vec![]);
+    let mut entries = Vec::new();
+    for (name, server, mut client, udp) in cases {
+        let (_, server_port) = ports.get_localhost_listener_port();
+        let (_, socks_port) = ports.get_localhost_listener_port();
+        servers.push(json!({"address": format!("127.0.0.1:{server_port}"), "protocol": server}));
+        inbounds.push(json!({
+            "type": "socks", "tag": name, "listen": "127.0.0.1", "listen_port": socks_port,
+        }));
+        client["tag"] = json!(name);
+        client["server"] = json!("127.0.0.1");
+        client["server_port"] = json!(server_port);
+        client["multiplex"] = json!({"enabled": true, "protocol": "h2mux", "max_connections": 1});
+        outbounds.push(client);
+        rules.push(json!({"inbound": name, "outbound": name}));
+        entries.push((name, socks_port, udp));
+    }
+    let (_shoes, _shoes_config) = start_shoes_server(&json!(servers).to_string())?;
+    let singbox_config = json!({
+        "log": {"level": "warn"}, "inbounds": inbounds, "outbounds": outbounds,
+        "route": {"rules": rules},
+    });
+    let (_singbox, _singbox_config) = start_singbox_server_with(
+        &singbox_config.to_string(),
+        SingBoxCapability::Standard,
+        &[],
+    )?;
+    ports.wait_for_all_ports().await?;
+
+    let tcp_echo = start_tcp_eof_echo_server("127.0.0.1", 0).await?;
+    let udp_echo = start_udp_echo_server("127.0.0.1", 0).await?;
+    // Shoes may resolve localhost to either address.
+    let _udp_echo6 = start_udp_echo_server("::1", udp_echo.local_addr().port()).await?;
+    let other_udp_echo = start_udp_echo_server_with_suffix("127.0.0.1", 0, b" [OTHER]").await?;
+    let (tcp_echo, udp_echo) = (tcp_echo.local_addr(), udp_echo.local_addr());
+    let other_udp_echo = other_udp_echo.local_addr();
+    let large: Vec<_> = (0..64 * 1024).map(|index| (index % 251) as u8).collect();
+
+    let checks = entries.into_iter().map(|(name, socks, udp)| {
+        let requests = [b"first".as_slice(), &large, b"last"];
+        async move {
+            let association = Socks5UdpAssociation::connect("127.0.0.1", socks).await?;
+            for (round, request) in requests.into_iter().enumerate() {
+                let mut stream = connect(socks, SocksDestination::Ip(tcp_echo)).await?;
+                stream.write_all(request).await?;
+                // The server answers only when it has seen the end of the request.
+                stream.shutdown().await?;
+                let mut reply = Vec::new();
+                stream.read_to_end(&mut reply).await?;
+                assert!(reply == [request, b" [ECHO]"].concat(), "{name}: TCP");
+
+                if udp {
+                    for (target, suffix) in [(udp_echo, "ECHO"), (other_udp_echo, "OTHER")] {
+                        let packet = format!("packet {round} for {target}");
+                        let reply = association.send_to(target, packet.as_bytes()).await?;
+                        assert_eq!(reply, format!("{packet} [{suffix}]").as_bytes(), "{name}");
+                    }
+                    let packet = format!("packet {round} for a hostname");
+                    let reply = association
+                        .send_to_hostname("localhost", udp_echo.port(), packet.as_bytes())
+                        .await?;
+                    assert_eq!(reply, format!("{packet} [ECHO]").as_bytes(), "{name}");
+                }
+            }
+            if !udp {
+                association
+                    .expect_no_reply(udp_echo, b"packet", Duration::from_secs(3))
+                    .await?;
+            }
+            Ok::<_, io::Error>(())
+        }
+    });
+    timeout(HANG_LIMIT, try_join_all(checks)).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sing_box_padded_single_carrier_survives_concurrent_streams() -> Result<(), Box<dyn Error>>
+{
     let (cert_path, key_path) = generate_test_cert_files()?;
     let protocol = json!({
         "type": "tls",
@@ -74,7 +193,7 @@ async fn sing_box_padded_single_carrier_survives_concurrent_streams()
 
 #[tokio::test]
 async fn sing_box_reality_padded_single_carrier_survives_concurrency_and_idle()
--> Result<(), Box<dyn std::error::Error>> {
+-> Result<(), Box<dyn Error>> {
     let template = start_reality_tls_template().await?;
     let (private_key, public_key) = generate_reality_keypair();
     let short_id = "0123456789abcdef";
@@ -102,38 +221,24 @@ async fn exercise_single_carrier(
     protocol: Value,
     tls: Value,
     idle: Duration,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn Error>> {
     timeout(Duration::from_secs(60) + idle, async {
         let mut ports = PortHelper::new();
         let (_, shoes_port) = ports.get_localhost_listener_port();
-        let (_, socks_port) = ports.get_localhost_listener_port();
-        let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
-        let udp_echo = start_udp_echo_server("0.0.0.0", 0).await?;
+        let echo = start_tcp_stream_echo_server("127.0.0.1", 0).await?;
+        let udp_echo = start_udp_echo_server("127.0.0.1", 0).await?;
         let config = json!([{"address": format!("0.0.0.0:{shoes_port}"), "protocol": protocol}]);
         let (_shoes, _shoes_config) = start_shoes_server(&config.to_string())?;
-
-        // A second carrier fails the test instead of hiding broken stream isolation.
-        let listener = TcpListener::bind("0.0.0.0:0").await?;
-        let carrier_port = listener.local_addr()?.port();
-        let mut carrier = JoinSet::new();
-        carrier.spawn(async move {
-            let (mut client, _) = listener.accept().await?;
-            let mut server = TcpStream::connect((Ipv4Addr::LOCALHOST, shoes_port)).await?;
-            tokio::select! {
-                result = tokio::io::copy_bidirectional(&mut client, &mut server) => {
-                    result?;
-                    Err::<(), _>(io::Error::other("mux carrier closed before the test finished"))
-                }
-                _ = listener.accept() => Err(io::Error::other("unexpected second mux carrier")),
-            }
-        });
+        ports.wait_for_all_ports().await?;
+        let relay = Relay::start(shoes_port, Duration::ZERO).await?;
+        let (_, socks_port) = ports.get_localhost_listener_port();
         let singbox_config = json!({
             "log": {"level": "warn"},
             "inbounds": [{"type": "socks", "listen": "0.0.0.0", "listen_port": socks_port}],
             "outbounds": [{
                 "type": "vless",
                 "server": "127.0.0.1",
-                "server_port": carrier_port,
+                "server_port": relay.port,
                 "uuid": TEST_UUID,
                 "tls": tls,
                 "multiplex": {
@@ -151,15 +256,10 @@ async fn exercise_single_carrier(
         )?;
         ports.wait_for_all_ports().await?;
 
+        let tcp_target = SocksDestination::Ip(echo.local_addr());
         let mut streams = Vec::new();
         for index in 0..5 {
-            let mut stream = super::h2mux::connect_tcp_via_socks5(
-                "127.0.0.1",
-                socks_port,
-                "127.0.0.1",
-                echo.local_addr().port(),
-            )
-            .await?;
+            let mut stream = connect(socks_port, tcp_target.clone()).await?;
             echo_round_trip(&mut stream, &[index]).await?;
             streams.push(stream);
         }
@@ -170,7 +270,7 @@ async fn exercise_single_carrier(
         let bulk_b = streams.pop().unwrap();
         let bulk_a = streams.pop().unwrap();
         let association = Socks5UdpAssociation::connect("127.0.0.1", socks_port).await?;
-        let udp_target = (Ipv4Addr::LOCALHOST, udp_echo.local_addr().port()).into();
+        let udp_target = udp_echo.local_addr();
         let (release_reader, reader_gate) = oneshot::channel();
 
         let small_streams = async {
@@ -195,29 +295,17 @@ async fn exercise_single_carrier(
         )?;
         echo_round_trip(&mut interactive, b"surviving stream").await?;
         drop(association);
-        tokio::select! {
-            _ = tokio::time::sleep(idle) => {}
-            result = carrier.join_next() => panic!("carrier failed while idle: {result:?}"),
-        }
+        tokio::time::sleep(idle).await;
         echo_round_trip(&mut interactive, b"surviving stream after idle").await?;
-        let mut replacement = super::h2mux::connect_tcp_via_socks5(
-            "127.0.0.1",
-            socks_port,
-            "127.0.0.1",
-            echo.local_addr().port(),
-        )
-        .await?;
+        let mut replacement = connect(socks_port, tcp_target).await?;
         echo_round_trip(&mut replacement, b"new stream on the same carrier").await?;
         let association = Socks5UdpAssociation::connect("127.0.0.1", socks_port).await?;
         assert_eq!(
             association.send_to(udp_target, b"UDP after idle").await?,
             b"UDP after idle [ECHO]"
         );
-        assert!(
-            carrier.try_join_next().is_none(),
-            "single carrier did not survive"
-        );
-        carrier.shutdown().await;
+        // Another connection would hide that the first one failed.
+        assert_eq!(relay.connections.load(Ordering::SeqCst), 1);
         Ok(())
     })
     .await?

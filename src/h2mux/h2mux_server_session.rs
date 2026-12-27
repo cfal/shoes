@@ -9,13 +9,15 @@ use std::sync::Arc;
 use bytes::Bytes;
 use http::Response;
 use log::{debug, info};
+use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
-use tokio::time::{Duration, interval, timeout};
+use tokio::time::{Duration, Instant, interval, timeout};
 
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::copy_bidirectional::copy_spliceable;
+use crate::http2::stream::H2MultiStream;
 use crate::resolver::Resolver;
 use crate::routing::{ServerStream, run_udp_routing};
 use crate::tcp::relay::exchange_separately;
@@ -26,11 +28,9 @@ use crate::vless::VlessMessageStream;
 
 use super::MuxProtocol;
 use super::activity_tracked_stream::ActivityTrackedStream;
-use super::activity_tracker::{ActivityTracker, IDLE_TIMEOUT, SHUTDOWN_DRAIN_TIMEOUT};
 use super::h2mux_padding::H2MuxPaddingStream;
 use super::h2mux_protocol::{SessionRequest, StreamRequest};
 use super::h2mux_server_stream::H2MuxServerStream;
-use super::h2mux_stream::H2MuxStream;
 use crate::prepend_stream::PrependStream;
 
 /// HTTP/2 window and frame size configuration
@@ -39,6 +39,9 @@ const STREAM_WINDOW_SIZE: u32 = 256 * 1024; // 256 KB per stream
 // block every other stream.
 const CONNECTION_WINDOW_SIZE: u32 = 8 << 20;
 const MAX_FRAME_SIZE: u32 = 16 * 1024;
+
+/// Twice sing-mux's 30 s, for extra margin.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Channel buffer size for inbound streams
 const INBOUND_BUFFER: usize = 128;
@@ -112,12 +115,11 @@ impl H2MuxServerSession {
         // Create channel for inbound streams
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_BUFFER);
 
-        // Create activity tracker for idle timeout.
         // Wrap the connection with ActivityTrackedStream so that ALL HTTP/2 frames
         // (including PING, SETTINGS, WINDOW_UPDATE) count as activity,
         // matching Go's http2.Server.IdleTimeout behavior.
-        let activity = ActivityTracker::new();
-        let conn = ActivityTrackedStream::new(conn, activity.clone());
+        let last_activity = Arc::new(Mutex::new(Instant::now()));
+        let conn = ActivityTrackedStream::new(conn, last_activity.clone());
 
         // Perform H2 server handshake
         let connection = crate::http2::server_builder()
@@ -137,7 +139,7 @@ impl H2MuxServerSession {
 
         // Spawn acceptor task with idle timeout monitoring
         let driver =
-            crate::network_tasks::spawn(Self::accept_loop(connection, inbound_tx, activity));
+            crate::network_tasks::spawn(Self::accept_loop(connection, inbound_tx, last_activity));
 
         Ok(Self {
             driver: driver.abort_handle(),
@@ -153,7 +155,7 @@ impl H2MuxServerSession {
     async fn accept_loop(
         mut connection: h2::server::Connection<impl AsyncRead + AsyncWrite + Unpin, Bytes>,
         inbound_tx: mpsc::Sender<InboundStream>,
-        activity: ActivityTracker,
+        last_activity: Arc<Mutex<Instant>>,
     ) {
         // Check idle timeout periodically (6 times per timeout period)
         let check_interval = IDLE_TIMEOUT / 6;
@@ -191,7 +193,7 @@ impl H2MuxServerSession {
 
                 // Check for idle timeout
                 _ = idle_timer.tick() => {
-                    if activity.is_idle(IDLE_TIMEOUT) {
+                    if last_activity.lock().elapsed() >= IDLE_TIMEOUT {
                         debug!("H2MuxServerSession: idle timeout, initiating graceful shutdown");
                         // Send GOAWAY and allow existing streams to complete
                         connection.graceful_shutdown();
@@ -199,7 +201,7 @@ impl H2MuxServerSession {
                         // Drain remaining accepts with a timeout to prevent indefinite hangs.
                         // Without this timeout, if the client keeps the TCP connection open
                         // (e.g., with keepalive PINGs), accept().await can block forever.
-                        let drain_result = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+                        let drain_result = tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
                             loop {
                                 let result = tokio::select! {
                                     result = connection.accept() => result,
@@ -266,8 +268,7 @@ impl H2MuxServerSession {
 
         let recv_stream = request.into_body();
 
-        // Create H2MuxStream
-        let mut stream = H2MuxStream::new(send_stream, recv_stream);
+        let mut stream = H2MultiStream::new(send_stream, recv_stream);
 
         // Read stream request (destination)
         let stream_request = timeout(
@@ -567,9 +568,18 @@ mod tests {
     use super::test_io::H2Writes;
     use super::*;
     use crate::address::NetLocation;
-    use crate::h2mux::{H2MuxClientSession, H2MuxOptions};
+    use crate::h2mux::H2MuxClientSession;
     use shoes_test_support::HANG_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn sessions() -> (H2MuxClientSession, H2MuxServerSession) {
+        let (client, server) = tokio::io::duplex(65536);
+        let (client, server) = tokio::join!(
+            H2MuxClientSession::new(client, false),
+            H2MuxServerSession::new(server),
+        );
+        (client.unwrap(), server.unwrap())
+    }
 
     #[tokio::test]
     async fn fake_dns_udp_modes() {
@@ -622,7 +632,7 @@ mod tests {
                     ));
                     let response = response.await.unwrap();
                     assert_eq!(response.status(), http::StatusCode::OK);
-                    let mut peer = H2MuxStream::new(send, response.into_body());
+                    let mut peer = H2MultiStream::new(send, response.into_body());
                     assert_eq!(
                         peer.read_u8().await.unwrap(),
                         super::super::h2mux_protocol::STATUS_SUCCESS
@@ -646,14 +656,7 @@ mod tests {
         use crate::routing::ingress::tests::{DeniedResolver, ip_rule_selector};
         timeout(HANG_LIMIT, async {
             let target = NetLocation::from_str("target.test:443", None).unwrap();
-            let (client, server) = tokio::io::duplex(8192);
-            let options = H2MuxOptions::default();
-            let (client, server) = tokio::join!(
-                H2MuxClientSession::new(client, &options),
-                H2MuxServerSession::new(server)
-            );
-            let mut client = client.unwrap();
-            let mut server = server.unwrap();
+            let (mut client, mut server) = sessions().await;
             let mut stream = client.open_stream(&target, false).unwrap();
             stream.write_all(&[0, 1, 42]).await.unwrap();
             stream.flush().await.unwrap();
@@ -703,7 +706,7 @@ mod tests {
                         protocol_failure_selector(blocked),
                         Arc::new(crate::resolver::NativeResolver),
                     )));
-                let mut peer = H2MuxStream::new(send, response.await.unwrap().into_body());
+                let mut peer = H2MultiStream::new(send, response.await.unwrap().into_body());
                 assert_eq!(
                     peer.read_u8().await.unwrap(),
                     super::super::h2mux_protocol::STATUS_SUCCESS
@@ -744,14 +747,7 @@ mod tests {
             ] {
                 let mut tasks = JoinSet::new();
                 let (selector, resolver, target, payload) = case.fixture(&mut tasks).await;
-                let (client, server) = tokio::io::duplex(65536);
-                let options = H2MuxOptions::default();
-                let (client, server) = tokio::join!(
-                    H2MuxClientSession::new(client, &options),
-                    H2MuxServerSession::new(server)
-                );
-                let mut client = client.unwrap();
-                let mut server = server.unwrap();
+                let (mut client, mut server) = sessions().await;
                 let mut stream = client.open_tcp(&target).await.unwrap();
                 stream
                     .write_all(if case == FakeTcpCase::Unknown {
@@ -791,14 +787,7 @@ mod tests {
             let hello = crate::sniff::tests::hello(&rustls::version::TLS13, true);
             let (selector, resolver) =
                 crate::tcp::ingress::tests::socks_target(hello.clone(), &mut tasks).await;
-            let (client, server) = tokio::io::duplex(65536);
-            let options = H2MuxOptions::default();
-            let (client, server) = tokio::join!(
-                H2MuxClientSession::new(client, &options),
-                H2MuxServerSession::new(server),
-            );
-            let mut client = client.unwrap();
-            let mut server = server.unwrap();
+            let (mut client, mut server) = sessions().await;
             let location = NetLocation::from_str(crate::tcp::ingress::tests::TARGET, None).unwrap();
             let mut stream = client.open_tcp(&location).await.unwrap();
             stream.write_all(&hello).await.unwrap();
@@ -851,7 +840,7 @@ mod tests {
         let driver = drivers.spawn(H2MuxServerSession::accept_loop(
             server,
             inbound_tx,
-            ActivityTracker::already_idle(),
+            Arc::new(Mutex::new(Instant::now() - IDLE_TIMEOUT)),
         ));
         drivers.spawn(async move { client.await.unwrap() });
 
@@ -871,7 +860,7 @@ mod tests {
         )
         .unwrap();
         let mut inbound = inbound_rx.recv().await.unwrap();
-        let mut stream = H2MuxStream::new(body, response.await.unwrap().into_body());
+        let mut stream = H2MultiStream::new(body, response.await.unwrap().into_body());
         inbound.stream.write_all(b"before").await.unwrap();
         let mut before = [0; 7];
         stream.read_exact(&mut before).await.unwrap();
@@ -902,7 +891,7 @@ mod tests {
             drop(stream);
             drop(inbound);
         } else {
-            let before_deadline = SHUTDOWN_DRAIN_TIMEOUT - Duration::from_millis(1);
+            let before_deadline = SHUTDOWN_TIMEOUT - Duration::from_millis(1);
             tokio::time::advance(before_deadline).await;
             assert!(!driver.is_finished());
             let mut byte = [0];
@@ -913,7 +902,7 @@ mod tests {
 
             tokio::time::advance(Duration::from_millis(1)).await;
             assert!(read.await.is_err());
-            assert_eq!(drain_started.elapsed(), SHUTDOWN_DRAIN_TIMEOUT);
+            assert_eq!(drain_started.elapsed(), SHUTDOWN_TIMEOUT);
         }
         while let Some(result) = drivers.join_next().await {
             result.unwrap();
@@ -925,14 +914,7 @@ mod tests {
     async fn paused_uploads_do_not_stall_other_streams() {
         const PAUSED: usize = 8;
         timeout(HANG_LIMIT, async {
-            let (client, peer) = tokio::io::duplex(65536);
-            let options = H2MuxOptions::default();
-            let (client, server) = tokio::join!(
-                H2MuxClientSession::new(client, &options),
-                H2MuxServerSession::new(peer),
-            );
-            let mut client = client.unwrap();
-            let mut server = server.unwrap();
+            let (mut client, mut server) = sessions().await;
             let destination = NetLocation::from_str("example.com:443", None).unwrap();
             let upload = vec![0; STREAM_WINDOW_SIZE as usize / 2];
             let mut paused = Vec::new();
@@ -959,14 +941,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_server_closes_driver_and_waiting_streams() {
-        let (client, server) = tokio::io::duplex(65536);
-        let options = H2MuxOptions::default();
-        let (client, server) = tokio::join!(
-            H2MuxClientSession::new(client, &options),
-            H2MuxServerSession::new(server),
-        );
-        let mut client = client.unwrap();
-        let mut server = server.unwrap();
+        let (mut client, mut server) = sessions().await;
         let driver = server.driver.clone();
         let location = crate::address::NetLocation::from_str("example.com:443", None).unwrap();
         let mut stream = client.open_tcp(&location).await.unwrap();

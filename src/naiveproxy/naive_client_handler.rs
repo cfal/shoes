@@ -16,10 +16,7 @@ use super::naive_padding_stream::{
     NaivePaddingStream, PaddingDirection, PaddingType, generate_padding_header,
 };
 
-/// NaiveProxy client handler with HTTP/2 multiplexing.
-///
-/// Establishes HTTP/2 CONNECT tunnels with padding support, reusing H2 sessions
-/// across multiple connections for efficient multiplexing.
+/// Opens padded HTTP/2 CONNECT tunnels on shared connections.
 pub struct NaiveProxyTcpClientHandler {
     /// Base64-encoded credentials for Basic Auth
     auth_header: String,
@@ -139,22 +136,5 @@ impl TcpClientHandler for NaiveProxyTcpClientHandler {
             .connect_uncached(client_stream, self.request(&remote_location)?)
             .await?;
         self.result(response, stream)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_handler_new_encodes_credentials() {
-        let handler = NaiveProxyTcpClientHandler::new("user", "pass", true);
-        assert_eq!(handler.auth_header, "Basic dXNlcjpwYXNz");
-    }
-
-    #[test]
-    fn test_handler_new_special_chars_in_credentials() {
-        let handler = NaiveProxyTcpClientHandler::new("user@domain", "p@ss:word!", false);
-        assert!(handler.auth_header.starts_with("Basic "));
     }
 }

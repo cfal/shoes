@@ -10,6 +10,8 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use super::client::StreamReservation;
+use super::transport::TransportErrors;
 use crate::async_stream::{AsyncPing, AsyncStream};
 
 /// H2 stream for multiplexed connections.
@@ -21,15 +23,14 @@ pub struct H2MultiStream {
     recv_buf: Bytes,
     /// Whether we've sent END_STREAM
     shutdown_sent: bool,
-    reservation: Option<super::client::StreamReservation>,
+    reservation: Option<StreamReservation>,
 }
 
 impl H2MultiStream {
-    fn map_error(&self, error: h2::Error) -> io::Error {
-        match &self.reservation {
-            Some(reservation) => reservation.errors().map(error),
-            None => io::Error::other(error),
-        }
+    /// Returns the transport errors of a client connection. Server streams have none.
+    fn errors(&self) -> TransportErrors {
+        let errors = self.reservation.as_ref().map(StreamReservation::errors);
+        errors.cloned().unwrap_or_default()
     }
 
     pub fn new(send: h2::SendStream<Bytes>, recv: h2::RecvStream) -> Self {
@@ -42,7 +43,7 @@ impl H2MultiStream {
         }
     }
 
-    pub fn set_reservation(&mut self, reservation: super::client::StreamReservation) {
+    pub(super) fn set_reservation(&mut self, reservation: StreamReservation) {
         self.reservation = Some(reservation);
     }
 
@@ -61,7 +62,7 @@ impl AsyncRead for H2MultiStream {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         credit::poll_read(&mut this.recv, &mut this.recv_buf, cx, buf)
-            .map_err(|e| this.map_error(e))
+            .map_err(|e| this.errors().map(e))
     }
 }
 
@@ -79,7 +80,7 @@ impl AsyncWrite for H2MultiStream {
         }
         let wanted = buf.len().min(16 * 1024);
         credit::poll_write(&mut self.send.lock(), cx, &buf[..wanted], |_, e| {
-            self.map_error(e)
+            self.errors().map(e)
         })
     }
 
@@ -91,18 +92,8 @@ impl AsyncWrite for H2MultiStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.shutdown_sent {
             let result = self.send.lock().send_data(Bytes::new(), true);
-            match result {
-                Ok(()) => self.shutdown_sent = true,
-                Err(e) => {
-                    let error = match &self.reservation {
-                        Some(reservation) => reservation
-                            .errors()
-                            .map_with("H2 send END_STREAM failed", e),
-                        None => io::Error::other(format!("H2 send END_STREAM failed: {e}")),
-                    };
-                    return Poll::Ready(Err(error));
-                }
-            }
+            result.map_err(|e| self.errors().map_with("H2 send END_STREAM failed", e))?;
+            self.shutdown_sent = true;
         }
 
         // Don't wait for peer ACK; the connection driver transmits END_STREAM reliably

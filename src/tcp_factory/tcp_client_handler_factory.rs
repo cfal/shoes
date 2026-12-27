@@ -323,7 +323,7 @@ fn with_h2mux(
     Ok(match h2mux {
         Some(config) => Box::new(H2MuxClientHandler::new(
             handler,
-            config.to_options(),
+            config.padding,
             config.reuse_limits()?,
         )),
         None => handler,

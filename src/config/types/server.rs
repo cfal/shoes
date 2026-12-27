@@ -112,23 +112,6 @@ impl serde::Serialize for NaiveFallbackConfig {
     }
 }
 
-/// Custom serializer for ServerProxyConfig::Shadowsocks - flattens config fields
-fn serialize_shadowsocks_server<S>(
-    config: &ShadowsocksConfig,
-    udp_enabled: &bool,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    use serde::ser::SerializeStruct;
-
-    let mut state = serializer.serialize_struct("Shadowsocks", 3)?;
-    config.serialize_fields(&mut state)?;
-    state.serialize_field("udp_enabled", udp_enabled)?;
-    state.end()
-}
-
 pub fn direct_allow_rule() -> NoneOrSome<ConfigSelection<RuleConfig>> {
     NoneOrSome::One(ConfigSelection::Config(RuleConfig::default()))
 }
@@ -798,10 +781,10 @@ pub enum ServerProxyConfig {
     },
     #[serde(
         alias = "ss",
-        deserialize_with = "super::shadowsocks::deserialize_shared",
-        serialize_with = "serialize_shadowsocks_server"
+        deserialize_with = "super::shadowsocks::deserialize_shared"
     )]
     Shadowsocks {
+        #[serde(flatten)]
         config: ShadowsocksConfig,
         #[serde(default = "default_true")]
         udp_enabled: bool,
@@ -1019,8 +1002,8 @@ pub enum ResolvedServerProxyConfig {
         password: Option<String>,
         udp_enabled: bool,
     },
-    #[serde(serialize_with = "serialize_shadowsocks_server")]
     Shadowsocks {
+        #[serde(flatten)]
         config: ShadowsocksConfig,
         udp_enabled: bool,
     },

@@ -7,7 +7,7 @@
 
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use h2::client::ResponseFuture;
@@ -84,124 +84,80 @@ impl H2MuxClientStream {
         self
     }
 
-    /// Resolve the pending receiver into a RecvStream.
-    fn poll_resolve_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.recv.is_some() {
-            return Poll::Ready(Ok(()));
-        }
-
-        if let Some(rx) = self.recv_pending.as_mut() {
-            match Pin::new(rx).poll(cx) {
-                Poll::Ready(Ok(response)) => {
-                    self.recv_pending = None;
-                    if response.status() != http::StatusCode::OK {
-                        return Poll::Ready(Err(io::Error::other(format!(
-                            "CONNECT failed with status: {}",
-                            response.status()
-                        ))));
-                    }
-                    self.recv = Some(response.into_body());
-                    Poll::Ready(Ok(()))
-                }
-                Poll::Ready(Err(e)) => {
-                    self.recv_pending = None;
-                    Poll::Ready(Err(self
-                        .session
-                        .errors
-                        .map_with("CONNECT response error", e)))
-                }
-                Poll::Pending => Poll::Pending,
+    fn poll_response(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.recv.is_none() {
+            let pending = self.recv_pending.as_mut().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "No receiver available")
+            })?;
+            let result = ready!(Pin::new(pending).poll(cx));
+            self.recv_pending = None;
+            let response =
+                result.map_err(|e| self.session.errors.map_with("CONNECT response error", e))?;
+            if response.status() != http::StatusCode::OK {
+                return Poll::Ready(Err(io::Error::other(format!(
+                    "CONNECT failed with status: {}",
+                    response.status()
+                ))));
             }
-        } else {
-            Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "No receiver available",
-            )))
+            self.recv = Some(response.into_body());
         }
+        while !self.parse_status()? {
+            ready!(self.poll_status_data(cx))?;
+        }
+        self.response_read = true;
+        Poll::Ready(Ok(()))
     }
 
-    /// Read and validate the status response from buffered data.
-    fn read_status_response(&mut self) -> io::Result<()> {
-        if self.recv_buf.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "need more data for status",
-            ));
-        }
-
-        let status = self.recv_buf[0];
-
+    /// Returns false while the status or its length-prefixed error is incomplete.
+    fn parse_status(&mut self) -> io::Result<bool> {
+        let Some(&status) = self.recv_buf.first() else {
+            return Ok(false);
+        };
         match status {
             STATUS_SUCCESS => {
                 self.recv_buf = self.recv_buf.slice(1..);
-                self.response_read = true;
                 log::debug!(
                     "H2MuxClientStream: stream to {} opened successfully",
                     self.destination
                 );
-                Ok(())
+                Ok(true)
             }
             STATUS_ERROR => {
-                // Parse varint-length-prefixed error message
-                let error_msg = self.read_error_message()?;
-                Err(io::Error::other(format!(
+                let Some((len, prefix)) = decode_error_length(&self.recv_buf[1..])? else {
+                    return Ok(false);
+                };
+                // decode_error_length bounds the prefix to two bytes and the body to 4096.
+                let start = 1 + prefix;
+                let Some(message) = self.recv_buf.get(start..start + len) else {
+                    return Ok(false);
+                };
+                let error = io::Error::other(format!(
                     "Stream to {} rejected: {}",
-                    self.destination, error_msg
-                )))
+                    self.destination,
+                    String::from_utf8_lossy(message)
+                ));
+                self.recv_buf = self.recv_buf.slice(start + len..);
+                Err(error)
             }
             _ => {
                 self.recv_buf = self.recv_buf.slice(1..);
                 Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("Invalid status byte: {}", status),
+                    format!("Invalid status byte: {status}"),
                 ))
             }
         }
     }
 
-    /// Read error message with varint length prefix from recv_buf.
-    /// Returns WouldBlock if more data is needed.
-    fn read_error_message(&mut self) -> io::Result<String> {
-        // Need at least status byte + 1 byte for varint
-        if self.recv_buf.len() < 2 {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "need more data for error message",
-            ));
-        }
-
-        let (len, prefix_len) = decode_error_length(&self.recv_buf[1..])?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::WouldBlock, "need more data for error length")
-        })?;
-        let pos = 1 + prefix_len;
-
-        // Check if we have the full message
-        let total_len = pos.checked_add(len).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "h2mux error length overflow")
-        })?;
-        if self.recv_buf.len() < total_len {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "need more data for error message body",
-            ));
-        }
-
-        // Extract message
-        let msg_bytes = &self.recv_buf[pos..total_len];
-        let message = String::from_utf8_lossy(msg_bytes).to_string();
-
-        // Consume the bytes
-        self.recv_buf = self.recv_buf.slice(total_len..);
-
-        Ok(message)
-    }
-
-    fn poll_status_data(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>> {
+    fn poll_status_data(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let recv = self.recv.as_mut().expect("resolved response");
-        let Some(data) = std::task::ready!(credit::poll_data(recv, cx))
+        let Some(data) = ready!(credit::poll_data(recv, cx))
             .map_err(|e| self.session.errors.map_with("H2 recv error", e))?
         else {
-            return Poll::Ready(Ok(None));
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EOF while reading stream response",
+            )));
         };
         // Successful responses may share a frame with payload. Releases fragmented
         // rejection bodies immediately so even a one-byte window can progress.
@@ -213,7 +169,25 @@ impl H2MuxClientStream {
         recv.flow_control()
             .release_capacity(consumed)
             .map_err(|e| self.session.errors.map_with("H2 recv error", e))?;
-        Poll::Ready(Ok(Some(data)))
+        let total_len = self.recv_buf.len().checked_add(data.len()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "h2mux response length overflow")
+        })?;
+        let status = self.recv_buf.first().or_else(|| data.first());
+        if status == Some(&STATUS_ERROR) && total_len > MAX_ERROR_RESPONSE_LEN {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "h2mux error response exceeds limit",
+            )));
+        }
+        if self.recv_buf.is_empty() {
+            self.recv_buf = data;
+        } else {
+            let mut combined = BytesMut::with_capacity(total_len);
+            combined.put_slice(&self.recv_buf);
+            combined.put_slice(&data);
+            self.recv_buf = combined.freeze();
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -234,68 +208,8 @@ impl AsyncRead for H2MuxClientStream {
             let _ = self.send.send_data(header, false);
         }
 
-        // First, resolve the recv stream if not yet done
-        if self.recv.is_none() {
-            match self.poll_resolve_recv(cx) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-
-        // Read and validate status response on first read
         if !self.response_read {
-            // Try from buffered data first
-            if !self.recv_buf.is_empty() {
-                match self.read_status_response() {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Poll::Ready(Err(e)),
-                }
-            }
-
-            while !self.response_read {
-                match self.poll_status_data(cx) {
-                    Poll::Ready(Ok(Some(data))) => {
-                        let total_len =
-                            self.recv_buf.len().checked_add(data.len()).ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "h2mux response length overflow",
-                                )
-                            })?;
-                        let status = self.recv_buf.first().or_else(|| data.first());
-                        if status == Some(&STATUS_ERROR) && total_len > MAX_ERROR_RESPONSE_LEN {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "h2mux error response exceeds limit",
-                            )));
-                        }
-                        if self.recv_buf.is_empty() {
-                            self.recv_buf = data;
-                        } else {
-                            let mut new_buf = BytesMut::with_capacity(total_len);
-                            new_buf.put_slice(&self.recv_buf);
-                            new_buf.put_slice(&data);
-                            self.recv_buf = new_buf.freeze();
-                        }
-
-                        match self.read_status_response() {
-                            Ok(()) => break,
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                            Err(e) => return Poll::Ready(Err(e)),
-                        }
-                    }
-                    Poll::Ready(Ok(None)) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "EOF while reading stream response",
-                        )));
-                    }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
-                }
-            }
+            ready!(self.poll_response(cx))?;
         }
 
         let this = self.get_mut();
@@ -403,7 +317,6 @@ impl AsyncStream for H2MuxClientStream {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::h2mux::H2MuxOptions;
     use crate::h2mux::h2mux_protocol::{SessionRequest, encode_error_response};
     use shoes_test_support::HANG_LIMIT;
     use tokio::io::AsyncReadExt;
@@ -424,9 +337,7 @@ mod tests {
             while connection.accept().await.is_some() {}
         });
         let result = tokio::time::timeout(HANG_LIMIT, async {
-            let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
-                .await
-                .unwrap();
+            let mut session = H2MuxClientSession::new(client, false).await.unwrap();
             let destination = NetLocation::from_str("example.com:443", None).unwrap();
             let mut stream = session.open_tcp(&destination).await.unwrap();
             let mut result = Vec::new();
@@ -457,9 +368,7 @@ mod tests {
                 .unwrap();
             while connection.accept().await.is_some() {}
         });
-        let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
-            .await
-            .unwrap();
+        let mut session = H2MuxClientSession::new(client, false).await.unwrap();
         let destination = NetLocation::from_str("example.com:443", None).unwrap();
         let mut stream = session.open_stream(&destination, true).unwrap();
         assert_eq!(stream.read_u8().await.unwrap(), b'k');
@@ -512,9 +421,7 @@ mod tests {
     async fn check_response_credit(window: u32) {
         // Keeps session accounting intact while substituting a connection with a tiny receive window.
         let (owner, _peer) = tokio::io::duplex(65536);
-        let mut session = H2MuxClientSession::new(owner, &H2MuxOptions::default())
-            .await
-            .unwrap();
+        let mut session = H2MuxClientSession::new(owner, false).await.unwrap();
         let dest = NetLocation::from_str("example.com:443", None).unwrap();
         let mut stream = session.open_stream(&dest, true).unwrap();
         let (client, peer) = tokio::io::duplex(65536);
@@ -638,10 +545,7 @@ mod tests {
 #[cfg(test)]
 mod write_tests {
     use super::*;
-    use crate::h2mux::{
-        H2MuxOptions,
-        h2mux_protocol::{SessionRequest, StreamRequest},
-    };
+    use crate::h2mux::h2mux_protocol::{SessionRequest, StreamRequest};
     use crate::http2::transport::tests::Fault;
     use shoes_test_support::HANG_LIMIT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -693,9 +597,7 @@ mod write_tests {
                 );
                 while conn.accept().await.is_some() {}
             });
-            let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
-                .await
-                .unwrap();
+            let mut session = H2MuxClientSession::new(client, false).await.unwrap();
             let mut stream = session.open_stream(&dest, tcp).unwrap();
             let (mut recv, mut ping) = rx.await.unwrap();
             ping.ping(h2::Ping::opaque()).await.unwrap();
@@ -872,9 +774,7 @@ mod write_tests {
                 .await
                 .unwrap();
             });
-            let mut session = H2MuxClientSession::new(client, &H2MuxOptions::default())
-                .await
-                .unwrap();
+            let mut session = H2MuxClientSession::new(client, false).await.unwrap();
             let mut stream = session.open_tcp(&dest).await.unwrap();
             let (mut app, mut relay) = tokio::io::duplex(1024);
             if half_close {
@@ -938,7 +838,7 @@ mod write_tests {
             while conn.accept().await.is_some() {}
         });
         let fault = Fault::new(crate::resources::exhausted);
-        let mut session = H2MuxClientSession::new(fault.wrap(client), &H2MuxOptions::default())
+        let mut session = H2MuxClientSession::new(fault.wrap(client), false)
             .await
             .unwrap();
         let dest = NetLocation::from_str("example.com:443", None).unwrap();

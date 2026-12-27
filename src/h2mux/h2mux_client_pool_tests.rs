@@ -1,15 +1,14 @@
 use super::*;
 use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncStream;
-use crate::h2mux::H2MuxOptions;
 use crate::h2mux::h2mux_client_handler::H2MuxClientHandler;
 use crate::h2mux::h2mux_protocol::{SessionRequest, StreamRequest};
 use crate::h2mux::h2mux_server_stream::H2MuxServerStream;
-use crate::h2mux::h2mux_stream::H2MuxStream;
+use crate::http2::stream::H2MultiStream;
 use crate::http2::transport::DIAL_TIMEOUT;
 use crate::port_forward_handler::PortForwardClientHandler;
 use crate::stream_contract::{flush, receive, send};
-use crate::tcp::carrier_dialer::RouteKey;
+use crate::tcp::carrier_dialer::{RouteKey, test_route};
 use crate::tcp::tcp_handler::{ClientTransport, TcpClientHandler};
 use shoes_test_support::HANG_LIMIT;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -50,7 +49,7 @@ impl Server {
     fn transport(&self, route: usize) -> ClientTransport<'static> {
         let server = self.clone();
         ClientTransport {
-            route: crate::http_handler::h2_tests::transport(route, None).route,
+            route: test_route(vec![route]),
             open: Box::pin(async move {
                 server.dials.fetch_add(1, Ordering::SeqCst);
                 server.gate.acquire().await.unwrap().forget();
@@ -76,7 +75,7 @@ impl Server {
                 request = connection.accept() => {
                     let Some(Ok((request, mut response))) = request else { return };
                     let send = response.send_response(http::Response::new(()), false).unwrap();
-                    let mut stream = H2MuxStream::new(send, request.into_body());
+                    let mut stream = H2MultiStream::new(send, request.into_body());
                     streams.spawn(async move {
                         if StreamRequest::decode_async(&mut stream).await.is_ok() {
                             let (mut read, mut write) =
@@ -95,11 +94,7 @@ impl Server {
 }
 
 fn client(limits: ReuseLimits) -> H2MuxClientHandler {
-    H2MuxClientHandler::new(
-        Box::new(PortForwardClientHandler),
-        H2MuxOptions::default(),
-        limits,
-    )
+    H2MuxClientHandler::new(Box::new(PortForwardClientHandler), false, limits)
 }
 
 const ONE_CONNECTION: ReuseLimits = ReuseLimits::Connections {
@@ -436,11 +431,9 @@ async fn a_request_that_was_not_sent_moves_to_a_new_connection() {
     timeout(HANG_LIMIT, async {
         let server = Server::new();
         let client = client(ONE_CONNECTION);
-        let lease = client.pool.checkout(&server.transport(1).route);
+        let lease = client.pool.checkout(&test_route(vec![1]));
         let (stream, peer) = tokio::io::duplex(65536);
-        let session = H2MuxClientSession::new(stream, &H2MuxOptions::default())
-            .await
-            .unwrap();
+        let session = H2MuxClientSession::new(stream, false).await.unwrap();
         drop(peer);
         while session.is_ready() {
             tokio::task::yield_now().await;
@@ -479,9 +472,7 @@ async fn an_invalid_target_returns_without_sending_connect() {
                 result = ping.ping(h2::Ping::opaque()) => result.unwrap(),
             }
         });
-        let mut session = H2MuxClientSession::new(stream, &H2MuxOptions::default())
-            .await
-            .unwrap();
+        let mut session = H2MuxClientSession::new(stream, false).await.unwrap();
         let target = NetLocation::new(Address::Hostname("a".repeat(256)), 443);
         let error = match session.open_stream(&target, true) {
             Err(error) => error,

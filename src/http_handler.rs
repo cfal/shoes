@@ -8,7 +8,7 @@ use log::debug;
 use subtle::ConstantTimeEq;
 use tokio::io::AsyncWriteExt;
 
-use crate::address::{Address, NetLocation, ResolvedLocation};
+use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
 use crate::config::HttpVersion;
@@ -511,22 +511,7 @@ impl TcpClientHandler for HttpTcpClientHandler {
         }
         let connect_location = self.connect_location(&remote_location).await?;
 
-        let mut connect_str = match connect_location.address() {
-            Address::Ipv6(addr) => {
-                format!(
-                    "CONNECT [{}]:{} HTTP/1.1\r\n",
-                    addr,
-                    connect_location.port()
-                )
-            }
-            Address::Ipv4(addr) => {
-                format!("CONNECT {}:{} HTTP/1.1\r\n", addr, connect_location.port())
-            }
-            Address::Hostname(d) => {
-                format!("CONNECT {}:{} HTTP/1.1\r\n", d, connect_location.port())
-            }
-        };
-
+        let mut connect_str = format!("CONNECT {} HTTP/1.1\r\n", connect_location.authority());
         if let Some(ref header) = self.auth_header {
             connect_str.push_str("Proxy-Authorization: ");
             connect_str.push_str(header);

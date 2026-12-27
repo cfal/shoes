@@ -1,3 +1,5 @@
+use std::{fmt, io, sync::Arc};
+
 use tokio::io::AsyncWriteExt;
 
 use crate::async_stream::AsyncShutdownMessageExt;
@@ -36,6 +38,27 @@ pub(crate) async fn timeout_stream_setup<T>(
     tokio::time::timeout(STREAM_SETUP_TIMEOUT, future)
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "stream setup timed out"))?
+}
+
+/// Preserves the original error in the source chain for errno and resource checks.
+/// The Error implementation on Arc skips the wrapped io::Error.
+pub(crate) fn shared_error(error: Arc<io::Error>) -> io::Error {
+    #[derive(Debug)]
+    struct SharedError(Arc<io::Error>);
+
+    impl fmt::Display for SharedError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.fmt(f)
+        }
+    }
+
+    impl std::error::Error for SharedError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self.0.as_ref())
+        }
+    }
+
+    io::Error::new(error.kind(), SharedError(error))
 }
 
 #[inline]

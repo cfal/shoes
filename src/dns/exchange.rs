@@ -436,7 +436,7 @@ impl RawDnsExchange {
                     })
                     .await
                 }
-                Err(error) => Err(io::Error::new(error.kind(), SharedError(error))),
+                Err(error) => Err(crate::util::shared_error(error)),
             };
             match result {
                 Ok(answer) => return Ok(answer),
@@ -462,21 +462,6 @@ impl RawDnsExchange {
             }
         }
         unreachable!()
-    }
-}
-
-#[derive(Debug)]
-struct SharedError(Arc<io::Error>);
-
-impl fmt::Display for SharedError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::error::Error for SharedError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.0.as_ref())
     }
 }
 
@@ -537,18 +522,15 @@ async fn send_message(
 }
 
 pub(super) fn net_error(error: NetError) -> io::Error {
-    let kind = match &error {
+    let kind = match error {
         NetError::Timeout => io::ErrorKind::TimedOut,
-        NetError::Io(error) => error.kind(),
+        NetError::Io(error) => return crate::util::shared_error(error),
         NetError::Busy => io::ErrorKind::WouldBlock,
         NetError::NoConnections => io::ErrorKind::NotConnected,
         _ if error.is_connection_closed() => io::ErrorKind::ConnectionAborted,
         _ => io::ErrorKind::Other,
     };
-    match error {
-        NetError::Io(error) => io::Error::new(kind, SharedError(error)),
-        error => io::Error::new(kind, error),
-    }
+    io::Error::new(kind, error)
 }
 
 #[cfg(test)]

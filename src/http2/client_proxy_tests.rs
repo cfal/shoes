@@ -68,52 +68,56 @@ async fn hostname_resolution_is_shared_by_cold_and_warm_opens() {
     );
 }
 
-/// Starts a proxy whose tunnels send `marker` and then echo. Its task returns the number of
-/// requests.
+/// Connects to a proxy whose task returns the number of requests.
 pub(crate) fn marker_carrier(
     limit: u32,
     marker: u8,
 ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<usize>) {
     let (client, peer) = tokio::io::duplex(8192);
-    let server = tokio::spawn(async move {
-        let mut connection = h2::server::Builder::new()
-            .max_concurrent_streams(limit)
-            .handshake(peer)
-            .await
-            .unwrap();
-        let mut tasks = tokio::task::JoinSet::new();
-        let mut requests = 0;
-        loop {
-            tokio::select! {
-                incoming = connection.accept() => {
-                    let Some(Ok((request, mut respond))) = incoming else { break requests };
-                    requests += 1;
-                    let status = match request.uri().host().unwrap() {
-                        "reset.test" => {
-                            respond.send_reset(h2::Reason::REFUSED_STREAM);
-                            continue;
-                        }
-                        "reject.test" => 403,
-                        "created.test" => 201,
-                        "no-content.test" => 204,
-                        "other-success.test" => 299,
-                        _ => 200,
-                    };
-                    let send = respond.send_response(http::Response::builder().status(status).body(()).unwrap(), false).unwrap();
-                    tasks.spawn(async move {
-                        let mut stream = crate::http2::stream::H2MultiStream::new(send, request.into_body());
-                        let mut data = Vec::new();
-                        let _ = stream.write_all(&[marker]).await;
-                        let _ = stream.read_to_end(&mut data).await;
-                        let _ = stream.write_all(&data).await;
-                        let _ = stream.shutdown().await;
-                    });
-                }
-                _ = tasks.join_next(), if !tasks.is_empty() => {}
+    (client, tokio::spawn(serve_markers(peer, limit, marker)))
+}
+
+/// Serves a proxy whose tunnels send `marker` and then echo. Returns the number of requests.
+pub(crate) async fn serve_markers(
+    peer: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    limit: u32,
+    marker: u8,
+) -> usize {
+    let mut connection = h2::server::Builder::new()
+        .max_concurrent_streams(limit)
+        .handshake(peer)
+        .await
+        .unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut requests = 0;
+    loop {
+        tokio::select! {
+            incoming = connection.accept() => {
+                let Some(Ok((request, mut respond))) = incoming else { break requests };
+                requests += 1;
+                let status = match request.uri().host().unwrap() {
+                    "reset.test" => {
+                        respond.send_reset(h2::Reason::REFUSED_STREAM);
+                        continue;
+                    }
+                    "reject.test" => 403,
+                    "created.test" => 201,
+                    "no-content.test" => 204,
+                    "other-success.test" => 299,
+                    _ => 200,
+                };
+                let send = respond.send_response(http::Response::builder().status(status).body(()).unwrap(), false).unwrap();
+                tasks.spawn(async move {
+                    let mut stream = crate::http2::stream::H2MultiStream::new(send, request.into_body());
+                    let _ = stream.write_all(&[marker]).await;
+                    let (mut read, mut write) = tokio::io::split(stream);
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                    let _ = write.shutdown().await;
+                });
             }
+            _ = tasks.join_next(), if !tasks.is_empty() => {}
         }
-    });
-    (client, server)
+    }
 }
 
 #[tokio::test]
@@ -143,25 +147,12 @@ async fn every_success_status_establishes_cold_and_warm_connect_tunnels() {
     }
 }
 
-#[derive(Debug)]
-struct Route(crate::tcp::carrier_dialer::RouteKey);
-
-#[async_trait]
-impl crate::tcp::carrier_dialer::CarrierDialer for Route {
-    fn route_key(&self) -> &crate::tcp::carrier_dialer::RouteKey {
-        &self.0
-    }
-    async fn open_stream(&self) -> std::io::Result<Box<dyn AsyncStream>> {
-        unreachable!()
-    }
-}
-
 pub(crate) fn transport(
     id: usize,
     stream: Option<tokio::io::DuplexStream>,
-) -> crate::tcp::tcp_handler::ClientTransport<'static> {
-    crate::tcp::tcp_handler::ClientTransport {
-        route: Arc::new(Route(crate::tcp::carrier_dialer::RouteKey(vec![id]))),
+) -> ClientTransport<'static> {
+    ClientTransport {
+        route: crate::tcp::carrier_dialer::test_route(vec![id]),
         open: Box::pin(async move {
             stream
                 .map(|s| Box::new(s) as Box<dyn AsyncStream>)

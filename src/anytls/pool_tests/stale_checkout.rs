@@ -1,7 +1,7 @@
 use super::*;
 use crate::anytls::anytls_stream::STREAM_CHANNEL_BUFFER;
 use crate::anytls::anytls_types::{Command, FRAME_HEADER_SIZE, Frame, FrameCodec};
-use crate::tcp::carrier_dialer::{CarrierDialer, RouteKey};
+use crate::tcp::carrier_dialer::{CarrierDialer, RouteKey, test_route};
 use bytes::BytesMut;
 use shoes_test_support::HANG_LIMIT;
 use std::{
@@ -36,20 +36,6 @@ impl Drop for CloseOnTake {
         self.reusable_at_take
             .store(self.session.is_reusable(), Ordering::SeqCst);
         self.session.close();
-    }
-}
-
-#[derive(Debug)]
-struct Route(RouteKey);
-
-#[async_trait]
-impl CarrierDialer for Route {
-    fn route_key(&self) -> &RouteKey {
-        &self.0
-    }
-
-    async fn open_stream(&self) -> io::Result<Box<dyn AsyncStream>> {
-        panic!("fresh setup must use the supplied wrapped transport");
     }
 }
 
@@ -135,7 +121,7 @@ async fn stale_checkout_falls_back_to_wrapped_transport_once_for_tcp_and_udp() {
             let calls = AtomicUsize::new(0);
             let wrappers = AtomicUsize::new(0);
             let transport = ClientTransport {
-                route: Arc::new(Route(RouteKey(vec![1]))),
+                route: test_route(vec![1]),
                 open: Box::pin(async {
                     calls.fetch_add(1, Ordering::SeqCst);
                     Ok(Box::new(io) as Box<dyn AsyncStream>)
@@ -190,7 +176,7 @@ async fn stale_checkout_propagates_fresh_dial_failure_without_retrying_again() {
             let (handler, reusable_at_take, _peer) = stale_handler().await;
             let calls = AtomicUsize::new(0);
             let transport = ClientTransport {
-                route: Arc::new(Route(RouteKey(vec![1]))),
+                route: test_route(vec![1]),
                 open: Box::pin(async {
                     calls.fetch_add(1, Ordering::SeqCst);
                     Err(io::Error::new(
@@ -314,7 +300,7 @@ async fn check_failed_recovery(cancel: bool) {
                 let gate = entered.clone();
                 let wraps = &wrappers;
                 let transport = ClientTransport {
-                    route: Arc::new(Route(RouteKey(vec![1]))),
+                    route: test_route(vec![1]),
                     open: Box::pin(async {
                         calls.fetch_add(1, Ordering::SeqCst);
                         Ok(Box::new(io) as Box<dyn AsyncStream>)
@@ -380,7 +366,7 @@ async fn check_failed_recovery(cancel: bool) {
 
                 let (io, peer) = tokio::io::duplex(4096);
                 let transport = ClientTransport {
-                    route: Arc::new(Route(RouteKey(vec![1]))),
+                    route: test_route(vec![1]),
                     open: Box::pin(async {
                         calls.fetch_add(1, Ordering::SeqCst);
                         Ok(Box::new(io) as Box<dyn AsyncStream>)
@@ -460,7 +446,7 @@ async fn pooled_open_error_after_syn_admission_never_dials_fresh() {
                 .await
                 .unwrap();
             assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
-            let route = Arc::new(Route(RouteKey(vec![1])));
+            let route = test_route(vec![1]);
             handler.pool.release(session.clone(), route.clone());
 
             let fresh_dials = AtomicUsize::new(0);

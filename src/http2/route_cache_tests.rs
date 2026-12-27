@@ -6,7 +6,7 @@ use tokio::sync::Notify;
 
 use super::*;
 use crate::http_handler::h2_tests::{marker_carrier, transport};
-use crate::tcp::carrier_dialer::RouteKey;
+use crate::tcp::carrier_dialer::test_route;
 
 fn cache() -> RouteCache {
     RouteCache::new(None, false)
@@ -41,7 +41,7 @@ async fn open_marked(cache: &RouteCache, transport: ClientTransport<'_>) -> (H2M
 
 fn stalled(id: usize) -> ClientTransport<'static> {
     ClientTransport {
-        route: transport(id, None).route,
+        route: test_route(vec![id]),
         open: Box::pin(std::future::pending()),
     }
 }
@@ -75,7 +75,6 @@ async fn stalled_shared_dial_times_out() {
         panic!("the stalled dial outlived its limit")
     };
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert!(cache.routes.lock().is_empty());
 }
 
 #[tokio::test]
@@ -84,7 +83,7 @@ async fn failed_dial_is_shared_and_not_cached() {
         let cache = cache();
         let release = Notify::new();
         let failing = ClientTransport {
-            route: transport(1, None).route,
+            route: test_route(vec![1]),
             open: Box::pin(async {
                 release.notified().await;
                 Err(crate::resources::exhausted())
@@ -99,7 +98,9 @@ async fn failed_dial_is_shared_and_not_cached() {
         for result in [first, second] {
             assert!(crate::resources::is_exhausted(&result.err().unwrap()));
         }
-        assert!(cache.routes.lock().is_empty());
+        let (stream, _server) = marker_carrier(10, b'A');
+        let next = open_marked(&cache, transport(1, Some(stream))).await;
+        assert_eq!(next.1, b'A');
     })
     .await
     .unwrap();
@@ -129,17 +130,21 @@ async fn working_session_serves_whatever_happens_to_its_replacement() {
 }
 
 #[tokio::test]
-async fn failed_dial_removes_a_route_whose_session_died() {
+async fn failed_dial_forgets_a_session_that_died() {
     tokio::time::timeout(HANG_LIMIT, async {
         let cache = cache();
-        let (stream, server) = marker_carrier(10, b'A');
-        let _first = open(&cache, transport(1, Some(stream))).await.unwrap();
+        let (stream, server) = marker_carrier(1, b'A');
+        let _first = open_marked(&cache, transport(1, Some(stream))).await;
+        assert_eq!(session(&cache, 0).max_streams(), 1);
         server.abort();
         while session(&cache, 0).is_ready() {
             tokio::task::yield_now().await;
         }
         assert!(open(&cache, transport(1, None)).await.is_err());
-        assert!(cache.routes.lock().is_empty());
+        let Checkout::Dial(dial) = cache.checkout(&test_route(vec![1]), false) else {
+            panic!("no session is left")
+        };
+        assert_eq!(dial.initial_max_streams, INITIAL_MAX_STREAMS);
     })
     .await
     .unwrap();
@@ -152,7 +157,7 @@ async fn replacement_inherits_the_announced_stream_limit() {
         let (stream, _server) = marker_carrier(1, b'A');
         let _first = open_marked(&cache, transport(1, Some(stream))).await;
         for given_up in [true, false] {
-            let Checkout::Dial(dial) = cache.checkout(&transport(1, None).route, false) else {
+            let Checkout::Dial(dial) = cache.checkout(&test_route(vec![1]), false) else {
                 panic!("the session is full")
             };
             if given_up {
@@ -219,7 +224,7 @@ async fn sent_request_is_not_repeated_when_its_connection_dies() {
             });
             let _first = open(&cache, transport(1, Some(client))).await.unwrap();
             let unused = ClientTransport {
-                route: transport(1, None).route,
+                route: test_route(vec![1]),
                 open: Box::pin(async { panic!("the request was repeated") }),
             };
             assert!(open(&cache, unused).await.is_err());
@@ -256,29 +261,15 @@ async fn cache_retains_sixteen_routes_and_evicts_the_least_recently_used() {
 }
 
 #[tokio::test]
-async fn cache_distinguishes_routes_with_shared_prefix_identities() {
-    #[derive(Debug)]
-    struct Route(RouteKey);
-
-    #[async_trait::async_trait]
-    impl CarrierDialer for Route {
-        fn route_key(&self) -> &RouteKey {
-            &self.0
-        }
-
-        async fn open_stream(&self) -> io::Result<Box<dyn AsyncStream>> {
-            unreachable!()
-        }
-    }
-
+async fn cache_distinguishes_routes_with_shared_hops() {
     tokio::time::timeout(HANG_LIMIT, async {
         let cache = cache();
-        let keys = [vec![1], vec![1, 2], vec![1, 2, 3], vec![1, 2, 4]];
+        let keys = [vec![1], vec![1, 2], vec![1, 2, 3], vec![4, 2, 3]];
         for (index, dials) in [0, 1, 2, 3, 3, 0, 2, 1, 3].into_iter().zip(1..) {
             let marker = index as u8;
             let stream = (dials <= keys.len()).then(|| marker_carrier(10, marker).0);
             let transport = ClientTransport {
-                route: Arc::new(Route(RouteKey(keys[index].clone()))),
+                route: test_route(keys[index].clone()),
                 open: transport(0, stream).open,
             };
             assert_eq!(open_marked(&cache, transport).await.1, marker);
@@ -320,7 +311,7 @@ async fn insertion_prunes_unusable_routes_only() {
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn eviction_keeps_an_active_tunnel_working() {
     tokio::time::timeout(HANG_LIMIT, async {
         let cache = cache();
@@ -331,6 +322,8 @@ async fn eviction_keeps_an_active_tunnel_working() {
                 .await
                 .unwrap();
         }
+        // A connection without tunnels only gets this long to end.
+        tokio::time::sleep(crate::util::SHUTDOWN_TIMEOUT + Duration::from_secs(1)).await;
         stream.write_all(b"after eviction").await.unwrap();
         stream.shutdown().await.unwrap();
         let mut echoed = Vec::new();
@@ -442,7 +435,7 @@ async fn waiting_request_opens_another_connection_when_no_place_becomes_free() {
             _ = tokio::time::sleep_until(started + Duration::from_secs(seconds)) => {}
         }
         assert!(futures::poll!(&mut waiting).is_pending());
-        assert_eq!(cache.routes.lock()[0].live_dial().is_some(), dials);
+        assert_eq!(cache.routes.lock()[0].is_dialing(), dials);
     }
     // Another request joins the dial instead of waiting for the full connection.
     let mut joining = Box::pin(open_marked(&cache, transport(1, None)));

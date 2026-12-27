@@ -38,7 +38,9 @@ pub async fn connect(port: u16, target: &str) -> io::Result<TcpStream> {
 }
 
 pub async fn exchange(mut stream: TcpStream) -> io::Result<()> {
-    let payload: Vec<_> = (0..131073).map(|i| (i % 251) as u8).collect();
+    // Starts with the port, so that a reply to another connection is noticed.
+    let mut payload = stream.local_addr()?.port().to_be_bytes().to_vec();
+    payload.extend((0..131073).map(|i| (i % 251) as u8));
     let (mut read, mut write) = stream.split();
     let send = async {
         write.write_all(&payload).await?;

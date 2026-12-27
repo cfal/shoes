@@ -9,9 +9,14 @@ use crate::async_stream::{
 };
 use crate::util::allocate_vec;
 
+/// A frame with its length.
+const MAX_FRAME_SIZE: usize = 2 + u16::MAX as usize;
+/// Holds a full TLS record or HTTP/2 frame. A longer frame grows the buffer to `MAX_FRAME_SIZE`.
+const INITIAL_READ_BUFFER: usize = 16 * 1024;
+
 pub struct VlessMessageStream<S> {
     stream: S,
-    read_buf: Box<[u8]>,
+    read_buf: Vec<u8>,
     read_end_index: usize,
     pending_write: Vec<u8>,
     write_offset: usize,
@@ -22,19 +27,22 @@ impl<S: AsyncStream> VlessMessageStream<S> {
     pub fn new(stream: S) -> Self {
         Self {
             stream,
-            read_buf: allocate_vec(65537).into_boxed_slice(),
+            read_buf: allocate_vec(INITIAL_READ_BUFFER),
             read_end_index: 0,
-            pending_write: Vec::with_capacity(65537),
+            pending_write: Vec::with_capacity(MAX_FRAME_SIZE),
             write_offset: 0,
             is_eof: false,
         }
     }
 
     pub fn feed_initial_read_data(&mut self, data: &[u8]) -> std::io::Result<()> {
-        if data.len() > self.read_buf.len() {
+        if data.len() > MAX_FRAME_SIZE {
             return Err(std::io::Error::other(
                 "feed_initial_read_data called with too much data",
             ));
+        }
+        if data.len() > self.read_buf.len() {
+            self.read_buf.resize(MAX_FRAME_SIZE, 0);
         }
         self.read_buf[0..data.len()].copy_from_slice(data);
         self.read_end_index = data.len();
@@ -74,11 +82,13 @@ impl<S: AsyncStream> AsyncReadMessage for VlessMessageStream<S> {
                     }
                     return Poll::Ready(Ok(()));
                 }
+                if total_len > this.read_buf.len() {
+                    this.read_buf.resize(MAX_FRAME_SIZE, 0);
+                }
             }
 
             let read_buf_slice = &mut this.read_buf[this.read_end_index..];
-            // this is impossible because our buffer size is u16::MAX + 2, so there should always
-            // be space for a full message.
+            // The buffer has room for the whole message, and the message is not complete.
             assert!(!read_buf_slice.is_empty());
             let mut tmp = ReadBuf::new(read_buf_slice);
             match Pin::new(&mut this.stream).poll_read(cx, &mut tmp) {
