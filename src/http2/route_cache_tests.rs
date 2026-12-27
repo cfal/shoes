@@ -304,7 +304,7 @@ async fn insertion_prunes_unusable_routes_only() {
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn eviction_keeps_an_active_tunnel_working() {
     tokio::time::timeout(HANG_LIMIT, async {
         let cache = cache();
@@ -315,6 +315,8 @@ async fn eviction_keeps_an_active_tunnel_working() {
                 .await
                 .unwrap();
         }
+        // A connection without tunnels only gets this long to end.
+        tokio::time::sleep(crate::util::SHUTDOWN_TIMEOUT + Duration::from_secs(1)).await;
         stream.write_all(b"after eviction").await.unwrap();
         stream.shutdown().await.unwrap();
         let mut echoed = Vec::new();

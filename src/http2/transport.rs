@@ -112,7 +112,7 @@ impl TransportErrors {
         }
     }
 
-    pub(crate) fn cause(&self, error: &h2::Error) -> Option<Arc<io::Error>> {
+    fn cause(&self, error: &h2::Error) -> Option<Arc<io::Error>> {
         let reported = error.get_io()?;
         let original = self.0.terminal.get()?.as_ref()?;
         let text = match original.get_ref() {
@@ -133,12 +133,7 @@ impl TransportErrors {
         if self.0.forced.load(Ordering::Acquire) && !error.is_reset() {
             return self.terminal_error();
         }
-        let cause = self.cause(&error);
-        Self::map_captured(error, cause)
-    }
-
-    pub(crate) fn map_captured(error: h2::Error, cause: Option<Arc<io::Error>>) -> io::Error {
-        match cause {
+        match self.cause(&error) {
             Some(cause) => io::Error::other(RecoveredError {
                 error,
                 cause: Some(cause),
