@@ -124,7 +124,8 @@ pub(crate) fn create_with_hop_context(
         ResolvedClientProxyConfig::Shadowsocks {
             config,
             udp_enabled,
-        } => create_shadowsocks_handler(config, udp_enabled),
+            h2mux,
+        } => with_h2mux(create_shadowsocks_handler(config, udp_enabled), h2mux),
         ResolvedClientProxyConfig::Snell {
             config,
             udp_enabled,
@@ -279,23 +280,22 @@ fn create_socks_handler(
 fn create_shadowsocks_handler(
     config: ShadowsocksConfig,
     udp_enabled: bool,
-) -> std::io::Result<Box<dyn TcpClientHandler>> {
-    let handler: Box<dyn TcpClientHandler> = match config {
-        ShadowsocksConfig::Legacy { cipher, password } => Box::new(
-            ShadowsocksTcpClientHandler::new_client(cipher, &password, udp_enabled),
-        ),
+) -> Box<dyn TcpClientHandler> {
+    Box::new(match config {
+        ShadowsocksConfig::Legacy { cipher, password } => {
+            ShadowsocksTcpClientHandler::new_client(cipher, &password, udp_enabled)
+        }
         ShadowsocksConfig::Aead2022 {
             cipher,
             key_bytes,
             identity_keys,
-        } => Box::new(ShadowsocksTcpClientHandler::new_aead2022_client(
+        } => ShadowsocksTcpClientHandler::new_aead2022_client(
             cipher,
             &key_bytes,
             identity_keys,
             udp_enabled,
-        )),
-    };
-    Ok(handler)
+        ),
+    })
 }
 
 fn create_snell_handler(

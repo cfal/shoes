@@ -106,11 +106,16 @@ pub(in crate::config) fn resolve_client_config(
         )?;
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "fuchsia",
+        target_os = "linux",
+        target_os = "macos"
+    )))]
     if client_config.bind_interface.is_one() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "bind_interface is only available on Android, Fuchsia, or Linux.",
+            "bind_interface is only available on Android, Fuchsia, Linux, or macOS.",
         ));
     }
 
@@ -197,18 +202,6 @@ pub(in crate::config) fn validate_client_layer(
                 .map_err(std::io::Error::other)?;
         }
 
-        ClientProxyConfig::Vless {
-            h2mux: Some(h2mux), ..
-        }
-        | ClientProxyConfig::Vmess {
-            h2mux: Some(h2mux), ..
-        }
-        | ClientProxyConfig::Trojan {
-            h2mux: Some(h2mux), ..
-        } => {
-            h2mux.reuse_limits()?;
-        }
-
         ClientProxyConfig::Xhttp(_)
         | ClientProxyConfig::Reality { .. }
         | ClientProxyConfig::Vless { .. }
@@ -224,6 +217,9 @@ pub(in crate::config) fn validate_client_layer(
         | ClientProxyConfig::PortForward {}
         | ClientProxyConfig::Anytls { .. }
         | ClientProxyConfig::Naiveproxy { .. } => {}
+    }
+    if let Some(h2mux) = client_proxy_config.h2mux() {
+        h2mux.reuse_limits()?;
     }
     Ok(())
 }

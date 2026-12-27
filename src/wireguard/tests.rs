@@ -649,6 +649,32 @@ async fn wireguard_concurrent_tcp_transfers_preserve_all_data() {
     .unwrap();
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn wireguard_client_interface_binding_is_applied_to_outer_socket() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        let mut configs = validate(&pair_config(port)).unwrap();
+        configs.wireguard_endpoints[CLIENT].bind_interface = Some("zz0".into());
+        let prepared = Prepared::new(&mut configs).await.unwrap();
+        drop(reservation);
+        let mut running = Running::default();
+        let result = prepared.start(&mut DnsRegistry::new(), &mut running).await;
+        running.stop().await;
+        let error = result.err().unwrap();
+        assert_eq!(error.kind(), stdio::ErrorKind::InvalidInput, "{error}");
+        assert!(error.to_string().contains("zz0"), "{error}");
+
+        configs.wireguard_endpoints[CLIENT].bind_interface = None;
+        let prepared = Prepared::new(&mut configs).await.unwrap();
+        let mut running = start_prepared(&prepared).await;
+        running.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn wireguard_mapped_ipv4_outer_endpoint_uses_ipv4_transport() {
     tokio::time::timeout(HANG_LIMIT, async {

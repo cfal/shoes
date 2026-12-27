@@ -6,6 +6,8 @@ use crate::config::types::rules::ClientChain;
 use crate::dns::IpStrategy;
 use crate::option_util::NoneOrSome;
 
+const MAX_CACHE_MIN_TTL_SECS: u32 = 3600;
+
 /// Default timeout for DNS resolution in seconds.
 fn default_timeout_secs() -> u32 {
     5
@@ -23,7 +25,7 @@ fn default_attempts() -> usize {
 }
 
 /// Rejects explicit null; Serde defaults an omitted field to None.
-fn deserialize_native_cache_secs<'de, D: serde::Deserializer<'de>>(
+fn deserialize_optional_u32<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u32>, D::Error> {
     u32::deserialize(deserializer).map(Some)
@@ -61,6 +63,9 @@ pub enum DnsServerSpec {
         /// Fixed OS/NSS lookup memoization window. System only; omitted or 0 disables it.
         #[serde(skip_serializing_if = "Option::is_none")]
         native_cache_secs: Option<u32>,
+        /// Minimum lifetime for successful upstream answers. Upstream only; omitted or 0 disables it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_min_ttl_secs: Option<u32>,
     },
 }
 
@@ -84,8 +89,10 @@ impl<'de> Deserialize<'de> for DnsServerSpec {
             connect_timeout_secs: u32,
             #[serde(default = "default_attempts")]
             attempts: usize,
-            #[serde(default, deserialize_with = "deserialize_native_cache_secs")]
+            #[serde(default, deserialize_with = "deserialize_optional_u32")]
             native_cache_secs: Option<u32>,
+            #[serde(default, deserialize_with = "deserialize_optional_u32")]
+            cache_min_ttl_secs: Option<u32>,
         }
         let value = serde_yaml::Value::deserialize(deserializer)?;
         if let serde_yaml::Value::String(url) = value {
@@ -101,6 +108,7 @@ impl<'de> Deserialize<'de> for DnsServerSpec {
             connect_timeout_secs,
             attempts,
             native_cache_secs,
+            cache_min_ttl_secs,
         } = Options::deserialize(value).map_err(serde::de::Error::custom)?;
         Ok(Self::WithOptions {
             url,
@@ -112,11 +120,22 @@ impl<'de> Deserialize<'de> for DnsServerSpec {
             connect_timeout_secs,
             attempts,
             native_cache_secs,
+            cache_min_ttl_secs,
         })
     }
 }
 
 impl DnsServerSpec {
+    /// Keeps omission distinct from an explicit zero for upstream-only validation.
+    pub fn cache_min_ttl_secs(&self) -> Option<u32> {
+        match self {
+            Self::WithOptions {
+                cache_min_ttl_secs, ..
+            } => *cache_min_ttl_secs,
+            Self::Simple(_) => None,
+        }
+    }
+
     /// Check if a string looks like a DNS URL (has known scheme) vs a group reference.
     fn is_url_string(s: &str) -> bool {
         s == "system" || s.contains("://")
@@ -290,6 +309,20 @@ pub struct ExpandedDnsSpec {
     pub attempts: usize,
     /// Fixed system lookup memoization window in seconds. 0 disables it.
     pub native_cache_secs: u32,
+    /// Minimum lifetime for successful upstream answers in seconds. 0 disables it.
+    pub cache_min_ttl_secs: u32,
+}
+
+impl ExpandedDnsSpec {
+    pub(crate) fn validate_cache_min_ttl_secs(seconds: u32) -> std::io::Result<()> {
+        if seconds > MAX_CACHE_MIN_TTL_SECS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("cache_min_ttl_secs must not exceed {MAX_CACHE_MIN_TTL_SECS} seconds"),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A DNS group with all specs expanded.
@@ -365,6 +398,33 @@ mod tests {
         assert!(
             serde_yaml::from_str::<DnsConfig>("servers: system\nnative_cache_secs: 0").is_err()
         );
+    }
+
+    #[test]
+    fn cache_min_ttl_defaults_and_explicit_values_round_trip() {
+        for (yaml, expected) in [
+            ("udp://192.0.2.1", None),
+            ("url: udp://192.0.2.1", None),
+            ("url: udp://192.0.2.1\ncache_min_ttl_secs: 0", Some(0)),
+            ("url: udp://192.0.2.1\ncache_min_ttl_secs: 3600", Some(3600)),
+        ] {
+            let spec: DnsServerSpec = serde_yaml::from_str(yaml).unwrap();
+            assert_eq!(spec.cache_min_ttl_secs(), expected);
+            let yaml = serde_yaml::to_string(&spec).unwrap();
+            let json = serde_json::to_string(&spec).unwrap();
+            assert_eq!(
+                serde_yaml::from_str::<DnsServerSpec>(&yaml)
+                    .unwrap()
+                    .cache_min_ttl_secs(),
+                expected
+            );
+            assert_eq!(
+                serde_json::from_str::<DnsServerSpec>(&json)
+                    .unwrap()
+                    .cache_min_ttl_secs(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -526,6 +586,7 @@ servers: my-dns-group
             connect_timeout_secs: default_connect_timeout_secs(),
             attempts: default_attempts(),
             native_cache_secs: None,
+            cache_min_ttl_secs: None,
         };
         assert!(!spec.as_group_ref().is_some());
         assert!(spec.as_group_ref().is_none());

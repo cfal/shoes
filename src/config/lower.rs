@@ -87,9 +87,11 @@ pub(super) fn client_protocol(
         ClientProxyConfig::Shadowsocks {
             config,
             udp_enabled,
+            h2mux,
         } => ResolvedClientProxyConfig::Shadowsocks {
             config,
             udp_enabled,
+            h2mux,
         },
         ClientProxyConfig::Snell {
             config,

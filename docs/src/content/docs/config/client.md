@@ -17,7 +17,7 @@ address: string                # Proxy server address (e.g., "proxy.example.com:
 protocol: ClientProxyConfig
 name: string?                 # Optional named group member
 transport: tcp | quic          # Default: tcp; WireGuard only: udp (default, required)
-bind_interface: string         # Optional, Linux/Android/Fuchsia only
+bind_interface: string         # Optional, Linux/Android/Fuchsia/macOS only
 
 tcp_settings:
   no_delay: true
@@ -31,6 +31,11 @@ quic_settings:
   key: string                  # Client key for mTLS
   key_exchange_groups: [X25519MLKEM768] # Optional; see TLS key exchange
 ```
+
+`bind_interface` affects outgoing TCP, UDP and QUIC sockets, including UDP and
+HTTP/3 DNS upstreams that use a direct client chain. The interface must have a
+route to the destination; Shoes does not create routes. On macOS, it controls
+outgoing traffic only and does not filter received packets.
 
 WireGuard clients use `address` for their peer endpoint and reject TCP/QUIC
 socket settings. See [WireGuard](/protocols/wireguard/) for their protocol fields.

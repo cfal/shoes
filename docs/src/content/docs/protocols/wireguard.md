@@ -112,7 +112,10 @@ Linux and Android send and receive outer datagrams in batches of up to 64 and
 skip empty or oversized datagrams there. Transient receive errors, such as
 `ENOBUFS`, are retried without stopping the endpoint. Optional
 `bind_interface` belongs at the client-config level for clients and inside
-`protocol` for servers; Linux/Android/Fuchsia support it. No OS interface,
+`protocol` for servers. Linux/Android/Fuchsia support it for both roles; macOS
+supports it only for clients. It affects outgoing traffic, and the interface
+needs a route to the peer destination. macOS does not filter received packets
+by interface, so WireGuard servers reject the option there. No OS interface,
 route, firewall rule, or NAT rule is created.
 
 Servers require explicit nonempty top-level `rules` and may specify top-level

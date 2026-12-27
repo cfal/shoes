@@ -22,6 +22,9 @@ use tokio::time::timeout;
 
 const UUID: &str = "a3482e88-686a-4a58-8126-99c9034e4b09";
 const PASSWORD: &str = "secret";
+const SS_2022_KEY: &str = "AQIDBAUGBwgJCgsMDQ4PEA==";
+const SS_2022_SERVER_KEY: &str = "ERITFBUWFxgZGhscHR4fIA==";
+const SS_2022_USER_KEY: &str = "ISIjJCUmJygpKissLS4vMA==";
 
 struct Case {
     name: &'static str,
@@ -43,11 +46,22 @@ fn trojan(h2mux: Value) -> Value {
     json!({"type": "trojan", "password": PASSWORD, "h2mux": h2mux})
 }
 
+fn ss(cipher: &str, password: &str, h2mux: Value) -> Value {
+    json!({"type": "shadowsocks", "cipher": cipher, "password": password, "h2mux": h2mux})
+}
+
 fn tls(protocol: Value) -> Value {
     json!({"type": "tls", "verify": false, "sni_hostname": "test.local", "protocol": protocol})
 }
 
-fn cases(vless_tls: u16, vmess_plain: u16, trojan_tls: u16, trojan_udp: bool) -> Vec<Case> {
+fn cases(
+    vless_tls: u16,
+    vmess_plain: u16,
+    trojan_tls: u16,
+    ss_legacy: u16,
+    ss_2022: u16,
+    trojan_udp: bool,
+) -> Vec<Case> {
     vec![
         Case {
             name: "VLESS over TLS with the default limits",
@@ -70,6 +84,26 @@ fn cases(vless_tls: u16, vmess_plain: u16, trojan_tls: u16, trojan_udp: bool) ->
             hops: vec![(trojan_tls, tls(trojan(json!({"max_streams": 8}))), 3)],
             streams: 17,
             udp: trojan_udp,
+        },
+        Case {
+            name: "Shadowsocks with the default limits",
+            hops: vec![(ss_legacy, ss("aes-128-gcm", PASSWORD, json!({})), 4)],
+            streams: 16,
+            udp: true,
+        },
+        Case {
+            name: "Shadowsocks 2022 with padding and a stream limit",
+            hops: vec![(
+                ss_2022,
+                ss(
+                    "2022-blake3-aes-128-gcm",
+                    SS_2022_KEY,
+                    json!({"max_streams": 8, "padding": true}),
+                ),
+                3,
+            )],
+            streams: 17,
+            udp: true,
         },
         Case {
             name: "a chain that multiplexes at both hops",
@@ -143,16 +177,24 @@ async fn check(mut ports: PortHelper, cases: Vec<Case>) -> Result<(), Box<dyn Er
                 }
             };
 
-            let concurrent = try_join_all((0..case.streams).map(&open)).await?;
-            check_connections("concurrent TCP streams");
-            if case.udp {
+            // Stays open so that UDP and TCP share connections.
+            let _association = if case.udp {
                 let association = Socks5UdpAssociation::connect("127.0.0.1", socks).await?;
                 let reply = association
                     .send_to(udp_echo.local_addr(), b"packet")
                     .await?;
                 assert_eq!(reply, b"packet [ECHO]", "{name}");
-                check_connections("UDP next to TCP");
-            }
+                // UDP that bypassed the proxy would leave this at zero.
+                for relay in &relays {
+                    let opened = relay.connections.load(Ordering::SeqCst);
+                    assert_eq!(opened, 1, "{name}: UDP before TCP");
+                }
+                Some(association)
+            } else {
+                None
+            };
+            let concurrent = try_join_all((0..case.streams).map(&open)).await?;
+            check_connections("concurrent TCP streams");
             drop(concurrent);
             for index in case.streams..case.streams + 5 {
                 open(index).await?;
@@ -191,6 +233,13 @@ async fn shoes_client_shares_connections_to_shoes() -> Result<(), Box<dyn Error>
         "type": "vmess", "cipher": "aes-128-gcm", "user_id": UUID, "udp_enabled": true,
     }));
     let trojan_tls = listen(tls_server(json!({"type": "trojan", "password": PASSWORD})));
+    let ss_legacy = listen(json!({
+        "type": "shadowsocks", "cipher": "aes-128-gcm", "password": PASSWORD, "udp_enabled": true,
+    }));
+    let ss_2022 = listen(json!({
+        "type": "shadowsocks", "cipher": "2022-blake3-aes-128-gcm", "password": SS_2022_KEY,
+        "udp_enabled": true,
+    }));
     let reality = listen(json!({"type": "tls", "reality_targets": {"localhost": {
         "private_key": private_key,
         "short_ids": ["0123456789abcdef"],
@@ -200,7 +249,14 @@ async fn shoes_client_shares_connections_to_shoes() -> Result<(), Box<dyn Error>
     let (_server, _config) = start_shoes_server(&json!(config).to_string())?;
 
     // Shoes' Trojan server has no UDP support.
-    let mut cases = cases(vless_tls, vmess_plain, trojan_tls, false);
+    let mut cases = cases(
+        vless_tls,
+        vmess_plain,
+        trojan_tls,
+        ss_legacy,
+        ss_2022,
+        false,
+    );
     cases.push(Case {
         name: "VLESS over REALITY",
         hops: vec![(
@@ -233,6 +289,9 @@ async fn shoes_client_shares_connections_to_sing_box() -> Result<(), Box<dyn Err
     let (_, vless_tls) = ports.get_localhost_listener_port();
     let (_, vmess_plain) = ports.get_localhost_listener_port();
     let (_, trojan_tls) = ports.get_localhost_listener_port();
+    let (_, ss_legacy) = ports.get_localhost_listener_port();
+    let (_, ss_2022) = ports.get_localhost_listener_port();
+    let (_, ss_identity) = ports.get_localhost_listener_port();
     let config = json!({
         "log": {"level": "warn"},
         "inbounds": [
@@ -250,10 +309,40 @@ async fn shoes_client_shares_connections_to_sing_box() -> Result<(), Box<dyn Err
                 "users": [{"password": PASSWORD}], "tls": tls_server,
                 "multiplex": {"enabled": true},
             },
+            {
+                "type": "shadowsocks", "network": "tcp", "listen": "127.0.0.1", "listen_port": ss_legacy,
+                "method": "aes-128-gcm", "password": PASSWORD,
+                "multiplex": {"enabled": true},
+            },
+            {
+                "type": "shadowsocks", "network": "tcp", "listen": "127.0.0.1", "listen_port": ss_2022,
+                "method": "2022-blake3-aes-128-gcm", "password": SS_2022_KEY,
+                "multiplex": {"enabled": true, "padding": true},
+            },
+            {
+                "type": "shadowsocks", "network": "tcp", "listen": "127.0.0.1", "listen_port": ss_identity,
+                "method": "2022-blake3-aes-128-gcm", "password": SS_2022_SERVER_KEY,
+                "users": [{"name": "identity-user", "password": SS_2022_USER_KEY}],
+                "multiplex": {"enabled": true},
+            },
         ],
         "outbounds": [{"type": "direct"}],
     });
     let (_server, _config) =
         start_singbox_server_with(&config.to_string(), SingBoxCapability::Standard, &[])?;
-    check(ports, cases(vless_tls, vmess_plain, trojan_tls, true)).await
+    let mut cases = cases(vless_tls, vmess_plain, trojan_tls, ss_legacy, ss_2022, true);
+    let mut identity_client = ss(
+        "2022-blake3-aes-128-gcm",
+        &format!("{SS_2022_SERVER_KEY}:{SS_2022_USER_KEY}"),
+        json!({"max_connections": 1}),
+    );
+    // Applies to UDP over TCP only, which H2MUX replaces.
+    identity_client["udp_enabled"] = json!(false);
+    cases.push(Case {
+        name: "Shadowsocks 2022 with an identity chain",
+        hops: vec![(ss_identity, identity_client, 1)],
+        streams: 12,
+        udp: true,
+    });
+    check(ports, cases).await
 }

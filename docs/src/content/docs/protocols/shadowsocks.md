@@ -32,6 +32,8 @@ protocol:
   type: shadowsocks
   cipher: string
   password: string
+  h2mux:                         # Optional multiplexing; see H2MUX
+    padding: false
 ```
 
 For `2022-blake3-aes-128-gcm` and `2022-blake3-aes-256-gcm`, a client can connect
@@ -50,3 +52,6 @@ identity chains in server configurations.
 `udp_enabled: true` on the client uses the same identity handshake for SagerNet
 UDP-over-TCP and requires a UoT-capable upstream. It does not enable native
 SS2022 UDP. See [examples/shadowsocks-2022-client.yaml](/examples/shadowsocks-2022-client/).
+
+`h2mux` also works with SS2022 identity chains. UDP then uses H2MUX streams instead
+of UDP-over-TCP. See [H2MUX](/protocols/h2mux/).
