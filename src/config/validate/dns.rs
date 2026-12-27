@@ -376,6 +376,7 @@ pub(super) fn chain_uses_tunnel(chain: &ResolvedClientChain) -> bool {
         })
 }
 
+#[cfg(unix)]
 pub(in crate::config) fn chain_uses_wireguard(chain: &ResolvedClientChain) -> bool {
     chain
         .hops
