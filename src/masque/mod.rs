@@ -28,7 +28,7 @@ mod udp_proxy;
 mod udp_proxy_tests;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt, io,
     net::SocketAddr,
     sync::{Arc, OnceLock},
@@ -64,6 +64,41 @@ struct Connector {
     config: ResolvedMasqueConfig,
     session: Mutex<Session>,
     cache: dns::Cache,
+}
+
+#[derive(Debug)]
+struct Destinations {
+    ready: VecDeque<SocketAddr>,
+    pending: Option<(u16, dns::PendingLookup)>,
+}
+
+fn no_matching_family() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "MASQUE has no assigned address for the destination family",
+    )
+}
+
+impl Destinations {
+    async fn next(&mut self, stack: &stack::Stack) -> Option<SocketAddr> {
+        loop {
+            while let Some(mut addr) = self.ready.pop_front() {
+                addr.set_ip(addr.ip().to_canonical());
+                if stack
+                    .addresses
+                    .iter()
+                    .any(|ip| ip.is_ipv4() == addr.is_ipv4())
+                {
+                    return Some(addr);
+                }
+            }
+            // Only wait for late DNS after exhausting the first family's addresses.
+            let (port, pending) = self.pending.take()?;
+            let ips = pending.await.ok()?.ok()?;
+            self.ready
+                .extend(ips.into_iter().map(|ip| SocketAddr::new(ip, port)));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -711,8 +746,9 @@ impl Connector {
         stack: &Arc<stack::Stack>,
         resolver: &Arc<dyn Resolver>,
         target: &ResolvedLocation,
-    ) -> io::Result<Vec<SocketAddr>> {
-        let mut addresses =
+    ) -> io::Result<Destinations> {
+        let mut pending = None;
+        let addresses =
             if let (Some(servers), Some(host)) = (&self.config.dns, target.address().hostname()) {
                 // A routing rule may have attached an IP. The tunnel resolver owns this dial.
                 if resolver.is_private_name(host)? {
@@ -720,31 +756,24 @@ impl Connector {
                         "MASQUE tunnel DNS cannot forward a private tendns name",
                     ));
                 }
-                self.cache
-                    .lookup(stack, servers, &stack.addresses, host)
-                    .await?
-                    .into_iter()
-                    .map(|ip| SocketAddr::new(ip, target.location().port()))
+                let (ips, other) = self
+                    .cache
+                    .lookup_with_fallback(stack, servers, &stack.addresses, host)
+                    .await?;
+                let port = target.location().port();
+                pending = other.map(|query| (port, query));
+                ips.into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
                     .collect()
             } else if let Some(addr) = target.resolved_addr() {
                 vec![addr]
             } else {
                 resolve_addresses(resolver, target.location()).await?
             };
-        addresses.retain_mut(|addr| {
-            addr.set_ip(addr.ip().to_canonical());
-            stack
-                .addresses
-                .iter()
-                .any(|ip| ip.is_ipv4() == addr.is_ipv4())
-        });
-        if addresses.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "MASQUE has no assigned address for the destination family",
-            ));
-        }
-        Ok(addresses)
+        Ok(Destinations {
+            ready: addresses.into(),
+            pending,
+        })
     }
 }
 
@@ -823,15 +852,15 @@ impl SocketConnector for Connector {
                 .await;
         }
         let stack = self.stack().await?;
-        let addresses = self.destinations(&stack, resolver, target).await?;
+        let mut addresses = self.destinations(&stack, resolver, target).await?;
         let mut last = None;
-        for address in addresses {
+        while let Some(address) = addresses.next(&stack).await {
             match stack.connect_tcp(address).await {
                 Ok(stream) => return Ok(stream),
                 Err(err) => last = Some(err),
             }
         }
-        Err(last.unwrap_or_else(|| io::Error::other("no MASQUE destination")))
+        Err(last.unwrap_or_else(no_matching_family))
     }
 
     async fn connect_udp_bidirectional(
@@ -853,7 +882,12 @@ impl SocketConnector for Connector {
                 .await;
         }
         let stack = self.stack().await?;
-        let address = self.destinations(&stack, resolver, &target).await?[0];
+        let address = self
+            .destinations(&stack, resolver, &target)
+            .await?
+            .next(&stack)
+            .await
+            .ok_or_else(no_matching_family)?;
         stack.connect_udp(address).await
     }
 

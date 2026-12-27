@@ -33,6 +33,19 @@ fn address(message: &mut Message) {
     message.add_answer(Record::from_rdata(query.name.clone(), 300, data));
 }
 
+fn dns_reply(ip: &[u8], msg: &Message) -> Vec<u8> {
+    let mut data = Vec::new();
+    etherparse::PacketBuilder::ipv4(
+        ip[16..20].try_into().unwrap(),
+        ip[12..16].try_into().unwrap(),
+        64,
+    )
+    .udp(53, u16::from_be_bytes([ip[20], ip[21]]))
+    .write(&mut data, &msg.to_vec().unwrap())
+    .unwrap();
+    data
+}
+
 // Delay replies independently so both families can be in flight at once.
 async fn serve_until<F: Future>(
     peer: &quinn::Connection,
@@ -57,15 +70,7 @@ async fn serve_until<F: Future>(
                 let mut msg = crate::dns::decode_message(&ip[28..]).unwrap();
                 msg.metadata.message_type = MessageType::Response;
                 if let Some(delay) = respond(ip[19], &mut msg) {
-                    let mut data = Vec::new();
-                    etherparse::PacketBuilder::ipv4(
-                        ip[16..20].try_into().unwrap(),
-                        ip[12..16].try_into().unwrap(),
-                        64,
-                    )
-                    .udp(53, u16::from_be_bytes([ip[20], ip[21]]))
-                    .write(&mut data, &msg.to_vec().unwrap())
-                    .unwrap();
+                    let data = dns_reply(ip, &msg);
                     replies.push(async move {
                         if !delay.is_zero() {
                             sleep(delay).await;
@@ -317,6 +322,82 @@ async fn large_udp_answer_is_not_truncated() {
     .await
     .unwrap();
     assert_eq!(ips.len(), 79);
+}
+
+#[tokio::test]
+async fn tcp_reuses_late_family_after_first_address_refuses() {
+    use crate::{
+        address::NetLocation, masque::http2_tests, tcp::socket_connector::SocketConnector,
+    };
+
+    let (_client, _server, conn, peer) = pair().await;
+    let assigned = ["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+    let stack = stack::start(stack::Tunnel::H3(conn), &assigned, 1280).unwrap();
+    let (mut connector, _) = http2_tests::setup(true).await;
+    connector.session.get_mut().stack = Some(Arc::new(stack));
+    connector.config.dns = Some(vec![IpAddr::from([192, 0, 2, 2])]);
+    connector.outer = Arc::new(super::NoDns);
+    let target = NetLocation::from_str("inside.test:443", None)
+        .unwrap()
+        .into();
+
+    let serve = async {
+        let mut late = None;
+        for _ in 0..2 {
+            let frame = peer.read_datagram().await.unwrap();
+            let ip = h3::decode(&frame).unwrap();
+            let mut msg = crate::dns::decode_message(&ip[28..]).unwrap();
+            msg.metadata.message_type = MessageType::Response;
+            address(&mut msg);
+            let reply = h3::encode(&dns_reply(ip, &msg));
+            if msg.queries[0].query_type == RecordType::A {
+                peer.send_datagram(reply).unwrap();
+            } else {
+                late = Some(reply);
+            }
+        }
+
+        // Withhold AAAA until the first SYN proves the grace period elapsed.
+        let frame = peer.read_datagram().await.unwrap();
+        let ip = h3::decode(&frame).unwrap();
+        let v4 = etherparse::Ipv4HeaderSlice::from_slice(ip).unwrap();
+        assert_eq!(v4.destination(), [192, 0, 2, 42]);
+        let syn = etherparse::TcpHeaderSlice::from_slice(&ip[v4.slice().len()..]).unwrap();
+        let mut reset = Vec::new();
+        etherparse::PacketBuilder::ipv4(v4.destination(), v4.source(), 64)
+            .tcp(443, syn.source_port(), 0, 4096)
+            .rst()
+            .ack(syn.sequence_number().wrapping_add(1))
+            .write(&mut reset, &[])
+            .unwrap();
+        peer.send_datagram(h3::encode(&reset)).unwrap();
+        sleep(Duration::from_millis(20)).await;
+        peer.send_datagram(late.unwrap()).unwrap();
+
+        let frame = peer.read_datagram().await.unwrap();
+        let ip = h3::decode(&frame).unwrap();
+        let v6 = etherparse::Ipv6HeaderSlice::from_slice(ip).unwrap();
+        assert_eq!(
+            IpAddr::from(v6.destination()),
+            "2001:db8::42".parse::<IpAddr>().unwrap()
+        );
+        let syn = etherparse::TcpHeaderSlice::from_slice(&ip[40..]).unwrap();
+        assert_eq!(syn.destination_port(), 443);
+        let mut reply = Vec::new();
+        etherparse::PacketBuilder::ipv6(v6.destination(), v6.source(), 64)
+            .tcp(443, syn.source_port(), 1234, 4096)
+            .syn()
+            .ack(syn.sequence_number().wrapping_add(1))
+            .write(&mut reply, &[])
+            .unwrap();
+        peer.send_datagram(h3::encode(&reply)).unwrap();
+    };
+    timeout(Duration::from_secs(3), async {
+        let (opened, ()) = tokio::join!(connector.connect(&connector.outer, &target), serve);
+        opened.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

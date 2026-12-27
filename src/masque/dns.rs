@@ -33,6 +33,8 @@ struct Answer {
     ips: Vec<IpAddr>,
 }
 
+pub(super) type PendingLookup = tokio::task::JoinHandle<io::Result<Vec<IpAddr>>>;
+
 type DnsQueryKey = (Name, RecordType);
 type QueryFuture = BoxFuture<'static, Result<Vec<IpAddr>, Arc<io::Error>>>;
 
@@ -50,6 +52,7 @@ impl Default for Cache {
 }
 
 impl Cache {
+    #[cfg(test)]
     pub(super) async fn lookup(
         &self,
         stack: &Arc<Stack>,
@@ -57,6 +60,19 @@ impl Cache {
         assigned: &[IpAddr],
         host: &str,
     ) -> io::Result<Vec<IpAddr>> {
+        Ok(self
+            .lookup_with_fallback(stack, servers, assigned, host)
+            .await?
+            .0)
+    }
+
+    pub(super) async fn lookup_with_fallback(
+        &self,
+        stack: &Arc<Stack>,
+        servers: &[IpAddr],
+        assigned: &[IpAddr],
+        host: &str,
+    ) -> io::Result<(Vec<IpAddr>, Option<PendingLookup>)> {
         let mut name = Name::from_utf8(host).map_err(io::Error::other)?;
         name.set_fqdn(true);
         let mut a = self.lookup_type(stack, servers, assigned, (name.clone(), RecordType::A));
@@ -68,9 +84,9 @@ impl Cache {
         // A negative reply or error still needs the other family's full lookup.
         let second = if first.as_ref().is_ok_and(|ips| !ips.is_empty()) {
             let Ok(result) = timeout(FAMILY_GRACE, &mut other).await else {
-                // Keep polling the shared query so a late answer warms the cache.
-                tokio::spawn(crate::network_tasks::inherit(other));
-                return first;
+                // Dropping the handle on success still lets the other family warm the cache.
+                let pending = tokio::spawn(crate::network_tasks::inherit(other));
+                return Ok((first?, Some(pending)));
             };
             result
         } else {
@@ -89,7 +105,11 @@ impl Cache {
                 Err(e) => last = e,
             }
         }
-        if ips.is_empty() { Err(last) } else { Ok(ips) }
+        if ips.is_empty() {
+            Err(last)
+        } else {
+            Ok((ips, None))
+        }
     }
 
     fn lookup_type(

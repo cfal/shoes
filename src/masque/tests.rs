@@ -397,13 +397,16 @@ async fn tunnel_dns_timeout_tcp_retry_cache_and_no_leak() {
     };
     let lookup = async {
         for _ in 0..2 {
+            let stack = connector.stack().await.unwrap();
+            let mut addresses = connector
+                .destinations(&stack, &resolver, &target)
+                .await
+                .unwrap();
             assert_eq!(
-                connector
-                    .destinations(&connector.stack().await.unwrap(), &resolver, &target)
-                    .await
-                    .unwrap(),
-                vec!["192.0.2.4:443".parse::<SocketAddr>().unwrap()]
+                addresses.next(&stack).await,
+                Some("192.0.2.4:443".parse::<SocketAddr>().unwrap())
             );
+            assert_eq!(addresses.next(&stack).await, None);
         }
     };
     tokio::select! {
