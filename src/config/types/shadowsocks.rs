@@ -198,36 +198,6 @@ impl ShadowsocksConfig {
         }
         Ok(())
     }
-
-    /// Serialize cipher and password fields to a SerializeStruct.
-    /// Used by custom serializers to flatten ShadowsocksConfig fields.
-    pub fn serialize_fields<S: serde::ser::SerializeStruct>(
-        &self,
-        state: &mut S,
-    ) -> Result<(), S::Error> {
-        match self {
-            ShadowsocksConfig::Legacy { cipher, password } => {
-                state.serialize_field("cipher", cipher.name())?;
-                state.serialize_field("password", password)?;
-            }
-            ShadowsocksConfig::Aead2022 {
-                cipher,
-                key_bytes,
-                identity_keys,
-            } => {
-                let cipher_name = format!("2022-blake3-{}", cipher.name());
-                state.serialize_field("cipher", &cipher_name)?;
-                let password = identity_keys
-                    .iter()
-                    .chain(std::iter::once(key_bytes))
-                    .map(|key| BASE64.encode(key))
-                    .collect::<Vec<_>>()
-                    .join(":");
-                state.serialize_field("password", &password)?;
-            }
-        }
-        Ok(())
-    }
 }
 
 impl<'de> serde::de::Deserialize<'de> for ShadowsocksConfig {
@@ -262,7 +232,27 @@ impl serde::ser::Serialize for ShadowsocksConfig {
         use serde::ser::SerializeStruct;
 
         let mut state = serializer.serialize_struct("ShadowsocksConfig", 2)?;
-        self.serialize_fields(&mut state)?;
+        match self {
+            ShadowsocksConfig::Legacy { cipher, password } => {
+                state.serialize_field("cipher", cipher.name())?;
+                state.serialize_field("password", password)?;
+            }
+            ShadowsocksConfig::Aead2022 {
+                cipher,
+                key_bytes,
+                identity_keys,
+            } => {
+                let cipher_name = format!("2022-blake3-{}", cipher.name());
+                state.serialize_field("cipher", &cipher_name)?;
+                let password = identity_keys
+                    .iter()
+                    .chain(std::iter::once(key_bytes))
+                    .map(|key| BASE64.encode(key))
+                    .collect::<Vec<_>>()
+                    .join(":");
+                state.serialize_field("password", &password)?;
+            }
+        }
         state.end()
     }
 }
