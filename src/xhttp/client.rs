@@ -1181,6 +1181,7 @@ impl Packet {
 
 #[cfg(test)]
 mod tests {
+    use super::super::lifecycle_tests::{Dialer, configured_client, quic_pair};
     use super::*;
     use rustls::NamedGroup;
     use serde_json::json;
@@ -1320,25 +1321,6 @@ mod tests {
         .await;
     }
 
-    #[derive(Debug)]
-    struct Dialer {
-        address: std::net::SocketAddr,
-        route: RouteKey,
-        opens: AtomicUsize,
-    }
-    #[async_trait::async_trait]
-    impl CarrierDialer for Dialer {
-        fn route_key(&self) -> &RouteKey {
-            &self.route
-        }
-        async fn open_stream(&self) -> io::Result<Box<dyn crate::async_stream::AsyncStream>> {
-            self.opens.fetch_add(1, Ordering::SeqCst);
-            Ok(Box::new(
-                tokio::net::TcpStream::connect(self.address).await?,
-            ))
-        }
-    }
-
     #[derive(Clone, Copy, PartialEq)]
     enum Dial {
         Connect,
@@ -1439,17 +1421,7 @@ mod tests {
         });
         let pool = pool.as_object().unwrap().clone();
         config["pool"].as_object_mut().unwrap().extend(pool);
-        Arc::new(
-            Client::new(
-                crate::config::test_support::from_json(config).unwrap(),
-                NetLocation::from_str("localhost:80", None).unwrap(),
-                "localhost".into(),
-                version,
-                mode,
-                Security::Plain,
-            )
-            .unwrap(),
-        )
+        configured_client(serde_json::from_value(config).unwrap(), version, mode)
     }
 
     fn peer(version: XhttpVersion) -> (Arc<Peer>, Requests) {
@@ -1855,25 +1827,15 @@ mod tests {
                     });
                 }
             });
-            let config = crate::config::test_support::from_json(json!({
+            let config = serde_json::from_value(json!({
                 "pool":{"max_connections":2}, "limits":{"max_requests_per_connection":1},
                 "protocol":{"type":"socks"}
             }))
             .unwrap();
-            let client = Arc::new(
-                Client::new(
-                    config,
-                    NetLocation::from_str("localhost:80", None).unwrap(),
-                    "localhost".into(),
-                    XhttpVersion::H2,
-                    XhttpMode::StreamUp,
-                    Security::Plain,
-                )
-                .unwrap(),
-            );
+            let client = configured_client(config, XhttpVersion::H2, XhttpMode::StreamUp);
             let dialer = Arc::new(Dialer {
                 address,
-                route: RouteKey(vec![1]),
+                key: RouteKey(vec![1]),
                 opens: AtomicUsize::new(0),
             });
             let mut stream = client.open(dialer.clone()).await.unwrap();
@@ -1940,27 +1902,17 @@ mod tests {
                         });
                     }
                 });
-                let config = crate::config::test_support::from_json(json!({
+                let config = serde_json::from_value(json!({
                     "pool":{"max_connections":1,"h2_receive_admission":true},
                     "limits":{"max_buffered_bytes":buffer_limit,"max_sessions":1,
                         "h2_stream_window_bytes":65535,"h2_connection_window_bytes":65535},
                     "protocol":{"type":"socks"}
                 }))
                 .unwrap();
-                let client = Arc::new(
-                    Client::new(
-                        config,
-                        NetLocation::from_str("localhost:80", None).unwrap(),
-                        "localhost".into(),
-                        XhttpVersion::H2,
-                        XhttpMode::StreamOne,
-                        Security::Plain,
-                    )
-                    .unwrap(),
-                );
+                let client = configured_client(config, XhttpVersion::H2, XhttpMode::StreamOne);
                 let dialer = Arc::new(Dialer {
                     address,
-                    route: RouteKey(vec![1]),
+                    key: RouteKey(vec![1]),
                     opens: AtomicUsize::new(0),
                 });
                 let mut stalled = client.open(dialer.clone()).await.unwrap();
@@ -2125,7 +2077,11 @@ mod tests {
 
     type H3Requests = tokio::sync::mpsc::UnboundedReceiver<(usize, String, Vec<u8>)>;
 
-    fn h3_peers(servers: impl IntoIterator<Item = quinn::Connection>) -> (Tasks, H3Requests) {
+    /// Answers every request. The server with index `retired` takes only one.
+    fn h3_peers(
+        servers: impl IntoIterator<Item = quinn::Connection>,
+        retired: Option<usize>,
+    ) -> (Tasks, H3Requests) {
         let tasks = Tasks::new();
         let (seen, received) = tokio::sync::mpsc::unbounded_channel();
         for (index, server) in servers.into_iter().enumerate() {
@@ -2152,7 +2108,12 @@ mod tests {
                     stream.send_response(http::Response::new(())).await.unwrap();
                     stream.finish().await.unwrap();
                     let _ = seen.send((index, request.uri().path().to_owned(), body));
+                    if retired == Some(index) {
+                        driver.shutdown(0).await.unwrap();
+                    }
                 }
+                // Keeps the connection open for responses that are still on their way.
+                std::future::pending::<()>().await;
             });
         }
         (tasks, received)
@@ -2161,7 +2122,7 @@ mod tests {
     #[tokio::test]
     async fn h3_initial_reservation_is_counted_before_pool_reuse() {
         for exhausted in [false, true] {
-            let (outgoing, incoming, _endpoint) = super::super::lifecycle_tests::quic_pair(1).await;
+            let (outgoing, incoming, _endpoint) = quic_pair(1).await;
             let occupied = if exhausted {
                 Some(outgoing.connection.open_bi().await.unwrap())
             } else {
@@ -2175,19 +2136,11 @@ mod tests {
                     .unwrap();
                 while let Ok(Some(_)) = driver.accept().await {}
             });
-            let config = crate::config::test_support::from_json(json!({
+            let config = serde_json::from_value(json!({
                 "pool":{"max_connections":1},"protocol":{"type":"socks"}
             }))
             .unwrap();
-            let client = Client::new(
-                config,
-                NetLocation::from_str("localhost:443", None).unwrap(),
-                "localhost".into(),
-                XhttpVersion::H3,
-                XhttpMode::StreamOne,
-                Security::Plain,
-            )
-            .unwrap();
+            let client = configured_client(config, XhttpVersion::H3, XhttpMode::StreamOne);
             let dialer: Arc<dyn CarrierDialer> = Arc::new(QuicDialer {
                 carriers: parking_lot::Mutex::new([outgoing].into()),
                 key: RouteKey(vec![1]),
@@ -2216,65 +2169,26 @@ mod tests {
         tokio::time::timeout(HANG_LIMIT, async {
             let mut endpoints = Vec::new();
             let mut carriers = std::collections::VecDeque::new();
-            let peer = Tasks::new();
-            let (seen, mut received) = tokio::sync::mpsc::channel(2);
-            for index in 0..3 {
-                let (outgoing, incoming, endpoint) =
-                    super::super::lifecycle_tests::quic_pair(1).await;
+            let mut servers = Vec::new();
+            for _ in 0..3 {
+                let (outgoing, incoming, endpoint) = quic_pair(1).await;
                 carriers.push_back(outgoing);
+                servers.push(incoming);
                 endpoints.push(endpoint);
-                let seen = seen.clone();
-                peer.spawn(async move {
-                    let mut driver: h3::server::Connection<_, bytes::Bytes> = h3::server::builder()
-                        .build(h3_quinn::Connection::new(incoming))
-                        .await
-                        .unwrap();
-                    while let Ok(Some(resolver)) = driver.accept().await {
-                        let (request, mut stream) = resolver.resolve_request().await.unwrap();
-                        let mut body = Vec::new();
-                        while let Some(mut data) = stream.recv_data().await.unwrap() {
-                            use bytes::Buf;
-                            while data.has_remaining() {
-                                body.extend_from_slice(data.chunk());
-                                let len = data.chunk().len();
-                                data.advance(len);
-                            }
-                        }
-                        stream.send_response(http::Response::new(())).await.unwrap();
-                        stream.finish().await.unwrap();
-                        drop(stream);
-                        seen.send((index, request.uri().path().to_owned(), body))
-                            .await
-                            .unwrap();
-                        if index == 1 {
-                            driver.shutdown(0).await.unwrap();
-                        }
-                    }
-                    std::future::pending::<()>().await;
-                });
             }
+            let (_peer, mut received) = h3_peers(servers, Some(1));
             let dialer = Arc::new(QuicDialer {
                 carriers: parking_lot::Mutex::new(carriers),
                 key: RouteKey(vec![1]),
                 opens: std::sync::atomic::AtomicUsize::new(0),
                 hang_from: usize::MAX,
             });
-            let config = crate::config::test_support::from_json(json!({
+            let config = serde_json::from_value(json!({
                 "sc_max_each_post_bytes":1,"sc_min_posts_interval_ms":1,
                 "pool":{"max_connections":2},"protocol":{"type":"socks"}
             }))
             .unwrap();
-            let client = Arc::new(
-                Client::new(
-                    config,
-                    NetLocation::from_str("localhost:443", None).unwrap(),
-                    "localhost".into(),
-                    XhttpVersion::H3,
-                    XhttpMode::PacketUp,
-                    Security::Plain,
-                )
-                .unwrap(),
-            );
+            let client = configured_client(config, XhttpVersion::H3, XhttpMode::PacketUp);
             let route = Route::new(dialer.clone());
             let download = client
                 .lease(&Route::new(dialer.clone()), true)
@@ -2316,17 +2230,15 @@ mod tests {
     #[tokio::test]
     async fn h3_replacement_without_a_stream_keeps_old_connection() {
         tokio::time::timeout(HANG_LIMIT, async {
-            let (old, old_server, _old_endpoint) =
-                super::super::lifecycle_tests::quic_pair(10).await;
-            let (new, new_server, _new_endpoint) =
-                super::super::lifecycle_tests::quic_pair(2).await;
+            let (old, old_server, _old_endpoint) = quic_pair(10).await;
+            let (new, new_server, _new_endpoint) = quic_pair(2).await;
             let replacement = new.connection.clone();
             let replacement_server = new_server.clone();
             let occupied = [
                 replacement.open_bi().await.unwrap(),
                 replacement.open_bi().await.unwrap(),
             ];
-            let (_peer, mut received) = h3_peers([old_server, new_server]);
+            let (_peer, mut received) = h3_peers([old_server, new_server], None);
             let dialer = Arc::new(QuicDialer {
                 carriers: parking_lot::Mutex::new([old, new].into()),
                 key: RouteKey(vec![1]),
@@ -2383,11 +2295,9 @@ mod tests {
     async fn h3_rotated_upload_waits_for_a_stream_or_a_replacement() {
         for replaced in [false, true] {
             tokio::time::timeout(HANG_LIMIT, async {
-                let (old, old_server, _old_endpoint) =
-                    super::super::lifecycle_tests::quic_pair(1).await;
-                let (new, new_server, _new_endpoint) =
-                    super::super::lifecycle_tests::quic_pair(1).await;
-                let (_peer, mut received) = h3_peers([old_server, new_server]);
+                let (old, old_server, _old_endpoint) = quic_pair(1).await;
+                let (new, new_server, _new_endpoint) = quic_pair(1).await;
+                let (_peer, mut received) = h3_peers([old_server, new_server], None);
                 let dialer = Arc::new(QuicDialer {
                     carriers: parking_lot::Mutex::new([old, new].into()),
                     key: RouteKey(vec![1]),

@@ -29,10 +29,10 @@ use crate::{
 };
 
 #[derive(Debug)]
-struct Dialer {
-    address: SocketAddr,
-    key: RouteKey,
-    opens: AtomicUsize,
+pub(super) struct Dialer {
+    pub address: SocketAddr,
+    pub key: RouteKey,
+    pub opens: AtomicUsize,
 }
 
 #[async_trait]
@@ -58,7 +58,7 @@ fn client(version: XhttpVersion) -> Arc<Client> {
     configured_client(config, version, XhttpMode::StreamOne)
 }
 
-fn configured_client(
+pub(super) fn configured_client(
     config: XhttpClientConfig,
     version: XhttpVersion,
     mode: XhttpMode,
