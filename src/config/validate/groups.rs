@@ -13,9 +13,9 @@ pub(super) fn resolve_rule_downloads(
             let source = source
                 .map_chain(|chain| compiler::compile_chain(chain.hops, clients, pems, limits))?;
             let download = source.download.as_ref().expect("remote source checked");
-            if chain_uses_wireguard(&download.client_chain) {
+            if chain_uses_tunnel(&download.client_chain) {
                 return Err(crate::rules::invalid(
-                    "rule downloads cannot bootstrap through WireGuard devices",
+                    "rule downloads cannot bootstrap through WireGuard or MASQUE devices",
                 ));
             }
             if !dns_names.contains(download.bootstrap_url.as_str()) {
@@ -97,11 +97,14 @@ pub(crate) fn validate_rule_bootstrap(
                         ConfigSelection::GroupName(name) if name == "direct" => {}
                         ConfigSelection::Config(client)
                             if client.transport == Transport::Tcp
-                                && !client.protocol.is_wireguard()
+                                && !matches!(
+                                    client.protocol,
+                                    ClientProxyConfig::Wireguard(_) | ClientProxyConfig::Masque(_)
+                                )
                                 && client.control.is_none() => {}
                         _ => {
                             return Err(invalid(
-                                "missing-cache bootstrap supports only direct and inline TCP clients; named client groups, selectors, WireGuard and QUIC are unsupported",
+                                "missing-cache bootstrap supports only direct and inline TCP clients; named client groups, selectors, WireGuard, MASQUE and QUIC are unsupported",
                             ));
                         }
                     }
@@ -253,9 +256,7 @@ pub(super) fn collect_client_dependencies(
     match selection {
         ConfigSelection::GroupName(name) => dependencies.push(name.clone()),
         ConfigSelection::Config(client) => {
-            if let ClientProxyConfig::Wireguard(config) = &client.protocol
-                && let Some(chain) = &config.peer_client_chain
-            {
+            if let Some(chain) = client.protocol.peer_chain() {
                 for hop in chain.hops.iter() {
                     collect_hop_dependencies(hop, dependencies);
                 }

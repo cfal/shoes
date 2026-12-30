@@ -34,6 +34,10 @@ use crate::resolver::Resolver;
     reason = "async-trait adds must_use to boxed futures"
 )]
 pub trait SocketConnector: Send + Sync + Debug {
+    fn supports_udp(&self) -> bool {
+        true
+    }
+
     /// Propagate new forwarding demand into a shared carrier without redialing it.
     fn record_demand(&self) {}
 
@@ -72,6 +76,18 @@ pub trait SocketConnector: Send + Sync + Debug {
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>>;
+
+    /// Direct UDP with replies restricted to the resolved target IP and port.
+    async fn connect_udp_target_only(
+        &self,
+        _resolver: &Arc<dyn Resolver>,
+        _target: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "UDP source filtering unavailable",
+        ))
+    }
 
     /// Returns the bind interface configured for this socket connector, if any.
     fn bind_interface(&self) -> Option<&str>;

@@ -2803,3 +2803,141 @@ fn invalid_reality_key_fails_during_client_compilation() {
             .to_string()
     );
 }
+
+#[test]
+fn masque_credentials_are_redacted() {
+    use crate::config::MasqueClientConfig;
+    use serde_json::json;
+    let mut input = json!({"private_key":"secret-value","peer_public_key":"peer"});
+    let parsed: MasqueClientConfig = serde_json::from_value(input.clone()).unwrap();
+    let debug = format!("{parsed:?}");
+    assert!(debug.contains("<redacted>"));
+    assert!(!debug.contains("secret-value"));
+    input["private_key"] = json!(937192);
+    let error = serde_json::from_value::<MasqueClientConfig>(input)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("expected a credential string"));
+    assert!(!error.contains("937192"));
+}
+
+#[cfg(unix)]
+mod masque {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn client(network: &str) -> Value {
+        use aws_lc_rs::{
+            encoding::{AsDer, EcPrivateKeyRfc5915Der},
+            signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair},
+        };
+        let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+        let der: EcPrivateKeyRfc5915Der<'_> = pair.private_key().as_der().unwrap();
+        json!({"address":"192.0.2.1:443","protocol":{
+            "type":"masque","network":network,"addresses":["10.0.0.1"],
+            "private_key":base64::engine::general_purpose::STANDARD.encode(der.as_ref()),
+            "peer_public_key":rcgen::KeyPair::generate().unwrap().public_key_pem()
+        }})
+    }
+
+    #[test]
+    fn named_peer_key_is_embedded_before_validation() {
+        let mut input = client("h3");
+        let peer = input["protocol"]["peer_public_key"].take();
+        input["protocol"]["peer_public_key"] = json!("trusted-peer");
+        let pem = serde_json::from_value(json!({"pem":"trusted-peer","data":peer})).unwrap();
+        let groups = collect_groups(vec![Config::NamedPem(pem)], None).unwrap();
+        let resolved = compiler::compile_client(
+            serde_json::from_value(input).unwrap(),
+            &groups.client_groups,
+            &groups.named_pems,
+            groups.global_limits,
+        )
+        .unwrap();
+        let ResolvedClientProxyConfig::Masque(config) = resolved.protocol else {
+            panic!()
+        };
+        assert_eq!(config.peer_public_key.as_deref(), peer.as_str());
+    }
+
+    #[test]
+    fn packet_stack_limits_are_normalized_and_checked() {
+        let compile = |input| {
+            compiler::compile_client(
+                serde_json::from_value(input).unwrap(),
+                &Default::default(),
+                &Default::default(),
+                Default::default(),
+            )
+        };
+        for network in ["h2", "h3"] {
+            let mut input = client(network);
+            input["protocol"]["resource_limits"] = json!({"max_udp_sessions":2});
+            let ResolvedClientProxyConfig::Masque(config) =
+                compile(input.clone()).unwrap().protocol
+            else {
+                panic!()
+            };
+            let limits = config.resource_limits.as_ref().unwrap();
+            assert_eq!(limits.max_udp_sessions, Some(2));
+            assert_eq!(limits.max_tcp_connections, Some(256));
+            input["protocol"]["resource_limits"]["max_udp_sessions"] = json!(0);
+            assert!(
+                compile(input)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("resource limits")
+            );
+        }
+        let mut input = client("h3-l4proxy");
+        input["protocol"]
+            .as_object_mut()
+            .unwrap()
+            .remove("addresses");
+        input["protocol"]["resource_limits"] = json!({});
+        assert!(
+            compile(input)
+                .unwrap_err()
+                .to_string()
+                .contains("resource_limits")
+        );
+    }
+
+    #[test]
+    fn rule_downloads_reject_masque_even_over_tcp() {
+        for network in ["h3", "h2"] {
+            let source: crate::rule_set::RuleSource = serde_json::from_value(json!({
+                "url":"https://rules.test/list",
+                "download":{"bootstrap_url":"system","client_chain":[client(network)]}
+            }))
+            .unwrap();
+            let err = validate_rule_bootstrap(&[], vec![source.clone()])
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("MASQUE"), "{err}");
+            let err = resolve_rule_downloads(
+                vec![source],
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                Default::default(),
+            )
+            .err()
+            .unwrap();
+            assert!(err.to_string().contains("MASQUE"), "{err}");
+        }
+    }
+
+    #[test]
+    fn tunnel_dns_requires_literal_ips_and_cannot_bootstrap_other_groups() {
+        let mut input = json!([{"dns_group":"tunnel","dns_servers":[{"url":"tcp://dns.test","client_chain":[client("h2")]}]}]);
+        let compile = |input: Value| create_server_configs(serde_json::from_value(input).unwrap());
+        let err = compile(input.clone()).err().unwrap();
+        assert!(err.to_string().contains("literal upstream IP"), "{err}");
+        input[0]["dns_servers"][0]["url"] = json!("tcp://192.0.2.53");
+        compile(input.clone()).unwrap();
+        input.as_array_mut().unwrap().push(json!({"dns_group":"other","dns_servers":[{"url":"tcp://dns.test","bootstrap_url":"tunnel"}]}));
+        let err = compile(input).err().unwrap();
+        assert!(err.to_string().contains("bootstrap cannot depend"), "{err}");
+    }
+}

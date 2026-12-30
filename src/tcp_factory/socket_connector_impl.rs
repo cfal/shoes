@@ -18,6 +18,7 @@ use tokio::net::UdpSocket;
 
 use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncStream;
+use crate::client_proxy_chain::UdpReplySource;
 use crate::config::{ClientQuicConfig, ResolvedClientConfig, Transport, quic_client::Obfuscation};
 use crate::quic_endpoint::QuicEndpoint;
 use crate::quic_stream::QuicStream;
@@ -234,6 +235,28 @@ pub struct SocketConnectorImpl {
 }
 
 impl SocketConnectorImpl {
+    async fn open_udp(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        mut target: ResolvedLocation,
+        reply_source: UdpReplySource,
+    ) -> std::io::Result<Box<dyn crate::async_stream::AsyncMessageStream>> {
+        let mut destination = resolve_location(&mut target, resolver).await?;
+        if reply_source == UdpReplySource::TargetOnly {
+            // A hostname may resolve to a mapped address even on IPv6-only sockets.
+            destination.set_ip(destination.ip().to_canonical());
+        }
+        let socket = new_udp_socket(destination.is_ipv6(), self.bind_interface.clone())?;
+        #[cfg(windows)]
+        crate::socket_util::disable_udp_icmp_errors(&socket)?;
+
+        Ok(Box::new(UnconnectedUdpSocket::new(
+            socket,
+            destination,
+            reply_source,
+        )))
+    }
+
     /// Create a SocketConnector from a ResolvedClientConfig's socket-related fields.
     ///
     /// # Arguments
@@ -582,27 +605,18 @@ impl SocketConnector for SocketConnectorImpl {
     async fn connect_udp_bidirectional(
         &self,
         resolver: &Arc<dyn Resolver>,
-        mut target: ResolvedLocation,
+        target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn crate::async_stream::AsyncMessageStream>> {
-        debug!(
-            "[SocketConnector] connect_udp_bidirectional called, target: {}",
-            target.location()
-        );
+        self.open_udp(resolver, target, UdpReplySource::Any).await
+    }
 
-        let remote_addr = resolve_location(&mut target, resolver).await?;
-        let client_socket = new_udp_socket(remote_addr.is_ipv6(), self.bind_interface.clone())?;
-
-        #[cfg(windows)]
-        crate::socket_util::disable_udp_icmp_errors(&client_socket)?;
-
-        // Don't use connect() - wrap in UnconnectedUdpSocket instead.
-        // A connected UDP socket filters incoming packets by source address,
-        // which breaks when bind_interface causes packets to arrive from
-        // a different source than the target address.
-        Ok(Box::new(UnconnectedUdpSocket::new(
-            client_socket,
-            remote_addr,
-        )))
+    async fn connect_udp_target_only(
+        &self,
+        resolver: &Arc<dyn Resolver>,
+        target: ResolvedLocation,
+    ) -> std::io::Result<Box<dyn crate::async_stream::AsyncMessageStream>> {
+        self.open_udp(resolver, target, UdpReplySource::TargetOnly)
+            .await
     }
 
     fn bind_interface(&self) -> Option<&str> {
@@ -610,18 +624,20 @@ impl SocketConnector for SocketConnectorImpl {
     }
 }
 
-/// A UDP socket wrapper that tracks the destination and uses send_to/recv_from.
-/// Unlike a connected UDP socket, this accepts incoming packets from any source.
+/// Keep the socket unconnected to tolerate ICMP errors and, for callers
+/// allowing it, interface-bound replies from a different source.
 struct UnconnectedUdpSocket {
     socket: UdpSocket,
     destination: SocketAddr,
+    reply_source: UdpReplySource,
 }
 
 impl UnconnectedUdpSocket {
-    fn new(socket: UdpSocket, destination: SocketAddr) -> Self {
+    fn new(socket: UdpSocket, destination: SocketAddr, reply_source: UdpReplySource) -> Self {
         Self {
             socket,
             destination,
+            reply_source,
         }
     }
 }
@@ -636,18 +652,23 @@ impl crate::async_stream::AsyncReadMessage for UnconnectedUdpSocket {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        match this.socket.poll_recv_from(cx, buf) {
-            Poll::Ready(Ok(addr)) => {
+        let filled = buf.filled().len();
+        loop {
+            let addr = std::task::ready!(this.socket.poll_recv_from(cx, buf))?;
+            if this.reply_source == UdpReplySource::Any
+                || (addr.port() == this.destination.port()
+                    && addr.ip().to_canonical() == this.destination.ip())
+            {
                 log::debug!(
                     "[UnconnectedUdp] Received {} bytes from {} (target: {})",
-                    buf.filled().len(),
+                    buf.filled().len() - filled,
                     addr,
                     this.destination
                 );
-                Poll::Ready(Ok(()))
+                return Poll::Ready(Ok(()));
             }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
+            // A discarded datagram must not advance the caller's buffer, even on Pending.
+            buf.set_filled(filled);
         }
     }
 }
@@ -708,6 +729,38 @@ mod tests {
             let addresses = self.0.clone();
             Box::pin(async move { Ok(addresses) })
         }
+    }
+
+    #[tokio::test]
+    async fn target_only_udp_uses_mapped_hostname_answer() {
+        use std::future::poll_fn;
+        tokio::time::timeout(HANG_LIMIT, async {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = peer.local_addr().unwrap().port();
+            let mapped = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped(), port));
+            let resolver: Arc<dyn Resolver> = Arc::new(FixedResolver(vec![mapped]));
+            let target = NetLocation::from_str("peer.test", Some(port)).unwrap();
+            let mut stream = SocketConnectorImpl::new_tcp(None, true)
+                .connect_udp_target_only(&resolver, target.into())
+                .await
+                .unwrap();
+            poll_fn(|cx| Pin::new(&mut *stream).poll_write_message(cx, b"query"))
+                .await
+                .unwrap();
+            let (_, client) = peer.recv_from(&mut [0; 8]).await.unwrap();
+            let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            other.send_to(b"discard", client).await.unwrap();
+            peer.send_to(b"reply", client).await.unwrap();
+            let mut buf = [0; 16];
+            let mut output = ReadBuf::new(&mut buf);
+            output.put_slice(b"prefix");
+            poll_fn(|cx| Pin::new(&mut *stream).poll_read_message(cx, &mut output))
+                .await
+                .unwrap();
+            assert_eq!(output.filled(), b"prefixreply");
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1322,5 +1375,9 @@ mod tests {
 #[cfg(test)]
 crate::stream_contract::contract!(
     stream_contract,
-    crate::stream_contract::udp(async |s, addr| UnconnectedUdpSocket::new(s, addr))
+    crate::stream_contract::udp(async |s, addr| UnconnectedUdpSocket::new(
+        s,
+        addr,
+        UdpReplySource::Any
+    ))
 );

@@ -46,6 +46,7 @@ impl PacketBuffer {
         self.range.end = length;
     }
 
+    #[cfg(unix)]
     pub fn truncate(&mut self, length: usize) {
         self.range.end = self.range.start + self.len().min(length);
     }

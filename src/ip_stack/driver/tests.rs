@@ -319,8 +319,7 @@ async fn inbound_rejects_mapped_ipv4_packet_addresses() {
         let mut inbound_udp = stack.udp.take().unwrap();
         let source: SocketAddr = "[fd77::2]:40000".parse().unwrap();
         let target: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
-        let barrier =
-            crate::tun::udp_handler::build_udp_packet(b"barrier", source, target).unwrap();
+        let barrier = crate::ip_stack::udp::build_udp_packet(b"barrier", source, target).unwrap();
 
         for mapped in ["::ffff:0.0.0.0", "::ffff:224.0.0.251", "::ffff:127.0.0.1"] {
             let mapped = mapped.parse().unwrap();
@@ -336,7 +335,7 @@ async fn inbound_rejects_mapped_ipv4_packet_addresses() {
                 stack
                     .input
                     .send(
-                        crate::tun::udp_handler::build_udp_packet(b"rejected", source, target)
+                        crate::ip_stack::udp::build_udp_packet(b"rejected", source, target)
                             .unwrap(),
                     )
                     .await
@@ -405,7 +404,7 @@ async fn full_accept_queue_drops_syn_before_sending_synack() {
         // The UDP sentinel is delivered only after the preceding SYN has been processed.
         stack
             .input
-            .send(crate::tun::udp_handler::build_udp_packet(b"barrier", overflow, target).unwrap())
+            .send(crate::ip_stack::udp::build_udp_packet(b"barrier", overflow, target).unwrap())
             .await
             .unwrap();
         stack.handle.wake.notify();
@@ -1173,7 +1172,7 @@ fn classification_tracks_transport_offset_and_length() {
     ] {
         let source = source.parse().unwrap();
         let target = target.parse().unwrap();
-        let packet = crate::tun::udp_handler::build_udp_packet(b"data", source, target).unwrap();
+        let packet = crate::ip_stack::udp::build_udp_packet(b"data", source, target).unwrap();
         let info = packet_info(&packet).unwrap();
         assert_eq!(info.protocol, IpProtocol::Udp);
         assert_eq!(info.source, source);
@@ -1203,7 +1202,7 @@ fn classification_tracks_transport_offset_and_length() {
 #[test]
 fn classification_rejects_fragments_extensions_and_bad_checksums() {
     let packet = || {
-        crate::tun::udp_handler::build_udp_packet(
+        crate::ip_stack::udp::build_udp_packet(
             b"data",
             "10.0.0.1:1".parse().unwrap(),
             "10.0.0.2:2".parse().unwrap(),
@@ -1225,7 +1224,7 @@ fn classification_rejects_fragments_extensions_and_bad_checksums() {
     let mut bytes = packet();
     bytes[10] ^= 1;
     assert!(packet_info(&bytes).is_none());
-    let mut bytes = crate::tun::udp_handler::build_udp_packet(
+    let mut bytes = crate::ip_stack::udp::build_udp_packet(
         b"data",
         "[fd77::1]:1".parse().unwrap(),
         "[fd77::2]:2".parse().unwrap(),
@@ -1567,18 +1566,18 @@ async fn drop_counters_distinguish_mtu_invalid_and_udp_drops() {
         let local = connection.control.lock().local;
 
         let mut corrupted =
-            crate::tun::udp_handler::build_udp_packet(b"bad", remote, local).unwrap();
+            crate::ip_stack::udp::build_udp_packet(b"bad", remote, local).unwrap();
         let last = corrupted.len() - 1;
         corrupted[last] ^= 1;
         stack.input.send(corrupted).await.unwrap();
         let oversized =
-            crate::tun::udp_handler::build_udp_packet(&[0; 1400], remote, local).unwrap();
+            crate::ip_stack::udp::build_udp_packet(&[0; 1400], remote, local).unwrap();
         assert!(oversized.len() > 1408);
         stack.input.send(oversized).await.unwrap();
         for _ in 0..=crate::ip_stack::udp::RX_QUEUE_CAPACITY {
             stack
                 .input
-                .send(crate::tun::udp_handler::build_udp_packet(b"queued", remote, local).unwrap())
+                .send(crate::ip_stack::udp::build_udp_packet(b"queued", remote, local).unwrap())
                 .await
                 .unwrap();
         }
@@ -1616,7 +1615,7 @@ async fn udp_inbound_channel_drops_distinguish_full_and_closed() {
         let source = "10.77.0.2:1000".parse().unwrap();
         let target = "10.77.0.1:53".parse().unwrap();
         let inject = || async {
-            let packet = crate::tun::udp_handler::build_udp_packet(b"in", source, target).unwrap();
+            let packet = crate::ip_stack::udp::build_udp_packet(b"in", source, target).unwrap();
             stack.input.send(packet).await.unwrap();
             stack.handle.wake.notify();
         };
@@ -1764,7 +1763,7 @@ fn expired_orphan_at_output_capacity_emits_rst_and_reclaims() {
     let _fin = packets.try_recv().unwrap();
 
     // Fills the output queue to capacity with another flow before the orphan expires.
-    let bulk_packet = crate::tun::udp_handler::build_udp_packet(
+    let bulk_packet = crate::ip_stack::udp::build_udp_packet(
         &[0xaa; 1200],
         "10.77.0.1:53".parse().unwrap(),
         "10.77.0.2:5353".parse().unwrap(),
@@ -2137,6 +2136,251 @@ async fn synack_outcomes_require_matching_tuple_and_state_transition() {
                 &stack.counts.synack_late,
             ] {
                 assert_eq!(counter.load(Ordering::Relaxed), 1);
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn echo(source: IpAddr, target: IpAddr) -> PacketBuffer {
+    let mut bytes = Vec::new();
+    match (source, target) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            etherparse::PacketBuilder::ipv4(src.octets(), dst.octets(), 64)
+                .icmpv4_echo_request(123, 456)
+                .write(&mut bytes, b"hello")
+                .unwrap()
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            etherparse::PacketBuilder::ipv6(src.octets(), dst.octets(), 64)
+                .icmpv6_echo_request(123, 456)
+                .write(&mut bytes, b"hello")
+                .unwrap()
+        }
+        _ => unreachable!(),
+    }
+    PacketBuffer::copy_from_slice(&bytes)
+}
+
+#[tokio::test]
+async fn echo_only_answers_valid_local_unicast_requests() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        for [local, remote, other, multicast, unspecified] in [
+            [
+                "10.77.0.1",
+                "10.77.0.2",
+                "10.77.0.3",
+                "224.0.0.1",
+                "0.0.0.0",
+            ],
+            ["fd77::1", "fd77::2", "fd77::3", "ff02::1", "::"],
+        ]
+        .map(|row| row.map(|ip| ip.parse::<IpAddr>().unwrap()))
+        {
+            let mut stack =
+                PacketStack::new(vec![local], 1408, true, TunResourceLimits::default()).unwrap();
+            let mut output = stack.output.take().unwrap();
+            for (src, dst) in [
+                (remote, other),
+                (remote, multicast),
+                (remote, unspecified),
+                (multicast, local),
+                (unspecified, local),
+            ] {
+                stack.input.send(echo(src, dst)).await.unwrap();
+            }
+            let mut corrupt = echo(remote, local);
+            *corrupt.last_mut().unwrap() ^= 1;
+            stack.input.send(corrupt).await.unwrap();
+            stack.input.send(echo(remote, local)).await.unwrap();
+            stack.handle.wake.notify();
+            let reply = output.recv().await.unwrap();
+            let body = match (local, remote) {
+                (IpAddr::V4(src), IpAddr::V4(dst)) => {
+                    let ip = Ipv4Packet::new_checked(&*reply).unwrap();
+                    assert_eq!((ip.src_addr(), ip.dst_addr()), (src, dst));
+                    assert!(ip.verify_checksum());
+                    assert!(
+                        Icmpv4Packet::new_checked(ip.payload())
+                            .unwrap()
+                            .verify_checksum()
+                    );
+                    assert_eq!(ip.payload()[0], 0);
+                    ip.payload()
+                }
+                (IpAddr::V6(src), IpAddr::V6(dst)) => {
+                    let ip = Ipv6Packet::new_checked(&*reply).unwrap();
+                    assert_eq!((ip.src_addr(), ip.dst_addr()), (src, dst));
+                    assert!(
+                        Icmpv6Packet::new_checked(ip.payload())
+                            .unwrap()
+                            .verify_checksum(&src, &dst)
+                    );
+                    assert_eq!(ip.payload()[0], 129);
+                    ip.payload()
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(body[1], 0);
+            assert_eq!(&body[4..], &echo(remote, local)[reply.len() - 9..]);
+            assert!(output.try_recv().is_none());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn oversized_datagrams_report_mtu_and_quote_invoking_packet() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        for (local, remote) in [
+            ("10.77.0.1:53", "10.77.0.2:1234"),
+            ("[fd77::1]:53", "[fd77::2]:1234"),
+        ] {
+            let local: SocketAddr = local.parse().unwrap();
+            let remote: SocketAddr = remote.parse().unwrap();
+            let mut stack =
+                PacketStack::new(vec![local.ip()], 1408, true, TunResourceLimits::default())
+                    .unwrap();
+            let mut output = stack.output.take().unwrap();
+            let mut packet =
+                crate::ip_stack::udp::build_udp_packet(&[42; 1450], remote, local).unwrap();
+            if local.is_ipv4() {
+                let mut ip = Ipv4Packet::new_unchecked(&mut *packet);
+                ip.set_dont_frag(false);
+                ip.fill_checksum();
+                assert!(super::super::icmp::too_big(&packet, 1408).is_none());
+                let mut ip = Ipv4Packet::new_unchecked(&mut *packet);
+                ip.set_dont_frag(true);
+                ip.fill_checksum();
+            }
+            stack
+                .input
+                .send(PacketBuffer::copy_from_slice(&packet))
+                .await
+                .unwrap();
+            stack.handle.wake.notify();
+            let reply = output.recv().await.unwrap();
+            let body = if local.is_ipv4() {
+                let ip = Ipv4Packet::new_checked(&*reply).unwrap();
+                assert!(ip.verify_checksum());
+                assert_eq!(IpAddr::V4(ip.dst_addr()), remote.ip());
+                assert!(
+                    Icmpv4Packet::new_checked(ip.payload())
+                        .unwrap()
+                        .verify_checksum()
+                );
+                assert_eq!(&ip.payload()[..2], &[3, 4]);
+                assert_eq!(&ip.payload()[8..], &packet[..28]);
+                ip.payload()
+            } else {
+                let ip = Ipv6Packet::new_checked(&*reply).unwrap();
+                assert_eq!(IpAddr::V6(ip.dst_addr()), remote.ip());
+                assert!(
+                    Icmpv6Packet::new_checked(ip.payload())
+                        .unwrap()
+                        .verify_checksum(&ip.src_addr(), &ip.dst_addr())
+                );
+                assert_eq!(&ip.payload()[..2], &[2, 0]);
+                assert_eq!(&ip.payload()[8..], &packet[..1232]);
+                ip.payload()
+            };
+            assert_eq!(&body[4..8], &1408u32.to_be_bytes());
+            assert_eq!(stack.drops.mtu_exceeded.load(Ordering::Relaxed), 1);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tunnel_mtu_update_limits_existing_udp_and_new_tcp_sockets() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        let local = "10.77.0.1:80".parse::<SocketAddr>().unwrap();
+        let remote = "10.77.0.2:1234".parse().unwrap();
+        let mut stack =
+            PacketStack::new(vec![local.ip()], 1408, true, TunResourceLimits::default()).unwrap();
+        let mut output = stack.output.take().unwrap();
+        let mut udp = stack.handle.open_udp(remote).await.unwrap();
+        stack.handle.set_mtu(1200).await.unwrap();
+        stack.handle.set_mtu(1450).await.unwrap();
+        let next = stack.handle.open_udp(remote).await.unwrap();
+        assert_eq!(next.mtu, 1200);
+        write_datagram(&mut udp, &[0; 1173]).await;
+        write_datagram(&mut udp, &[0; 1172]).await;
+        assert_eq!(output.recv().await.unwrap().len(), 1200);
+        assert_eq!(stack.drops.mtu_exceeded.load(Ordering::Relaxed), 1);
+        stack
+            .input
+            .send(tcp_segment(remote, local, 42, TcpControl::Syn, None))
+            .await
+            .unwrap();
+        stack.handle.wake.notify();
+        let reply = output.recv().await.unwrap();
+        assert_eq!(tcp_repr(&reply).1.max_seg_size, Some(1160));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn only_valid_local_path_errors_reduce_tcp_mss() {
+    tokio::time::timeout(HANG_LIMIT, async {
+        for (local, remote, mtu, overhead) in [
+            ("10.77.0.1:443", "10.77.0.2:1234", 1100usize, 40),
+            ("[fd77::1]:443", "[fd77::2]:1234", 1300usize, 60),
+        ] {
+            let local: SocketAddr = local.parse().unwrap();
+            let remote: SocketAddr = remote.parse().unwrap();
+            let mut stack =
+                PacketStack::new(vec![local.ip()], 1408, true, TunResourceLimits::default())
+                    .unwrap();
+            let mut output = stack.output.take().unwrap();
+            let mut packet =
+                crate::ip_stack::udp::build_udp_packet(&[1; 1340], local, remote).unwrap();
+            if local.is_ipv4() {
+                let mut ip = Ipv4Packet::new_unchecked(&mut *packet);
+                ip.set_dont_frag(true);
+                ip.fill_checksum();
+            }
+            let error = |mtu| super::super::icmp::too_big(&packet, mtu).unwrap();
+            let valid = error(mtu);
+            let mut corrupt = error(mtu);
+            *corrupt.last_mut().unwrap() ^= 1;
+            stack.input.send(corrupt).await.unwrap();
+            stack
+                .input
+                .send(error(if local.is_ipv4() { 575 } else { 1279 }))
+                .await
+                .unwrap();
+            let offset = packet_info(&valid).unwrap().transport_offset;
+            let body = &valid[offset..];
+            assert_eq!(
+                super::super::icmp::reported_mtu(local.ip(), body),
+                Some(mtu)
+            );
+            assert_eq!(super::super::icmp::reported_mtu(remote.ip(), body), None);
+            assert_eq!(
+                super::super::icmp::reported_mtu(local.ip(), &body[..16]),
+                None
+            );
+            for (port, expected) in [(1234, 1408), (1235, mtu)] {
+                if port == 1235 {
+                    stack.input.send(error(mtu)).await.unwrap();
+                }
+                let peer = SocketAddr::new(remote.ip(), port);
+                stack
+                    .input
+                    .send(tcp_segment(peer, local, 42, TcpControl::Syn, None))
+                    .await
+                    .unwrap();
+                stack.handle.wake.notify();
+                let reply = output.recv().await.unwrap();
+                assert_eq!(
+                    tcp_repr(&reply).1.max_seg_size,
+                    Some((expected - overhead) as u16)
+                );
             }
         }
     })

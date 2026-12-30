@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::{
     io::{self, Read, Write},
     os::{
@@ -11,14 +12,17 @@ use std::{
     time::Duration,
 };
 
+#[cfg(unix)]
 #[derive(Clone)]
 pub(crate) struct Wake(Arc<WakeInner>);
 
+#[cfg(unix)]
 struct WakeInner {
     writer: UnixStream,
     pending: AtomicBool,
 }
 
+#[cfg(unix)]
 pub(crate) struct WakeReceiver {
     reader: UnixStream,
     wake: Wake,
@@ -28,6 +32,7 @@ pub(crate) struct WakeReceiver {
     pub before_wait: Option<super::test_gate::TestGate>,
 }
 
+#[cfg(unix)]
 impl Wake {
     pub fn new() -> io::Result<(Self, WakeReceiver)> {
         let (reader, writer) = UnixStream::pair()?;
@@ -74,6 +79,7 @@ impl Wake {
     }
 }
 
+#[cfg(unix)]
 impl WakeReceiver {
     /// Acknowledges notifications before the caller consumes shared work, never before waiting.
     pub fn drain(&mut self) -> io::Result<()> {
@@ -133,7 +139,7 @@ impl WakeReceiver {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use shoes_test_support::HANG_LIMIT;
@@ -265,5 +271,154 @@ mod tests {
                 .raw_os_error(),
             Some(libc::EBADF)
         );
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) use portable::{Wake, WakeReceiver};
+
+#[cfg(any(not(unix), test))]
+mod portable {
+    use std::{
+        io,
+        sync::{Arc, Condvar, Mutex},
+        time::Duration,
+    };
+
+    #[derive(Default)]
+    struct WakeState {
+        notified: bool,
+        closed: bool,
+    }
+
+    type SharedWakeState = Arc<(Mutex<WakeState>, Condvar)>;
+
+    // Only producer clones own the sender, so the receiver cannot keep it open.
+    struct Sender {
+        shared: SharedWakeState,
+    }
+
+    impl Drop for Sender {
+        fn drop(&mut self) {
+            let (state, ready) = &*self.shared;
+            state.lock().unwrap().closed = true;
+            ready.notify_one();
+        }
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct Wake(Arc<Sender>);
+
+    pub(crate) struct WakeReceiver(SharedWakeState);
+
+    impl Wake {
+        pub fn new() -> io::Result<(Self, WakeReceiver)> {
+            let shared = SharedWakeState::default();
+            Ok((
+                Self(Arc::new(Sender {
+                    shared: shared.clone(),
+                })),
+                WakeReceiver(shared),
+            ))
+        }
+
+        pub fn notify(&self) {
+            let (state, ready) = &*self.0.shared;
+            let mut state = state.lock().unwrap();
+            if !state.notified {
+                state.notified = true;
+                drop(state);
+                ready.notify_one();
+            }
+        }
+    }
+
+    impl WakeReceiver {
+        pub fn drain(&mut self) -> io::Result<()> {
+            let (state, _) = &*self.0;
+            let mut state = state.lock().unwrap();
+            if state.closed && !state.notified {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            state.notified = false;
+            Ok(())
+        }
+
+        // The shared driver passes -1 to disable TUN descriptor polling.
+        pub fn wait(&self, fd: i32, delay: Option<Duration>) -> io::Result<bool> {
+            if fd != -1 {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            let (state, ready) = &*self.0;
+            let state = state.lock().unwrap();
+            let idle = |s: &mut WakeState| !s.notified && !s.closed;
+            let state = match delay {
+                Some(delay) => ready.wait_timeout_while(state, delay, idle).unwrap().0,
+                None => ready.wait_while(state, idle).unwrap(),
+            };
+            if state.closed && !state.notified {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            Ok(state.notified)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use shoes_test_support::HANG_LIMIT;
+        use std::{sync::mpsc, thread, time::Instant};
+
+        #[test]
+        fn notification_interrupts_indefinite_wait() {
+            let (wake, receiver) = Wake::new().unwrap();
+            let (tx, rx) = mpsc::channel();
+            let (started, waiting) = mpsc::channel();
+            let waiter = thread::spawn(move || {
+                started.send(()).unwrap();
+                tx.send(receiver.wait(-1, None)).unwrap();
+            });
+            waiting.recv_timeout(HANG_LIMIT).unwrap();
+            wake.notify();
+            assert!(rx.recv_timeout(HANG_LIMIT).unwrap().unwrap());
+            waiter.join().unwrap();
+        }
+
+        #[test]
+        fn notifications_before_wait_coalesce_until_drained() {
+            let (wake, mut receiver) = Wake::new().unwrap();
+            wake.notify();
+            wake.notify();
+            assert!(receiver.wait(-1, Some(Duration::ZERO)).unwrap());
+            assert!(receiver.wait(-1, Some(Duration::ZERO)).unwrap());
+            receiver.drain().unwrap();
+            assert!(!receiver.wait(-1, Some(Duration::ZERO)).unwrap());
+            wake.notify();
+            assert!(receiver.wait(-1, Some(Duration::ZERO)).unwrap());
+        }
+
+        #[test]
+        fn idle_wait_expires() {
+            let (_wake, receiver) = Wake::new().unwrap();
+            let timeout = Duration::from_millis(5);
+            let start = Instant::now();
+            assert!(!receiver.wait(-1, Some(timeout)).unwrap());
+            assert!(start.elapsed() >= timeout);
+        }
+
+        #[test]
+        fn last_sender_closes_after_pending_work() {
+            let (wake, mut receiver) = Wake::new().unwrap();
+            drop(wake.clone());
+            assert!(!receiver.wait(-1, Some(Duration::ZERO)).unwrap());
+            wake.notify();
+            drop(wake);
+            assert!(receiver.wait(-1, Some(Duration::ZERO)).unwrap());
+            receiver.drain().unwrap();
+            assert_eq!(
+                receiver.wait(-1, Some(HANG_LIMIT)).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
     }
 }

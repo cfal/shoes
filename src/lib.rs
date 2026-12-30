@@ -62,6 +62,7 @@ mod http2;
 mod http_handler;
 mod hysteria2;
 mod listener_tasks;
+pub mod masque_server;
 mod mixed_handler;
 mod naiveproxy;
 mod network_tasks;
@@ -145,8 +146,8 @@ pub mod logging;
 #[cfg(unix)]
 pub mod tun;
 
-#[cfg(unix)]
 pub(crate) mod ip_stack;
+pub(crate) mod masque;
 #[cfg(unix)]
 pub(crate) mod wireguard;
 

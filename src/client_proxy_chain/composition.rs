@@ -156,7 +156,6 @@ impl Composition {
     pub(super) fn may_connect_directly(&self) -> bool {
         self.root.may_connect_directly()
     }
-    #[cfg(any(unix, test))]
     pub(super) fn record_demand(&self) {
         if crate::control::url_test::is_background() {
             return;
@@ -423,7 +422,6 @@ impl Node {
             }),
         }
     }
-    #[cfg(any(unix, test))]
     fn record_demand(&self, selection: Option<&SelectionView>) {
         match self {
             Self::Client(leaf) => {

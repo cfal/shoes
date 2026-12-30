@@ -251,8 +251,10 @@ pub async fn start_from_config(
     validated.validate_ffi_support()?;
     crate::dns::check_interception(&validated.configs, &validated.dns_groups).await?;
     let mut certificates = crate::certificates::Registry::prepare(&mut validated, None).await?;
+    let masque = crate::masque::Prepared::new(&mut validated, None)?;
     #[cfg(unix)]
     let wireguard = crate::wireguard::Prepared::new(&mut validated).await?;
+    masque.finalize_carriers(&validated)?;
     let crate::config::ValidatedConfigs {
         configs: validated_configs,
         dns_groups,

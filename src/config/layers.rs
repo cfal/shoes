@@ -52,7 +52,7 @@ macro_rules! server_view {
                 Self::Websocket{targets} => layers.extend(targets.$iter().enumerate().map(|(i,t)|Layer::Websocket(i,t))),
                 Self::SudokuMask(c) => layers.push(Layer::Wrapper("sudoku_mask",c.protocol.$borrow())),
                 Self::Xhttp(c) => layers.push(Layer::Wrapper("xhttp",c.protocol.$borrow())),
-                Self::Wireguard(_)
+                Self::Masque(_) | Self::Wireguard(_)
                 | Self::Http{..}
                 | Self::Socks{..}
                 | Self::Shadowsocks{..}
@@ -113,7 +113,7 @@ macro_rules! client_view {
                 Self::ShadowTls { protocol, .. } => Some(protocol.$borrow()),
                 Self::Websocket(c) => Some(c.protocol.$borrow()),
                 Self::Xhttp(c) => Some(c.protocol.$borrow()),
-                Self::Direct { .. } | Self::Wireguard(_) | Self::Hysteria2(_) | Self::Tuic(_)
+                Self::Direct { .. } | Self::Masque(_) | Self::Wireguard(_) | Self::Hysteria2(_) | Self::Tuic(_)
                 | Self::Http { .. } | Self::Socks { .. } | Self::Shadowsocks { .. }
                 | Self::Snell { .. } | Self::Vless { .. } | Self::Trojan { .. }
                 | Self::Vmess { .. } | Self::PortForward { .. } | Self::Anytls { .. }

@@ -13,7 +13,10 @@ use smoltcp::{
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     socket::tcp::{Socket as TcpSocket, State},
     time::Instant,
-    wire::{HardwareAddress, IpCidr, IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket},
+    wire::{
+        HardwareAddress, Icmpv4Packet, Icmpv6Packet, IpCidr, IpProtocol, Ipv4Packet, Ipv6Packet,
+        TcpPacket, UdpPacket,
+    },
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -50,6 +53,7 @@ fn connect_timeout() -> io::Error {
 }
 
 enum Command {
+    SetMtu(u16),
     Tcp(SocketAddr, oneshot::Sender<io::Result<TcpConnection>>),
     Udp(SocketAddr, oneshot::Sender<io::Result<UdpConnection>>),
 }
@@ -80,6 +84,11 @@ impl StackHandle {
         self.wake.notify();
         Ok(())
     }
+    /// Queue a lower tunnel MTU before subsequent socket commands.
+    pub async fn set_mtu(&self, mtu: u16) -> io::Result<()> {
+        self.send(Command::SetMtu(mtu)).await
+    }
+
     pub async fn connect(&self, target: SocketAddr) -> io::Result<TcpConnection> {
         let (tx, rx) = oneshot::channel();
         let _cancel = WakeOnDrop(self.wake.clone());
@@ -252,7 +261,7 @@ impl PacketStack {
         };
         let worker_counts = counts.clone();
         let thread = thread::Builder::new()
-            .name("shoes-wireguard-stack".into())
+            .name("shoes-ip-stack".into())
             .spawn(move || {
                 struct Stop(Arc<AtomicBool>);
                 impl Drop for Stop {
@@ -587,6 +596,24 @@ fn packet_info(packet: &[u8]) -> Option<PacketInfo> {
         return None;
     }
     let (sport, dport, syn, synack, length) = match protocol {
+        IpProtocol::Icmp if src.is_ipv4() && matches!(payload, [8, 0, ..] | [3, 4, ..]) => {
+            if !Icmpv4Packet::new_checked(payload).ok()?.verify_checksum() {
+                return None;
+            }
+            (0, 0, false, false, payload.len())
+        }
+        IpProtocol::Icmpv6 if matches!(payload, [128, 0, ..] | [2, 0, ..]) => {
+            let (IpAddr::V6(source), IpAddr::V6(target)) = (src, dst) else {
+                return None;
+            };
+            if !Icmpv6Packet::new_checked(payload)
+                .ok()?
+                .verify_checksum(&source, &target)
+            {
+                return None;
+            }
+            (0, 0, false, false, payload.len())
+        }
         IpProtocol::Tcp => {
             let tcp = TcpPacket::new_checked(payload).ok()?;
             if !tcp.verify_checksum(&src.into(), &dst.into()) {
@@ -657,8 +684,30 @@ fn allocate_local(
     }
     Err(io::Error::new(
         io::ErrorKind::AddrNotAvailable,
-        "WireGuard ephemeral ports exhausted",
+        "IP stack ephemeral ports exhausted",
     ))
+}
+
+fn make_interface(device: &mut QueueDevice, addresses: &[IpAddr], inbound: bool) -> Interface {
+    let mut config = Config::new(HardwareAddress::Ip);
+    config.random_seed = rand::random();
+    let mut iface = Interface::new(config, device, now());
+    // /0 routes and any_ip allow transparent inbound targets; active dials always bind an explicit local address.
+    for address in addresses {
+        iface.update_ip_addrs(|list| {
+            list.push(IpCidr::new((*address).into(), 0)).unwrap();
+        });
+        match address {
+            IpAddr::V4(ip) => {
+                iface.routes_mut().add_default_ipv4_route(*ip).unwrap();
+            }
+            IpAddr::V6(ip) => {
+                iface.routes_mut().add_default_ipv6_route(*ip).unwrap();
+            }
+        }
+    }
+    iface.set_any_ip(inbound);
+    iface
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -677,24 +726,22 @@ fn run(
     inbound_udp: mpsc::Sender<PacketBuffer>,
     counts: Arc<FlowCounts>,
 ) {
-    let mut config = Config::new(HardwareAddress::Ip);
-    config.random_seed = rand::random();
-    let mut iface = Interface::new(config, &mut device, now());
-    // /0 routes and any_ip allow transparent inbound targets; active dials always bind an explicit local address.
-    for address in &addresses {
-        iface.update_ip_addrs(|list| {
-            list.push(IpCidr::new((*address).into(), 0)).unwrap();
-        });
-        match address {
-            IpAddr::V4(ip) => {
-                iface.routes_mut().add_default_ipv4_route(*ip).unwrap();
-            }
-            IpAddr::V6(ip) => {
-                iface.routes_mut().add_default_ipv6_route(*ip).unwrap();
-            }
+    let mut iface = make_interface(&mut device, &addresses, inbound);
+    // Both families share one smoltcp device. Keep IPv6 usable on dual-stack tunnels.
+    let floor = if addresses.iter().any(IpAddr::is_ipv6) {
+        1280
+    } else {
+        576
+    };
+    let lower_mtu = |mtu: usize, device: &mut QueueDevice, iface: &mut Interface| {
+        let mtu = mtu.max(floor);
+        if mtu < device.mtu {
+            device.mtu = mtu;
+            // smoltcp caches DeviceCapabilities at construction. Keep the SocketSet
+            // (including live flows and retransmit queues) across the refresh.
+            *iface = make_interface(device, &addresses, inbound);
         }
-    }
-    iface.set_any_ip(inbound);
+    };
     let mut sockets = SocketSet::new(vec![]);
     let mut tcp = TcpFlows::default();
     let mut udp: HashMap<SocketAddr, UdpEntry> = HashMap::new();
@@ -742,14 +789,15 @@ fn run(
                     break;
                 }
             }
-            let target = match &command {
-                Command::Tcp(target, _) | Command::Udp(target, _) => *target,
+            let mut allocate = |target| {
+                // Release dropped UDP flows before replacement opens can hit stale limits.
+                udp.retain(|_, entry| !entry.0.lock().closed);
+                allocate_local(&addresses, target, &mut next_port, &tcp, &udp)
             };
-            // Releases dropped UDP flows before replacement opens can hit stale limits.
-            udp.retain(|_, entry| !entry.0.lock().closed);
-            let local = allocate_local(&addresses, target, &mut next_port, &tcp, &udp);
             match command {
+                Command::SetMtu(mtu) => lower_mtu(usize::from(mtu), &mut device, &mut iface),
                 Command::Tcp(target, result) => {
+                    let local = allocate(target);
                     if result.is_closed() {
                         continue;
                     }
@@ -783,6 +831,7 @@ fn run(
                     );
                 }
                 Command::Udp(target, result) => {
+                    let local = allocate(target);
                     if result.is_closed() {
                         continue;
                     }
@@ -831,11 +880,31 @@ fn run(
                 device.drops.invalid_packet.fetch_add(1, Ordering::Relaxed);
                 continue;
             };
+            if matches!(info.protocol, IpProtocol::Icmp | IpProtocol::Icmpv6) {
+                if !addresses.contains(&info.target.ip()) {
+                    continue;
+                }
+                let body = &packet[info.transport_offset..info.length];
+                if matches!(body[0], 2 | 3) {
+                    if let Some(mtu) = super::icmp::reported_mtu(info.target.ip(), body) {
+                        lower_mtu(mtu, &mut device, &mut iface);
+                    }
+                    continue;
+                }
+            }
             if packet.len() > device.mtu {
                 device.drops.mtu_exceeded.fetch_add(1, Ordering::Relaxed);
+                if let Some(reply) = super::icmp::too_big(&packet, device.mtu) {
+                    device.emit(reply);
+                }
                 continue;
             }
             packet.retain_range(0..info.length);
+            if matches!(info.protocol, IpProtocol::Icmp | IpProtocol::Icmpv6) {
+                device.packet = Some(packet);
+                iface.poll_ingress_single(now(), &mut device, &mut sockets);
+                continue;
+            }
             if info.protocol == IpProtocol::Udp {
                 if let Some(entry) = udp.get(&info.target) {
                     let mut control = entry.0.lock();

@@ -1,5 +1,6 @@
 use super::*;
 use crate::async_stream::{AsyncPing, AsyncStream};
+use crate::ip_stack::{tcp_conn, wake};
 use crate::tcp::{
     ingress::RoutedTcp,
     tcp_handler::{TcpClientHandler, TcpClientSetupResult},

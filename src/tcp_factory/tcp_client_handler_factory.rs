@@ -104,6 +104,10 @@ pub(crate) fn create_with_hop_context(
             std::io::ErrorKind::InvalidInput,
             "XHTTP requires a connector-level carrier dialer",
         )),
+        ResolvedClientProxyConfig::Masque(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "MASQUE is only supported at hop 0",
+        )),
         ResolvedClientProxyConfig::Wireguard(_) => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "WireGuard is a network connector and is only supported at hop 0",

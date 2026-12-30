@@ -42,6 +42,7 @@ use super::tcp_client_handler_factory::{
 
 #[derive(Default)]
 pub(crate) struct HandlerServices {
+    masque: std::collections::HashMap<Vec<String>, crate::masque_server::MasqueH2Server>,
     xhttp: std::collections::HashMap<Vec<String>, crate::xhttp::XhttpServer>,
     vless: std::collections::HashMap<Vec<String>, Arc<crate::vless::encryption::ServerEncryption>>,
 }
@@ -147,6 +148,19 @@ fn create_handler(
                     &mut scope.child("sudoku_mask".into()),
                 )?,
             })
+        }
+        ResolvedServerProxyConfig::Masque(config) => {
+            let service = match scope.services.masque.entry(scope.path.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(crate::masque_server::MasqueH2Server::new(
+                        *config,
+                        client_proxy_selector.clone(),
+                        resolver.clone(),
+                    )?)
+                }
+            };
+            Box::new(service.clone())
         }
         ResolvedServerProxyConfig::Xhttp(config) => {
             let service = match scope.services.xhttp.entry(scope.path.clone()) {

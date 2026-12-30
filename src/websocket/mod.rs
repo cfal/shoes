@@ -9,7 +9,7 @@ pub(crate) fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) use websocket_handler::create_websocket_key_response;
 
 pub use websocket_handler::{

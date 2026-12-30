@@ -15,6 +15,308 @@ use super::server::WebsocketPingType;
 use super::shadowsocks::ShadowsocksConfig;
 use super::transport::{ClientQuicConfig, TcpConfig, Transport};
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum MasqueNetwork {
+    #[default]
+    H3,
+    H2,
+    #[serde(rename = "h3-l4proxy")]
+    H3L4Proxy,
+    ConnectUdp,
+    H2ConnectUdp,
+    ConnectTcp,
+    H2ConnectTcp,
+    H3Proxy,
+    H2Proxy,
+}
+
+impl MasqueNetwork {
+    pub(crate) fn transport(self) -> Transport {
+        match self {
+            Self::H3 | Self::H3L4Proxy | Self::ConnectUdp | Self::ConnectTcp | Self::H3Proxy => {
+                Transport::Udp
+            }
+            Self::H2 | Self::H2ConnectUdp | Self::H2ConnectTcp | Self::H2Proxy => Transport::Tcp,
+        }
+    }
+
+    pub(crate) fn is_ip_tunnel(self) -> bool {
+        matches!(self, Self::H3 | Self::H2)
+    }
+
+    pub(crate) fn supports_udp(self) -> bool {
+        !matches!(
+            self,
+            Self::H3L4Proxy | Self::ConnectTcp | Self::H2ConnectTcp
+        )
+    }
+
+    pub(crate) fn is_dual_proxy(self) -> bool {
+        matches!(self, Self::H3Proxy | Self::H2Proxy)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum MasqueCongestionController {
+    #[default]
+    Cubic,
+    NewReno,
+    Bbr,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum MasqueConnectProtocol {
+    // Only IP tunnels accept an explicit mode, including "auto".
+    #[default]
+    #[serde(skip)]
+    Unspecified,
+    Auto,
+    CfConnectIp,
+    ConnectIp,
+}
+
+impl MasqueConnectProtocol {
+    pub(crate) fn is_unspecified(&self) -> bool {
+        *self == Self::Unspecified
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MasqueClientConfig<C = super::ClientChain> {
+    #[serde(default)]
+    pub network: MasqueNetwork,
+    #[serde(default = "masque_handshake_timeout")]
+    pub handshake_timeout_secs: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    #[serde(
+        default,
+        alias = "connect_protocol",
+        skip_serializing_if = "MasqueConnectProtocol::is_unspecified"
+    )]
+    pub protocol_mode: MasqueConnectProtocol,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub verify: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "super::tls::TlsKeyExchangeGroups::is_default"
+    )]
+    pub key_exchange_groups: super::tls::TlsKeyExchangeGroups,
+    #[serde(default, skip_serializing_if = "NoneOrSome::is_unspecified")]
+    pub ca_certs: NoneOrSome<String>,
+    #[serde(default, skip_serializing_if = "NoneOrSome::is_unspecified")]
+    pub server_fingerprints: NoneOrSome<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub private_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_capsule_context_id: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub username: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub password: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub bearer_token: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_headers",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub headers: Option<HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_rotation_secs: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sni: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub addresses: Option<Vec<std::net::IpAddr>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns: Option<Vec<std::net::IpAddr>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mtu: Option<usize>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resource_limits: Option<crate::config::tun::TunResourceLimits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub congestion_controller: Option<MasqueCongestionController>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwnd: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_client_chain: Option<C>,
+}
+
+impl<C> std::fmt::Debug for MasqueClientConfig<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasqueClientConfig")
+            .field("network", &self.network)
+            .field("private_key", &"<redacted>")
+            .field("key", &"<redacted>")
+            .field("password", &"<redacted>")
+            .field("bearer_token", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+fn masque_handshake_timeout() -> u32 {
+    15
+}
+
+// An omitted option may depend on the network. Explicit null is still invalid.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+pub(crate) fn parse_masque_uri(raw: &str) -> std::io::Result<http::Uri> {
+    let invalid = || {
+        crate::config::composition::invalid(
+            "MASQUE uri requires an absolute HTTPS URI without credentials, unresolved templates or fragments",
+        )
+    };
+    let uri: http::Uri = raw.parse().map_err(|_| invalid())?;
+    let authority = uri.authority().ok_or_else(invalid)?.as_str();
+    let host =
+        crate::address::NetLocation::from_authority(authority, Some(443)).map_err(|_| invalid())?;
+    if uri.scheme_str() != Some("https")
+        || raw.contains(['#', '{', '}'])
+        || authority.contains('@')
+        || host.port() == 0
+        || host
+            .address()
+            .hostname()
+            .is_some_and(|h| crate::dns::canonical_hostname(h).is_none())
+    {
+        return Err(invalid());
+    }
+    Ok(uri)
+}
+
+impl<C> MasqueClientConfig<C> {
+    pub(crate) fn is_warp(&self) -> bool {
+        match self.protocol_mode {
+            MasqueConnectProtocol::CfConnectIp => true,
+            MasqueConnectProtocol::ConnectIp => false,
+            // Legacy WARP configs can use custom CONNECT origins and paths.
+            MasqueConnectProtocol::Unspecified | MasqueConnectProtocol::Auto => {
+                self.private_key.is_some()
+                    && self.peer_public_key.is_some()
+                    && !self.uri.as_deref().is_some_and(|uri| {
+                        uri.contains("/.well-known/masque/ip/")
+                            || uri.contains("{target}")
+                            || uri.contains("{ipproto}")
+                    })
+            }
+        }
+    }
+
+    pub(crate) fn include_context_id(&self) -> bool {
+        !self
+            .disable_capsule_context_id
+            .unwrap_or_else(|| self.network == MasqueNetwork::H2 && self.is_warp())
+    }
+
+    pub(crate) fn keepalive(&self) -> Option<std::time::Duration> {
+        let secs = self.keepalive_secs.unwrap_or(15);
+        (secs != 0).then(|| std::time::Duration::from_secs(secs.into()))
+    }
+
+    pub(crate) fn sni_authority(&self) -> String {
+        let host = self.sni();
+        if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        }
+    }
+
+    pub(crate) fn connect_uri(&self) -> std::io::Result<http::Uri> {
+        let raw = match (&self.uri, self.is_warp()) {
+            (Some(uri), false) => uri.replace("{target}", "*").replace("{ipproto}", "*"),
+            (Some(uri), true) => uri.clone(),
+            (None, true) => "https://cloudflareaccess.com/".into(),
+            (None, false) => format!(
+                "https://{}/.well-known/masque/ip/*/*/",
+                self.sni_authority()
+            ),
+        };
+        let uri = parse_masque_uri(&raw)?;
+        if self.is_warp()
+            && self.network == MasqueNetwork::H2
+            && (uri.path() != "/" || uri.query().is_some())
+        {
+            return Err(crate::config::composition::invalid(
+                "HTTP/2 CONNECT only accepts an HTTPS origin without a path or query",
+            ));
+        }
+        Ok(uri)
+    }
+
+    pub fn sni(&self) -> &str {
+        self.sni.as_deref().unwrap_or(match self.network {
+            MasqueNetwork::H3L4Proxy => "consumer-masque-proxy.cloudflareclient.com",
+            _ if self.is_warp() => "consumer-masque.cloudflareclient.com",
+            _ => "",
+        })
+    }
+
+    pub fn mtu(&self) -> usize {
+        self.mtu.unwrap_or(1280)
+    }
+
+    pub fn addresses(&self) -> &[std::net::IpAddr] {
+        self.addresses.as_deref().unwrap_or_default()
+    }
+}
+
 /// Configuration for h2mux (HTTP/2 multiplexing) on protocols that support it.
 #[derive(PartialEq, Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -123,7 +425,9 @@ impl<'de> Deserialize<'de> for ClientConfig {
         }
         let fields = Fields::deserialize(deserializer)?;
         let transport = fields.transport.unwrap_or_else(|| {
-            if fields.protocol.is_wireguard() {
+            if let ClientProxyConfig::Masque(config) = &fields.protocol {
+                config.network.transport()
+            } else if fields.protocol.is_wireguard() {
                 Transport::Udp
             } else if fields.protocol.is_native_quic() {
                 Transport::Quic
@@ -205,6 +509,7 @@ pub enum ClientProxyConfig {
     #[serde(rename = "sudoku_mask")]
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ClientProxyConfig>),
     Direct {},
+    Masque(Box<MasqueClientConfig>),
     Wireguard(Box<super::wireguard::WireguardClientConfig>),
     #[serde(alias = "hy2")]
     Hysteria2(super::quic_client::Hysteria2ClientConfig),
@@ -403,8 +708,28 @@ fn default_anytls_idle_secs() -> u32 {
 }
 
 impl ClientProxyConfig {
+    pub(crate) fn peer_chain(&self) -> Option<&super::ClientChain> {
+        match self {
+            Self::Masque(config) => config.peer_client_chain.as_ref(),
+            Self::Wireguard(config) => config.peer_client_chain.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn peer_chain_mut(&mut self) -> Option<&mut super::ClientChain> {
+        match self {
+            Self::Masque(config) => config.peer_client_chain.as_mut(),
+            Self::Wireguard(config) => config.peer_client_chain.as_mut(),
+            _ => None,
+        }
+    }
+
     pub fn is_native_quic(&self) -> bool {
         matches!(self, Self::Hysteria2(_) | Self::Tuic(_))
+    }
+
+    pub fn is_masque(&self) -> bool {
+        matches!(self, Self::Masque(_))
     }
 
     pub fn is_wireguard(&self) -> bool {
@@ -431,6 +756,7 @@ impl ClientProxyConfig {
         match self {
             ClientProxyConfig::SudokuMask(_) => "Sudoku mask",
             ClientProxyConfig::Direct {} => "Direct",
+            ClientProxyConfig::Masque(_) => "MASQUE",
             ClientProxyConfig::Wireguard(_) => "WireGuard",
             ClientProxyConfig::Hysteria2(_) => "Hysteria2",
             ClientProxyConfig::Tuic(_) => "TUIC",
@@ -556,6 +882,7 @@ pub enum ResolvedClientProxyConfig {
     #[serde(rename = "sudoku_mask")]
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ResolvedClientProxyConfig>),
     Direct,
+    Masque(Box<crate::config::resolved::ResolvedMasqueClientConfig>),
     Wireguard(Box<crate::config::resolved::ResolvedWireguardClientConfig>),
     Hysteria2(super::quic_client::Hysteria2ClientConfig),
     Tuic(super::quic_client::ResolvedTuicClientConfig),
@@ -673,8 +1000,28 @@ impl std::fmt::Debug for ResolvedClientProxyConfig {
 }
 
 impl ResolvedClientProxyConfig {
+    pub(crate) fn peer_chain(&self) -> Option<&crate::config::ResolvedClientChain> {
+        match self {
+            Self::Masque(config) => config.peer_client_chain.as_ref(),
+            Self::Wireguard(config) => config.peer_client_chain.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn peer_chain_mut(&mut self) -> Option<&mut crate::config::ResolvedClientChain> {
+        match self {
+            Self::Masque(config) => config.peer_client_chain.as_mut(),
+            Self::Wireguard(config) => config.peer_client_chain.as_mut(),
+            _ => None,
+        }
+    }
+
     pub fn is_native_quic(&self) -> bool {
         matches!(self, Self::Hysteria2(_) | Self::Tuic(_))
+    }
+
+    pub fn is_masque(&self) -> bool {
+        matches!(self, Self::Masque(_))
     }
 
     pub fn is_wireguard(&self) -> bool {
@@ -690,6 +1037,7 @@ impl ResolvedClientProxyConfig {
         match self {
             ResolvedClientProxyConfig::SudokuMask(_) => "Sudoku mask",
             ResolvedClientProxyConfig::Direct => "Direct",
+            ResolvedClientProxyConfig::Masque(_) => "MASQUE",
             ResolvedClientProxyConfig::Wireguard(_) => "WireGuard",
             ResolvedClientProxyConfig::Hysteria2(_) => "Hysteria2",
             ResolvedClientProxyConfig::Tuic(_) => "TUIC",

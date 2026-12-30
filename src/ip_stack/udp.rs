@@ -3,6 +3,7 @@ use crate::{
     async_stream::*,
     resources::{Budget, BudgetPermit},
 };
+use etherparse::PacketBuilder;
 use parking_lot::Mutex;
 use std::{
     collections::VecDeque,
@@ -17,6 +18,41 @@ use tokio::io::ReadBuf;
 // Absorb two full WireGuard receive batches without enlarging the writer's burst.
 pub(super) const RX_QUEUE_CAPACITY: usize = 128;
 const TX_QUEUE_CAPACITY: usize = 8;
+
+/// Build a raw IP packet containing UDP data.
+pub(crate) fn build_udp_packet(
+    payload: &[u8],
+    src_addr: SocketAddr,
+    dst_addr: SocketAddr,
+) -> io::Result<PacketBuffer> {
+    let builder = match (src_addr, dst_addr) {
+        (SocketAddr::V4(src), SocketAddr::V4(dst)) => {
+            PacketBuilder::ipv4(
+                src.ip().octets(),
+                dst.ip().octets(),
+                64, // TTL matches the TCP stack for traffic routed beyond a tunnel peer.
+            )
+            .udp(src.port(), dst.port())
+        }
+        (SocketAddr::V6(src), SocketAddr::V6(dst)) => {
+            PacketBuilder::ipv6(src.ip().octets(), dst.ip().octets(), 64)
+                .udp(src.port(), dst.port())
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IP version mismatch between source and destination",
+            ));
+        }
+    };
+    let packet_len = builder.size(payload.len());
+    let mut packet = PacketBuffer::with_capacity(packet_len);
+    packet.resize(packet_len);
+    builder
+        .write(&mut &mut packet[..], payload)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(packet)
+}
 
 pub(crate) struct Datagram {
     pub packet: PacketBuffer,
@@ -133,8 +169,7 @@ impl AsyncWriteMessage for UdpConnection {
             self.drops.udp_tx_budget.fetch_add(1, Ordering::Relaxed);
             return Poll::Ready(Ok(()));
         };
-        let packet =
-            crate::tun::udp_handler::build_udp_packet(data, control.local, control.remote)?;
+        let packet = build_udp_packet(data, control.local, control.remote)?;
         control.outgoing.push_back(Datagram {
             packet: packet.into_payload(true),
             _permit: permit,
@@ -169,7 +204,16 @@ impl AsyncShutdownMessage for UdpConnection {
     }
 }
 impl AsyncPing for UdpConnection {}
-impl AsyncMessageStream for UdpConnection {}
+impl AsyncMessageStream for UdpConnection {
+    fn max_message_size(&self) -> Option<usize> {
+        let overhead = if self.control.lock().local.is_ipv4() {
+            28
+        } else {
+            48
+        };
+        Some(self.mtu.saturating_sub(overhead))
+    }
+}
 
 #[cfg(test)]
 include!("udp_contract.rs");

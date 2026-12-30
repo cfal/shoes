@@ -162,6 +162,7 @@ impl Drop for Session {
 }
 
 impl TunUdpManager {
+    #[cfg(unix)]
     pub(crate) fn destination_counter(&self) -> Arc<Budget> {
         self.destination_slots.clone()
     }

@@ -249,6 +249,10 @@ impl AsyncPing for TrackedMessageStream {
 }
 
 impl AsyncMessageStream for TrackedMessageStream {
+    fn max_message_size(&self) -> Option<usize> {
+        self.inner.max_message_size()
+    }
+
     fn flow(&self) -> Option<&Arc<FlowEntry>> {
         Some(&self.guard.entry)
     }

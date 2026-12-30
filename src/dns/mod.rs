@@ -22,6 +22,7 @@ mod guard;
 mod hickory_resolver;
 mod hosts;
 mod message;
+pub(crate) use message::decode as decode_message;
 mod network;
 mod parsed;
 mod proxy_runtime;

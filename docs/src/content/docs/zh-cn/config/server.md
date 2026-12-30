@@ -5,6 +5,8 @@ description: "shoes 服务端配置参考。"
 
 WireGuard 服务器需要一个带有非零端口的文字 UDP 地址，或者在配置 `peer_client_chain` 时省略绑定位置。它们不支持端口范围、多个绑定地址或 Unix 套接字路径。请参阅[WireGuard](/zh-cn/protocols/wireguard/)。
 
+[MASQUE 服务端](/zh-cn/protocols/masque/#server) 可直接使用 `transport: quic`（HTTP/3），也可在 TCP 监听器的 TLS 目标中配置（HTTP/2）。两种方式都在监听器上设置 `rules`。
+
 这是一个字段示意，而不是一个可运行的监听器：选择一种绑定形式和具体的[服务器协议](/zh-cn/protocols/socks5/)。 `name` 可以选择为监听器提供稳定的仪表板身份。省略`rules`允许直接转发；使用[路由规则](/zh-cn/routing/rules/)来限制目的地或选择上游。可选的`dns`选择监听器的解析器（参见[DNS](/zh-cn/dns/configuration/)和[Fake DNS](/zh-cn/dns/fake/))； `sniff: true` 启用 [TCP 主机名嗅探](/zh-cn/routing/rules/#tcp-hostname-sniffing)。
 
 ```yaml

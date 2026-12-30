@@ -39,6 +39,7 @@ pub struct ValidatedConfigs {
     /// Expanded DNS groups in topological order (bootstrap deps first).
     pub dns_groups: super::DnsGroups,
     pub wireguard_endpoints: Vec<super::types::wireguard::WireguardDeviceConfig>,
+    pub(crate) masque_endpoints: Vec<super::masque_devices::MasqueEndpointConfig>,
     pub(crate) remote_rules: Vec<crate::rule_set::ResolvedRuleSource>,
     pub(crate) rule_cache_dir: Option<std::path::PathBuf>,
 }
@@ -127,7 +128,6 @@ pub(super) fn compile(
         named_pems,
         ..
     } = inputs;
-    #[cfg(unix)]
     let mut client_groups = client_groups;
     let mut validated = ValidatedConfigs {
         ntp,
@@ -142,12 +142,14 @@ pub(super) fn compile(
             private: private_dns,
         },
         wireguard_endpoints: Vec::new(),
+        masque_endpoints: Vec::new(),
         remote_rules,
         rule_cache_dir,
     };
     validate_wireguard_dns(&validated)?;
     #[cfg(unix)]
     super::wireguard_devices::collect_devices(&mut validated, &mut client_groups, &mut catalog)?;
+    super::masque_devices::collect_devices(&mut validated, &mut client_groups, &mut catalog)?;
     super::fake_dns::validate(
         &mut validated,
         catalog.as_ref().map(|catalog| catalog.selection.as_ref()),
@@ -160,6 +162,7 @@ pub(super) fn compile(
             })
         })
         .transpose()?;
+    super::masque_devices::match_catalog_leaves(&mut validated)?;
     Ok(validated)
 }
 
@@ -168,7 +171,9 @@ mod groups;
 pub(crate) use groups::validate_rule_bootstrap;
 pub(super) use groups::*;
 mod dns;
-pub(super) use dns::*;
+#[cfg(unix)]
+pub(super) use dns::chain_uses_wireguard;
+use dns::*;
 mod servers;
 use servers::*;
 mod clients;

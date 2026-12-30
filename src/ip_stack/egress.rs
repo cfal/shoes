@@ -111,6 +111,7 @@ impl OutputReceiver {
     }
 
     /// Resolves once the sender has dropped and closed the queue.
+    #[cfg(any(unix, test))]
     pub async fn closed(&self) {
         loop {
             let notified = self.inner.closed_notify.notified();

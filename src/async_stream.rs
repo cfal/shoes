@@ -226,6 +226,11 @@ pub trait AsyncMessageStream:
     + Unpin
     + Send
 {
+    /// Largest payload known to fit without fragmentation or a silent MTU drop.
+    fn max_message_size(&self) -> Option<usize> {
+        None
+    }
+
     fn flow(&self) -> Option<&std::sync::Arc<crate::control::flows::FlowEntry>> {
         None
     }
@@ -439,6 +444,7 @@ forward_stream_trait! {
 
 forward_stream_trait! {
     AsyncMessageStream {
+        fn max_message_size(&self) -> Option<usize>;
         fn flow(&self) -> Option<&std::sync::Arc<crate::control::flows::FlowEntry>>;
     }
 }

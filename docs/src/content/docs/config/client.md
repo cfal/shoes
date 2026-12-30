@@ -16,7 +16,7 @@ for supported groups and [certificates](/security/certificates/) for identity so
 address: string                # Proxy server address (e.g., "proxy.example.com:1080")
 protocol: ClientProxyConfig
 name: string?                 # Optional named group member
-transport: tcp | quic          # Default: tcp; WireGuard only: udp (default, required)
+transport: tcp | quic | udp    # WireGuard uses udp. MASQUE infers udp for HTTP/3 and tcp for HTTP/2.
 bind_interface: string         # Optional, Linux/Android/Fuchsia/macOS only
 
 tcp_settings:
@@ -36,6 +36,11 @@ quic_settings:
 HTTP/3 DNS upstreams that use a direct client chain. The interface must have a
 route to the destination; Shoes does not create routes. On macOS, it controls
 outgoing traffic only and does not filter received packets.
+
+[MASQUE](/protocols/masque/) supports IP tunnels, per-target TCP and UDP proxies,
+and Cloudflare WARP. Use it first in the chain. Omit `transport`, `tcp_settings`
+and `quic_settings`. The mode in `protocol.network` selects UDP for HTTP/3
+or TCP for HTTP/2.
 
 WireGuard clients use `address` for their peer endpoint and reject TCP/QUIC
 socket settings. See [WireGuard](/protocols/wireguard/) for their protocol fields.

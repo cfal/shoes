@@ -31,6 +31,12 @@ use crate::tcp::tcp_handler::TcpClientSetupResult;
 
 pub(crate) mod composition;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UdpReplySource {
+    Any,
+    TargetOnly,
+}
+
 /// Entry in the initial hop (hop 0) pool.
 ///
 /// Each entry pairs socket creation with optional protocol setup,
@@ -40,6 +46,7 @@ pub enum InitialHopEntry {
     /// Connects directly to the next hop's proxy or final destination.
     Direct(Arc<dyn SocketConnector>),
     Wireguard(Arc<dyn SocketConnector>),
+    Masque(Arc<dyn SocketConnector>),
 
     /// Proxy connection - socket + protocol setup paired together.
     /// Socket connects to proxy_location, then protocol wraps the stream.
@@ -53,6 +60,7 @@ impl std::fmt::Debug for InitialHopEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             InitialHopEntry::Direct(socket) => f.debug_tuple("Direct").field(socket).finish(),
+            InitialHopEntry::Masque(socket) => f.debug_tuple("Masque").field(socket).finish(),
             InitialHopEntry::Wireguard(socket) => f.debug_tuple("Wireguard").field(socket).finish(),
             InitialHopEntry::Proxy { socket, proxy } => f
                 .debug_struct("Proxy")
@@ -66,7 +74,10 @@ impl std::fmt::Debug for InitialHopEntry {
 impl InitialHopEntry {
     fn socket(&self) -> &Arc<dyn SocketConnector> {
         match self {
-            Self::Direct(socket) | Self::Wireguard(socket) | Self::Proxy { socket, .. } => socket,
+            Self::Direct(socket)
+            | Self::Masque(socket)
+            | Self::Wireguard(socket)
+            | Self::Proxy { socket, .. } => socket,
         }
     }
 
@@ -74,6 +85,7 @@ impl InitialHopEntry {
     pub fn supports_udp(&self) -> bool {
         match self {
             InitialHopEntry::Direct(_) | InitialHopEntry::Wireguard(_) => true,
+            InitialHopEntry::Masque(socket) => socket.supports_udp(),
             InitialHopEntry::Proxy { proxy, .. } => proxy.supports_udp(),
         }
     }
@@ -209,7 +221,6 @@ impl ClientProxyChain {
         }
     }
 
-    #[cfg(any(unix, test))]
     pub(crate) fn record_carrier_demand(&self) {
         if crate::control::url_test::is_background() {
             return;
@@ -218,7 +229,9 @@ impl ClientProxyChain {
             ChainPlan::Composed(composition) => composition.record_demand(),
             ChainPlan::Fixed(path) => {
                 path.touch_automatic(false);
-                if let InitialHopEntry::Wireguard(socket) = path.initial.as_ref() {
+                if let InitialHopEntry::Wireguard(socket) | InitialHopEntry::Masque(socket) =
+                    path.initial.as_ref()
+                {
                     socket.record_demand();
                 }
             }
@@ -326,13 +339,15 @@ impl ClientProxyChain {
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        self.connect_udp_observed(resolver, target, None).await
+        self.connect_udp_observed(resolver, target, UdpReplySource::Any, None)
+            .await
     }
 
     async fn connect_udp_observed(
         &self,
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
+        reply_source: UdpReplySource,
         names: Option<&mut Vec<String>>,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
         let path = self.select(true)?;
@@ -340,13 +355,13 @@ impl ClientProxyChain {
             *names = path.route_names();
         }
         let target = path.final_target(target, resolver).await?;
-        path.with_route_activity(path.connect_udp(resolver, target))
+        path.with_route_activity(path.connect_udp(resolver, target, reply_source))
             .await
     }
 }
 
 /// Replaces a private hostname with its address, so that a proxy never receives the name.
-async fn local_target(
+pub(crate) async fn local_target(
     mut target: ResolvedLocation,
     resolver: &Arc<dyn Resolver>,
 ) -> std::io::Result<ResolvedLocation> {
@@ -479,7 +494,9 @@ impl SelectedPath {
         );
         let first_target = hops.next().unwrap_or_else(|| target.clone());
         let mut result = match self.initial.as_ref() {
-            InitialHopEntry::Direct(socket) | InitialHopEntry::Wireguard(socket) => {
+            InitialHopEntry::Direct(socket)
+            | InitialHopEntry::Masque(socket)
+            | InitialHopEntry::Wireguard(socket) => {
                 debug!(
                     "Initial hop: {:?} -> {}",
                     self.initial,
@@ -527,6 +544,7 @@ impl SelectedPath {
         &self,
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
+        reply_source: UdpReplySource,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
         if self.needs_carrier_dialer() {
             let route = self.selected_route(resolver);
@@ -553,7 +571,12 @@ impl SelectedPath {
                 target.location()
             );
             return match self.initial.as_ref() {
-                InitialHopEntry::Direct(socket) | InitialHopEntry::Wireguard(socket) => {
+                InitialHopEntry::Direct(socket) if reply_source == UdpReplySource::TargetOnly => {
+                    socket.connect_udp_target_only(resolver, target).await
+                }
+                InitialHopEntry::Direct(socket)
+                | InitialHopEntry::Masque(socket)
+                | InitialHopEntry::Wireguard(socket) => {
                     debug!("Chain UDP: {:?}", self.initial);
                     socket.connect_udp_bidirectional(resolver, target).await
                 }
@@ -577,7 +600,9 @@ impl SelectedPath {
         let mut hops = self.linear_hops(resolver).await?;
         let first_target = hops.next().expect("a chain with later proxies");
         let mut stream = match self.initial.as_ref() {
-            InitialHopEntry::Direct(socket) | InitialHopEntry::Wireguard(socket) => {
+            InitialHopEntry::Direct(socket)
+            | InitialHopEntry::Masque(socket)
+            | InitialHopEntry::Wireguard(socket) => {
                 debug!("Chain UDP: Direct -> {} (TCP)", first_target.location());
                 socket.connect(resolver, &first_target).await?
             }
@@ -849,6 +874,7 @@ impl ClientChainGroup {
         &self,
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
+        reply_source: UdpReplySource,
         info: FlowInfo,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
         if self.udp_chain_indices.is_empty() {
@@ -862,7 +888,9 @@ impl ClientChainGroup {
         let chain_idx = self.udp_chain_indices[idx % self.udp_chain_indices.len()];
         let chain = &self.chains[chain_idx];
         let Some((description, context)) = self.tracking() else {
-            return chain.connect_udp_bidirectional(resolver, target).await;
+            return chain
+                .connect_udp_observed(resolver, target, reply_source, None)
+                .await;
         };
         if let Some(notes) = &info.notes {
             notes.event(Phase::Dial, format_args!("begin outbound setup"));
@@ -870,7 +898,7 @@ impl ClientChainGroup {
         let resolver = connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Dial);
         let mut path = Vec::new();
         let stream = chain
-            .connect_udp_observed(&resolver, target.clone(), Some(&mut path))
+            .connect_udp_observed(&resolver, target.clone(), reply_source, Some(&mut path))
             .await?;
         if let Some(notes) = &info.notes {
             notes.event(Phase::Setup, format_args!("outbound ready"));

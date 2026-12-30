@@ -81,6 +81,11 @@ pub(super) fn resolve_server_config(
         &server_config.protocol,
         &server_config.transport,
     )?;
+    if matches!(server_config.protocol, ServerProxyConfig::Masque(_))
+        && let Some(quic) = &mut server_config.quic_settings
+    {
+        masque_alpn(&mut quic.alpn_protocols, "h3")?;
+    }
     if matches!(server_config.protocol, ServerProxyConfig::Xhttp(_))
         && server_config.transport == Transport::Quic
         && server_config.quic_settings.as_ref().is_some_and(|quic| {
@@ -305,6 +310,15 @@ fn validate_server_proxy_scalars(
                 format!("{server_proxy_config} requires a top-level QUIC listener"),
             ));
         }
+        ServerProxyConfig::Masque(config) => {
+            if context == ServerProtocolContext::Stream {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "MASQUE requires QUIC or a TLS or Reality target",
+                ));
+            }
+            crate::masque_server::validate(config)?;
+        }
         ServerProxyConfig::Xhttp(config) => {
             config.validate()?;
         }
@@ -348,6 +362,7 @@ pub(super) fn resolve_server_proxy_config(
 ) -> std::io::Result<ResolvedServerProxyConfig> {
     validate_server_proxy_scalars(&mut source, context)?;
     Ok(match source {
+        ServerProxyConfig::Masque(config) => ResolvedServerProxyConfig::Masque(config),
         ServerProxyConfig::Wireguard(_) => {
             unreachable!("nested WireGuard rejected by structure validation")
         }
@@ -711,6 +726,21 @@ pub(super) fn resolve_server_proxy_config(
     })
 }
 
+fn masque_alpn(
+    protocols: &mut crate::option_util::NoneOrSome<String>,
+    required: &str,
+) -> std::io::Result<()> {
+    if protocols.is_unspecified() {
+        *protocols = crate::option_util::NoneOrSome::One(required.to_owned());
+    } else if !protocols.iter().map(String::as_str).eq([required]) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("MASQUE ALPN must be {required}"),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn resolve_tls_server(
     mut config: TlsServerConfig,
     scope: Scope<'_>,
@@ -725,6 +755,9 @@ pub(super) fn resolve_tls_server(
         config.certificate_binding.as_ref(),
     )?;
     normalize_fingerprints(&mut config.client_fingerprints, "Client")?;
+    if matches!(config.protocol, ServerProxyConfig::Masque(_)) {
+        masque_alpn(&mut config.alpn_protocols, "h2")?;
+    }
     let protocol = resolve_server_proxy_config(config.protocol, scope, ServerProtocolContext::Tls)?;
     let override_rules = resolve_rules(config.override_rules, scope)?;
     Ok(ResolvedTlsServerConfig {

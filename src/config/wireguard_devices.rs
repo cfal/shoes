@@ -40,9 +40,7 @@ impl ClientRegistry {
         settings.control = None;
         let mut selection_paths = Vec::new();
         visit_client(&mut settings, &mut |carrier| {
-            if let ResolvedClientProxyConfig::Wireguard(config) = &mut carrier.protocol
-                && let Some(chain) = &mut config.peer_client_chain
-            {
+            if let Some(chain) = carrier.protocol.peer_chain_mut() {
                 normalize_round_robin_names(chain);
             }
             selection_paths.push(

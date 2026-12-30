@@ -1,0 +1,42 @@
+# VPS. Replace the hostname, certificate paths and BOTH tokens before use.
+# Restrict destinations with rules appropriate for your network.
+- address: "0.0.0.0:443"
+  transport: quic
+  quic_settings:
+    cert: cert.pem
+    key: key.pem
+    alpn_protocols: [h3]
+  protocol:
+    type: masque
+    users:
+      - name: laptop
+        bearer_token: replace-with-a-random-secret
+    connect_udp: true
+    connect_tcp: true
+    connect_ip: true
+    ip_pool: ["10.77.0.0/24"]
+    routes: ["0.0.0.0/0"]
+    mtu: 1280
+  rules:
+    - conditions: {any_destination: true}
+      client_chain: direct
+
+- address: "0.0.0.0:443"
+  transport: tcp
+  protocol:
+    type: tls
+    tls_targets:
+      proxy.example.com:
+        cert: cert.pem
+        key: key.pem
+        alpn_protocols: [h2]
+        protocol:
+          type: masque
+          users:
+            - name: laptop
+              bearer_token: replace-with-a-random-secret
+          connect_udp: true
+          connect_tcp: true
+  rules:
+    - conditions: {any_destination: true}
+      client_chain: direct

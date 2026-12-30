@@ -172,7 +172,6 @@ where
     task
 }
 
-#[cfg(any(unix, test))]
 pub(crate) fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
     let context = NetworkTasks::current();
     async move {

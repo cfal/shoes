@@ -1,8 +1,8 @@
 use std::io;
 
 use super::{
-    ClientChain, ClientChainHop, ClientConfig, ClientProxyConfig, Config, ConfigSelection,
-    RuleActionConfig, RuleConfig, ServerProxyConfig, ShadowTlsServerHandshakeConfig,
+    ClientChain, ClientChainHop, ClientConfig, Config, ConfigSelection, RuleActionConfig,
+    RuleConfig, ServerProxyConfig, ShadowTlsServerHandshakeConfig,
 };
 use crate::option_util::NoneOrSome;
 
@@ -41,9 +41,7 @@ pub(crate) fn visit_source_client(
     client: &mut ClientConfig,
     visitor: &mut Visitor<'_>,
 ) -> io::Result<()> {
-    if let ClientProxyConfig::Wireguard(config) = &mut client.protocol
-        && let Some(chain) = &mut config.peer_client_chain
-    {
+    if let Some(chain) = client.protocol.peer_chain_mut() {
         visit_chain(chain, visitor)?;
     }
     visitor(client)
