@@ -165,7 +165,7 @@ MPL and Cloudflare license hashes. Retain both bundled texts.
 
 ### Hickory
 
-The [Shoes fork](https://github.com/cfal/hickory-dns/commit/39506150e467a4cb3bead716e9be15c050851603)
+The [Shoes fork](https://github.com/cfal/hickory-dns/commit/690ea9e2b906dd6d70613942d67b2a688acd7662)
 on `shoes/main-20261230` applies the Shoes changes to upstream
 [`6cd05bbc`](https://github.com/hickory-dns/hickory-dns/commit/6cd05bbc600cee7bd98ea94a08c02ee84f1e4b66).
 This is a prerelease, 0.27.0-alpha.1. Start future refreshes from the pin.
@@ -173,7 +173,7 @@ The fork's default branch lacks the complete patch series. The earlier
 [0.26.4 branch](https://github.com/cfal/hickory-dns/commit/6641a994d32bc37938070eb32af5bfd5b27c6e2f)
 remains available separately.
 
-The [tendns port](https://github.com/cfal/tendns/commit/79f1256b4d9ded15f8c6f0a23bc97b541242982a)
+The [tendns port](https://github.com/cfal/tendns/commit/7b35c9195b13c432f83fe3c57f1ffc377db75fea)
 on `shoes/hickory-main-20261230` still declares version 0.2.0. The crates.io
 release depends on Hickory 0.26. Its message and record types cannot cross
 the 0.27 API boundary. Update the Git revision in tendns first, test the CLI
@@ -204,9 +204,12 @@ The fork retains the following changes over upstream.
   also enables it for HTTP/2.
 - `ResolverBuilder::with_cache` preserves a pool's cached answers across
   connection replacement. The supplied cache determines capacity and TTLs.
-- DoH setup and background drivers retire with their connection. HTTP/2
-  status errors and stream-local resets remain terminal for that lookup.
-  They leave the connection reusable and keep error bodies out of diagnostics.
+- DNS-over-TLS uses the configured connect timeout for the handshake.
+  Shoes verifies the server name without sending SNI for this transport.
+- HTTP/2 and HTTP/3 drivers retire with the provider or on a request
+  timeout. HTTP errors and stream cancellations end that lookup, keep
+  the connection reusable and keep error bodies out of diagnostics.
+- DNS-over-QUIC also applies the request timeout to the complete response.
 - [H3 and h3-quinn](#h3) stay aligned with Shoes. H3 body failures retain
   their type. A remote whole-connection `ApplicationClose` allows failover,
   while a stream-level `H3_REQUEST_CANCELLED` does not count as a closed

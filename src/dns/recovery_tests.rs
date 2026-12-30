@@ -137,7 +137,9 @@ impl DohFixture {
                                 replies.spawn(async move {
                                     let mut body = request.into_body();
                                     let mut bytes = Vec::new();
-                                    while let Some(Ok(data)) = body.data().await {
+                                    while let Some(chunk) = body.data().await {
+                                        // A canceled stream can end before its DNS message is complete.
+                                        let Ok(data) = chunk else { return };
                                         bytes.extend_from_slice(&data);
                                         body.flow_control().release_capacity(data.len()).unwrap();
                                     }
@@ -487,6 +489,21 @@ async fn doh_pooled_lookup_fails_over_on_dns_errors_but_keeps_http_and_stream_er
 }
 
 #[tokio::test]
+async fn doh_lookup_timeout_closes_the_socket_while_the_pool_is_idle() {
+    let fixture = DohFixture::start().await;
+    let resolver = fixture.resolver_with_attempts(0);
+    let location = NetLocation::from_str("stalled.example.:80", None).unwrap();
+    fixture.stall.store(true, Ordering::SeqCst);
+    let error = resolver.resolve_location(&location).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error:?}");
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+    fixture.wait_closed().await;
+    fixture.stall.store(false, Ordering::SeqCst);
+    resolver.resolve_location(&location).await.unwrap();
+    assert_eq!(fixture.connections.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn doh_lookup_retirement_reaches_the_driver_after_goaway() {
     let fixture = DohFixture::start().await;
     let resolver = Arc::new(fixture.resolver());
@@ -798,7 +815,7 @@ async fn doh_lookup_and_deadline_exchange_recover_after_repeated_stalls() {
 #[tokio::test]
 async fn doh_caller_deadline_and_cancellation_preserve_healthy_shared_connection() {
     tokio::time::timeout(HANG_LIMIT, async {
-        let fixture = DohFixture::start().await;
+        let fixture = DohFixture::start_for_recovery().await;
         let resolver = fixture.refreshing().await;
         resolver.exchange(query(0)).await.unwrap();
         fixture.reply.store(Reply::Slow as u8, Ordering::SeqCst);
@@ -812,8 +829,12 @@ async fn doh_caller_deadline_and_cancellation_preserve_healthy_shared_connection
         drop(abandoned);
         let (healthy, short) = tokio::join!(healthy, short);
         healthy.unwrap();
-        assert_eq!(short.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        let error = short.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(crate::resolver::dns_caller_deadline(&error), "{error:?}");
+        fixture.reply.store(Reply::Answer as u8, Ordering::SeqCst);
         resolver.exchange(query(4)).await.unwrap();
+        assert_eq!(fixture.builds.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.connections.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.live.load(Ordering::SeqCst), 1);
     })

@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Switched to the [Shoes Hickory 0.27.0-alpha.1 fork](https://github.com/cfal/hickory-dns/commit/39506150e467a4cb3bead716e9be15c050851603) and a [matching tendns revision](https://github.com/cfal/tendns/commit/79f1256b4d9ded15f8c6f0a23bc97b541242982a). The DNS changes bound allocations when parsing questions, keep UDP clients listening after malformed replies and remove EDNS options from cached responses. HTTP/2 and HTTP/3 DNS requests still use POST.
+- Switched to the [Shoes Hickory 0.27.0-alpha.1 fork](https://github.com/cfal/hickory-dns/commit/690ea9e2b906dd6d70613942d67b2a688acd7662) and a [matching tendns revision](https://github.com/cfal/tendns/commit/7b35c9195b13c432f83fe3c57f1ffc377db75fea). The DNS changes bound allocations when parsing questions, keep UDP clients listening after malformed replies and remove EDNS options from cached responses. HTTP/2 and HTTP/3 DNS requests still use POST.
 - Pooled hostname lookups can try another configured server after DNS errors such as SERVFAIL or REFUSED within the original deadline. Raw DNS forwarding still passes these replies through.
 - Fixed a duplicate TCP query after a truncated UDP response when both transports were listed separately for the same endpoint. This could delay the partial reply until the overall deadline. No configuration changes are required.
 

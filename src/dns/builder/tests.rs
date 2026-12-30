@@ -3,6 +3,21 @@ use crate::config::ExpandedDnsSpec;
 use crate::dns::parsed::IpStrategy;
 use shoes_test_support::HANG_LIMIT;
 
+#[test]
+fn dot_keeps_the_certificate_name_without_sending_sni() {
+    let server = ParsedDnsServer::Tls {
+        addr: "192.0.2.1:8853".parse().unwrap(),
+        server_name: "dns.example.org".into(),
+    };
+    let (_, config) = server_to_ns_config(&server).unwrap();
+    assert_eq!(config.port, 8853);
+    assert!(matches!(
+        config.protocol,
+        hickory_resolver::net::ProtocolConfig::Tls { server_name, disable_sni: true }
+            if &*server_name == "dns.example.org"
+    ));
+}
+
 async fn test_registry(
     groups: DnsGroups,
     limits: GlobalLimits,

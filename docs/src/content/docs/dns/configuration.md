@@ -108,6 +108,10 @@ the running caches intact. If the wall clock advances more than a second
 beyond the monotonic clock, as can happen during sleep, the next hostname
 lookup clears that cache.
 
+For `tls://`, Shoes verifies the certificate against the configured server
+name and omits SNI from the TLS handshake. `connect_timeout_secs` applies
+to TCP setup and the TLS handshake.
+
 DoH over HTTP/2 and HTTP/3 always uses POST. Even short DNS messages
 stay in the request body and out of the URL.
 

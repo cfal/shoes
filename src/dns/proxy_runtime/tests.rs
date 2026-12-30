@@ -399,16 +399,24 @@ async fn quic_binder_reserves_shared_memory_until_last_socket_drop() {
 
 #[tokio::test]
 async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
+    if run_quic_test_in_child("h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown") {
+        return;
+    }
+    for stall in [false, true] {
+        tokio::time::timeout(HANG_LIMIT, check_h3_connection(stall))
+            .await
+            .unwrap();
+    }
+}
+
+async fn check_h3_connection(stall: bool) {
     use bytes::Buf;
     use hickory_resolver::config::{NameServerConfig, ResolverConfig};
-    use hickory_resolver::net::h3::h3_server::{H3Connection, H3Server};
+    use hickory_resolver::net::h3::h3_server::H3Server;
     use hickory_resolver::net::{ConnectionConfig, ProtocolConfig};
     use hickory_resolver::proto::op::{Message, MessageType};
     use hickory_resolver::proto::rr::{RData, Record, rdata::A};
 
-    if run_quic_test_in_child("h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown") {
-        return;
-    }
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
@@ -454,42 +462,71 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
     let tls = shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let resolver = hickory_resolver::Resolver::builder_with_config(config, provider)
-        .with_network(crate::dns::HickoryResolverOptions::default().network_config())
+    let options = crate::dns::HickoryResolverOptions {
+        request_timeout: Some(Duration::from_secs(1)),
+        ..Default::default()
+    };
+    let mut builder = hickory_resolver::Resolver::builder_with_config(config, provider.clone());
+    builder.options_mut().attempts = if stall { 0 } else { 2 };
+    let resolver = builder
+        .with_network(options.network_config())
         .with_tls_config(tls)
         .build()
         .unwrap();
     let answer = RData::A(A::new(192, 0, 2, 42));
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let serve = async {
         let incoming = server.accept().await.unwrap();
-        let mut connection = H3Connection::new(incoming.accept().unwrap()).await.unwrap();
-        let (request, mut stream) = connection
-            .accept()
-            .await
-            .unwrap()
-            .unwrap()
-            .resolve_request()
-            .await
-            .unwrap();
-        assert_eq!(request.method(), "POST");
-        assert_eq!(request.uri().path(), "/dns-query");
-        let respond = async {
+        let quic = incoming.accept().unwrap().await.unwrap();
+        let mut connection =
+            h3::server::Connection::<_, bytes::Bytes>::new(h3_quinn::Connection::new(quic.clone()))
+                .await
+                .unwrap();
+        let closed = async {
+            let reason = quic.closed().await;
+            assert!(
+                matches!(&reason, quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code.into_inner() == h3::error::Code::H3_NO_ERROR.value()),
+                "{reason:?}"
+            );
+        };
+        let expected: &[&str] = if stall {
+            &["memory.test.", "stall.test."]
+        } else {
+            &["status.test.", "cancel.test.", "memory.test."]
+        };
+        for expected_name in expected {
+            let request = connection.accept().await.unwrap().unwrap();
+            let (request, mut stream) = request.resolve_request().await.unwrap();
+            assert_eq!(request.method(), "POST");
+            assert_eq!(request.uri().path(), "/dns-query");
             let mut body = Vec::new();
             while let Some(mut data) = stream.recv_data().await.unwrap() {
                 body.extend_from_slice(&data.copy_to_bytes(data.remaining()));
             }
             let mut response = Message::from_vec(&body).unwrap();
-            response.metadata.message_type = MessageType::Response;
-            response.add_answer(Record::from_rdata(
-                response.queries[0].name.clone(),
-                60,
-                answer.clone(),
-            ));
-            let body = response.to_vec().unwrap();
+            let name = &response.queries[0].name;
+            assert_eq!(name.to_string(), *expected_name);
+            let (status, body) = match *expected_name {
+                "stall.test." => {
+                    closed.await;
+                    return;
+                }
+                "cancel.test." => {
+                    stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                    continue;
+                }
+                "status.test." => (503, b"private upstream diagnostics".to_vec()),
+                "memory.test." => {
+                    response.metadata.message_type = MessageType::Response;
+                    response.add_answer(Record::from_rdata(name.clone(), 60, answer.clone()));
+                    (200, response.to_vec().unwrap())
+                }
+                _ => panic!("unexpected H3 query {name}"),
+            };
             stream
                 .send_response(
                     http::Response::builder()
+                        .status(status)
                         .header("content-type", "application/dns-message")
                         .header("content-length", body.len())
                         .body(())
@@ -499,26 +536,36 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
                 .unwrap();
             stream.send_data(body.into()).await.unwrap();
             stream.finish().await.unwrap();
-            done_rx.await.unwrap();
-        };
-        tokio::select! {
-            _ = respond => {},
-            _ = connection.accept() => panic!("unexpected extra H3 request or closure"),
         }
+        closed.await;
     };
     let lookup = async {
+        if !stall {
+            let status = resolver.ipv4_lookup("status.test.").await.unwrap_err();
+            assert!(status.is_terminal_doh_error(), "{status:?}");
+            assert!(status.to_string().contains("503"));
+            assert!(!format!("{status:?}").contains("private upstream diagnostics"));
+            let cancelled = resolver.ipv4_lookup("cancel.test.").await.unwrap_err();
+            assert!(cancelled.is_terminal_doh_error(), "{cancelled:?}");
+        }
         let result = resolver.ipv4_lookup("memory.test.").await.unwrap();
         assert_eq!(result.answers()[0].data, answer);
         assert_eq!(
             crate::resources::snapshot().quic_buffer_bytes.active,
             16 << 20
         );
-        done_tx.send(()).unwrap();
+        if stall {
+            let error = resolver.ipv4_lookup("stall.test.").await.unwrap_err();
+            assert!(
+                matches!(error, hickory_resolver::net::NetError::Timeout),
+                "{error:?}"
+            );
+        } else {
+            provider.retire();
+        }
     };
-    tokio::time::timeout(HANG_LIMIT, async { tokio::join!(serve, lookup) })
-        .await
-        .unwrap();
-    drop((resolver, server));
+    tokio::join!(serve, lookup);
+    // A cached resolver must not keep a retired socket's memory lease.
     tokio::time::timeout(HANG_LIMIT, async {
         while crate::resources::snapshot().quic_buffer_bytes.active != 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -526,6 +573,7 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
     })
     .await
     .unwrap();
+    drop(resolver);
 }
 
 #[tokio::test]

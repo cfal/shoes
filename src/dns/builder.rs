@@ -639,7 +639,11 @@ pub(super) fn server_to_ns_config(
             Some((addr.ip(), cc))
         }
         ParsedDnsServer::Tls { addr, server_name } => {
-            let mut cc = ConnectionConfig::tls(server_name.clone());
+            // Preserve DoT certificate verification without sending SNI.
+            let mut cc = ConnectionConfig::new(ProtocolConfig::Tls {
+                server_name: server_name.clone(),
+                disable_sni: true,
+            });
             cc.port = addr.port();
             Some((addr.ip(), cc))
         }

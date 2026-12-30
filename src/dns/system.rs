@@ -94,12 +94,10 @@ impl SystemResolver {
                     .as_ref()
                     .is_none_or(|value| value.loaded.elapsed() >= Duration::from_secs(30))
                 {
-                    let (mut config, options, mut network) = tokio::task::spawn_blocking(discover)
+                    let (mut config, options, network) = tokio::task::spawn_blocking(discover)
                         .await
                         .map_err(io::Error::other)??;
                     filter_endpoints(&mut config, &forbidden)?;
-                    network.timeout = network.timeout.min(timeout);
-                    network.doh_post_only = true;
                     let chain = Arc::new(
                         crate::tcp_factory::chain_builder::build_direct_chain_group(lookup.clone()),
                     );
@@ -110,7 +108,7 @@ impl SystemResolver {
                             config.name_servers,
                             provider,
                             options,
-                            network,
+                            system_network_config(network, timeout),
                         )),
                     });
                 }
@@ -195,6 +193,14 @@ fn check_native_endpoints(
         }
     }
     Ok(())
+}
+
+fn system_network_config(mut network: NetworkConfig, timeout: Duration) -> NetworkConfig {
+    network.timeout = network.timeout.min(timeout);
+    // System DNS uses the same budget for TCP setup and queries.
+    network.connect_timeout = network.timeout;
+    network.doh_post_only = true;
+    network
 }
 
 fn filter_endpoints(config: &mut ResolverConfig, forbidden: &[IpNetwork]) -> io::Result<()> {
@@ -455,6 +461,18 @@ mod tests {
         assert!(system.snapshot.lock().await.is_none());
     }
 
+    #[test]
+    fn system_tcp_setup_respects_both_timeout_limits() {
+        for (discovered, configured) in [(5, 10), (10, 3)] {
+            let mut network = NetworkConfig::default();
+            network.timeout = Duration::from_secs(discovered);
+            let network = system_network_config(network, Duration::from_secs(configured));
+            let expected = Duration::from_secs(discovered.min(configured));
+            assert_eq!(network.timeout, expected);
+            assert_eq!(network.connect_timeout, expected);
+        }
+    }
+
     #[tokio::test]
     async fn refused_endpoint_discards_the_cached_system_snapshot() {
         use hickory_resolver::proto::{
@@ -482,7 +500,7 @@ mod tests {
                 vec![NameServerConfig::new(address.ip(), true, vec![connection])],
                 provider,
                 ResolverOpts::default(),
-                NetworkConfig::default(),
+                system_network_config(NetworkConfig::default(), timeout),
             )),
         });
         let mut query = Message::query();

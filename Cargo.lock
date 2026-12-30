@@ -1050,7 +1050,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 [[package]]
 name = "hickory-net"
 version = "0.27.0-alpha.1"
-source = "git+https://github.com/cfal/hickory-dns?rev=39506150e467a4cb3bead716e9be15c050851603#39506150e467a4cb3bead716e9be15c050851603"
+source = "git+https://github.com/cfal/hickory-dns?rev=690ea9e2b906dd6d70613942d67b2a688acd7662#690ea9e2b906dd6d70613942d67b2a688acd7662"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1080,7 +1080,7 @@ dependencies = [
 [[package]]
 name = "hickory-proto"
 version = "0.27.0-alpha.1"
-source = "git+https://github.com/cfal/hickory-dns?rev=39506150e467a4cb3bead716e9be15c050851603#39506150e467a4cb3bead716e9be15c050851603"
+source = "git+https://github.com/cfal/hickory-dns?rev=690ea9e2b906dd6d70613942d67b2a688acd7662#690ea9e2b906dd6d70613942d67b2a688acd7662"
 dependencies = [
  "data-encoding",
  "data-encoding-macro",
@@ -1096,7 +1096,7 @@ dependencies = [
 [[package]]
 name = "hickory-resolver"
 version = "0.27.0-alpha.1"
-source = "git+https://github.com/cfal/hickory-dns?rev=39506150e467a4cb3bead716e9be15c050851603#39506150e467a4cb3bead716e9be15c050851603"
+source = "git+https://github.com/cfal/hickory-dns?rev=690ea9e2b906dd6d70613942d67b2a688acd7662#690ea9e2b906dd6d70613942d67b2a688acd7662"
 dependencies = [
  "cfg-if",
  "futures-util",
@@ -3112,7 +3112,7 @@ dependencies = [
 [[package]]
 name = "tendns"
 version = "0.2.0"
-source = "git+https://github.com/cfal/tendns?rev=79f1256b4d9ded15f8c6f0a23bc97b541242982a#79f1256b4d9ded15f8c6f0a23bc97b541242982a"
+source = "git+https://github.com/cfal/tendns?rev=7b35c9195b13c432f83fe3c57f1ffc377db75fea#7b35c9195b13c432f83fe3c57f1ffc377db75fea"
 dependencies = [
  "anyhow",
  "async-trait",
