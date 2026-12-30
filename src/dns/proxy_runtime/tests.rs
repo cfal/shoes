@@ -97,17 +97,25 @@ async fn downstream_dns_proxy_names_remain_remote_for_forwarding() {
     fixture.await.unwrap();
 }
 
-#[derive(Debug)]
-struct PendingSocketConnector;
+#[derive(Debug, Default)]
+struct TestSocketConnector {
+    delay: Duration,
+    stream: parking_lot::Mutex<Option<tokio::io::DuplexStream>>,
+}
 
 #[async_trait]
-impl SocketConnector for PendingSocketConnector {
+impl SocketConnector for TestSocketConnector {
     async fn connect(
         &self,
         _resolver: &Arc<dyn Resolver>,
         _address: &crate::address::ResolvedLocation,
     ) -> io::Result<Box<dyn AsyncStream>> {
-        std::future::pending().await
+        let stream = self.stream.lock().take();
+        let Some(stream) = stream else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep(self.delay).await;
+        Ok(Box::new(stream))
     }
 
     async fn connect_udp_bidirectional(
@@ -123,11 +131,11 @@ impl SocketConnector for PendingSocketConnector {
     }
 }
 
-fn build_pending_chain_group() -> ClientChainGroup {
-    ClientChainGroup::new(vec![ClientProxyChain::new(
-        vec![InitialHopEntry::Direct(Arc::new(PendingSocketConnector))],
+fn test_chain_group(connector: TestSocketConnector) -> Arc<ClientChainGroup> {
+    Arc::new(ClientChainGroup::new(vec![ClientProxyChain::new(
+        vec![InitialHopEntry::Direct(Arc::new(connector))],
         vec![],
-    )])
+    )]))
 }
 
 #[test]
@@ -667,10 +675,48 @@ async fn check_h3_connection(stall: bool) {
     drop(resolver);
 }
 
+#[tokio::test(start_paused = true)]
+async fn dot_tcp_setup_and_handshake_share_one_deadline() {
+    use hickory_resolver::net::{ConnectionConfig, ConnectionProvider, NetError, NetworkContext};
+    use tokio::io::AsyncReadExt;
+
+    let budget = Duration::from_secs(5);
+    for delay in [Duration::from_secs(3), budget] {
+        let (client, mut peer) = tokio::io::duplex(8192);
+        let chain = test_chain_group(TestSocketConnector {
+            delay,
+            stream: parking_lot::Mutex::new(Some(client)),
+        });
+        let provider =
+            ProxyRuntimeProvider::with_bootstrap(chain, Arc::new(NativeResolver::new()), budget);
+        let options = crate::dns::HickoryResolverOptions {
+            connect_timeout: budget,
+            ..Default::default()
+        };
+        let context = NetworkContext::with_tls(
+            options.network_config(),
+            crate::rustls_config_util::create_dns_client_config(),
+        );
+        let config = ConnectionConfig::tls("dns.example".into());
+        let start = tokio::time::Instant::now();
+        let result = provider
+            .connect("192.0.2.1".parse().unwrap(), &config, &context)
+            .unwrap()
+            .await;
+        assert!(matches!(result, Err(NetError::Timeout)));
+        assert_eq!(start.elapsed(), budget);
+
+        // If TCP consumed the entire budget, TLS must not send a ClientHello.
+        let mut hello = Vec::new();
+        peer.read_to_end(&mut hello).await.unwrap();
+        assert_eq!(hello.is_empty(), delay == budget);
+    }
+}
+
 #[tokio::test]
 async fn test_connect_tcp_respects_timeout() {
     let resolver = Arc::new(NativeResolver::new());
-    let chain_group = Arc::new(build_pending_chain_group());
+    let chain_group = test_chain_group(TestSocketConnector::default());
     let provider =
         ProxyRuntimeProvider::with_bootstrap(chain_group, resolver, TEST_CONNECT_TIMEOUT);
 
@@ -703,7 +749,7 @@ async fn test_connect_tcp_respects_timeout() {
 #[tokio::test]
 async fn test_connect_tcp_caps_passed_timeout_by_configured_connect_timeout() {
     let resolver = Arc::new(NativeResolver::new());
-    let chain_group = Arc::new(build_pending_chain_group());
+    let chain_group = test_chain_group(TestSocketConnector::default());
     let provider =
         ProxyRuntimeProvider::with_bootstrap(chain_group, resolver, Duration::from_millis(100));
 
@@ -730,7 +776,7 @@ async fn test_connect_tcp_caps_passed_timeout_by_configured_connect_timeout() {
 #[tokio::test]
 async fn test_connect_tcp_uses_configured_timeout_when_none() {
     let resolver = Arc::new(NativeResolver::new());
-    let chain_group = Arc::new(build_pending_chain_group());
+    let chain_group = test_chain_group(TestSocketConnector::default());
     let provider =
         ProxyRuntimeProvider::with_bootstrap(chain_group, resolver, TEST_CONNECT_TIMEOUT);
 
