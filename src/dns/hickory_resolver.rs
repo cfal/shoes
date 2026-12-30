@@ -9,7 +9,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use hickory_resolver::Resolver;
-use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig};
+use hickory_resolver::config::{NameServerConfig, ResolverConfig};
+use hickory_resolver::net::{ConnectionConfig, NetworkConfig};
 
 use crate::address::NetLocation;
 use crate::client_proxy_chain::ClientChainGroup;
@@ -23,7 +24,7 @@ pub struct HickoryResolverOptions {
     pub quic_memory_bytes: usize,
     pub quic_socket_buffer: usize,
     pub ip_strategy: IpStrategy,
-    /// Per-request timeout passed to hickory's ResolverOpts.timeout.
+    /// Per-request timeout passed to hickory's NetworkConfig.timeout.
     /// None means use hickory's default.
     pub request_timeout: Option<Duration>,
     /// Timeout for establishing TCP/TLS connections to DNS upstreams.
@@ -32,6 +33,19 @@ pub struct HickoryResolverOptions {
     pub attempts: usize,
     /// Minimum lifetime for successful upstream answers in seconds. 0 disables it.
     pub cache_min_ttl_secs: u32,
+}
+
+impl HickoryResolverOptions {
+    pub(crate) fn network_config(&self) -> NetworkConfig {
+        let mut network = NetworkConfig::default();
+        // Keep DNS messages out of URLs and preserve configured endpoint parameters.
+        network.doh_post_only = true;
+        network.connect_timeout = self.connect_timeout;
+        if let Some(timeout) = self.request_timeout {
+            network.timeout = timeout;
+        }
+        network
+    }
 }
 
 impl Default for HickoryResolverOptions {
@@ -205,9 +219,7 @@ impl HickoryResolver {
         let mut builder = Resolver::builder_with_config(config, provider.clone());
         let resolver_opts = builder.options_mut();
         resolver_opts.ip_strategy = options.ip_strategy.to_hickory();
-        if let Some(timeout) = options.request_timeout {
-            resolver_opts.timeout = timeout;
-        }
+        let network = options.network_config();
         resolver_opts.attempts = options.attempts;
         resolver_opts.positive_min_ttl =
             Some(Duration::from_secs(options.cache_min_ttl_secs.into()));
@@ -221,9 +233,11 @@ impl HickoryResolver {
             ns_configs,
             provider.clone(),
             resolver_opts.clone(),
+            network.clone(),
         ));
-        let builder =
-            builder.with_tls_config(crate::rustls_config_util::create_dns_client_config());
+        let builder = builder
+            .with_network(network)
+            .with_tls_config(crate::rustls_config_util::create_dns_client_config());
         let resolver = builder
             .with_cache(responses.clone())
             .build()
@@ -391,7 +405,11 @@ mod tests {
                 )
                 .unwrap()
             });
-            assert_eq!(resolver.inner.options().max_active_requests, 32);
+            let network = resolver.exchange.network_config();
+            assert_eq!(network.max_active_requests, 32);
+            assert_eq!(network.connect_timeout, Duration::from_secs(1));
+            assert_eq!(network.timeout, Duration::from_secs(1));
+            assert!(network.doh_post_only);
             let (stop, stopped) = tokio::sync::oneshot::channel();
             let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();
@@ -423,7 +441,7 @@ mod tests {
             }));
             let result = if raw {
                 let mut request = Message::query();
-                request.add_query(Query::query(
+                request.add_query(Query::new(
                     Name::from_ascii("burst.test.").unwrap(),
                     RecordType::A,
                 ));

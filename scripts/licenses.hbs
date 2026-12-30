@@ -5,6 +5,8 @@ dependencies for all target platforms, including transitive dependencies.
 See THIRD_PARTY_NOTICES.md for regeneration and corresponding-source information.
 
 {{#each licenses}}
+{{! The root LICENSE ships separately. Include all Git-only dependencies. }}
+{{#unless (and (eq (len used_by) 1) (eq used_by.[0].crate.name "shoes"))}}
 License: {{{name}}} ({{{id}}})
 {{#each used_by}}
 Package: {{{crate.name}}} {{{crate.version}}}
@@ -13,4 +15,5 @@ Repository: {{{crate.repository}}}
 
 {{{text}}}
 
+{{/unless}}
 {{/each}}

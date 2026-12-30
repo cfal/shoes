@@ -468,7 +468,7 @@ impl HickoryResolverPlan {
 
     async fn resolved_name_server_pairs(
         &self,
-    ) -> std::io::Result<Vec<(std::net::IpAddr, hickory_resolver::config::ConnectionConfig)>> {
+    ) -> std::io::Result<Vec<(std::net::IpAddr, hickory_resolver::net::ConnectionConfig)>> {
         let resolved_ips = match self.parsed_url.hostname() {
             Some(hostname) => {
                 let location = crate::address::NetLocation::new(
@@ -623,8 +623,8 @@ async fn build_hickory_resolver_group(
 /// Returns None for System resolvers (cannot be pooled).
 pub(super) fn server_to_ns_config(
     server: &ParsedDnsServer,
-) -> Option<(std::net::IpAddr, hickory_resolver::config::ConnectionConfig)> {
-    use hickory_resolver::config::{ConnectionConfig, ProtocolConfig};
+) -> Option<(std::net::IpAddr, hickory_resolver::net::ConnectionConfig)> {
+    use hickory_resolver::net::{ConnectionConfig, ProtocolConfig};
 
     match server {
         ParsedDnsServer::System => None,
@@ -662,6 +662,7 @@ pub(super) fn server_to_ns_config(
                 server_name: server_name.clone(),
                 path: path.clone(),
                 disable_grease: true,
+                disable_sni: false,
             };
             let mut cc = ConnectionConfig::new(protocol);
             cc.port = addr.port();

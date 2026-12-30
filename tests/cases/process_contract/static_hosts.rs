@@ -140,7 +140,7 @@ async fn query(port: u16, kind: RecordType) -> Message {
         .unwrap();
     let mut request = Message::query();
     request.metadata.id = 92;
-    request.add_query(Query::query(
+    request.add_query(Query::new(
         Name::from_ascii("STATIC.invalid.").unwrap(),
         kind,
     ));

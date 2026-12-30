@@ -30,7 +30,8 @@ enum Reply {
     ServFail,
     Slow,
     BadH2,
-    Refused,
+    RefusedStream,
+    DnsRefused,
     GoAwaySlow,
 }
 
@@ -112,6 +113,8 @@ impl DohFixture {
                             let mut replies = tokio::task::JoinSet::new();
                             let mut poisoned = false;
                             while let Some(Ok((request, mut respond))) = h2.accept().await {
+                                assert_eq!(request.method(), http::Method::POST);
+                                assert!(request.uri().query().is_none());
                                 requests.fetch_add(1, Ordering::SeqCst);
                                 let mode = reply.load(Ordering::SeqCst);
                                 if mode == Reply::Close as u8 {
@@ -121,7 +124,7 @@ impl DohFixture {
                                     respond.send_reset(h2::Reason::CANCEL);
                                     continue;
                                 }
-                                if mode == Reply::Refused as u8 {
+                                if mode == Reply::RefusedStream as u8 {
                                     reply.store(Reply::Answer as u8, Ordering::SeqCst);
                                     respond.send_reset(h2::Reason::REFUSED_STREAM);
                                     continue;
@@ -143,6 +146,8 @@ impl DohFixture {
                                         reply.metadata.response_code = ResponseCode::NXDomain;
                                     } else if mode == Reply::ServFail as u8 {
                                         reply.metadata.response_code = ResponseCode::ServFail;
+                                    } else if mode == Reply::DnsRefused as u8 {
+                                        reply.metadata.response_code = ResponseCode::Refused;
                                     } else if mode != Reply::NoData as u8 {
                                         reply.add_answer(Record::from_rdata(
                                             reply.queries[0].name.clone(), 0, RData::A(A::new(192, 0, 2, 42)),
@@ -318,7 +323,7 @@ fn doh_resolver(
 
 fn query(sequence: usize) -> Vec<u8> {
     let mut message = Message::query();
-    message.add_query(Query::query(
+    message.add_query(Query::new(
         Name::from_ascii(format!("query{sequence}.example.")).unwrap(),
         RecordType::A,
     ));
@@ -368,7 +373,9 @@ async fn doh_refused_stream_is_retried_but_cancel_remains_stream_local() {
         let fixture = DohFixture::start().await;
         let resolver = fixture.refreshing().await;
         resolver.exchange(query(0)).await.unwrap();
-        fixture.reply.store(Reply::Refused as u8, Ordering::SeqCst);
+        fixture
+            .reply
+            .store(Reply::RefusedStream as u8, Ordering::SeqCst);
         if lookup {
             resolver
                 .resolve_location(&NetLocation::from_str("refused.example:80", None).unwrap())
@@ -406,11 +413,15 @@ async fn doh_refused_stream_is_retried_but_cancel_remains_stream_local() {
 }
 
 #[tokio::test]
-async fn doh_pooled_lookup_fails_over_on_servfail_but_keeps_http_and_stream_errors_terminal() {
-    use hickory_resolver::config::{
-        ConnectionConfig, NameServerConfig, ResolverConfig, ServerOrderingStrategy,
-    };
-    for mode in [Reply::Reset, Reply::HttpError, Reply::ServFail] {
+async fn doh_pooled_lookup_fails_over_on_dns_errors_but_keeps_http_and_stream_errors_terminal() {
+    use hickory_resolver::config::{NameServerConfig, ResolverConfig, ServerOrderingStrategy};
+    use hickory_resolver::net::ConnectionConfig;
+    for mode in [
+        Reply::Reset,
+        Reply::HttpError,
+        Reply::ServFail,
+        Reply::DnsRefused,
+    ] {
         let first = DohFixture::start().await;
         let second = DohFixture::start().await;
         let servers = [first.address, second.address]
@@ -443,6 +454,7 @@ async fn doh_pooled_lookup_fails_over_on_servfail_but_keeps_http_and_stream_erro
             options.server_ordering_strategy = ServerOrderingStrategy::UserProvidedOrder;
             options.attempts = 2;
             builder
+                .with_network(crate::dns::HickoryResolverOptions::default().network_config())
                 .with_tls_config(crate::rustls_config_util::create_dns_client_config())
                 .build()
                 .unwrap()
@@ -450,7 +462,7 @@ async fn doh_pooled_lookup_fails_over_on_servfail_but_keeps_http_and_stream_erro
         resolver.lookup_ip("warm.example.").await.unwrap();
         first.reply.store(mode as u8, Ordering::SeqCst);
         let result = resolver.lookup_ip("failure.example.").await;
-        if matches!(mode, Reply::ServFail) {
+        if matches!(mode, Reply::ServFail | Reply::DnsRefused) {
             let answer = result.unwrap();
             assert_eq!(answer.iter().next(), Some("192.0.2.42".parse().unwrap()));
             assert_eq!(second.requests.load(Ordering::SeqCst), 1);
@@ -819,6 +831,7 @@ async fn doh_negative_answers_http_failures_and_stream_resets_do_not_evict_trans
             (Reply::NxDomain, Some(ResponseCode::NXDomain)),
             (Reply::NoData, Some(ResponseCode::NoError)),
             (Reply::ServFail, Some(ResponseCode::ServFail)),
+            (Reply::DnsRefused, Some(ResponseCode::Refused)),
             (Reply::HttpError, None),
             (Reply::Reset, None),
         ]

@@ -147,22 +147,17 @@ fn test_spawn_handle_is_clone() {
 }
 
 #[tokio::test]
-async fn test_bind_udp_works_directly() {
+async fn direct_udp_connects_to_the_selected_server() {
     let resolver = Arc::new(NativeResolver::new());
     let chain_group = Arc::new(build_direct_chain_group(resolver.clone()));
     let provider =
         ProxyRuntimeProvider::with_bootstrap(chain_group, resolver, TEST_CONNECT_TIMEOUT);
 
     let local_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let server_addr: SocketAddr = "8.8.8.8:53".parse().unwrap();
-
-    // UDP DNS works directly (not through proxy)
-    let result = provider.bind_udp(local_addr, server_addr).await;
-    assert!(
-        result.is_ok(),
-        "bind_udp should succeed: {:?}",
-        result.err()
-    );
+    let server = tokio::net::UdpSocket::bind(local_addr).await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let socket = provider.connect_udp(local_addr, server_addr).await.unwrap();
+    assert_eq!(socket.peer_addr().unwrap(), server_addr);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -202,15 +197,19 @@ async fn new_dns_sockets_follow_direct_selector_changes() {
         ProxyRuntimeProvider::with_bootstrap(Arc::new(group), resolver, TEST_CONNECT_TIMEOUT)
             .with_quic_memory(0);
     let local = "0.0.0.0:0".parse().unwrap();
-    let server = "192.0.2.1:53".parse().unwrap();
-    let udp = provider.bind_udp(local, server).await.unwrap();
+    let server = "127.0.0.1:53".parse().unwrap();
+    let udp = provider.connect_udp(local, server).await.unwrap();
+    let quic_local = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
     let quic = provider
         .quic_binder()
         .unwrap()
-        .bind_quic(local, server)
+        .bind_quic(quic_local, server)
         .unwrap();
     owner.select("dns-route", "unavailable").unwrap();
-    assert!(provider.bind_udp(local, server).await.is_err());
+    assert!(provider.connect_udp(local, server).await.is_err());
     assert!(
         provider
             .quic_binder()
@@ -219,9 +218,12 @@ async fn new_dns_sockets_follow_direct_selector_changes() {
             .is_err()
     );
     assert!(udp.local_addr().is_ok());
-    assert!(quic.local_addr().is_ok());
+    assert_eq!(udp.peer_addr().unwrap(), server);
+    assert!(std::net::UdpSocket::bind(quic_local).is_err());
+    drop(quic);
+    assert!(std::net::UdpSocket::bind(quic_local).is_ok());
     owner.select("dns-route", "usable").unwrap();
-    assert!(provider.bind_udp(local, server).await.is_ok());
+    assert!(provider.connect_udp(local, server).await.is_ok());
     assert!(
         provider
             .quic_binder()
@@ -398,10 +400,9 @@ async fn quic_binder_reserves_shared_memory_until_last_socket_drop() {
 #[tokio::test]
 async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
     use bytes::Buf;
-    use hickory_resolver::config::{
-        ConnectionConfig, NameServerConfig, ProtocolConfig, ResolverConfig,
-    };
-    use hickory_resolver::net::h3::h3_server::H3Server;
+    use hickory_resolver::config::{NameServerConfig, ResolverConfig};
+    use hickory_resolver::net::h3::h3_server::{H3Connection, H3Server};
+    use hickory_resolver::net::{ConnectionConfig, ProtocolConfig};
     use hickory_resolver::proto::op::{Message, MessageType};
     use hickory_resolver::proto::rr::{RData, Record, rdata::A};
 
@@ -419,8 +420,12 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
         )
         .unwrap();
     tls.alpn_protocols = vec![b"h3".to_vec()];
-    let mut server = H3Server::with_socket_and_tls_config(
-        tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap(),
+    let mut server = H3Server::new(
+        tokio::net::UdpSocket::bind("0.0.0.0:0")
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap(),
         Arc::new(tls),
     )
     .unwrap();
@@ -428,6 +433,7 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
         server_name: "localhost".into(),
         path: "/dns-query".into(),
         disable_grease: true,
+        disable_sni: false,
     });
     connection_config.port = server.local_addr().unwrap().port();
     let config = ResolverConfig::from_parts(
@@ -449,14 +455,24 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
         .with_root_certificates(roots)
         .with_no_client_auth();
     let resolver = hickory_resolver::Resolver::builder_with_config(config, provider)
+        .with_network(crate::dns::HickoryResolverOptions::default().network_config())
         .with_tls_config(tls)
         .build()
         .unwrap();
     let answer = RData::A(A::new(192, 0, 2, 42));
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let serve = async {
-        let (mut connection, _) = server.accept().await.unwrap().unwrap();
-        let (request, mut stream) = connection.accept().await.unwrap().unwrap();
+        let incoming = server.accept().await.unwrap();
+        let mut connection = H3Connection::new(incoming.accept().unwrap()).await.unwrap();
+        let (request, mut stream) = connection
+            .accept()
+            .await
+            .unwrap()
+            .unwrap()
+            .resolve_request()
+            .await
+            .unwrap();
+        assert_eq!(request.method(), "POST");
         assert_eq!(request.uri().path(), "/dns-query");
         let respond = async {
             let mut body = Vec::new();
@@ -466,7 +482,7 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
             let mut response = Message::from_vec(&body).unwrap();
             response.metadata.message_type = MessageType::Response;
             response.add_answer(Record::from_rdata(
-                response.queries[0].name().clone(),
+                response.queries[0].name.clone(),
                 60,
                 answer.clone(),
             ));

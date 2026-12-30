@@ -47,7 +47,7 @@ fn hello_with_sni(sni: bool) -> Vec<u8> {
 fn dns_query(id: u16, max_frame: bool) -> Vec<u8> {
     let mut query = Message::query();
     query.metadata.id = id;
-    query.add_query(Query::query(
+    query.add_query(Query::new(
         Name::from_ascii("restored.invalid.").unwrap(),
         RecordType::A,
     ));

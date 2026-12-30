@@ -121,7 +121,7 @@ impl TendnsResolver {
             if !request
                 .queries
                 .iter()
-                .any(|query| private.policy().claims(query.name()))
+                .any(|query| private.policy().claims(&query.name))
             {
                 return match deadline {
                     Some(deadline) => raw.exchange_with_deadline(bytes, deadline).await,
@@ -140,7 +140,7 @@ impl TendnsResolver {
             let response = match invalid {
                 Some(code) => tendns::resolver::local_response(&request, code),
                 None => {
-                    let name = request.queries[0].name().clone();
+                    let name = request.queries[0].name.clone();
                     let answer = private.answer_with_deadline(request, deadline).await;
                     match &answer {
                         Err(error) => warnings.warn(private.policy(), &name, error),

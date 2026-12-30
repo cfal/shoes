@@ -165,7 +165,7 @@ mod tests {
         message.metadata.id = 123;
         message.metadata.recursion_desired = true;
         message.metadata.checking_disabled = true;
-        message.add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
+        message.add_query(Query::new(Name::from_ascii(name).unwrap(), kind));
         message
     }
 
@@ -245,7 +245,7 @@ mod tests {
             ));
         }
         let mut multiple = request("example.test", RecordType::A);
-        multiple.add_query(Query::query(
+        multiple.add_query(Query::new(
             Name::from_ascii("second.test").unwrap(),
             RecordType::A,
         ));

@@ -18,7 +18,7 @@ const UUID: &str = "b85798ef-e9dc-46a4-9a87-8da4499d36d0";
 fn question(name: &str, kind: RecordType) -> Vec<u8> {
     let mut query = Message::query();
     query.metadata.id = 42;
-    query.add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
+    query.add_query(Query::new(Name::from_ascii(name).unwrap(), kind));
     query.to_vec().unwrap()
 }
 
@@ -315,9 +315,9 @@ async fn xudp_hostname_case(protocol: &str) -> Result<()> {
                 let (len, peer) = packet?;
                 let mut response = Message::from_vec(&bytes[..len])?.into_response();
                 let query = &response.queries[0];
-                assert_eq!(query.name(), &Name::from_ascii("dns-only.example.com.")?);
-                if query.query_type() == RecordType::A {
-                    response.add_answer(Record::from_rdata(query.name().clone(), 60, RData::A(A::new(127,0,0,1))));
+                assert_eq!(query.name, Name::from_ascii("dns-only.example.com.")?);
+                if query.query_type == RecordType::A {
+                    response.add_answer(Record::from_rdata(query.name.clone(), 60, RData::A(A::new(127,0,0,1))));
                     answered = true;
                 }
                 dns.send_to(&response.to_vec()?, peer).await?;

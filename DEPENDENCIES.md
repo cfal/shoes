@@ -9,7 +9,7 @@ Regenerate [dependency notices](THIRD_PARTY_NOTICES.md) after lockfile changes.
 
 ## Protected Sources
 
-The workspace patches in `Cargo.toml` are required by checkout/release builds:
+Checkout and release builds rely on the following Git sources in `Cargo.toml`.
 
 - `cfal/rustls`: REALITY/TLS integration; retain the matching exact rustls
   requirements in both workspace manifests.
@@ -18,7 +18,9 @@ The workspace patches in `Cargo.toml` are required by checkout/release builds:
   per-stream rejection of oversized HEADERS. Shoes and Hickory share both
   h3 and h3-quinn.
 - `cfal/hickory-dns` preserves shared resolver caches, scoped DoH shutdown,
-  connection-close recovery and the shared H3 dependencies.
+  connection-close recovery and POST-only DoH for Shoes.
+- `cfal/tendns` uses the same Git revision of hickory-proto as Shoes.
+  Keep the CLI disabled when embedding its library.
 - `cfal/smoltcp`: TUN/WireGuard TCP retransmission ACK sequencing.
 - `cfal/gotatun`: releases `handle_incoming` locks before I/O, keeps persistent
   keepalive restarting handshakes after expiry, preserves handshake confirmation
@@ -65,12 +67,9 @@ and the local field limit, subject to addressable buffer size. This preserves
 larger XHTTP settings. Oversized HEADERS reject the affected request without
 closing sibling streams. Control and post-trailer violations remain fatal.
 
-Upstream Hickory 0.26.4 requires h3 0.0.8 and h3-quinn 0.0.10, excluding
-both new versions. [`cfal/hickory-dns`](https://github.com/cfal/hickory-dns/tree/1d80934f6b203f6e620cabe3378a6923ad059973)
-on `shoes/h3-20261214-b761` updates just those requirements and the lockfile
-over `shoes-doh-recovery` at `93435e5`. Keep all three Hickory pins together.
-Check both inverse Cargo trees for a single fork source shared by Shoes and
-hickory-net. The new http 1.1 minimum is satisfied by 1.6.0. Backend traits,
+Upstream Hickory 0.27.0-alpha.1 already accepts h3 0.0.9 and h3-quinn
+0.0.12. Check both inverse Cargo trees for a single fork source shared by
+Shoes and hickory-net. The new http 1.1 minimum is satisfied by 1.6.0. Backend traits,
 features, Rust 1.74 crate minimums, platform support and Quinn versions
 (0.11.12, quinn-proto 0.11.19, quinn-udp 0.5.16) are unchanged from the old pin.
 
@@ -166,35 +165,43 @@ MPL and Cloudflare license hashes. Retain both bundled texts.
 
 ### Hickory
 
-The [Shoes fork](https://github.com/cfal/hickory-dns/commit/6641a994d32bc37938070eb32af5bfd5b27c6e2f)
-on `shoes/0.26.4-20261230` merges upstream
-[v0.26.4](https://github.com/hickory-dns/hickory-dns/releases/tag/v0.26.4)
-([`12fd043e`](https://github.com/hickory-dns/hickory-dns/commit/12fd043e6b3a7d56c5a53170ed0e7c6517cb96aa))
-into the [previous Shoes pin](https://github.com/cfal/hickory-dns/commit/aac633ef37aeb44643664928f8a1b64e36229c64).
-Start the next 0.26 refresh from the pinned revision. The fork's default
-branch lacks the full Shoes patch series.
-
-The [0.27 port](https://github.com/cfal/hickory-dns/commit/a466a2cc327dafaba4fca43f101b6f2bdea66252)
-on `shoes/main-20261230` tracks upstream
+The [Shoes fork](https://github.com/cfal/hickory-dns/commit/39506150e467a4cb3bead716e9be15c050851603)
+on `shoes/main-20261230` applies the Shoes changes to upstream
 [`6cd05bbc`](https://github.com/hickory-dns/hickory-dns/commit/6cd05bbc600cee7bd98ea94a08c02ee84f1e4b66).
-That revision declares 0.27.0-alpha.1. Moving Shoes there requires adapting
-the raw forwarding path to `DnsRequestSender` and updating tendns 0.2.0's
-Hickory 0.26 requirement to keep the protocol types aligned.
+This is a prerelease, 0.27.0-alpha.1. Start future refreshes from the pin.
+The fork's default branch lacks the complete patch series. The earlier
+[0.26.4 branch](https://github.com/cfal/hickory-dns/commit/6641a994d32bc37938070eb32af5bfd5b27c6e2f)
+remains available separately.
 
-The upstream release bounds question parsing allocations (GHSA-jwf5-j4q9-4jj8),
+The [tendns port](https://github.com/cfal/tendns/commit/79f1256b4d9ded15f8c6f0a23bc97b541242982a)
+on `shoes/hickory-main-20261230` still declares version 0.2.0. The crates.io
+release depends on Hickory 0.26. Its message and record types cannot cross
+the 0.27 API boundary. Update the Git revision in tendns first, test the CLI
+and library-only builds, then pin that tendns commit in Shoes. Check that
+`cargo tree --locked -i hickory-proto` shows one source shared by tendns
+and the resolver. Generate notices for Git-only packages even when they
+disable registry publication.
+
+The upstream code bounds question parsing allocations (GHSA-jwf5-j4q9-4jj8),
 keeps UDP clients listening after malformed replies (GHSA-pp6j-x65x-5wq5)
 and drops EDNS options before caching replies (GHSA-926f-jw6j-vrhh).
-It also includes the receive-budget wakeup and closed-exchange handling
-previously backported to the fork. A disconnected queue reports
-`ConnectionClosed` and a full queue still reports `Busy`.
+A disconnected queue reports `ConnectionClosed` and a full queue still
+reports `Busy`.
 
-A pooled hostname lookup can now try another server on SERVFAIL or a
-transport failure. Connection setup failures affect server latency estimates
-and parallel requests can use a wider range of providers and IP families.
-Shoes forwards raw DNS replies separately, including SERVFAIL.
+A pooled hostname lookup can try another server on DNS error codes such as
+SERVFAIL or REFUSED. Shoes trusts NXDOMAIN and NODATA from its configured
+servers. Raw forwarding uses `DnsRequestSender` directly so those DNS
+responses reach the client. Both paths share the same network settings,
+including the connection and request timeouts. UDP sockets connect to their
+selected upstream after applying Shoes' socket policy. QUIC sockets retain
+their memory reservations until the underlying socket is released.
 
-The fork retains these changes over upstream 0.26.4.
+The fork retains the following changes over upstream.
 
+- `NetworkConfig::doh_post_only` keeps HTTP/2 and HTTP/3 DNS messages in
+  the request body, including short queries that upstream sends with GET.
+  Shoes enables this for both lookups and raw forwarding. The tendns CLI
+  also enables it for HTTP/2.
 - `ResolverBuilder::with_cache` preserves a pool's cached answers across
   connection replacement. The supplied cache determines capacity and TTLs.
 - DoH setup and background drivers retire with their connection. HTTP/2
@@ -209,8 +216,6 @@ The fork retains these changes over upstream 0.26.4.
   Permanent DoH errors stop retries and queue pressure consumes the configured
   retry budget.
 
-The lockfile moves prefix-trie to 0.10.2 and system-configuration to 0.8.0,
-adding array-const-fn-init and removing the older core-foundation 0.9 copy.
 Keep the three Hickory pins together across the root, embedding and fuzz
 manifests. Check that tendns shares hickory-proto and that the TLS and HTTP/3
 consumers still share their respective fork revisions.

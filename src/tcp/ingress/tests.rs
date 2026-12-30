@@ -358,7 +358,7 @@ impl FakeTcpCase {
                 };
                 let mut query = Message::query();
                 query.metadata.id = 71;
-                query.add_query(Query::query(
+                query.add_query(Query::new(
                     Name::from_ascii("adapter.example.").unwrap(),
                     RecordType::A,
                 ));

@@ -3322,11 +3322,11 @@ Repository: https://github.com/hickory-dns/resolv-conf
 
 
 License: Apache License 2.0 (Apache-2.0)
-Package: hickory-net 0.26.4
+Package: hickory-net 0.27.0-alpha.1
 Repository: https://github.com/hickory-dns/hickory-dns
-Package: hickory-proto 0.26.4
+Package: hickory-proto 0.27.0-alpha.1
 Repository: https://github.com/hickory-dns/hickory-dns
-Package: hickory-resolver 0.26.4
+Package: hickory-resolver 0.27.0-alpha.1
 Repository: https://github.com/hickory-dns/hickory-dns
 
                                  Apache License
@@ -5661,8 +5661,6 @@ Package: core-foundation-sys 0.8.7
 Repository: https://github.com/servo/core-foundation-rs
 Package: core-foundation 0.10.1
 Repository: https://github.com/servo/core-foundation-rs
-Package: critical-section 1.2.0
-Repository: https://github.com/rust-embedded/critical-section
 Package: crossbeam-channel 0.5.17
 Repository: https://github.com/crossbeam-rs/crossbeam
 Package: crossbeam-epoch 0.9.21
@@ -11211,13 +11209,17 @@ SOFTWARE.
 
 
 License: MIT License (MIT)
-Package: data-encoding 2.11.1
+Package: data-encoding-macro-internal 0.1.20
+Repository: https://github.com/ia0/data-encoding
+Package: data-encoding-macro 0.1.22
+Repository: https://github.com/ia0/data-encoding
+Package: data-encoding 2.12.0
 Repository: https://github.com/ia0/data-encoding
 
 The MIT License (MIT)
 
-Copyright (c) 2015-2020 Julien Cretin
-Copyright (c) 2017-2020 Google Inc.
+Copyright (c) 2015 Julien Cretin
+Copyright (c) 2017 Google Inc.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

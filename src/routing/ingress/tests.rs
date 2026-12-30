@@ -354,10 +354,7 @@ impl Resolver for RealDns {
 fn query(kind: RecordType) -> Vec<u8> {
     let mut request = Message::query();
     request.metadata.id = 42;
-    request.add_query(Query::query(
-        Name::from_ascii("test.example.").unwrap(),
-        kind,
-    ));
+    request.add_query(Query::new(Name::from_ascii("test.example.").unwrap(), kind));
     request.to_vec().unwrap()
 }
 

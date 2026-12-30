@@ -753,7 +753,7 @@ async fn coalesced_connect_dns_pipeline_drains_replies_during_prefix_replay() {
         for id in 0..1200 {
             let mut query = Message::query();
             query.metadata.id = id;
-            query.add_query(Query::query(
+            query.add_query(Query::new(
                 Name::from_ascii("a.test").unwrap(),
                 RecordType::A,
             ));

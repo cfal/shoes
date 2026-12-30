@@ -142,7 +142,10 @@ hostnames remain unresolved when passed through a proxy that supports remote
 name resolution; shoes cannot inspect addresses resolved by that remote proxy.
 Rule downloads instead pre-resolve downstream proxies through their guarded
 bootstrap resolver.
-UDP truncation retries TCP only when that transport is explicitly configured.
+A truncated UDP answer triggers TCP fallback only when TCP is configured
+for the same endpoint. If TCP is listed separately, its scheduled query
+also serves as the fallback. Shoes sends no duplicate TCP query for that
+truncated reply.
 Groups with mixed upstream settings try their remaining configured resolvers for
 a complete successful or negative reply before returning a truncated answer.
 The retained truncated reply is returned if fallback fails or reaches the

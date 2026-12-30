@@ -20,6 +20,8 @@ mod exchange;
 pub mod fake_ip;
 mod guard;
 mod hickory_resolver;
+#[cfg(test)]
+pub(crate) use hickory_resolver::HickoryResolverOptions;
 mod hosts;
 mod message;
 mod network;

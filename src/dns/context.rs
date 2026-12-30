@@ -309,7 +309,7 @@ mod tests {
         let mut request = Message::query();
         for i in 0..64 {
             let name = Name::from_ascii(format!("host{i}.example.test.")).unwrap();
-            request.add_query(Query::query(name, RecordType::A));
+            request.add_query(Query::new(name, RecordType::A));
         }
         let bytes = request.to_vec().unwrap();
         let tcp = context
@@ -331,7 +331,7 @@ mod tests {
     async fn truncates_only_above_udp_payload_limit() {
         for (advertised, limit) in [(512, 512), (900, 900), (4096, UDP_PAYLOAD_LIMIT)] {
             let mut request = Message::query();
-            request.add_query(Query::query(
+            request.add_query(Query::new(
                 Name::from_ascii("example.test.").unwrap(),
                 RecordType::TXT,
             ));

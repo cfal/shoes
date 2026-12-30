@@ -65,10 +65,7 @@ fn context() -> (Arc<DnsContext>, Arc<RecordingResolver>) {
 fn query(kind: RecordType) -> Vec<u8> {
     let mut query = Message::query();
     query.metadata.id = 42;
-    query.add_query(Query::query(
-        Name::from_ascii("Example.Test.").unwrap(),
-        kind,
-    ));
+    query.add_query(Query::new(Name::from_ascii("Example.Test.").unwrap(), kind));
     query.to_vec().unwrap()
 }
 
@@ -289,7 +286,7 @@ async fn truncated_fallback_survives_deadlines_without_bypassing_guards() {
                 if forbidden_answer {
                     use hickory_resolver::proto::rr::{RData, Record, rdata::A};
                     response.add_answer(Record::from_rdata(
-                        response.queries[0].name().clone(),
+                        response.queries[0].name.clone(),
                         60,
                         RData::A(A("203.0.113.1".parse().unwrap())),
                     ));
