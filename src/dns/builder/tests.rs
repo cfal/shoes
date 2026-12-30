@@ -3,6 +3,21 @@ use crate::config::ExpandedDnsSpec;
 use crate::dns::parsed::IpStrategy;
 use shoes_test_support::HANG_LIMIT;
 
+#[test]
+fn dot_keeps_the_certificate_name_without_sending_sni() {
+    let server = ParsedDnsServer::Tls {
+        addr: "192.0.2.1:8853".parse().unwrap(),
+        server_name: "dns.example.org".into(),
+    };
+    let (_, config) = server_to_ns_config(&server).unwrap();
+    assert_eq!(config.port, 8853);
+    assert!(matches!(
+        config.protocol,
+        hickory_resolver::net::ProtocolConfig::Tls { server_name, disable_sni: true }
+            if &*server_name == "dns.example.org"
+    ));
+}
+
 async fn test_registry(
     groups: DnsGroups,
     limits: GlobalLimits,
@@ -123,10 +138,10 @@ async fn dns_whole_path_choices_pin_connections_and_reselect_on_reconnect() {
             let mut bytes = vec![0; size as usize];
             stream.read_exact(&mut bytes).await.unwrap();
             let mut reply = Message::from_vec(&bytes).unwrap().into_response();
-            assert_eq!(reply.queries[0].name().to_ascii(), *name);
+            assert_eq!(reply.queries[0].name.to_ascii(), *name);
             assert_eq!(reply.queries[0].query_type, RecordType::A);
             reply.add_answer(Record::from_rdata(
-                reply.queries[0].name().clone(),
+                reply.queries[0].name.clone(),
                 0,
                 RData::A(rdata::A::new(203, 0, 113, tag)),
             ));
@@ -138,7 +153,7 @@ async fn dns_whole_path_choices_pin_connections_and_reselect_on_reconnect() {
 
     async fn query(resolver: &Arc<dyn Resolver>, name: &str, tag: u8) {
         let mut request = Message::query();
-        request.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+        request.add_query(Query::new(Name::from_ascii(name).unwrap(), RecordType::A));
         let bytes = resolver.exchange(request.to_vec().unwrap()).await.unwrap();
         let reply = Message::from_vec(&bytes).unwrap();
         assert_eq!(reply.answers.len(), 1);
@@ -738,7 +753,7 @@ async fn named_fake_dns_fallback_uses_configured_exchange_and_refresh_wrapper() 
         .fake_dns_context()
         .unwrap();
     let mut request = Message::query();
-    request.add_query(Query::query(
+    request.add_query(Query::new(
         Name::from_ascii("mail.test").unwrap(),
         RecordType::MX,
     ));
@@ -790,7 +805,7 @@ async fn heterogeneous_group_retries_truncated_udp_over_configured_tcp() {
         .fake_dns_context()
         .unwrap();
     let mut request = Message::query();
-    request.add_query(Query::query(
+    request.add_query(Query::new(
         Name::from_ascii("mail.test").unwrap(),
         RecordType::MX,
     ));
@@ -1361,7 +1376,7 @@ async fn cache_test_resolver(
             assert_eq!(reply.queries[0].query_type, RecordType::A);
             if positive {
                 reply.add_answer(Record::from_rdata(
-                    reply.queries[0].name().clone(),
+                    reply.queries[0].name.clone(),
                     0,
                     RData::A(A::new(192, 0, 2, 42)),
                 ));
@@ -1513,12 +1528,12 @@ async fn tendns_registry_reads_one_encrypted_owner_per_resolver() {
                 };
                 let mut reply = Message::from_vec(&buf[..len]).unwrap().into_response();
                 for q in &reply.queries {
-                    seen.push((q.name().to_lowercase(), q.query_type()));
+                    seen.push((q.name.to_lowercase(), q.query_type));
                 }
                 reply.answers.push(Record::from_rdata(
                     owner.clone(),
                     60,
-                    RData::TXT(TXT::new(vec![encrypted.clone()])),
+                    RData::TXT(TXT::try_from(encrypted.clone()).unwrap()),
                 ));
                 pending.push((reply, peer));
                 if pending.len() == queries {
@@ -1701,7 +1716,7 @@ mod cache_lifetime {
         resolver.resolve_location(&target()).await.unwrap();
         let initial = builds.load(Ordering::SeqCst);
         let mut request = Message::query();
-        request.add_query(Query::query(
+        request.add_query(Query::new(
             Name::from_ascii("silent.example.org.").unwrap(),
             RecordType::A,
         ));
@@ -1777,7 +1792,7 @@ mod cache_lifetime {
         let (spec, count) = server(300).await;
         let plan = test_plans(&[spec]).await.pop().unwrap();
         let resolver = refreshing(plan.clone(), Duration::ZERO).await;
-        let query = Query::query(
+        let query = Query::new(
             Name::from_ascii("cached.example.org.").unwrap(),
             RecordType::A,
         );

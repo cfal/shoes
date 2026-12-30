@@ -1553,23 +1553,24 @@ async fn managed_dns_egress(redirect: bool, ipv6: bool) -> io::Result<()> {
             .map_err(io::Error::other)?
             .into_response();
         let query = reply.queries[0].clone();
-        let name = query.name().to_ascii();
+        let name = query.name.to_ascii();
         transcript.lock().push((name.clone(), tcp));
         if !tcp && !name.starts_with("udp-only-") {
             reply.metadata.truncation = true;
         } else {
-            let data = match (query.query_type(), remote) {
+            let data = match (query.query_type, remote) {
                 (RecordType::A, std::net::IpAddr::V4(address)) => Some(RData::A(rdata::A(address))),
                 (RecordType::AAAA, std::net::IpAddr::V6(address)) => {
                     Some(RData::AAAA(rdata::AAAA(address)))
                 }
-                (RecordType::TXT, _) => Some(RData::TXT(rdata::TXT::new(vec![
-                    if tcp { "tcp-only" } else { "udp-only" }.into(),
-                ]))),
+                (RecordType::TXT, _) => Some(RData::TXT(
+                    rdata::TXT::try_from(if tcp { "tcp-only" } else { "udp-only" }.to_owned())
+                        .unwrap(),
+                )),
                 _ => None,
             };
             if let Some(data) = data {
-                reply.add_answer(Record::from_rdata(query.name().clone(), 0, data));
+                reply.add_answer(Record::from_rdata(query.name.clone(), 0, data));
             }
         }
         reply.to_vec().map_err(io::Error::other)
@@ -1660,7 +1661,7 @@ async fn managed_dns_egress(redirect: bool, ipv6: bool) -> io::Result<()> {
         let mut query = Message::query();
         query.metadata.id = 123;
         query.metadata.recursion_desired = true;
-        query.add_query(Query::query(
+        query.add_query(Query::new(
             Name::from_ascii(&name).unwrap(),
             RecordType::TXT,
         ));
@@ -1693,7 +1694,7 @@ async fn managed_dns_egress(redirect: bool, ipv6: bool) -> io::Result<()> {
         assert_eq!(reply.answers.len(), 1);
         assert_eq!(
             reply.answers[0].data,
-            RData::TXT(rdata::TXT::new(vec![answer.into()]))
+            RData::TXT(rdata::TXT::try_from(answer.to_owned()).unwrap())
         );
         let seen: Vec<_> = observed
             .lock()
@@ -1744,15 +1745,15 @@ async fn resolved_integration(udp_limit: usize, redirect: bool) -> io::Result<()
                 let mut reply = Message::from_vec(&request)
                     .map_err(io::Error::other)?
                     .into_response();
-                let texts = if reply.queries[0].name().to_ascii().starts_with("tcp") {
-                    vec!["x".repeat(255); 8]
+                let texts = if reply.queries[0].name.to_ascii().starts_with("tcp") {
+                    vec![vec![b'x'; 255]; 8]
                 } else {
-                    vec!["real-answer".into()]
+                    vec![b"real-answer".to_vec()]
                 };
                 reply.add_answer(Record::from_rdata(
-                    reply.queries[0].name().clone(),
+                    reply.queries[0].name.clone(),
                     60,
-                    RData::TXT(rdata::TXT::new(texts)),
+                    RData::TXT(rdata::TXT::new(texts.into_iter()).unwrap()),
                 ));
                 reply.to_vec().map_err(io::Error::other)
             })
@@ -1779,7 +1780,7 @@ async fn resolved_integration(udp_limit: usize, redirect: bool) -> io::Result<()
     session.activate().await?;
     let mut query = Message::query();
     query.metadata.recursion_desired = true;
-    query.add_query(Query::query(
+    query.add_query(Query::new(
         Name::from_ascii(format!("managed{udp_limit}-{redirect}.example.")).unwrap(),
         RecordType::TXT,
     ));
@@ -1793,10 +1794,10 @@ async fn resolved_integration(udp_limit: usize, redirect: bool) -> io::Result<()
     assert_eq!(reply.answers.len(), 1, "{reply:?}");
     assert_eq!(
         &reply.answers[0].data,
-        &RData::TXT(rdata::TXT::new(vec!["real-answer".into()]))
+        &RData::TXT(rdata::TXT::try_from("real-answer".to_owned()).unwrap())
     );
     if udp_limit == 2 {
-        query.queries[0] = Query::query(
+        query.queries[0] = Query::new(
             Name::from_ascii(format!("tcp{udp_limit}-{redirect}.example.")).unwrap(),
             RecordType::TXT,
         );
@@ -1812,7 +1813,7 @@ async fn resolved_integration(udp_limit: usize, redirect: bool) -> io::Result<()
             assert_eq!(reply.answers.len(), 1, "{reply:?}");
             assert_eq!(
                 reply.answers[0].data,
-                RData::TXT(rdata::TXT::new(vec!["x".repeat(255); 8]))
+                RData::TXT(rdata::TXT::new(std::iter::repeat_n(vec![b'x'; 255], 8)).unwrap())
             );
             Ok::<_, io::Error>(())
         })

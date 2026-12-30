@@ -321,7 +321,7 @@ async fn raw_fd_fake_dns_and_restored_application_udp_preserve_sources() {
         for kind in [RecordType::TXT, RecordType::A] {
             let mut query = Message::query();
             query.metadata.id = 13;
-            query.add_query(Query::query(
+            query.add_query(Query::new(
                 Name::from_ascii("raw-fd.example.").unwrap(),
                 kind,
             ));

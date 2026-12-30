@@ -71,7 +71,7 @@ impl Resolver for Mock {
                 .records
                 .lock()
                 .unwrap()
-                .get(&query.name().to_ascii())
+                .get(&query.name.to_ascii())
                 .cloned()
                 .unwrap_or_default();
         }
@@ -145,7 +145,7 @@ fn publish(raw: &Mock, issued_at: u64, values: Vec<Value>) {
         vec![Record::from_rdata(
             owner.clone(),
             60,
-            RData::TXT(TXT::new(vec![encrypted])),
+            RData::TXT(TXT::try_from(encrypted).unwrap()),
         )],
     );
 }
@@ -167,7 +167,7 @@ fn native_addresses(port: u16) -> Vec<SocketAddr> {
 fn query(host: &str, kind: RecordType) -> Vec<u8> {
     let mut message = Message::query();
     message.metadata.id = 17;
-    message.add_query(Query::query(Name::from_ascii(host).unwrap(), kind));
+    message.add_query(Query::new(Name::from_ascii(host).unwrap(), kind));
     message.to_vec().unwrap()
 }
 
@@ -215,8 +215,8 @@ async fn private_lookup_uses_selected_raw_txt_and_preserves_the_port() {
     assert!(raw.lookups.lock().unwrap().is_empty());
     let calls = raw.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].0.queries[0].name().to_ascii(), "example.com.");
-    assert_eq!(calls[0].0.queries[0].query_type(), RecordType::TXT);
+    assert_eq!(calls[0].0.queries[0].name.to_ascii(), "example.com.");
+    assert_eq!(calls[0].0.queries[0].query_type, RecordType::TXT);
 }
 
 #[tokio::test]
@@ -257,8 +257,8 @@ async fn unicode_dot_equivalents_cannot_escape_private_resolution() {
         {
             let calls = raw.calls.lock().unwrap();
             assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0].0.queries[0].name().to_ascii(), "example.com.");
-            assert_eq!(calls[0].0.queries[0].query_type(), RecordType::TXT);
+            assert_eq!(calls[0].0.queries[0].name.to_ascii(), "example.com.");
+            assert_eq!(calls[0].0.queries[0].query_type, RecordType::TXT);
         }
 
         let public = location(&format!("MiXeD{separator}public{separator}"));
@@ -291,7 +291,7 @@ async fn native_underscore_names_delegate_but_private_names_do_not() {
             .lock()
             .unwrap()
             .iter()
-            .all(|(request, _)| request.queries[0].query_type() == RecordType::TXT)
+            .all(|(request, _)| request.queries[0].query_type == RecordType::TXT)
     );
 }
 
@@ -340,7 +340,7 @@ async fn private_failures_never_fall_back_and_keep_typed_error_kinds() {
                 vec![Record::from_rdata(
                     canonical_name("example.com").unwrap(),
                     60,
-                    RData::TXT(TXT::new(vec!["td1.invalid".into()])),
+                    RData::TXT(TXT::try_from("td1.invalid".to_owned()).unwrap()),
                 )],
             );
         }
@@ -373,7 +373,7 @@ async fn private_failures_never_fall_back_and_keep_typed_error_kinds() {
         assert!(
             calls
                 .iter()
-                .all(|(request, _)| request.queries[0].query_type() == RecordType::TXT)
+                .all(|(request, _)| request.queries[0].query_type == RecordType::TXT)
         );
     }
 }
@@ -557,13 +557,13 @@ async fn unclaimed_raw_queries_preserve_bytes_methods_and_deadlines() {
     let adapter = adapter(raw.clone(), Arc::new(Clock(AtomicU64::new(100))));
     let mut request = Message::from_vec(&query("PuBlic.TeSt.", RecordType::TXT)).unwrap();
     request.add_additional(Record::from_rdata(
-        request.queries[0].name().clone(),
+        request.queries[0].name.clone(),
         60,
-        RData::TXT(TXT::new(vec!["test".into()])),
+        RData::TXT(TXT::try_from("test".to_owned()).unwrap()),
     ));
     let mut bytes = Vec::new();
     let mut encoder = BinEncoder::new(&mut bytes);
-    encoder.set_name_encoding(NameEncoding::Uncompressed);
+    encoder.name_encoding = NameEncoding::Uncompressed;
     request.emit(&mut encoder).unwrap();
     assert_ne!(Message::from_vec(&bytes).unwrap().to_vec().unwrap(), bytes);
     let end = Instant::now() + Duration::from_secs(30);
@@ -586,7 +586,7 @@ async fn protected_raw_queries_validate_all_questions_and_expired_deadlines() {
     let raw = Arc::new(Mock::default());
     let adapter = adapter(raw.clone(), Arc::new(Clock(AtomicU64::new(100))));
     let mut request = Message::from_vec(&query("public.test.", RecordType::A)).unwrap();
-    request.add_query(Query::query(
+    request.add_query(Query::new(
         canonical_name("nas.example.com").unwrap(),
         RecordType::A,
     ));
@@ -673,7 +673,7 @@ async fn intercepted_queries_hide_publications_and_map_private_results() {
         let answers: Vec<_> = answer.answers.iter().map(|r| (&r.name, &r.data)).collect();
         if label == "published" {
             let address = RData::A("192.0.2.7".parse().unwrap());
-            assert_eq!(answers, [(request.queries[0].name(), &address)]);
+            assert_eq!(answers, [(&request.queries[0].name, &address)]);
         } else {
             assert!(answers.is_empty(), "{label}");
         }
@@ -687,7 +687,7 @@ async fn intercepted_queries_hide_publications_and_map_private_results() {
             calls.iter().all(|(call, _)| {
                 call.queries
                     .iter()
-                    .all(|query| query.query_type() == RecordType::TXT)
+                    .all(|query| query.query_type == RecordType::TXT)
             }),
             "{label}"
         );
@@ -698,12 +698,12 @@ async fn intercepted_queries_hide_publications_and_map_private_results() {
 async fn protected_raw_cname_rejects_truncated_and_unassociated_public_answers() {
     let alterations: [fn(&mut Message); 2] = [
         |reply| {
-            if reply.queries[0].query_type() == RecordType::A {
+            if reply.queries[0].query_type == RecordType::A {
                 reply.metadata.truncation = true;
             }
         },
         |reply| {
-            if reply.queries[0].query_type() == RecordType::A {
+            if reply.queries[0].query_type == RecordType::A {
                 reply.metadata.id ^= 1;
             }
         },
@@ -724,9 +724,9 @@ async fn protected_raw_cname_rejects_truncated_and_unassociated_public_answers()
         assert!(raw.lookups.lock().unwrap().is_empty());
         let calls = raw.calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].0.queries[0].query_type(), RecordType::TXT);
-        assert_eq!(calls[1].0.queries[0].query_type(), RecordType::A);
-        assert_eq!(calls[1].0.queries[0].name().to_ascii(), "public.test.");
+        assert_eq!(calls[0].0.queries[0].query_type, RecordType::TXT);
+        assert_eq!(calls[1].0.queries[0].query_type, RecordType::A);
+        assert_eq!(calls[1].0.queries[0].name.to_ascii(), "public.test.");
     }
 }
 
@@ -866,7 +866,7 @@ async fn warnings_are_limited_and_identify_only_the_domain() {
     for alias in [false, true] {
         let raw = Arc::new(Mock {
             alter: Some(|reply| {
-                if reply.queries[0].query_type() == RecordType::A {
+                if reply.queries[0].query_type == RecordType::A {
                     reply.metadata.response_code = ResponseCode::ServFail;
                 }
             }),
@@ -970,7 +970,7 @@ async fn system_paths_keep_both_families_in_native_order() {
         assert_eq!(calls.len(), 1);
         assert_eq!(
             calls[0].0.queries,
-            vec![Query::query(
+            vec![Query::new(
                 canonical_name("example.com").unwrap(),
                 RecordType::TXT
             )]

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hickory_resolver::config::{ResolverConfig, ResolverOpts};
+use hickory_resolver::net::NetworkConfig;
 use ipnetwork::IpNetwork;
 use tokio::sync::Mutex;
 
@@ -39,7 +40,7 @@ impl SystemResolver {
             );
         }
         tokio::task::spawn_blocking(move || {
-            let (mut config, _) = discover()?;
+            let (mut config, _, _) = discover()?;
             // Native lookup uses the OS configuration, not our filtered copy.
             check_native_endpoints(
                 config.name_servers.iter().map(|server| server.ip),
@@ -56,7 +57,7 @@ impl SystemResolver {
             return Ok(());
         }
         tokio::task::spawn_blocking(move || {
-            let (mut config, _) = discover()?;
+            let (mut config, _, _) = discover()?;
             filter_endpoints(&mut config, &forbidden)
         })
         .await
@@ -93,11 +94,10 @@ impl SystemResolver {
                     .as_ref()
                     .is_none_or(|value| value.loaded.elapsed() >= Duration::from_secs(30))
                 {
-                    let (mut config, mut options) = tokio::task::spawn_blocking(discover)
+                    let (mut config, options, network) = tokio::task::spawn_blocking(discover)
                         .await
                         .map_err(io::Error::other)??;
                     filter_endpoints(&mut config, &forbidden)?;
-                    options.timeout = options.timeout.min(timeout);
                     let chain = Arc::new(
                         crate::tcp_factory::chain_builder::build_direct_chain_group(lookup.clone()),
                     );
@@ -108,6 +108,7 @@ impl SystemResolver {
                             config.name_servers,
                             provider,
                             options,
+                            system_network_config(network, timeout),
                         )),
                     });
                 }
@@ -194,6 +195,14 @@ fn check_native_endpoints(
     Ok(())
 }
 
+fn system_network_config(mut network: NetworkConfig, timeout: Duration) -> NetworkConfig {
+    network.timeout = network.timeout.min(timeout);
+    // System DNS uses the same budget for TCP setup and queries.
+    network.connect_timeout = network.timeout;
+    network.doh_post_only = true;
+    network
+}
+
 fn filter_endpoints(config: &mut ResolverConfig, forbidden: &[IpNetwork]) -> io::Result<()> {
     config.name_servers.retain(|server| {
         !server.ip.is_unspecified()
@@ -211,13 +220,13 @@ fn filter_endpoints(config: &mut ResolverConfig, forbidden: &[IpNetwork]) -> io:
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn discover() -> io::Result<(hickory_resolver::config::ResolverConfig, ResolverOpts)> {
+fn discover() -> io::Result<(ResolverConfig, ResolverOpts, NetworkConfig)> {
     hickory_resolver::system_conf::read_system_conf()
         .map_err(|error| io::Error::other(error.to_string()))
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
-fn discover() -> io::Result<(hickory_resolver::config::ResolverConfig, ResolverOpts)> {
+fn discover() -> io::Result<(ResolverConfig, ResolverOpts, NetworkConfig)> {
     Err(io::Error::new(
         io::ErrorKind::NotFound,
         "mobile host must supply underlying DNS via dns.servers; VPN system discovery is unsafe",
@@ -227,7 +236,8 @@ fn discover() -> io::Result<(hickory_resolver::config::ResolverConfig, ResolverO
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_resolver::config::{ConnectionConfig, NameServerConfig};
+    use hickory_resolver::config::NameServerConfig;
+    use hickory_resolver::net::ConnectionConfig;
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -241,7 +251,7 @@ mod tests {
             );
             return;
         }
-        let (config, _) = discover().unwrap();
+        let (config, _, _) = discover().unwrap();
         let os_endpoints: Vec<_> = config
             .name_servers
             .iter()
@@ -318,6 +328,7 @@ mod tests {
             vec![NameServerConfig::new(addr.ip(), true, connections.to_vec())],
             provider,
             ResolverOpts::default(),
+            NetworkConfig::default(),
         );
         let system = SystemResolver::new(lookup, Arc::from([]), Duration::from_secs(1));
         *system.snapshot.lock().await = Some(Snapshot {
@@ -326,7 +337,7 @@ mod tests {
         });
         let mut request = Message::query();
         request.metadata.id = 17;
-        request.add_query(Query::query(
+        request.add_query(Query::new(
             Name::from_ascii("partial.test.").unwrap(),
             RecordType::TXT,
         ));
@@ -383,12 +394,14 @@ mod tests {
             let mut connection = ConnectionConfig::udp();
             connection.port = address.port();
             let mut options = ResolverOpts::default();
-            options.timeout = Duration::from_millis(100);
+            let mut network = NetworkConfig::default();
+            network.timeout = Duration::from_millis(100);
             options.attempts = 1;
             Arc::new(RawDnsExchange::new(
                 vec![NameServerConfig::new(address.ip(), true, vec![connection])],
                 provider,
                 options,
+                network,
             ))
         };
         let exchange = new_exchange();
@@ -398,7 +411,7 @@ mod tests {
             exchange: exchange.clone(),
         });
         let mut query = Message::query();
-        query.add_query(Query::query(
+        query.add_query(Query::new(
             Name::from_ascii("snapshot.test.").unwrap(),
             RecordType::A,
         ));
@@ -448,6 +461,18 @@ mod tests {
         assert!(system.snapshot.lock().await.is_none());
     }
 
+    #[test]
+    fn system_tcp_setup_respects_both_timeout_limits() {
+        for (discovered, configured) in [(5, 10), (10, 3)] {
+            let mut network = NetworkConfig::default();
+            network.timeout = Duration::from_secs(discovered);
+            let network = system_network_config(network, Duration::from_secs(configured));
+            let expected = Duration::from_secs(discovered.min(configured));
+            assert_eq!(network.timeout, expected);
+            assert_eq!(network.connect_timeout, expected);
+        }
+    }
+
     #[tokio::test]
     async fn refused_endpoint_discards_the_cached_system_snapshot() {
         use hickory_resolver::proto::{
@@ -475,10 +500,11 @@ mod tests {
                 vec![NameServerConfig::new(address.ip(), true, vec![connection])],
                 provider,
                 ResolverOpts::default(),
+                system_network_config(NetworkConfig::default(), timeout),
             )),
         });
         let mut query = Message::query();
-        query.add_query(Query::query(
+        query.add_query(Query::new(
             Name::from_ascii("refused.test.").unwrap(),
             RecordType::A,
         ));
@@ -537,7 +563,7 @@ mod tests {
         }
 
         let mut query = Message::query();
-        query.add_query(Query::query(
+        query.add_query(Query::new(
             Name::from_ascii("capacity.test.").unwrap(),
             RecordType::A,
         ));
@@ -565,6 +591,7 @@ mod tests {
                 )],
                 provider,
                 ResolverOpts::default(),
+                NetworkConfig::default(),
             ));
             let system = SystemResolver::new(lookup, Arc::from([]), Duration::from_secs(1));
             *system.snapshot.lock().await = Some(Snapshot {

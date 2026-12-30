@@ -348,7 +348,7 @@ fn dns_answer(bytes: &[u8]) -> Vec<u8> {
     let mut response = Message::from_vec(bytes).unwrap();
     response.metadata.message_type = MessageType::Response;
     response.add_answer(Record::from_rdata(
-        response.queries[0].name().clone(),
+        response.queries[0].name.clone(),
         0,
         RData::A(A::new(192, 0, 2, 42)),
     ));
@@ -478,7 +478,7 @@ rules:
             let location = NetLocation::from_str(target, None).unwrap().into();
             let mut query = Message::query();
             query.metadata.id = 73;
-            query.add_query(Query::query(
+            query.add_query(Query::new(
                 Name::from_ascii("wireguard.example.").unwrap(),
                 kind,
             ));
@@ -552,7 +552,7 @@ async fn wireguard_config_sniffs_literal_and_restored_targets_without_rewriting(
         let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
         let mut query = Message::query();
         query.metadata.id = 93;
-        query.add_query(Query::query(Name::from_ascii("restored.example.").unwrap(), RecordType::A));
+        query.add_query(Query::new(Name::from_ascii("restored.example.").unwrap(), RecordType::A));
         let mut stream = connector.connect(&resolver, &NetLocation::from_str("198.18.0.1:53", None).unwrap().into()).await.unwrap();
         let query = query.to_vec().unwrap();
         stream.write_u16(query.len() as u16).await.unwrap();
@@ -1877,8 +1877,8 @@ async fn wireguard_multiple_peers_share_a_bind_without_cross_delivering_replies(
 async fn wireguard_dns_tcp_dot_doh_use_the_tunnel_and_fail_closed_after_stop() {
     use crate::client_proxy_chain::{ClientChainGroup, ClientProxyChain, InitialHopEntry};
     use hickory_resolver::{
-        config::{ConnectionConfig, NameServerConfig, ResolverConfig},
-        net::runtime::RuntimeProvider,
+        config::{NameServerConfig, ResolverConfig},
+        net::{ConnectionConfig, runtime::RuntimeProvider},
         proto::rr::{RData, rdata::A},
     };
     trait TestIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -1905,7 +1905,7 @@ async fn wireguard_dns_tcp_dot_doh_use_the_tunnel_and_fail_closed_after_stop() {
         );
         assert!(
             provider
-                .bind_udp(
+                .connect_udp(
                     "0.0.0.0:0".parse().unwrap(),
                     "127.0.0.1:53".parse().unwrap()
                 )
@@ -1997,6 +1997,7 @@ async fn wireguard_dns_tcp_dot_doh_use_the_tunnel_and_fail_closed_after_stop() {
                 .with_no_client_auth();
             let resolver =
                 hickory_resolver::Resolver::builder_with_config(config, provider.clone())
+                    .with_network(crate::dns::HickoryResolverOptions::default().network_config())
                     .with_tls_config(tls)
                     .build()
                     .unwrap();
@@ -2156,11 +2157,11 @@ async fn recovery_discards_cached_private_publications() {
 
         fn exchange(&self, request: Vec<u8>) -> crate::resolver::DnsExchangeFuture {
             let mut response = Message::from_vec(&request).unwrap().into_response();
-            let name = response.queries[0].name().clone();
+            let name = response.queries[0].name.clone();
             response.answers.push(Record::from_rdata(
                 name,
                 60,
-                RData::TXT(TXT::new(vec![self.0.lock().clone()])),
+                RData::TXT(TXT::try_from(self.0.lock().clone()).unwrap()),
             ));
             Box::pin(async move { response.to_vec().map_err(stdio::Error::other) })
         }

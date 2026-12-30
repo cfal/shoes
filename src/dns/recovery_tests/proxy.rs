@@ -360,7 +360,7 @@ async fn doh_pool_fails_over_after_proxy_setup_other_error() {
     let servers = [failed.address, healthy.address]
         .into_iter()
         .map(|address| {
-            let mut connection = hickory_resolver::config::ConnectionConfig::https(
+            let mut connection = hickory_resolver::net::ConnectionConfig::https(
                 "localhost".into(),
                 Some("/dns-query".into()),
             );

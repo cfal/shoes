@@ -192,8 +192,8 @@ impl Case {
             let request = Message::from_vec(&buffer[..n]).unwrap();
             assert_eq!(request.queries.len(), 1);
             let question = &request.queries[0];
-            let name = question.name().clone();
-            let kind = question.query_type();
+            let name = question.name.clone();
+            let kind = question.query_type;
             let host = name.to_ascii().to_ascii_lowercase();
             eprintln!("record: {host} {kind}");
             observed.push((host.clone(), kind));
@@ -206,7 +206,7 @@ impl Case {
                 TXT if host == OWNER => match self {
                     Missing => None,
                     Unanswered => continue,
-                    _ => Some(RData::TXT(Text::new(vec![txt.clone()]))),
+                    _ => Some(RData::TXT(Text::try_from(txt.clone()).unwrap())),
                 },
                 _ => None,
             };
@@ -350,7 +350,7 @@ async fn udp_proxy(listener: &TcpListener, port: u16) -> io::Result<()> {
 async fn intercepted(entry: u16, fake: bool, port: u16) -> io::Result<()> {
     let mut query = Message::query();
     query.metadata.id = 77;
-    query.add_query(Query::query(Name::from_ascii(HOST).unwrap(), RecordType::A));
+    query.add_query(Query::new(Name::from_ascii(HOST).unwrap(), RecordType::A));
     let bytes = query.to_vec().unwrap();
     let answer = if fake {
         Socks5UdpAssociation::connect(LOCAL, entry)

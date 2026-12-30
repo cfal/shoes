@@ -97,17 +97,25 @@ async fn downstream_dns_proxy_names_remain_remote_for_forwarding() {
     fixture.await.unwrap();
 }
 
-#[derive(Debug)]
-struct PendingSocketConnector;
+#[derive(Debug, Default)]
+struct TestSocketConnector {
+    delay: Duration,
+    stream: parking_lot::Mutex<Option<tokio::io::DuplexStream>>,
+}
 
 #[async_trait]
-impl SocketConnector for PendingSocketConnector {
+impl SocketConnector for TestSocketConnector {
     async fn connect(
         &self,
         _resolver: &Arc<dyn Resolver>,
         _address: &crate::address::ResolvedLocation,
     ) -> io::Result<Box<dyn AsyncStream>> {
-        std::future::pending().await
+        let stream = self.stream.lock().take();
+        let Some(stream) = stream else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep(self.delay).await;
+        Ok(Box::new(stream))
     }
 
     async fn connect_udp_bidirectional(
@@ -123,11 +131,11 @@ impl SocketConnector for PendingSocketConnector {
     }
 }
 
-fn build_pending_chain_group() -> ClientChainGroup {
-    ClientChainGroup::new(vec![ClientProxyChain::new(
-        vec![InitialHopEntry::Direct(Arc::new(PendingSocketConnector))],
+fn test_chain_group(connector: TestSocketConnector) -> Arc<ClientChainGroup> {
+    Arc::new(ClientChainGroup::new(vec![ClientProxyChain::new(
+        vec![InitialHopEntry::Direct(Arc::new(connector))],
         vec![],
-    )])
+    )]))
 }
 
 #[test]
@@ -147,22 +155,17 @@ fn test_spawn_handle_is_clone() {
 }
 
 #[tokio::test]
-async fn test_bind_udp_works_directly() {
+async fn direct_udp_connects_to_the_selected_server() {
     let resolver = Arc::new(NativeResolver::new());
     let chain_group = Arc::new(build_direct_chain_group(resolver.clone()));
     let provider =
         ProxyRuntimeProvider::with_bootstrap(chain_group, resolver, TEST_CONNECT_TIMEOUT);
 
     let local_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let server_addr: SocketAddr = "8.8.8.8:53".parse().unwrap();
-
-    // UDP DNS works directly (not through proxy)
-    let result = provider.bind_udp(local_addr, server_addr).await;
-    assert!(
-        result.is_ok(),
-        "bind_udp should succeed: {:?}",
-        result.err()
-    );
+    let server = tokio::net::UdpSocket::bind(local_addr).await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let socket = provider.connect_udp(local_addr, server_addr).await.unwrap();
+    assert_eq!(socket.peer_addr().unwrap(), server_addr);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -202,15 +205,19 @@ async fn new_dns_sockets_follow_direct_selector_changes() {
         ProxyRuntimeProvider::with_bootstrap(Arc::new(group), resolver, TEST_CONNECT_TIMEOUT)
             .with_quic_memory(0);
     let local = "0.0.0.0:0".parse().unwrap();
-    let server = "192.0.2.1:53".parse().unwrap();
-    let udp = provider.bind_udp(local, server).await.unwrap();
+    let server = "127.0.0.1:53".parse().unwrap();
+    let udp = provider.connect_udp(local, server).await.unwrap();
+    let quic_local = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
     let quic = provider
         .quic_binder()
         .unwrap()
-        .bind_quic(local, server)
+        .bind_quic(quic_local, server)
         .unwrap();
     owner.select("dns-route", "unavailable").unwrap();
-    assert!(provider.bind_udp(local, server).await.is_err());
+    assert!(provider.connect_udp(local, server).await.is_err());
     assert!(
         provider
             .quic_binder()
@@ -219,9 +226,12 @@ async fn new_dns_sockets_follow_direct_selector_changes() {
             .is_err()
     );
     assert!(udp.local_addr().is_ok());
-    assert!(quic.local_addr().is_ok());
+    assert_eq!(udp.peer_addr().unwrap(), server);
+    assert!(std::net::UdpSocket::bind(quic_local).is_err());
+    drop(quic);
+    assert!(std::net::UdpSocket::bind(quic_local).is_ok());
     owner.select("dns-route", "usable").unwrap();
-    assert!(provider.bind_udp(local, server).await.is_ok());
+    assert!(provider.connect_udp(local, server).await.is_ok());
     assert!(
         provider
             .quic_binder()
@@ -397,17 +407,25 @@ async fn quic_binder_reserves_shared_memory_until_last_socket_drop() {
 
 #[tokio::test]
 async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
-    use bytes::Buf;
-    use hickory_resolver::config::{
-        ConnectionConfig, NameServerConfig, ProtocolConfig, ResolverConfig,
-    };
-    use hickory_resolver::net::h3::h3_server::H3Server;
-    use hickory_resolver::proto::op::{Message, MessageType};
-    use hickory_resolver::proto::rr::{RData, Record, rdata::A};
-
     if run_quic_test_in_child("h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown") {
         return;
     }
+    for stall in [false, true] {
+        tokio::time::timeout(HANG_LIMIT, check_h3_connection(stall))
+            .await
+            .unwrap();
+    }
+}
+
+async fn h3_fixture() -> (
+    hickory_resolver::net::h3::h3_server::H3Server,
+    hickory_resolver::net::ConnectionConfig,
+    ProxyRuntimeProvider,
+    rustls::ClientConfig,
+) {
+    use hickory_resolver::net::h3::h3_server::H3Server;
+    use hickory_resolver::net::{ConnectionConfig, ProtocolConfig};
+
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
@@ -419,8 +437,12 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
         )
         .unwrap();
     tls.alpn_protocols = vec![b"h3".to_vec()];
-    let mut server = H3Server::with_socket_and_tls_config(
-        tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap(),
+    let server = H3Server::new(
+        tokio::net::UdpSocket::bind("0.0.0.0:0")
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap(),
         Arc::new(tls),
     )
     .unwrap();
@@ -428,17 +450,9 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
         server_name: "localhost".into(),
         path: "/dns-query".into(),
         disable_grease: true,
+        disable_sni: false,
     });
     connection_config.port = server.local_addr().unwrap().port();
-    let config = ResolverConfig::from_parts(
-        None,
-        vec![],
-        vec![NameServerConfig::new(
-            "127.0.0.1".parse().unwrap(),
-            true,
-            vec![connection_config],
-        )],
-    );
     let bootstrap = Arc::new(NativeResolver::new());
     let provider = ProxyRuntimeProvider::with_bootstrap(
         Arc::new(build_direct_chain_group(bootstrap.clone())),
@@ -448,61 +462,11 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
     let tls = shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let resolver = hickory_resolver::Resolver::builder_with_config(config, provider)
-        .with_tls_config(tls)
-        .build()
-        .unwrap();
-    let answer = RData::A(A::new(192, 0, 2, 42));
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let serve = async {
-        let (mut connection, _) = server.accept().await.unwrap().unwrap();
-        let (request, mut stream) = connection.accept().await.unwrap().unwrap();
-        assert_eq!(request.uri().path(), "/dns-query");
-        let respond = async {
-            let mut body = Vec::new();
-            while let Some(mut data) = stream.recv_data().await.unwrap() {
-                body.extend_from_slice(&data.copy_to_bytes(data.remaining()));
-            }
-            let mut response = Message::from_vec(&body).unwrap();
-            response.metadata.message_type = MessageType::Response;
-            response.add_answer(Record::from_rdata(
-                response.queries[0].name().clone(),
-                60,
-                answer.clone(),
-            ));
-            let body = response.to_vec().unwrap();
-            stream
-                .send_response(
-                    http::Response::builder()
-                        .header("content-type", "application/dns-message")
-                        .header("content-length", body.len())
-                        .body(())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            stream.send_data(body.into()).await.unwrap();
-            stream.finish().await.unwrap();
-            done_rx.await.unwrap();
-        };
-        tokio::select! {
-            _ = respond => {},
-            _ = connection.accept() => panic!("unexpected extra H3 request or closure"),
-        }
-    };
-    let lookup = async {
-        let result = resolver.ipv4_lookup("memory.test.").await.unwrap();
-        assert_eq!(result.answers()[0].data, answer);
-        assert_eq!(
-            crate::resources::snapshot().quic_buffer_bytes.active,
-            16 << 20
-        );
-        done_tx.send(()).unwrap();
-    };
-    tokio::time::timeout(HANG_LIMIT, async { tokio::join!(serve, lookup) })
-        .await
-        .unwrap();
-    drop((resolver, server));
+    (server, connection_config, provider, tls)
+}
+
+async fn wait_for_h3_socket_release() {
+    // A cached resolver must not keep a retired socket's memory lease.
     tokio::time::timeout(HANG_LIMIT, async {
         while crate::resources::snapshot().quic_buffer_bytes.active != 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -513,9 +477,246 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
 }
 
 #[tokio::test]
+async fn h3_retirement_interrupts_setup_and_active_siblings() {
+    use futures::StreamExt;
+    use hickory_resolver::net::{ConnectionProvider, NetworkContext};
+    use hickory_resolver::proto::op::{Message, Query};
+    use hickory_resolver::proto::rr::{Name, RecordType};
+
+    if run_quic_test_in_child("h3_retirement_interrupts_setup_and_active_siblings") {
+        return;
+    }
+    for handshake in [true, false] {
+        let (mut server, config, provider, tls) = h3_fixture().await;
+        let options = crate::dns::HickoryResolverOptions {
+            connect_timeout: HANG_LIMIT,
+            request_timeout: Some(HANG_LIMIT),
+            ..Default::default()
+        };
+        let context = NetworkContext::with_tls(options.network_config(), tls);
+        let connecting = provider
+            .connect("127.0.0.1".parse().unwrap(), &config, &context)
+            .unwrap();
+        let serve = async {
+            let incoming = server.accept().await.unwrap();
+            if handshake {
+                provider.retire();
+                // Keep the peer silent until the client has actually released its socket.
+                wait_for_h3_socket_release().await;
+                drop(incoming);
+                return;
+            }
+            let quic = incoming.accept().unwrap().await.unwrap();
+            let mut connection = h3::server::Connection::<_, bytes::Bytes>::new(
+                h3_quinn::Connection::new(quic.clone()),
+            )
+            .await
+            .unwrap();
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let request = connection.accept().await.unwrap().unwrap();
+                requests.push(request.resolve_request().await.unwrap());
+            }
+            provider.retire();
+            quic.closed().await;
+        };
+        let client = async {
+            let result = connecting.await;
+            if handshake {
+                assert!(matches!(
+                    result,
+                    Err(hickory_resolver::net::NetError::ConnectionClosed)
+                ));
+                return;
+            }
+            let sender = result.unwrap();
+            let request = async |name: &str| {
+                let mut query = Message::query();
+                query.add_query(Query::new(Name::from_ascii(name).unwrap(), RecordType::A));
+                let error = sender.send(query.into()).next().await.unwrap().unwrap_err();
+                let error = crate::dns::exchange::net_error(error);
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionAborted,
+                    "{error:?}"
+                );
+            };
+            tokio::join!(request("one.test."), request("two.test."));
+            wait_for_h3_socket_release().await;
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(serve, client)
+        })
+        .await
+        .unwrap();
+    }
+}
+
+async fn check_h3_connection(stall: bool) {
+    use bytes::Buf;
+    use hickory_resolver::config::{NameServerConfig, ResolverConfig};
+    use hickory_resolver::proto::op::{Message, MessageType};
+    use hickory_resolver::proto::rr::{RData, Record, rdata::A};
+
+    let (mut server, connection_config, provider, tls) = h3_fixture().await;
+    let config = ResolverConfig::from_parts(
+        None,
+        vec![],
+        vec![NameServerConfig::new(
+            "127.0.0.1".parse().unwrap(),
+            true,
+            vec![connection_config],
+        )],
+    );
+    let options = crate::dns::HickoryResolverOptions {
+        request_timeout: Some(Duration::from_secs(1)),
+        ..Default::default()
+    };
+    let mut builder = hickory_resolver::Resolver::builder_with_config(config, provider.clone());
+    builder.options_mut().attempts = if stall { 0 } else { 2 };
+    let resolver = builder
+        .with_network(options.network_config())
+        .with_tls_config(tls)
+        .build()
+        .unwrap();
+    let answer = RData::A(A::new(192, 0, 2, 42));
+    let serve = async {
+        let incoming = server.accept().await.unwrap();
+        let quic = incoming.accept().unwrap().await.unwrap();
+        let mut connection =
+            h3::server::Connection::<_, bytes::Bytes>::new(h3_quinn::Connection::new(quic.clone()))
+                .await
+                .unwrap();
+        let closed = async {
+            let reason = quic.closed().await;
+            assert!(
+                matches!(&reason, quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code.into_inner() == h3::error::Code::H3_NO_ERROR.value()),
+                "{reason:?}"
+            );
+        };
+        let expected: &[&str] = if stall {
+            &["memory.test.", "stall.test."]
+        } else {
+            &["status.test.", "cancel.test.", "memory.test."]
+        };
+        for expected_name in expected {
+            let request = connection.accept().await.unwrap().unwrap();
+            let (request, mut stream) = request.resolve_request().await.unwrap();
+            assert_eq!(request.method(), "POST");
+            assert_eq!(request.uri().path(), "/dns-query");
+            let mut body = Vec::new();
+            while let Some(mut data) = stream.recv_data().await.unwrap() {
+                body.extend_from_slice(&data.copy_to_bytes(data.remaining()));
+            }
+            let mut response = Message::from_vec(&body).unwrap();
+            let name = &response.queries[0].name;
+            assert_eq!(name.to_string(), *expected_name);
+            let (status, body) = match *expected_name {
+                "stall.test." => {
+                    closed.await;
+                    return;
+                }
+                "cancel.test." => {
+                    stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                    continue;
+                }
+                "status.test." => (503, b"private upstream diagnostics".to_vec()),
+                "memory.test." => {
+                    response.metadata.message_type = MessageType::Response;
+                    response.add_answer(Record::from_rdata(name.clone(), 60, answer.clone()));
+                    (200, response.to_vec().unwrap())
+                }
+                _ => panic!("unexpected H3 query {name}"),
+            };
+            stream
+                .send_response(
+                    http::Response::builder()
+                        .status(status)
+                        .header("content-type", "application/dns-message")
+                        .header("content-length", body.len())
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            stream.send_data(body.into()).await.unwrap();
+            stream.finish().await.unwrap();
+        }
+        closed.await;
+    };
+    let lookup = async {
+        if !stall {
+            let status = resolver.ipv4_lookup("status.test.").await.unwrap_err();
+            assert!(status.is_terminal_doh_error(), "{status:?}");
+            assert!(status.to_string().contains("503"));
+            assert!(!format!("{status:?}").contains("private upstream diagnostics"));
+            let cancelled = resolver.ipv4_lookup("cancel.test.").await.unwrap_err();
+            assert!(cancelled.is_terminal_doh_error(), "{cancelled:?}");
+        }
+        let result = resolver.ipv4_lookup("memory.test.").await.unwrap();
+        assert_eq!(result.answers()[0].data, answer);
+        assert_eq!(
+            crate::resources::snapshot().quic_buffer_bytes.active,
+            16 << 20
+        );
+        if stall {
+            let error = resolver.ipv4_lookup("stall.test.").await.unwrap_err();
+            assert!(
+                matches!(error, hickory_resolver::net::NetError::Timeout),
+                "{error:?}"
+            );
+        } else {
+            provider.retire();
+        }
+    };
+    tokio::join!(serve, lookup);
+    wait_for_h3_socket_release().await;
+    drop(resolver);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dot_tcp_setup_and_handshake_share_one_deadline() {
+    use hickory_resolver::net::{ConnectionConfig, ConnectionProvider, NetError, NetworkContext};
+    use tokio::io::AsyncReadExt;
+
+    let budget = Duration::from_secs(5);
+    for delay in [Duration::from_secs(3), budget] {
+        let (client, mut peer) = tokio::io::duplex(8192);
+        let chain = test_chain_group(TestSocketConnector {
+            delay,
+            stream: parking_lot::Mutex::new(Some(client)),
+        });
+        let provider =
+            ProxyRuntimeProvider::with_bootstrap(chain, Arc::new(NativeResolver::new()), budget);
+        let options = crate::dns::HickoryResolverOptions {
+            connect_timeout: budget,
+            ..Default::default()
+        };
+        let context = NetworkContext::with_tls(
+            options.network_config(),
+            crate::rustls_config_util::create_dns_client_config(),
+        );
+        let config = ConnectionConfig::tls("dns.example".into());
+        let start = tokio::time::Instant::now();
+        let result = provider
+            .connect("192.0.2.1".parse().unwrap(), &config, &context)
+            .unwrap()
+            .await;
+        assert!(matches!(result, Err(NetError::Timeout)));
+        assert_eq!(start.elapsed(), budget);
+
+        // If TCP consumed the entire budget, TLS must not send a ClientHello.
+        let mut hello = Vec::new();
+        peer.read_to_end(&mut hello).await.unwrap();
+        assert_eq!(hello.is_empty(), delay == budget);
+    }
+}
+
+#[tokio::test]
 async fn test_connect_tcp_respects_timeout() {
     let resolver = Arc::new(NativeResolver::new());
-    let chain_group = Arc::new(build_pending_chain_group());
+    let chain_group = test_chain_group(TestSocketConnector::default());
     let provider =
         ProxyRuntimeProvider::with_bootstrap(chain_group, resolver, TEST_CONNECT_TIMEOUT);
 
@@ -548,7 +749,7 @@ async fn test_connect_tcp_respects_timeout() {
 #[tokio::test]
 async fn test_connect_tcp_caps_passed_timeout_by_configured_connect_timeout() {
     let resolver = Arc::new(NativeResolver::new());
-    let chain_group = Arc::new(build_pending_chain_group());
+    let chain_group = test_chain_group(TestSocketConnector::default());
     let provider =
         ProxyRuntimeProvider::with_bootstrap(chain_group, resolver, Duration::from_millis(100));
 
@@ -575,7 +776,7 @@ async fn test_connect_tcp_caps_passed_timeout_by_configured_connect_timeout() {
 #[tokio::test]
 async fn test_connect_tcp_uses_configured_timeout_when_none() {
     let resolver = Arc::new(NativeResolver::new());
-    let chain_group = Arc::new(build_pending_chain_group());
+    let chain_group = test_chain_group(TestSocketConnector::default());
     let provider =
         ProxyRuntimeProvider::with_bootstrap(chain_group, resolver, TEST_CONNECT_TIMEOUT);
 

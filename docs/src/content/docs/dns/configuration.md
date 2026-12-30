@@ -108,6 +108,13 @@ the running caches intact. If the wall clock advances more than a second
 beyond the monotonic clock, as can happen during sleep, the next hostname
 lookup clears that cache.
 
+For `tls://`, Shoes verifies the certificate against the configured server
+name and omits SNI from the TLS handshake. `connect_timeout_secs` applies
+to TCP setup and the TLS handshake.
+
+DoH over HTTP/2 and HTTP/3 always uses POST. Even short DNS messages
+stay in the request body and out of the URL.
+
 DoH transport failures retire the failed connection, including active sockets and
 background drivers. Later queries can reconnect without restarting Shoes or
 requiring an interface change. Resolver replacement is coalesced; a late failure
@@ -128,7 +135,13 @@ later queries, without an extra same-query wait or resolver retirement. Short
 caller deadlines and canceled queries do not invalidate a shared handshake or an
 otherwise healthy connection.
 
-NXDOMAIN, NODATA, SERVFAIL, HTTP status failures, certificate/authentication
+When a server returns a DNS error such as SERVFAIL or REFUSED during a
+hostname lookup, Hickory can try another configured server in the same pool
+within the original deadline. Raw DNS forwarding (`dns_hijack`) passes these
+valid replies back to the client. These codes do not trigger resolver
+replacement on either path.
+
+NXDOMAIN, NODATA, HTTP status failures, certificate/authentication
 failures, and local admission pressure do not trigger resolver replacement.
 Permanent errors remain visible. There is no direct-DNS fallback or security
 downgrade. A failed shared carrier needs its own transport recovery; XHTTP H2

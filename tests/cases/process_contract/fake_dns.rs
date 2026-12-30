@@ -14,7 +14,7 @@ async fn query(port: u16, name: &str) -> Ipv4Addr {
         .unwrap();
     let mut request = Message::query();
     request.metadata.id = 92;
-    request.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+    request.add_query(Query::new(Name::from_ascii(name).unwrap(), RecordType::A));
     let reply = association
         .send_to("198.18.0.1:53".parse().unwrap(), &request.to_vec().unwrap())
         .await

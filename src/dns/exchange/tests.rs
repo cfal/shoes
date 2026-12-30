@@ -9,19 +9,19 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[test]
 fn request_budget_keeps_minimum_attempts_and_saturates() {
     let mut raw = exchange("127.0.0.1:53".parse().unwrap(), false);
-    raw.context.options.timeout = Duration::from_secs(5);
+    raw.context.network.config.timeout = Duration::from_secs(5);
     for (attempts, multiplier) in [(0, 2), (1, 2), (2, 3), (usize::MAX, u32::MAX)] {
         raw.context.options.attempts = attempts;
         assert_eq!(raw.request_timeout(), Duration::from_secs(5) * multiplier);
     }
-    raw.context.options.timeout = Duration::MAX;
+    raw.context.network.config.timeout = Duration::MAX;
     assert_eq!(raw.request_timeout(), Duration::MAX);
 }
 
 #[tokio::test(start_paused = true)]
 async fn unrepresentable_request_budget_respects_caller_deadline() {
     let mut raw = exchange("127.0.0.1:53".parse().unwrap(), false);
-    raw.context.options.timeout = Duration::MAX;
+    raw.context.network.config.timeout = Duration::MAX;
     assert!(
         tokio::time::Instant::now()
             .checked_add(raw.request_timeout())
@@ -158,7 +158,7 @@ async fn late_admission_and_delayed_cancellation_do_not_retire_established_trans
     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
     let address = ([127, 0, 0, 1], socket.local_addr().unwrap().port()).into();
     let mut raw = exchange(address, false);
-    raw.context.options.timeout = Duration::from_millis(100);
+    raw.context.network.config.timeout = Duration::from_millis(100);
     let reply = Arc::new(AtomicBool::new(true));
     let peer = udp_responder(socket, reply.clone());
     raw.exchange(request().to_vec().unwrap()).await.unwrap();
@@ -216,13 +216,13 @@ async fn earlier_attempt_retirement_does_not_own_a_later_caller_deadline() {
     let address = ([127, 0, 0, 1], socket.local_addr().unwrap().port()).into();
     let mut raw = exchange(address, false);
     // The cached sender's longer timeout makes the first raw slot own its expiry.
-    raw.context.options.timeout = Duration::from_secs(1);
+    raw.context.network.config.timeout = Duration::from_secs(1);
     raw.context.options.attempts = 2;
     let reply = Arc::new(AtomicBool::new(true));
     let _peer = udp_responder(socket, reply.clone());
     raw.exchange(request().to_vec().unwrap()).await.unwrap();
     let original = raw.upstreams[0].connection.lock().as_ref().unwrap().clone();
-    raw.context.options.timeout = Duration::from_millis(100);
+    raw.context.network.config.timeout = Duration::from_millis(100);
     tokio::time::pause();
     reply.store(false, Ordering::Relaxed);
     let error = raw
@@ -236,7 +236,7 @@ async fn earlier_attempt_retirement_does_not_own_a_later_caller_deadline() {
     let replacement = raw.upstreams[0].connection.lock().as_ref().unwrap().clone();
     assert!(!replacement.ptr_eq(&original));
     tokio::time::resume();
-    raw.context.options.timeout = Duration::from_secs(2);
+    raw.context.network.config.timeout = Duration::from_secs(2);
     reply.store(true, Ordering::Relaxed);
     raw.exchange(request().to_vec().unwrap()).await.unwrap();
     assert!(
@@ -247,7 +247,7 @@ async fn earlier_attempt_retirement_does_not_own_a_later_caller_deadline() {
             .unwrap()
             .ptr_eq(&replacement)
     );
-    raw.context.options.timeout = Duration::from_millis(100);
+    raw.context.network.config.timeout = Duration::from_millis(100);
     tokio::time::pause();
     reply.store(false, Ordering::Relaxed);
     let mut late = Box::pin(raw.exchange_with_deadline(
@@ -305,12 +305,14 @@ fn exchange(addr: std::net::SocketAddr, tcp: bool) -> RawDnsExchange {
     };
     config.port = addr.port();
     let mut options = ResolverOpts::default();
-    options.timeout = Duration::from_secs(1);
+    let mut network = NetworkConfig::default();
+    network.timeout = Duration::from_secs(1);
     options.attempts = 1;
     RawDnsExchange::new(
         vec![NameServerConfig::new(addr.ip(), true, vec![config])],
         provider,
         options,
+        network,
     )
 }
 
@@ -319,7 +321,7 @@ fn request() -> Message {
     message.metadata.id = 17;
     message.metadata.checking_disabled = true;
     message.metadata.recursion_desired = false;
-    message.add_query(Query::query(
+    message.add_query(Query::new(
         Name::from_ascii("Case.Example.").unwrap(),
         RecordType::TXT,
     ));
@@ -372,14 +374,9 @@ async fn fake_dns_raw_forwarding_over_verified_tls_preserves_and_guards_answers(
         let mut config = ConnectionConfig::tls("dns.example".into());
         config.port = address.port();
         raw.upstreams[0].config = config;
-        raw.context = PoolContext::new(
-            ResolverOpts::default(),
-            TlsConfig {
-                config: shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
-                    .with_root_certificates(roots)
-                    .with_no_client_auth(),
-            },
-        );
+        raw.context.network.tls = shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let calls = Arc::new(AtomicUsize::new(0));
         let exchanges = calls.clone();
         let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -392,14 +389,16 @@ async fn fake_dns_raw_forwarding_over_verified_tls_preserves_and_guards_answers(
                 stream.read_exact(&mut bytes).await.unwrap();
                 let query = Message::from_vec(&bytes).unwrap();
                 assert_eq!(query.queries[0].query_type, RecordType::TXT);
-                let name = query.queries[0].name().clone();
+                let name = query.queries[0].name.clone();
                 let mut reply = query.into_response();
                 match name.to_ascii().as_str() {
                     "text.example." => {
                         reply.add_answer(Record::from_rdata(
                             name,
                             30,
-                            RData::TXT(rdata::TXT::new(vec!["encrypted answer".into()])),
+                            RData::TXT(
+                                rdata::TXT::try_from("encrypted answer".to_owned()).unwrap(),
+                            ),
                         ));
                     }
                     "missing.example." => reply.metadata.response_code = ResponseCode::NXDomain,
@@ -436,7 +435,7 @@ async fn fake_dns_raw_forwarding_over_verified_tls_preserves_and_guards_answers(
                 let before = calls.load(Ordering::SeqCst);
                 let mut request = Message::query();
                 request.metadata.id = 90 + index as u16;
-                request.add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
+                request.add_query(Query::new(Name::from_ascii(name).unwrap(), kind));
                 let bytes = context
                     .exchange(request.to_vec().unwrap(), tcp)
                     .await
@@ -458,7 +457,7 @@ async fn fake_dns_raw_forwarding_over_verified_tls_preserves_and_guards_answers(
                 } else if expected == ResponseCode::NoError {
                     assert_eq!(
                         reply.answers[0].data,
-                        RData::TXT(rdata::TXT::new(vec!["encrypted answer".into()]))
+                        RData::TXT(rdata::TXT::try_from("encrypted answer".to_owned()).unwrap())
                     );
                 } else {
                     assert!(reply.answers.is_empty());
@@ -606,9 +605,15 @@ async fn separately_configured_tcp_remains_a_primary_when_udp_is_silent() {
             ]
         };
         let mut options = ResolverOpts::default();
-        options.timeout = Duration::from_millis(100);
+        let mut network = NetworkConfig::default();
+        network.timeout = Duration::from_millis(100);
         options.attempts = 1;
-        let raw = RawDnsExchange::new(servers, exchange(address, false).provider.clone(), options);
+        let raw = RawDnsExchange::new(
+            servers,
+            exchange(address, false).provider.clone(),
+            options,
+            network,
+        );
         if system_pair {
             assert_eq!(
                 raw.exchange(request().to_vec().unwrap())
@@ -642,7 +647,7 @@ async fn silent_first_server_does_not_starve_healthy_second_server() {
         let second_silent = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let healthy = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let mut raw = exchange(silent.local_addr().unwrap(), false);
-        raw.context.options.timeout = Duration::from_millis(200);
+        raw.context.network.config.timeout = Duration::from_millis(200);
         if system_pair {
             let mut config = ConnectionConfig::tcp();
             config.port = silent.local_addr().unwrap().port();
@@ -694,7 +699,7 @@ async fn unused_tcp_fallback_does_not_mark_udp_timeout_as_setup_pending() {
         let mut address = silent.local_addr().unwrap();
         address.set_ip("127.0.0.1".parse().unwrap());
         let mut raw = exchange(address, false);
-        raw.context.options.timeout = Duration::from_millis(30);
+        raw.context.network.config.timeout = Duration::from_millis(30);
         let mut config = ConnectionConfig::tcp();
         config.port = address.port();
         let (finished, done) = tokio::sync::oneshot::channel();
@@ -760,11 +765,11 @@ async fn assert_slow_setup_survives(concurrent: bool, fail_last: bool) {
     let mut address = listener.local_addr().unwrap();
     address.set_ip("127.0.0.1".parse().unwrap());
     let mut raw = exchange(address, true);
-    raw.context.options.timeout = Duration::from_millis(300);
+    raw.context.network.config.timeout = Duration::from_millis(300);
     raw.context.options.num_concurrent_reqs = 1;
     let future = raw
         .provider
-        .new_connection(address.ip(), &raw.upstreams[0].config, &raw.context)
+        .connect(address.ip(), &raw.upstreams[0].config, &raw.context.network)
         .unwrap();
     *raw.upstreams[0].connection.lock() = Some(connection_setup(
         Box::pin(async move {
@@ -867,12 +872,12 @@ async fn slow_setup_does_not_consume_the_established_attempt_or_skip_the_next_on
     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
     let address = ([127, 0, 0, 1], socket.local_addr().unwrap().port()).into();
     let mut raw = exchange(address, false);
-    raw.context.options.timeout = Duration::from_millis(100);
+    raw.context.network.config.timeout = Duration::from_millis(100);
     raw.context.options.attempts = 2;
     let upstream = &raw.upstreams[0];
     let setup = raw
         .provider
-        .new_connection(upstream.ip, &upstream.config, &raw.context)
+        .connect(upstream.ip, &upstream.config, &raw.context.network)
         .unwrap();
     *upstream.connection.lock() = Some(connection_setup(
         Box::pin(async move {
@@ -905,7 +910,7 @@ async fn slow_setup_does_not_consume_the_established_attempt_or_skip_the_next_on
 async fn stalled_tcp_exchange_has_a_complete_deadline() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut raw = exchange(listener.local_addr().unwrap(), true);
-    raw.context.options.timeout = Duration::from_millis(50);
+    raw.context.network.config.timeout = Duration::from_millis(50);
     let server = tokio::spawn(async move {
         let (_stream, _) = listener.accept().await.unwrap();
         std::future::pending::<()>().await;
@@ -933,7 +938,7 @@ async fn udp_preserves_negative_sections_and_flags() {
         response.add_authority(Record::from_rdata(
             Name::from_ascii("example.").unwrap(),
             60,
-            RData::TXT(rdata::TXT::new(vec!["negative metadata".into()])),
+            RData::TXT(rdata::TXT::try_from("negative metadata".to_owned()).unwrap()),
         ));
         socket
             .send_to(&response.to_vec().unwrap(), peer)
@@ -973,7 +978,7 @@ async fn truncated_udp_survives_failed_or_timed_out_tcp_fallback() {
                     response.add_answer(Record::from_rdata(
                         response.queries[0].name.clone(),
                         42,
-                        RData::TXT(rdata::TXT::new(vec!["partial".into()])),
+                        RData::TXT(rdata::TXT::try_from("partial".to_owned()).unwrap()),
                     ));
                     if synthetic {
                         response.add_additional(Record::from_rdata(
@@ -988,7 +993,7 @@ async fn truncated_udp_survives_failed_or_timed_out_tcp_fallback() {
                     if let Some(tcp) = tcp {
                         let (mut stream, _) = tcp.accept().await.unwrap();
                         read_tcp(&mut stream).await;
-                        std::future::pending::<()>().await;
+                        assert!(stream.read_u16().await.is_err(), "duplicate TCP request");
                     }
                 });
                 let bootstrap: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
@@ -1044,7 +1049,9 @@ async fn truncated_udp_survives_failed_or_timed_out_tcp_fallback() {
                     start.elapsed()
                 );
                 server.abort();
-                let _ = server.await;
+                if let Err(error) = server.await {
+                    assert!(error.is_cancelled(), "{error}");
+                }
             }
         }
     }
@@ -1079,7 +1086,7 @@ async fn udp_truncation_retries_the_same_configured_server_over_tcp() {
         response.add_answer(Record::from_rdata(
             response.queries[0].name.clone(),
             42,
-            RData::TXT(rdata::TXT::new(vec!["complete".into()])),
+            RData::TXT(rdata::TXT::try_from("complete".to_owned()).unwrap()),
         ));
         let bytes = response.to_vec().unwrap();
         stream.write_u16(bytes.len() as u16).await.unwrap();

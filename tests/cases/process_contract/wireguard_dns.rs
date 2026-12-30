@@ -38,12 +38,12 @@ async fn serve_dns_connection(
             break;
         }
         let mut message = Message::from_vec(&bytes).unwrap();
-        let name = message.queries[0].name().to_string();
+        let name = message.queries[0].name.to_string();
         queries.send(name.clone()).unwrap();
         names.push(name);
         message.metadata.message_type = MessageType::Response;
         message.add_answer(Record::from_rdata(
-            message.queries[0].name().clone(),
+            message.queries[0].name.clone(),
             0,
             RData::A(A::new(198, 18, 0, 1)),
         ));

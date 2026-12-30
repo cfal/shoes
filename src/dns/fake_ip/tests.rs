@@ -42,7 +42,9 @@ impl Resolver for RecordingResolver {
                 let data = match query.query_type {
                     RecordType::A => RData::A(rdata::A("192.0.2.7".parse().unwrap())),
                     RecordType::AAAA => RData::AAAA(rdata::AAAA("2001:db8::7".parse().unwrap())),
-                    RecordType::TXT => RData::TXT(rdata::TXT::new(vec!["unchanged".to_owned()])),
+                    RecordType::TXT => {
+                        RData::TXT(rdata::TXT::try_from("unchanged".to_owned()).unwrap())
+                    }
                     _ => unreachable!(),
                 };
                 answer.add_answer(Record::from_rdata(query.name.clone(), 37, data));
@@ -63,10 +65,7 @@ fn context() -> (Arc<DnsContext>, Arc<RecordingResolver>) {
 fn query(kind: RecordType) -> Vec<u8> {
     let mut query = Message::query();
     query.metadata.id = 42;
-    query.add_query(Query::query(
-        Name::from_ascii("Example.Test.").unwrap(),
-        kind,
-    ));
+    query.add_query(Query::new(Name::from_ascii("Example.Test.").unwrap(), kind));
     query.to_vec().unwrap()
 }
 
@@ -287,7 +286,7 @@ async fn truncated_fallback_survives_deadlines_without_bypassing_guards() {
                 if forbidden_answer {
                     use hickory_resolver::proto::rr::{RData, Record, rdata::A};
                     response.add_answer(Record::from_rdata(
-                        response.queries[0].name().clone(),
+                        response.queries[0].name.clone(),
                         60,
                         RData::A(A("203.0.113.1".parse().unwrap())),
                     ));

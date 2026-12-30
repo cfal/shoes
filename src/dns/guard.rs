@@ -148,7 +148,7 @@ mod tests {
 
         for kind in [RecordType::HTTPS, RecordType::SVCB] {
             let mut request = Message::query();
-            request.add_query(Query::query(Name::from_ascii("hint.test.").unwrap(), kind));
+            request.add_query(Query::new(Name::from_ascii("hint.test.").unwrap(), kind));
             let bytes = request.to_vec().unwrap();
             for (ip, forbidden) in [
                 ("198.18.0.5", "198.18.0.0/15"),

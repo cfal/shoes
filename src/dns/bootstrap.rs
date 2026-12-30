@@ -2,7 +2,8 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use hickory_resolver::config::{ConnectionConfig, NameServerConfig};
+use hickory_resolver::config::NameServerConfig;
+use hickory_resolver::net::ConnectionConfig;
 
 use crate::address::NetLocation;
 use crate::resolver::{ResolveFuture, Resolver};
@@ -116,7 +117,7 @@ mod tests {
             stream.write_all(&response).await.unwrap();
         });
         let mut query = Message::query();
-        query.add_query(Query::query(
+        query.add_query(Query::new(
             Name::from_ascii("bootstrap.test.").unwrap(),
             RecordType::TXT,
         ));

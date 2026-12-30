@@ -16,7 +16,7 @@ fn signal(signal: i32) {
 fn loopback_dns_reply(request: Message) -> Vec<u8> {
     let mut reply = request.into_response();
     reply.add_answer(Record::from_rdata(
-        reply.queries[0].name().clone(),
+        reply.queries[0].name.clone(),
         300,
         RData::A(rdata::A::new(127, 0, 0, 1)),
     ));

@@ -322,7 +322,7 @@ async fn queued_fake_dns_writes_continue_polling_delayed_replies() {
     for id in 0..8 {
         let mut query = Message::query();
         query.metadata.id = id;
-        query.add_query(Query::query(
+        query.add_query(Query::new(
             Name::from_ascii("queued.example.").unwrap(),
             if id % 2 == 0 {
                 RecordType::TXT

@@ -6,19 +6,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt, StreamExt};
-use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ProtocolConfig, ResolverOpts};
-use hickory_resolver::net::NetError;
-use hickory_resolver::net::xfer::{DnsExchange, DnsHandle, FirstAnswer};
-use hickory_resolver::proto::op::{DnsRequest, DnsRequestOptions, Message, MessageType, OpCode};
+use hickory_resolver::PoolContext;
+use hickory_resolver::config::{NameServerConfig, ResolverOpts};
+use hickory_resolver::net::xfer::DnsRequestSender;
+use hickory_resolver::net::{
+    ConnectionConfig, ConnectionProvider, DnsRequest, DnsRequestOptions, NetError, NetworkConfig,
+    NetworkContext, ProtocolConfig,
+};
+use hickory_resolver::proto::op::{Message, MessageType, OpCode};
 use hickory_resolver::proto::rr::rdata::opt::EdnsCode;
-use hickory_resolver::{ConnectionProvider, PoolContext, TlsConfig};
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 
 use super::proxy_runtime::ProxyRuntimeProvider;
 
-type Connection =
-    Shared<BoxFuture<'static, Result<DnsExchange<ProxyRuntimeProvider>, Arc<io::Error>>>>;
+type Sender = Arc<dyn DnsRequestSender>;
+type Connection = Shared<BoxFuture<'static, Result<Sender, Arc<io::Error>>>>;
 type SetupWaits = Mutex<Vec<Option<Connection>>>;
 type PartialAnswer = Mutex<Option<Message>>;
 
@@ -147,6 +150,7 @@ impl RawDnsExchange {
         servers: Vec<NameServerConfig>,
         provider: ProxyRuntimeProvider,
         options: ResolverOpts,
+        network: NetworkConfig,
     ) -> Self {
         Self {
             upstreams: servers
@@ -164,12 +168,18 @@ impl RawDnsExchange {
             provider,
             context: PoolContext::new(
                 options,
-                TlsConfig {
-                    config: crate::rustls_config_util::create_dns_client_config(),
-                },
+                NetworkContext::with_tls(
+                    network,
+                    crate::rustls_config_util::create_dns_client_config(),
+                ),
             ),
             admission: Semaphore::new(64),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn network_config(&self) -> &NetworkConfig {
+        &self.context.network.config
     }
 
     pub async fn exchange(&self, bytes: Vec<u8>) -> io::Result<Vec<u8>> {
@@ -178,7 +188,7 @@ impl RawDnsExchange {
 
     pub fn request_timeout(&self) -> std::time::Duration {
         let options = &self.context.options;
-        options.timeout.saturating_mul(
+        self.context.network.config.timeout.saturating_mul(
             options
                 .attempts
                 .max(1)
@@ -244,7 +254,7 @@ impl RawDnsExchange {
                     &partial,
                     AttemptTiming {
                         deadline,
-                        timeout: self.context.options.timeout,
+                        timeout: self.context.network.config.timeout,
                         outer: &expiration,
                     },
                     &admitted,
@@ -287,6 +297,17 @@ impl RawDnsExchange {
         }
     }
 
+    // System discovery pairs UDP and fallback TCP in one server. A separate
+    // TCP entry is scheduled independently even if its address also serves UDP.
+    fn is_primary(&self, candidate: &Upstream) -> bool {
+        !matches!(candidate.config.protocol, ProtocolConfig::Tcp)
+            || !self.upstreams.iter().any(|udp| {
+                udp.server_index == candidate.server_index
+                    && udp.same_endpoint(candidate)
+                    && matches!(udp.config.protocol, ProtocolConfig::Udp)
+            })
+    }
+
     async fn exchange_inner(
         &self,
         request: &Message,
@@ -302,19 +323,13 @@ impl RawDnsExchange {
             .upstreams
             .iter()
             .enumerate()
-            .filter(|(_, candidate)| {
-                !matches!(candidate.config.protocol, ProtocolConfig::Tcp)
-                    || !self.upstreams.iter().any(|udp| {
-                        udp.server_index == candidate.server_index
-                            && udp.same_endpoint(candidate)
-                            && matches!(udp.config.protocol, ProtocolConfig::Udp)
-                    })
-            })
+            .filter(|(_, candidate)| self.is_primary(candidate))
             .map(|(index, _)| index)
             .collect();
         let concurrency = self.context.options.num_concurrent_reqs.max(1);
         let waves = upstreams.len().div_ceil(concurrency).max(1);
-        let slot_timeout = self.context.options.timeout / waves.min(u32::MAX as usize) as u32;
+        let slot_timeout =
+            self.context.network.config.timeout / waves.min(u32::MAX as usize) as u32;
         for _ in 0..self.context.options.attempts.max(1) {
             let jobs = futures::stream::iter(upstreams.iter().copied()).map(|index| {
                 self.send(
@@ -332,7 +347,8 @@ impl RawDnsExchange {
             let mut answers = jobs.buffer_unordered(concurrency);
             while let Some(result) = answers.next().await {
                 match result {
-                    Ok(answer) => return Ok(answer),
+                    Ok(Some(answer)) => return Ok(answer),
+                    Ok(None) => continue,
                     Err(failure) => error = failure,
                 }
             }
@@ -352,7 +368,7 @@ impl RawDnsExchange {
         setups: &SetupWaits,
         partial: &PartialAnswer,
         timing: AttemptTiming<'_>,
-    ) -> io::Result<Message> {
+    ) -> io::Result<Option<Message>> {
         let answer = self
             .send_upstream(upstream, message.clone(), setups, &timing)
             .await?;
@@ -363,15 +379,20 @@ impl RawDnsExchange {
                 candidate.same_endpoint(upstream)
                     && matches!(candidate.config.protocol, ProtocolConfig::Tcp)
             }) {
-                partial.lock().get_or_insert_with(|| answer.clone());
+                partial.lock().get_or_insert(answer);
+                // A separately configured TCP query is already scheduled. Sending a
+                // duplicate can retire its shared connection and trigger a reconnect.
+                if self.is_primary(tcp) {
+                    return Ok(None);
+                }
                 let answer = self
                     .send_upstream(tcp, message.clone(), setups, &timing)
                     .await?;
                 check_answer(&answer, message)?;
-                return Ok(answer);
+                return Ok(Some(answer));
             }
         }
-        Ok(answer)
+        Ok(Some(answer))
     }
 
     async fn send_upstream(
@@ -396,9 +417,10 @@ impl RawDnsExchange {
                 if cached.is_none() {
                     let future = self
                         .provider
-                        .new_connection(upstream.ip, &upstream.config, &self.context)
+                        .connect(upstream.ip, &upstream.config, &self.context.network)
                         .map_err(net_error)?;
-                    let deadline = tokio::time::Instant::now() + self.context.options.timeout;
+                    let deadline =
+                        tokio::time::Instant::now() + self.context.network.config.timeout;
                     *cached = Some(connection_setup(future, deadline));
                 }
                 (cached.as_ref().unwrap().clone(), reused)
@@ -485,7 +507,7 @@ fn check_answer(answer: &Message, request: &Message) -> io::Result<()> {
 }
 
 fn connection_setup(
-    future: BoxFuture<'static, Result<DnsExchange<ProxyRuntimeProvider>, NetError>>,
+    future: BoxFuture<'static, Result<Sender, NetError>>,
     deadline: tokio::time::Instant,
 ) -> Connection {
     // A losing query must not cancel a shared handshake. Dropping its cache owner still does.
@@ -508,15 +530,13 @@ fn connection_setup(
     .shared()
 }
 
-async fn send_message(
-    connection: &DnsExchange<ProxyRuntimeProvider>,
-    message: Message,
-) -> io::Result<Message> {
+async fn send_message(connection: &Sender, message: Message) -> io::Result<Message> {
     let request = DnsRequest::new(message, DnsRequestOptions::default());
     let answer = connection
         .send(request)
-        .first_answer()
+        .next()
         .await
+        .unwrap_or(Err(NetError::ConnectionClosed))
         .map_err(net_error)?;
     Ok(answer.into_message())
 }

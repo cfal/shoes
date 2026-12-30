@@ -6,7 +6,8 @@ accepted = [
 ignore-dev-dependencies = true
 ignore-build-dependencies = false
 ignore-transitive-dependencies = false
-private = { ignore = true }
+# Git-only dependencies such as tendns also have publish = false.
+private = { ignore = false }
 # Crate-level licenses are supplemented by explicit, checksummed exceptions below.
 max-depth = 1
 workarounds = ["chrono", "rustls", "cocoa"]
