@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Updated the Hickory fork to [0.26.4](https://github.com/hickory-dns/hickory-dns/releases/tag/v0.26.4). This bounds memory allocation when parsing DNS questions, keeps UDP clients listening after malformed replies and removes EDNS options from cached responses.
+- Pooled hostname lookups can now use another configured server after SERVFAIL within the original deadline. Raw DNS forwarding still passes SERVFAIL through. No configuration changes are required.
+
 ## v0.4.0
 
 ### Breaking configuration changes

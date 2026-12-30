@@ -145,7 +145,7 @@ fn publish(raw: &Mock, issued_at: u64, values: Vec<Value>) {
         vec![Record::from_rdata(
             owner.clone(),
             60,
-            RData::TXT(TXT::new(vec![encrypted])),
+            RData::TXT(TXT::try_from(encrypted).unwrap()),
         )],
     );
 }
@@ -340,7 +340,7 @@ async fn private_failures_never_fall_back_and_keep_typed_error_kinds() {
                 vec![Record::from_rdata(
                     canonical_name("example.com").unwrap(),
                     60,
-                    RData::TXT(TXT::new(vec!["td1.invalid".into()])),
+                    RData::TXT(TXT::try_from("td1.invalid".to_owned()).unwrap()),
                 )],
             );
         }
@@ -559,7 +559,7 @@ async fn unclaimed_raw_queries_preserve_bytes_methods_and_deadlines() {
     request.add_additional(Record::from_rdata(
         request.queries[0].name().clone(),
         60,
-        RData::TXT(TXT::new(vec!["test".into()])),
+        RData::TXT(TXT::try_from("test".to_owned()).unwrap()),
     ));
     let mut bytes = Vec::new();
     let mut encoder = BinEncoder::new(&mut bytes);

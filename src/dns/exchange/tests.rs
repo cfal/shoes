@@ -399,7 +399,9 @@ async fn fake_dns_raw_forwarding_over_verified_tls_preserves_and_guards_answers(
                         reply.add_answer(Record::from_rdata(
                             name,
                             30,
-                            RData::TXT(rdata::TXT::new(vec!["encrypted answer".into()])),
+                            RData::TXT(
+                                rdata::TXT::try_from("encrypted answer".to_owned()).unwrap(),
+                            ),
                         ));
                     }
                     "missing.example." => reply.metadata.response_code = ResponseCode::NXDomain,
@@ -458,7 +460,7 @@ async fn fake_dns_raw_forwarding_over_verified_tls_preserves_and_guards_answers(
                 } else if expected == ResponseCode::NoError {
                     assert_eq!(
                         reply.answers[0].data,
-                        RData::TXT(rdata::TXT::new(vec!["encrypted answer".into()]))
+                        RData::TXT(rdata::TXT::try_from("encrypted answer".to_owned()).unwrap())
                     );
                 } else {
                     assert!(reply.answers.is_empty());
@@ -933,7 +935,7 @@ async fn udp_preserves_negative_sections_and_flags() {
         response.add_authority(Record::from_rdata(
             Name::from_ascii("example.").unwrap(),
             60,
-            RData::TXT(rdata::TXT::new(vec!["negative metadata".into()])),
+            RData::TXT(rdata::TXT::try_from("negative metadata".to_owned()).unwrap()),
         ));
         socket
             .send_to(&response.to_vec().unwrap(), peer)
@@ -973,7 +975,7 @@ async fn truncated_udp_survives_failed_or_timed_out_tcp_fallback() {
                     response.add_answer(Record::from_rdata(
                         response.queries[0].name.clone(),
                         42,
-                        RData::TXT(rdata::TXT::new(vec!["partial".into()])),
+                        RData::TXT(rdata::TXT::try_from("partial".to_owned()).unwrap()),
                     ));
                     if synthetic {
                         response.add_additional(Record::from_rdata(
@@ -1079,7 +1081,7 @@ async fn udp_truncation_retries_the_same_configured_server_over_tcp() {
         response.add_answer(Record::from_rdata(
             response.queries[0].name.clone(),
             42,
-            RData::TXT(rdata::TXT::new(vec!["complete".into()])),
+            RData::TXT(rdata::TXT::try_from("complete".to_owned()).unwrap()),
         ));
         let bytes = response.to_vec().unwrap();
         stream.write_u16(bytes.len() as u16).await.unwrap();

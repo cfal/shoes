@@ -206,7 +206,7 @@ impl Case {
                 TXT if host == OWNER => match self {
                     Missing => None,
                     Unanswered => continue,
-                    _ => Some(RData::TXT(Text::new(vec![txt.clone()]))),
+                    _ => Some(RData::TXT(Text::try_from(txt.clone()).unwrap())),
                 },
                 _ => None,
             };

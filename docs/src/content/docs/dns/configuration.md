@@ -128,7 +128,12 @@ later queries, without an extra same-query wait or resolver retirement. Short
 caller deadlines and canceled queries do not invalidate a shared handshake or an
 otherwise healthy connection.
 
-NXDOMAIN, NODATA, SERVFAIL, HTTP status failures, certificate/authentication
+When a server returns SERVFAIL during a hostname lookup, Hickory can use
+another configured server in the same pool within the original deadline.
+Raw DNS forwarding (`dns_hijack`) passes a valid SERVFAIL response back to
+the client. Neither path replaces the resolver because of SERVFAIL.
+
+NXDOMAIN, NODATA, HTTP status failures, certificate/authentication
 failures, and local admission pressure do not trigger resolver replacement.
 Permanent errors remain visible. There is no direct-DNS fallback or security
 downgrade. A failed shared carrier needs its own transport recovery; XHTTP H2

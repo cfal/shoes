@@ -2160,7 +2160,7 @@ async fn recovery_discards_cached_private_publications() {
             response.answers.push(Record::from_rdata(
                 name,
                 60,
-                RData::TXT(TXT::new(vec![self.0.lock().clone()])),
+                RData::TXT(TXT::try_from(self.0.lock().clone()).unwrap()),
             ));
             Box::pin(async move { response.to_vec().map_err(stdio::Error::other) })
         }

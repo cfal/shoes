@@ -43,6 +43,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "array-const-fn-init"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bcb85e548c05d407fa6faff46b750ba287714ef32afc0f5e15b4641ffd6affb"
+
+[[package]]
 name = "arraydeque"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -387,16 +393,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
 dependencies = [
  "rustversion",
-]
-
-[[package]]
-name = "core-foundation"
-version = "0.9.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91e195e091a93c46f7102ec7818a2aa394e1e1771c3ab4825963fa03e45afb8f"
-dependencies = [
- "core-foundation-sys",
- "libc",
 ]
 
 [[package]]
@@ -1039,13 +1035,14 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hickory-net"
-version = "0.26.3"
-source = "git+https://github.com/cfal/hickory-dns?rev=aac633ef37aeb44643664928f8a1b64e36229c64#aac633ef37aeb44643664928f8a1b64e36229c64"
+version = "0.26.4"
+source = "git+https://github.com/cfal/hickory-dns?rev=6641a994d32bc37938070eb32af5bfd5b27c6e2f#6641a994d32bc37938070eb32af5bfd5b27c6e2f"
 dependencies = [
  "async-trait",
  "bytes",
  "cfg-if",
  "data-encoding",
+ "form_urlencoded",
  "futures-channel",
  "futures-io",
  "futures-util",
@@ -1071,8 +1068,8 @@ dependencies = [
 
 [[package]]
 name = "hickory-proto"
-version = "0.26.3"
-source = "git+https://github.com/cfal/hickory-dns?rev=aac633ef37aeb44643664928f8a1b64e36229c64#aac633ef37aeb44643664928f8a1b64e36229c64"
+version = "0.26.4"
+source = "git+https://github.com/cfal/hickory-dns?rev=6641a994d32bc37938070eb32af5bfd5b27c6e2f#6641a994d32bc37938070eb32af5bfd5b27c6e2f"
 dependencies = [
  "data-encoding",
  "idna",
@@ -1090,8 +1087,8 @@ dependencies = [
 
 [[package]]
 name = "hickory-resolver"
-version = "0.26.3"
-source = "git+https://github.com/cfal/hickory-dns?rev=aac633ef37aeb44643664928f8a1b64e36229c64#aac633ef37aeb44643664928f8a1b64e36229c64"
+version = "0.26.4"
+source = "git+https://github.com/cfal/hickory-dns?rev=6641a994d32bc37938070eb32af5bfd5b27c6e2f#6641a994d32bc37938070eb32af5bfd5b27c6e2f"
 dependencies = [
  "cfg-if",
  "futures-util",
@@ -2165,13 +2162,15 @@ dependencies = [
 
 [[package]]
 name = "prefix-trie"
-version = "0.8.4"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cf6e3177f0684016a5c209b00882e15f8bdd3f3bb48f0491df10cd102d0c6e7"
+checksum = "77fe9ec8fb906114b52bc2e9aa142ac11817d0fcd33a32fb2feb94d823ad9a4d"
 dependencies = [
+ "array-const-fn-init",
  "either",
  "ipnet",
  "num-traits",
+ "smallvec",
 ]
 
 [[package]]
@@ -2549,7 +2548,7 @@ version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1167586491e2b18b8bfbb293e8180ec17c201c4f076d7cb3070ca964e7598f98"
 dependencies = [
- "core-foundation 0.10.1",
+ "core-foundation",
  "core-foundation-sys",
  "jni",
  "log",
@@ -2656,7 +2655,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
 dependencies = [
  "bitflags 2.13.2",
- "core-foundation 0.10.1",
+ "core-foundation",
  "core-foundation-sys",
  "libc",
  "security-framework-sys",
@@ -3069,12 +3068,12 @@ dependencies = [
 
 [[package]]
 name = "system-configuration"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a13f3d0daba03132c0aa9767f98351b3488edc2c100cda2d2ec2b04f3d8d3c8b"
+checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
 dependencies = [
  "bitflags 2.13.2",
- "core-foundation 0.9.4",
+ "core-foundation",
  "system-configuration-sys",
 ]
 

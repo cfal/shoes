@@ -17,8 +17,8 @@ The workspace patches in `Cargo.toml` are required by checkout/release builds:
 - `cfal/h3`: empty-DATA handling, a 64 KiB default decoded-header limit and
   per-stream rejection of oversized HEADERS. Shoes and Hickory share both
   h3 and h3-quinn.
-- `cfal/hickory-dns`: connection-close recovery, healthy-upstream failover and
-  bounded TCP/DoT receive progress.
+- `cfal/hickory-dns` preserves shared resolver caches, scoped DoH shutdown,
+  connection-close recovery and the shared H3 dependencies.
 - `cfal/smoltcp`: TUN/WireGuard TCP retransmission ACK sequencing.
 - `cfal/gotatun`: releases `handle_incoming` locks before I/O, keeps persistent
   keepalive restarting handshakes after expiry, preserves handshake confirmation
@@ -65,7 +65,7 @@ and the local field limit, subject to addressable buffer size. This preserves
 larger XHTTP settings. Oversized HEADERS reject the affected request without
 closing sibling streams. Control and post-trailer violations remain fatal.
 
-Hickory 0.26.3 previously required h3 0.0.8 and h3-quinn 0.0.10, excluding
+Upstream Hickory 0.26.4 requires h3 0.0.8 and h3-quinn 0.0.10, excluding
 both new versions. [`cfal/hickory-dns`](https://github.com/cfal/hickory-dns/tree/1d80934f6b203f6e620cabe3378a6923ad059973)
 on `shoes/h3-20261214-b761` updates just those requirements and the lockfile
 over `shoes-doh-recovery` at `93435e5`. Keep all three Hickory pins together.
@@ -166,60 +166,54 @@ MPL and Cloudflare license hashes. Retain both bundled texts.
 
 ### Hickory
 
-The current pin, [`aac633e`](https://github.com/cfal/hickory-dns/commit/aac633ef37aeb44643664928f8a1b64e36229c64)
-on `shoes/shared-cache-20261226`, adds `ResolverBuilder::with_cache` over
-`1d80934`. Shoes uses it to replace connections while keeping a pool's
-cached answers. The supplied cache determines capacity and TTL limits.
+The [Shoes fork](https://github.com/cfal/hickory-dns/commit/6641a994d32bc37938070eb32af5bfd5b27c6e2f)
+on `shoes/0.26.4-20261230` merges upstream
+[v0.26.4](https://github.com/hickory-dns/hickory-dns/releases/tag/v0.26.4)
+([`12fd043e`](https://github.com/hickory-dns/hickory-dns/commit/12fd043e6b3a7d56c5a53170ed0e7c6517cb96aa))
+into the [previous Shoes pin](https://github.com/cfal/hickory-dns/commit/aac633ef37aeb44643664928f8a1b64e36229c64).
+Start the next 0.26 refresh from the pinned revision. The fork's default
+branch lacks the full Shoes patch series.
 
-The stable base remains [v0.26.3](https://github.com/hickory-dns/hickory-dns/releases/tag/v0.26.3),
-[`bd37cafbdd86112a6da32878f8c9bab22e14377e`](https://github.com/hickory-dns/hickory-dns/commit/bd37cafbdd86112a6da32878f8c9bab22e14377e).
-As of November 7, 2026, this is the latest non-yanked stable release of
-`hickory-net`, `hickory-proto` and `hickory-resolver`; all three published crate
-archives identify that exact source commit. The release branch has newer,
-unreleased commits despite still declaring 0.26.3; main is 0.27.0-alpha.1.
-Neither is a published stable upgrade.
+The [0.27 port](https://github.com/cfal/hickory-dns/commit/a466a2cc327dafaba4fca43f101b6f2bdea66252)
+on `shoes/main-20261230` tracks upstream
+[`6cd05bbc`](https://github.com/hickory-dns/hickory-dns/commit/6cd05bbc600cee7bd98ea94a08c02ee84f1e4b66).
+That revision declares 0.27.0-alpha.1. Moving Shoes there requires adapting
+the raw forwarding path to `DnsRequestSender` and updating tendns 0.2.0's
+Hickory 0.26 requirement to keep the protocol types aligned.
 
-The [current H3 pin](#h3) builds on the DoH recovery changes in
-[`93435e5`](https://github.com/cfal/hickory-dns/commit/93435e55f102ee637eadca89126be85931a804f3)
-and the earlier multiplexer fix in
-[`14df4ec4d6c501e23d7815cecd7f556b1cece4a1`](https://github.com/cfal/hickory-dns/commit/14df4ec4d6c501e23d7815cecd7f556b1cece4a1)
-on `shoes/0.26.3-multiplexer-wakeup-20261107-1794067200053000`.
-It retains both original commits from `fix/0.26-closed-transport-failover`,
-including the previous Shoes pin
-[`3fa0a0e3ebd9df778256f18e9264f70d284d31c0`](https://github.com/cfal/hickory-dns/commit/3fa0a0e3ebd9df778256f18e9264f70d284d31c0)
-as an ancestor. Existing published branches and tags remain intact. The fork's
-default branch does not carry the complete series; discover published refs
-before choosing a maintenance source.
+The upstream release bounds question parsing allocations (GHSA-jwf5-j4q9-4jj8),
+keeps UDP clients listening after malformed replies (GHSA-pp6j-x65x-5wq5)
+and drops EDNS options before caching replies (GHSA-926f-jw6j-vrhh).
+It also includes the receive-budget wakeup and closed-exchange handling
+previously backported to the fork. A disconnected queue reports
+`ConnectionClosed` and a full queue still reports `Busy`.
 
-The additional patch backports upstream
-[`a14d6027eca8a1cdcc3ef1d5d2deeafed21175b0`](https://github.com/hickory-dns/hickory-dns/commit/a14d6027eca8a1cdcc3ef1d5d2deeafed21175b0):
-count received messages rather than their zero-based index, so consuming the
-100-message receive budget schedules another poll. The budget itself is
-unchanged. Shoes retains the 32-request per-connection limit, so this is not a
-normal high-concurrency lookup failure. A buffered burst of unsolicited or stale
-responses can nevertheless hide a valid answer behind that limit. Local,
-certificate-verified DoT regressions reproduce timeouts in both hostname lookup
-and raw exchange with 100 unsolicited responses, while 0 and 99 are controls.
-The backport lets both paths finish without another query, reconnect or retry.
+A pooled hostname lookup can now try another server on SERVFAIL or a
+transport failure. Connection setup failures affect server latency estimates
+and parallel requests can use a wider range of providers and IP families.
+Shoes forwards raw DNS replies separately, including SERVFAIL.
 
-The original series backports upstream #3861's typed `ConnectionClosed` design
-and adds narrowly scoped H3 recovery. Disconnected exchange channels are not
-`Busy`; genuine queue pressure still is. H3 body errors retain their type,
-remote whole-connection `ApplicationClose` is recognized alongside existing
-clean-close handling, and stream-level `H3_REQUEST_CANCELLED` remains distinct.
-The pool preserves healthy pending siblings and meaningful exhausted-pool
-errors. The existing reused/fresh/repeated-close reconnect budgets remain
-unchanged. Upstream merging #3861 does not supersede the complete H3 additions.
-Neither this work nor external DNS successes establish the cause of Cloudflare's
-original application close.
+The fork retains these changes over upstream 0.26.4.
 
-The multiplexer backport leaves package versions, public APIs, features,
-Rust 1.88 minimum, platform support, server scoring and negative-response policy
-unchanged. In particular, the
-unreleased SERVFAIL retry change and connection-setup SRTT changes are not
-included. Keep the resolver/net/proto pins together and verify tendns also uses
-the fork proto, with no split registry/git types. Preserve the shared rustls and
-h3/h3-quinn fork graph and the publishing guard.
+- `ResolverBuilder::with_cache` preserves a pool's cached answers across
+  connection replacement. The supplied cache determines capacity and TTLs.
+- DoH setup and background drivers retire with their connection. HTTP/2
+  status errors and stream-local resets remain terminal for that lookup.
+  They leave the connection reusable and keep error bodies out of diagnostics.
+- [H3 and h3-quinn](#h3) stay aligned with Shoes. H3 body failures retain
+  their type. A remote whole-connection `ApplicationClose` allows failover,
+  while a stream-level `H3_REQUEST_CANCELLED` does not count as a closed
+  connection. A stale reused connection gets one reconnect. A fresh or
+  repeatedly closed connection gets no additional reconnect.
+- Pool exhaustion preserves a specific transport failure over `NoConnections`.
+  Permanent DoH errors stop retries and queue pressure consumes the configured
+  retry budget.
+
+The lockfile moves prefix-trie to 0.10.2 and system-configuration to 0.8.0,
+adding array-const-fn-init and removing the older core-foundation 0.9 copy.
+Keep the three Hickory pins together across the root, embedding and fuzz
+manifests. Check that tendns shares hickory-proto and that the TLS and HTTP/3
+consumers still share their respective fork revisions.
 
 Future refreshes must retain the closed-exchange, H3 body/classification,
 pool-failover, error-precedence and exact reconnect-count regressions. Run the
@@ -354,8 +348,9 @@ instant-acme, Tokio and ML-KEM. Prereleases (including notify 9) and unreleased
 git commits are not stable upgrades.
 
 Newer incompatible transitive families remain constrained by their parents:
-GotaTun retains its older RustCrypto/rand/x25519/thiserror families; Hickory
-retains prefix-trie 0.8 and system-configuration 0.7; Quinn retains quinn-udp 0.5;
+GotaTun retains its older RustCrypto/rand/x25519/thiserror families.
+Hickory then required prefix-trie 0.8 and system-configuration 0.7, both
+updated in the [0.26.4 refresh](#hickory). Quinn retains quinn-udp 0.5.
 DashMap retains hashbrown 0.14; prost-derive caps itertools at 0.14; ASN.1
 parsers retain nom 7 and num-bigint 0.4. Platform parents likewise constrain
 older Windows/JNI/WASI families. Do not force these through patches, extra direct
@@ -509,12 +504,8 @@ mediated by Starlight's explicit fallback locale and filtered dictionaries.
 ## November 26, 2026 Refresh
 
 All five maintained fork repositories and their consumers remain unchanged.
-Hickory's [0.26.4 security release](https://github.com/hickory-dns/hickory-dns/releases/tag/v0.26.4)
-is not part of the pinned fork. Prioritize its question parser allocation
-(GHSA-jwf5-j4q9-4jj8), UDP response handling (GHSA-pp6j-x65x-5wq5) and EDNS
-cache fixes (GHSA-926f-jw6j-vrhh) in a separate fork refresh. A registry-only
-audit does not clear the git sources. Check tendns' proto and all TLS/QUIC
-consumers after re-resolution.
+That refresh deferred the [Hickory security update](#hickory) to a separate
+fork merge. A registry-only audit does not cover git sources.
 
 - [h2 0.4.21](https://github.com/hyperium/h2/blob/v0.4.21/CHANGELOG.md)
   corrects sensitive-header indexing, SETTINGS window reductions, empty DATA
@@ -610,8 +601,8 @@ consumers after re-resolution.
   or YAML flags. [jemalloc 5.4](https://github.com/tikv/jemallocator/releases/tag/0.8.0)
   adapts thread caches to demand. Shoes sets none of the retired controls.
 - All 11 packages from the six protected repositories retain their revisions
-  and consumers. Registry rustls 0.23.49, Hickory 0.26.4 and GotaTun 0.11
-  require separate fork updates. Review [rustls 0.23.47's early-data fixes](https://github.com/rustls/rustls/releases/tag/v/0.23.47)
+  and consumers. Registry rustls 0.23.49, [Hickory 0.26.4](#hickory) and GotaTun
+  0.11 were left for separate fork updates. Review [rustls 0.23.47's early-data fixes](https://github.com/rustls/rustls/releases/tag/v/0.23.47)
   and subsequent key-share changes at the next rebase. The macOS Notify,
   Android parking_lot and curve25519-dalek constraints above still apply.
   JNI 0.22.5 requires windows-link 0.100 while ipconfig requires 0.101.

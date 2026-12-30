@@ -1518,7 +1518,7 @@ async fn tendns_registry_reads_one_encrypted_owner_per_resolver() {
                 reply.answers.push(Record::from_rdata(
                     owner.clone(),
                     60,
-                    RData::TXT(TXT::new(vec![encrypted.clone()])),
+                    RData::TXT(TXT::try_from(encrypted.clone()).unwrap()),
                 ));
                 pending.push((reply, peer));
                 if pending.len() == queries {

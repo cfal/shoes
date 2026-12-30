@@ -42,7 +42,9 @@ impl Resolver for RecordingResolver {
                 let data = match query.query_type {
                     RecordType::A => RData::A(rdata::A("192.0.2.7".parse().unwrap())),
                     RecordType::AAAA => RData::AAAA(rdata::AAAA("2001:db8::7".parse().unwrap())),
-                    RecordType::TXT => RData::TXT(rdata::TXT::new(vec!["unchanged".to_owned()])),
+                    RecordType::TXT => {
+                        RData::TXT(rdata::TXT::try_from("unchanged".to_owned()).unwrap())
+                    }
                     _ => unreachable!(),
                 };
                 answer.add_answer(Record::from_rdata(query.name.clone(), 37, data));

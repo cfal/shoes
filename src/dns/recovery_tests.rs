@@ -151,7 +151,11 @@ impl DohFixture {
                                     if mode == Reply::Slow as u8 || mode == Reply::GoAwaySlow as u8 {
                                         tokio::time::sleep(Duration::from_millis(80)).await;
                                     }
-                                    let bytes = reply.to_vec().unwrap();
+                                    let bytes = if mode == Reply::HttpError as u8 {
+                                        b"private upstream diagnostics".to_vec()
+                                    } else {
+                                        reply.to_vec().unwrap()
+                                    };
                                     let response = http::Response::builder()
                                         .status(if mode == Reply::HttpError as u8 { 503 } else { 200 })
                                         .header("content-type", "application/dns-message")
@@ -402,11 +406,11 @@ async fn doh_refused_stream_is_retried_but_cancel_remains_stream_local() {
 }
 
 #[tokio::test]
-async fn doh_pooled_lookup_keeps_terminal_response_errors_and_reuses_the_connection() {
+async fn doh_pooled_lookup_fails_over_on_servfail_but_keeps_http_and_stream_errors_terminal() {
     use hickory_resolver::config::{
         ConnectionConfig, NameServerConfig, ResolverConfig, ServerOrderingStrategy,
     };
-    for mode in [Reply::Reset, Reply::HttpError] {
+    for mode in [Reply::Reset, Reply::HttpError, Reply::ServFail] {
         let first = DohFixture::start().await;
         let second = DohFixture::start().await;
         let servers = [first.address, second.address]
@@ -445,15 +449,28 @@ async fn doh_pooled_lookup_keeps_terminal_response_errors_and_reuses_the_connect
         });
         resolver.lookup_ip("warm.example.").await.unwrap();
         first.reply.store(mode as u8, Ordering::SeqCst);
-        let error = resolver.lookup_ip("terminal.example.").await.unwrap_err();
-        assert!(!error.to_string().contains("no connections available"));
+        let result = resolver.lookup_ip("failure.example.").await;
+        if matches!(mode, Reply::ServFail) {
+            let answer = result.unwrap();
+            assert_eq!(answer.iter().next(), Some("192.0.2.42".parse().unwrap()));
+            assert_eq!(second.requests.load(Ordering::SeqCst), 1);
+        } else {
+            let error = result.unwrap_err();
+            assert!(!error.to_string().contains("no connections available"));
+            if matches!(mode, Reply::HttpError) {
+                assert!(error.to_string().contains("503"), "{error:?}");
+                assert!(!format!("{error:?}").contains("private upstream diagnostics"));
+            }
+            assert_eq!(second.requests.load(Ordering::SeqCst), 0);
+        }
         assert_eq!(first.requests.load(Ordering::SeqCst), 2);
-        assert_eq!(second.requests.load(Ordering::SeqCst), 0);
         first.reply.store(Reply::Answer as u8, Ordering::SeqCst);
-        resolver.lookup_ip("after-terminal.example.").await.unwrap();
+        resolver.lookup_ip("after-failure.example.").await.unwrap();
+        assert_eq!(first.requests.load(Ordering::SeqCst), 3);
         assert_eq!(first.connections.load(Ordering::SeqCst), 1);
         provider.retire();
         first.wait_closed().await;
+        second.wait_closed().await;
     }
 }
 
