@@ -409,13 +409,14 @@ async fn h3_lookup_uses_budgeted_socket_and_releases_it_on_teardown() {
     }
 }
 
-async fn check_h3_connection(stall: bool) {
-    use bytes::Buf;
-    use hickory_resolver::config::{NameServerConfig, ResolverConfig};
+async fn h3_fixture() -> (
+    hickory_resolver::net::h3::h3_server::H3Server,
+    hickory_resolver::net::ConnectionConfig,
+    ProxyRuntimeProvider,
+    rustls::ClientConfig,
+) {
     use hickory_resolver::net::h3::h3_server::H3Server;
     use hickory_resolver::net::{ConnectionConfig, ProtocolConfig};
-    use hickory_resolver::proto::op::{Message, MessageType};
-    use hickory_resolver::proto::rr::{RData, Record, rdata::A};
 
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut roots = rustls::RootCertStore::empty();
@@ -428,7 +429,7 @@ async fn check_h3_connection(stall: bool) {
         )
         .unwrap();
     tls.alpn_protocols = vec![b"h3".to_vec()];
-    let mut server = H3Server::new(
+    let server = H3Server::new(
         tokio::net::UdpSocket::bind("0.0.0.0:0")
             .await
             .unwrap()
@@ -444,15 +445,6 @@ async fn check_h3_connection(stall: bool) {
         disable_sni: false,
     });
     connection_config.port = server.local_addr().unwrap().port();
-    let config = ResolverConfig::from_parts(
-        None,
-        vec![],
-        vec![NameServerConfig::new(
-            "127.0.0.1".parse().unwrap(),
-            true,
-            vec![connection_config],
-        )],
-    );
     let bootstrap = Arc::new(NativeResolver::new());
     let provider = ProxyRuntimeProvider::with_bootstrap(
         Arc::new(build_direct_chain_group(bootstrap.clone())),
@@ -462,6 +454,112 @@ async fn check_h3_connection(stall: bool) {
     let tls = shoes_test_support::tls::client_builder(rustls::DEFAULT_VERSIONS)
         .with_root_certificates(roots)
         .with_no_client_auth();
+    (server, connection_config, provider, tls)
+}
+
+async fn wait_for_h3_socket_release() {
+    // A cached resolver must not keep a retired socket's memory lease.
+    tokio::time::timeout(HANG_LIMIT, async {
+        while crate::resources::snapshot().quic_buffer_bytes.active != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn h3_retirement_interrupts_setup_and_active_siblings() {
+    use futures::StreamExt;
+    use hickory_resolver::net::{ConnectionProvider, NetworkContext};
+    use hickory_resolver::proto::op::{Message, Query};
+    use hickory_resolver::proto::rr::{Name, RecordType};
+
+    if run_quic_test_in_child("h3_retirement_interrupts_setup_and_active_siblings") {
+        return;
+    }
+    for handshake in [true, false] {
+        let (mut server, config, provider, tls) = h3_fixture().await;
+        let options = crate::dns::HickoryResolverOptions {
+            connect_timeout: HANG_LIMIT,
+            request_timeout: Some(HANG_LIMIT),
+            ..Default::default()
+        };
+        let context = NetworkContext::with_tls(options.network_config(), tls);
+        let connecting = provider
+            .connect("127.0.0.1".parse().unwrap(), &config, &context)
+            .unwrap();
+        let serve = async {
+            let incoming = server.accept().await.unwrap();
+            if handshake {
+                provider.retire();
+                // Keep the peer silent until the client has actually released its socket.
+                wait_for_h3_socket_release().await;
+                drop(incoming);
+                return;
+            }
+            let quic = incoming.accept().unwrap().await.unwrap();
+            let mut connection = h3::server::Connection::<_, bytes::Bytes>::new(
+                h3_quinn::Connection::new(quic.clone()),
+            )
+            .await
+            .unwrap();
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let request = connection.accept().await.unwrap().unwrap();
+                requests.push(request.resolve_request().await.unwrap());
+            }
+            provider.retire();
+            quic.closed().await;
+        };
+        let client = async {
+            let result = connecting.await;
+            if handshake {
+                assert!(matches!(
+                    result,
+                    Err(hickory_resolver::net::NetError::ConnectionClosed)
+                ));
+                return;
+            }
+            let sender = result.unwrap();
+            let request = async |name: &str| {
+                let mut query = Message::query();
+                query.add_query(Query::new(Name::from_ascii(name).unwrap(), RecordType::A));
+                let error = sender.send(query.into()).next().await.unwrap().unwrap_err();
+                let error = crate::dns::exchange::net_error(error);
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionAborted,
+                    "{error:?}"
+                );
+            };
+            tokio::join!(request("one.test."), request("two.test."));
+            wait_for_h3_socket_release().await;
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(serve, client)
+        })
+        .await
+        .unwrap();
+    }
+}
+
+async fn check_h3_connection(stall: bool) {
+    use bytes::Buf;
+    use hickory_resolver::config::{NameServerConfig, ResolverConfig};
+    use hickory_resolver::proto::op::{Message, MessageType};
+    use hickory_resolver::proto::rr::{RData, Record, rdata::A};
+
+    let (mut server, connection_config, provider, tls) = h3_fixture().await;
+    let config = ResolverConfig::from_parts(
+        None,
+        vec![],
+        vec![NameServerConfig::new(
+            "127.0.0.1".parse().unwrap(),
+            true,
+            vec![connection_config],
+        )],
+    );
     let options = crate::dns::HickoryResolverOptions {
         request_timeout: Some(Duration::from_secs(1)),
         ..Default::default()
@@ -565,14 +663,7 @@ async fn check_h3_connection(stall: bool) {
         }
     };
     tokio::join!(serve, lookup);
-    // A cached resolver must not keep a retired socket's memory lease.
-    tokio::time::timeout(HANG_LIMIT, async {
-        while crate::resources::snapshot().quic_buffer_bytes.active != 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_h3_socket_release().await;
     drop(resolver);
 }
 

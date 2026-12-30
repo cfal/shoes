@@ -165,7 +165,7 @@ MPL and Cloudflare license hashes. Retain both bundled texts.
 
 ### Hickory
 
-The [Shoes fork](https://github.com/cfal/hickory-dns/commit/690ea9e2b906dd6d70613942d67b2a688acd7662)
+The [Shoes fork](https://github.com/cfal/hickory-dns/commit/9104a1ce84438b819a55b92f82d3ae7599e0edaa)
 on `shoes/main-20261230` applies the Shoes changes to upstream
 [`6cd05bbc`](https://github.com/hickory-dns/hickory-dns/commit/6cd05bbc600cee7bd98ea94a08c02ee84f1e4b66).
 This is a prerelease, 0.27.0-alpha.1. Start future refreshes from the pin.
@@ -173,7 +173,7 @@ The fork's default branch lacks the complete patch series. The earlier
 [0.26.4 branch](https://github.com/cfal/hickory-dns/commit/6641a994d32bc37938070eb32af5bfd5b27c6e2f)
 remains available separately.
 
-The [tendns port](https://github.com/cfal/tendns/commit/7b35c9195b13c432f83fe3c57f1ffc377db75fea)
+The [tendns port](https://github.com/cfal/tendns/commit/4d66119f161d2a695e5b68650d17780fcde703b1)
 on `shoes/hickory-main-20261230` still declares version 0.2.0. The crates.io
 release depends on Hickory 0.26. Its message and record types cannot cross
 the 0.27 API boundary. Update the Git revision in tendns first, test the CLI
