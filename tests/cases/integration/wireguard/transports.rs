@@ -123,3 +123,66 @@ async fn outer_pool_reconnects_through_an_alternate_member_without_restarting_fl
         Ok(())
     }).await?
 }
+
+#[tokio::test]
+async fn warp_edge_requires_reserved_on_handshake_and_tcp_udp_data() -> io::Result<()> {
+    use super::support::Pair;
+    use std::net::SocketAddr;
+    use tokio::net::UdpSocket;
+
+    const RESERVED: [u8; 3] = [17, 0, 255];
+    tokio::time::timeout(Duration::from_secs(60), async {
+        for detour in [false, true] {
+            let edge = UdpSocket::bind("127.0.0.1:0").await?;
+            let port = edge.local_addr()?.port();
+            let mut server_addr = None;
+            let pair = Pair::start(detour, |server, client| {
+                let server: SocketAddr = server["address"].as_str().unwrap().parse().unwrap();
+                server_addr = Some(SocketAddr::from(([127, 0, 0, 1], server.port())));
+                let node = &mut client["client_chains"][0];
+                let mut peer: SocketAddr = node["address"].as_str().unwrap().parse().unwrap();
+                peer.set_port(port);
+                node["address"] = json!(peer);
+                node["protocol"]["reserved"] = json!(RESERVED);
+            })
+            .await?;
+            let server_addr = server_addr.unwrap();
+            let echoes = EchoTargets::new(false).await?;
+            let traffic = echoes.check(pair.entry, Some(target(false, 0).ip()));
+            tokio::pin!(traffic);
+            let mut client_addr = None;
+            let mut buf = [0; 2048];
+            let mut saw_init = false;
+            let mut saw_data = false;
+            loop {
+                let (len, source) = tokio::select! {
+                    result = &mut traffic => {
+                        result?;
+                        break;
+                    }
+                    received = edge.recv_from(&mut buf) => received?,
+                };
+                let packet = &mut buf[..len];
+                let destination = if source == server_addr {
+                    assert_eq!(&packet[1..4], &[0; 3]);
+                    // Exercise both untagged replies and an edge that echoes the tag.
+                    if detour {
+                        packet[1..4].copy_from_slice(&RESERVED);
+                    }
+                    client_addr.unwrap()
+                } else {
+                    assert_eq!(&packet[1..4], &RESERVED);
+                    saw_init |= packet[0] == 1 && len == 148;
+                    saw_data |= packet[0] == 4 && len > 32;
+                    packet[1..4].fill(0);
+                    client_addr = Some(source);
+                    server_addr
+                };
+                edge.send_to(packet, destination).await?;
+            }
+            assert!(saw_init && saw_data);
+        }
+        Ok(())
+    })
+    .await?
+}

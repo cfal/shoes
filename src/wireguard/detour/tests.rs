@@ -470,3 +470,73 @@ async fn batched_receive_drains_queued_datagrams_in_order() {
         io::ErrorKind::BrokenPipe
     );
 }
+
+#[tokio::test]
+async fn reserved_on_single_and_batched_detour_datagrams() {
+    use crate::wireguard::io::Factory;
+    use gotatun::udp::{UdpRecv, UdpSend, UdpTransportFactory, UdpTransportFactoryParams};
+
+    let target = "127.0.0.1:51820".parse().unwrap();
+    let (outgoing, mut sent) = mpsc::channel(QUEUE_CAPACITY);
+    let (incoming, queued) = mpsc::channel(QUEUE_CAPACITY);
+    let sender = Sender {
+        destinations: Arc::new(HashMap::from([(
+            target,
+            Arc::new(Mutex::new(Some(outgoing))),
+        )])),
+        drops: Arc::default(),
+    };
+    let receiver = Receiver {
+        incoming: queued,
+        batch: Vec::new(),
+        _cancel: CancellationToken::new().drop_guard(),
+    };
+    let (tx, mut rx) = Factory::detour(sender, receiver)
+        .with_reserved(Some([17, 0, 255]))
+        .bind(&UdpTransportFactoryParams {
+            addr: None,
+            port: 0,
+            #[cfg(target_os = "linux")]
+            fwmark: None,
+        })
+        .await
+        .unwrap();
+    let mut pool = PacketBufPool::new(8);
+    let mut plain = [0; 32];
+    plain[0] = 4;
+    let mut wire = plain;
+    wire[1..4].copy_from_slice(&[17, 0, 255]);
+    tx.send_to(Packet::copy_from(&plain), target).await.unwrap();
+    assert_eq!(sent.try_recv().unwrap(), wire);
+    incoming.try_send((wire.to_vec(), target)).unwrap();
+    let (packet, source) = rx.recv_from(&mut pool).await.unwrap();
+    assert_eq!(source, target);
+    assert_eq!(&*packet, &plain);
+
+    let mut quic = [0; 148];
+    quic[0] = 0xc1;
+    let junk = [4, 1, 2, 3, 4];
+    let mut batch = [&quic[..], &plain, &junk, &plain]
+        .map(|bytes| (Packet::copy_from(bytes), target))
+        .into();
+    tx.send_many_to(&mut Default::default(), &mut batch)
+        .await
+        .unwrap();
+    assert!(batch.is_empty());
+    for expected in [&quic[..], &wire, &junk, &wire] {
+        let bytes = sent.try_recv().unwrap();
+        assert_eq!(bytes, expected);
+        incoming.try_send((bytes, target)).unwrap();
+    }
+    // The receive API appends to a caller-owned batch. Leave its existing prefix intact.
+    batch.push((Packet::copy_from(&wire), target));
+    rx.recv_many_from(&mut Default::default(), &mut pool, &mut batch)
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), 5);
+    for ((packet, source), expected) in batch.iter().zip([&wire[..], &quic, &plain, &junk, &plain])
+    {
+        assert_eq!(*source, target);
+        assert_eq!(&**packet, expected);
+    }
+}

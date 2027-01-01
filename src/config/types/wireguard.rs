@@ -69,6 +69,8 @@ pub struct WireguardInbound {
 /// A validated device, private to one configuration generation.
 #[derive(Debug, Clone, Serialize)]
 pub struct WireguardDeviceConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved: Option<[u8; 3]>,
     pub id: String,
     pub private_key: WireguardKey,
     pub addresses: Vec<String>,
@@ -90,6 +92,8 @@ pub struct WireguardDeviceConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct WireguardClientRecord<C> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved: Option<[u8; 3]>,
     pub private_key: WireguardKey,
     pub public_key: WireguardKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -177,6 +181,7 @@ impl ResolvedWireguardClientConfig {
     ) -> WireguardDeviceConfig {
         WireguardDeviceConfig {
             id: self.endpoint_id.clone(),
+            reserved: self.reserved,
             private_key: self.private_key.clone(),
             addresses: self.addresses.clone(),
             peers: vec![WireguardPeer {
@@ -277,6 +282,7 @@ impl ResolvedWireguardServerConfig {
         let listen = self.listen(&server.bind_location)?;
         Ok(WireguardDeviceConfig {
             id: String::new(),
+            reserved: None,
             private_key: self.private_key.clone(),
             addresses: self.addresses.clone(),
             peers: self.peers.clone(),

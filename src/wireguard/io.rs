@@ -400,17 +400,66 @@ pub(super) struct Udp(Arc<Socket>);
 pub(super) struct Factory(Option<(UdpSender, UdpReceiver)>);
 
 #[derive(Clone)]
-pub(super) enum UdpSender {
+enum Path<T> {
     Direct(Udp),
-    Detour(super::detour::Sender),
+    Detour(T),
 }
 
-pub(super) enum UdpReceiver {
-    Direct(Udp),
-    Detour(super::detour::Receiver),
+#[derive(Clone)]
+pub(super) struct UdpTransport<T> {
+    path: Path<T>,
+    reserved: Option<[u8; 3]>,
+}
+
+type UdpSender = UdpTransport<super::detour::Sender>;
+type UdpReceiver = UdpTransport<super::detour::Receiver>;
+
+// Match gotatun's Packet::try_into_wg without consuming the packet. The same
+// transport can carry unrelated datagrams, including handshake camouflage.
+fn set_reserved(packet: &mut [u8], bytes: [u8; 3]) {
+    use gotatun::packet::{WgCookieReply, WgData, WgHandshakeInit, WgHandshakeResp, WgPacketType};
+
+    let Some(&kind) = packet.first() else {
+        return;
+    };
+    if !matches!(
+        (WgPacketType(kind), packet.len()),
+        (WgPacketType::HandshakeInit, WgHandshakeInit::LEN)
+            | (WgPacketType::HandshakeResp, WgHandshakeResp::LEN)
+            | (WgPacketType::CookieReply, WgCookieReply::LEN)
+            | (WgPacketType::Data, WgData::OVERHEAD..)
+    ) {
+        return;
+    }
+    // Stamp only standard outbound headers. Clear any inbound tag before
+    // gotatun verifies the handshake MAC over the original zero bytes.
+    if bytes == [0; 3] || packet[1..4] == [0; 3] {
+        packet[1..4].copy_from_slice(&bytes);
+    }
 }
 
 impl Factory {
+    fn pair(send: Path<super::detour::Sender>, recv: Path<super::detour::Receiver>) -> Self {
+        Self(Some((
+            UdpTransport {
+                path: send,
+                reserved: None,
+            },
+            UdpTransport {
+                path: recv,
+                reserved: None,
+            },
+        )))
+    }
+
+    pub fn with_reserved(mut self, reserved: Option<[u8; 3]>) -> Self {
+        if let Some((sender, receiver)) = &mut self.0 {
+            sender.reserved = reserved;
+            receiver.reserved = reserved;
+        }
+        self
+    }
+
     pub fn new(
         listen: Option<SocketAddr>,
         interface: Option<String>,
@@ -444,10 +493,7 @@ impl Factory {
             send_errors: AtomicUsize::new(0),
         }));
         Ok((
-            Self(Some((
-                UdpSender::Direct(udp.clone()),
-                UdpReceiver::Direct(udp),
-            ))),
+            Self::pair(Path::Direct(udp.clone()), Path::Direct(udp)),
             released,
             local,
             gate,
@@ -455,10 +501,7 @@ impl Factory {
     }
 
     pub fn detour(sender: super::detour::Sender, receiver: super::detour::Receiver) -> Self {
-        Self(Some((
-            UdpSender::Detour(sender),
-            UdpReceiver::Detour(receiver),
-        )))
+        Self::pair(Path::Detour(sender), Path::Detour(receiver))
     }
 }
 impl UdpTransportFactory for Factory {
@@ -479,16 +522,19 @@ impl UdpTransportFactory for Factory {
 
 impl UdpSend for UdpSender {
     type SendManyBuf = <Udp as UdpSend>::SendManyBuf;
-    async fn send_to(&self, packet: Packet, target: SocketAddr) -> io::Result<()> {
-        match self {
-            Self::Direct(socket) => socket.send_to(packet, target).await,
-            Self::Detour(sender) => sender.send_to(packet, target),
+    async fn send_to(&self, mut packet: Packet, target: SocketAddr) -> io::Result<()> {
+        if let Some(bytes) = self.reserved {
+            set_reserved(&mut packet, bytes);
+        }
+        match &self.path {
+            Path::Direct(socket) => socket.send_to(packet, target).await,
+            Path::Detour(sender) => sender.send_to(packet, target),
         }
     }
     fn max_number_of_packets_to_send(&self) -> usize {
-        match self {
-            Self::Direct(socket) => socket.max_number_of_packets_to_send(),
-            Self::Detour(_) => 1,
+        match &self.path {
+            Path::Direct(socket) => socket.max_number_of_packets_to_send(),
+            Path::Detour(_) => 1,
         }
     }
     async fn send_many_to(
@@ -496,9 +542,14 @@ impl UdpSend for UdpSender {
         buffer: &mut Self::SendManyBuf,
         packets: &mut Vec<(Packet, SocketAddr)>,
     ) -> io::Result<()> {
-        match self {
-            Self::Direct(socket) => socket.send_many_to(buffer, packets).await,
-            Self::Detour(sender) => {
+        if let Some(bytes) = self.reserved {
+            for (packet, _) in packets.iter_mut() {
+                set_reserved(packet, bytes);
+            }
+        }
+        match &self.path {
+            Path::Direct(socket) => socket.send_many_to(buffer, packets).await,
+            Path::Detour(sender) => {
                 for (packet, target) in packets.drain(..) {
                     sender.send_to(packet, target)?;
                 }
@@ -507,9 +558,9 @@ impl UdpSend for UdpSender {
         }
     }
     fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
-        match self {
-            Self::Direct(socket) => socket.local_addr(),
-            Self::Detour(_) => Ok(None),
+        match &self.path {
+            Path::Direct(socket) => socket.local_addr(),
+            Path::Detour(_) => Ok(None),
         }
     }
 }
@@ -517,10 +568,14 @@ impl UdpSend for UdpSender {
 impl UdpRecv for UdpReceiver {
     type RecvManyBuf = <Udp as UdpRecv>::RecvManyBuf;
     async fn recv_from(&mut self, pool: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
-        match self {
-            Self::Direct(socket) => socket.recv_from(pool).await,
-            Self::Detour(receiver) => receiver.recv_from(pool).await,
+        let (mut packet, source) = match &mut self.path {
+            Path::Direct(socket) => socket.recv_from(pool).await,
+            Path::Detour(receiver) => receiver.recv_from(pool).await,
+        }?;
+        if self.reserved.is_some() {
+            set_reserved(&mut packet, [0; 3]);
         }
+        Ok((packet, source))
     }
     async fn recv_many_from(
         &mut self,
@@ -528,10 +583,17 @@ impl UdpRecv for UdpReceiver {
         pool: &mut PacketBufPool,
         packets: &mut Vec<(Packet, SocketAddr)>,
     ) -> io::Result<()> {
-        match self {
-            Self::Direct(socket) => socket.recv_many_from(buffer, pool, packets).await,
-            Self::Detour(receiver) => receiver.recv_many_from(pool, packets).await,
+        let start = packets.len();
+        match &mut self.path {
+            Path::Direct(socket) => socket.recv_many_from(buffer, pool, packets).await,
+            Path::Detour(receiver) => receiver.recv_many_from(pool, packets).await,
+        }?;
+        if self.reserved.is_some() {
+            for (packet, _) in &mut packets[start..] {
+                set_reserved(packet, [0; 3]);
+            }
         }
+        Ok(())
     }
 }
 

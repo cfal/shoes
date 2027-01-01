@@ -551,6 +551,7 @@ impl PreparedEndpoint {
         // generation-specific policy, so only compare independent direct clients.
         let WireguardDeviceConfig {
             id: _,
+            reserved,
             private_key,
             addresses,
             peers,
@@ -572,7 +573,8 @@ impl PreparedEndpoint {
             return false;
         }
 
-        private_key == &new.private_key
+        reserved == &new.reserved
+            && private_key == &new.private_key
             && addresses == &new.addresses
             && peers == &new.peers
             && (self.private == next.private
@@ -692,7 +694,7 @@ impl PreparedEndpoint {
             (udp, released, peers, refresh, Some(gate))
         };
         let mut device = DeviceBuilder::new()
-            .with_udp(udp)
+            .with_udp(udp.with_reserved(config.reserved))
             .with_private_key(StaticSecret::from(config.private_key.0))
             .with_peers(peers)
             .with_ip_pair(

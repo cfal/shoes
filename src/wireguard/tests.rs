@@ -1100,6 +1100,29 @@ async fn wireguard_reload_requires_matching_direct_device_and_bootstrap_policy()
 }
 
 #[tokio::test]
+async fn wireguard_reload_replaces_device_when_reserved_changes() {
+    let mut configs = validate(&pair_config(51820)).unwrap();
+    configs.wireguard_endpoints.truncate(1);
+    configs.wireguard_endpoints[CLIENT].reserved = Some([1, 2, 3]);
+    let first = Prepared::new(&mut configs).await.unwrap();
+    let same = Prepared::new(&mut configs).await.unwrap();
+    let mut running = start_prepared(&first).await;
+    running.retain_for_reload(&first, &same).await;
+    assert_eq!(running.len(), 1);
+
+    configs.wireguard_endpoints[CLIENT].reserved = Some([1, 2, 4]);
+    let changed = Prepared::new(&mut configs).await.unwrap();
+    running.retain_for_reload(&same, &changed).await;
+    assert_eq!(running.len(), 0);
+    changed
+        .start(&mut DnsRegistry::new(), &mut running)
+        .await
+        .unwrap();
+    assert!(changed.endpoints[CLIENT].connector.active().is_ok());
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn wireguard_reload_rebuilds_failed_retained_device_in_either_direction() {
     let mut configs = validate(&pair_config(51820)).unwrap();
     configs.wireguard_endpoints.truncate(1);

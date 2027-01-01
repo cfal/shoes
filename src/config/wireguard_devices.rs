@@ -153,6 +153,9 @@ fn normalize_client(client: &mut ResolvedClientConfig) -> io::Result<()> {
     {
         config.pre_shared_key = None;
     }
+    if config.reserved == Some([0; 3]) {
+        config.reserved = None;
+    }
     normalize_cidrs(&mut config.addresses, false)?;
     normalize_cidrs(&mut config.allowed_ips, true)?;
     config.resource_limits = super::types::wireguard::device_limits(&config.resource_limits);
