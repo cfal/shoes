@@ -88,7 +88,9 @@ impl TcpServerHandler for MixedTcpServerHandler {
         &self,
         mut server_stream: Box<dyn AsyncStream>,
     ) -> std::io::Result<TcpServerSetupResult> {
-        let mut stream_reader = StreamReader::new_with_buffer_size(400);
+        // The reader is created before the protocol is known, so size it for HTTP: the buffer
+        // limits the length of a header line, and Authorization or Cookie can be several KiB.
+        let mut stream_reader = StreamReader::new();
 
         // Peek at first byte to detect protocol
         let first_byte = stream_reader.peek_u8(&mut server_stream).await?;
@@ -190,6 +192,42 @@ mod tests {
             let mut response = vec![0; auth_response.len()];
             client.read_exact(&mut response).await.unwrap();
             assert_eq!(response, auth_response);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_header_lines_longer_than_a_socks_request_are_accepted() {
+        let token = BASE64.encode("user:password");
+        let authorization = format!("Authorization: Bearer {}\r\n", "a".repeat(8192));
+        for request_line in [
+            "GET http://example.com:80/ HTTP/1.1",
+            "CONNECT example.com:80 HTTP/1.1",
+        ] {
+            let request = format!(
+                "{request_line}\r\nProxy-Authorization: Basic {token}\r\n{authorization}\r\n"
+            );
+            let (mut client, server) = tokio::io::duplex(request.len());
+            client.write_all(request.as_bytes()).await.unwrap();
+            let result = handler()
+                .setup_server_stream(Box::new(server))
+                .await
+                .unwrap();
+            let TcpServerSetupResult::TcpForward {
+                remote_location,
+                initial_remote_data,
+                ..
+            } = result
+            else {
+                panic!("expected TCP forwarding");
+            };
+            assert_eq!(
+                remote_location,
+                NetLocation::from_str("example.com:80", None).unwrap()
+            );
+            if request_line.starts_with("GET ") {
+                let forwarded = String::from_utf8(initial_remote_data.unwrap().into()).unwrap();
+                assert!(forwarded.contains(&authorization));
+            }
         }
     }
 
